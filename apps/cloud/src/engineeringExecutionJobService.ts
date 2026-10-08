@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { Prisma, type PrismaClient } from "@prisma/client";
-import { engineeringIntentDigest, parseEngineeringIntent } from "@planloop/shared-contracts";
+import { engineeringIntentDigest, parseEngineeringIntentByVersion } from "@planloop/shared-contracts";
 import { CloudDomainError } from "./errors.js";
 import { readWriterLeaseCustody, type WriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
 
@@ -186,7 +186,7 @@ export async function claimPendingEngineeringExecutionJob(input: {
     if (!revision || revision.id !== job.intentRevisionId || revision.intentId !== job.intentId) return null;
     let persistedRequestedPaths: string[];
     try {
-      const payload = parseEngineeringIntent(revision.payload);
+      const payload = parseEngineeringIntentByVersion(revision.payload);
       if (payload.intentId !== job.intentId
         || payload.revisionIdentity.revisionId !== job.intentRevisionId
         || engineeringIntentDigest(payload) !== revision.payloadDigest

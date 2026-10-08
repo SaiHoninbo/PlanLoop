@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { PrismaClient } from "@prisma/client";
-import { canonicalGoalVersionBytes, normalizeRepositoryRemoteIdentity, parseGoalContractPayloadByVersion, predecessorAnchorFromVerificationPolicy, parseGoalVersionBindingRequest, parseGoalVersionStatus, parseGoalRuntimeDisposition, parseProviderGoalState, GOAL_CANONICAL_STATES, ENGINEERING_INTENT_KIND, parseEngineeringIntent, evaluateProductContractPrecedence, type AuthoritativeGoalRepoBindingReadback, type AuthoritativeGoalRepoBindingReadbackV1, type AuthoritativeGoalRepoBindingReadbackV2, type GoalContractPayload, type VersionedGoalContractPayload, type GoalRepoBindingReadback, type GoalVersionPredecessorAnchor, type GoalVersionStatus } from "@planloop/shared-contracts";
+import { canonicalGoalVersionBytes, normalizeRepositoryRemoteIdentity, parseGoalContractPayloadByVersion, predecessorAnchorFromVerificationPolicy, parseGoalVersionBindingRequest, parseGoalVersionStatus, parseGoalRuntimeDisposition, parseProviderGoalState, GOAL_CANONICAL_STATES, ENGINEERING_INTENT_KIND, parseEngineeringIntentByVersion, evaluateProductContractPrecedence, type AuthoritativeGoalRepoBindingReadback, type AuthoritativeGoalRepoBindingReadbackV1, type AuthoritativeGoalRepoBindingReadbackV2, type GoalContractPayload, type VersionedGoalContractPayload, type GoalRepoBindingReadback, type GoalVersionPredecessorAnchor, type GoalVersionStatus } from "@planloop/shared-contracts";
 import { CloudDomainError } from "./errors.js";
 import { assertGoalIsResumable } from "./goalService.js";
 import { assertAuthoritativePredecessorAnchor } from "./goalGitCustodyService.js";
@@ -122,7 +122,7 @@ async function assertIntentBackedProductContractPromotion(
     throw new CloudDomainError("PRODUCT_CONTRACT_PROMOTION_DECISION_REQUIRED", "an authoritative proposal decision is required before Product Contract promotion", 409);
   }
   let intent;
-  try { intent = parseEngineeringIntent(revision.payload); } catch { throw new CloudDomainError("PRODUCT_CONTRACT_PROVENANCE_INVALID", "the Product Contract Intent revision is invalid", 409); }
+  try { intent = parseEngineeringIntentByVersion(revision.payload); } catch { throw new CloudDomainError("PRODUCT_CONTRACT_PROVENANCE_INVALID", "the Product Contract Intent revision is invalid", 409); }
   if (intent.state !== "INTENT_READY" || intent.intentId !== reference.intentId || intent.revisionIdentity.revisionId !== reference.intentRevisionId) {
     throw new CloudDomainError("PRODUCT_CONTRACT_PM_HUMAN_AUTHORITY_REQUIRED", "Product Contract promotion requires a PM/Human-resolved Intent revision", 409);
   }

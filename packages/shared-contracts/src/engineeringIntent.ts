@@ -1,6 +1,11 @@
 import { createHash } from "node:crypto";
 import { canonicalJson, parseGoalContractPayload, type GoalAcceptanceCriterion, type GoalContractPayload } from "./goalBinding.js";
-import { parseGoalContractV2Payload, type GoalContractPayloadV2 } from "./goalContractV2.js";
+import {
+  GOAL_SEMANTIC_CLASSES_V2,
+  parseGoalContractV2Payload,
+  type GoalContractPayloadV2,
+  type GoalSemanticClassV2,
+} from "./goalContractV2.js";
 
 /**
  * The PM/Codex boundary is deliberately a data contract, not an execution
@@ -14,6 +19,10 @@ export const PM_OPERATING_CONTRACT_ID = "ENGINEERING_INTENT_AND_PM_OPERATING_CON
 
 export const ENGINEERING_INTENT_KIND = "planloop.engineering-intent" as const;
 export const ENGINEERING_INTENT_VERSION = 1 as const;
+export const ENGINEERING_INTENT_VERSION_V2 = 2 as const;
+
+export const ENGINEERING_INTENT_SEMANTIC_CLASSES_V2 = GOAL_SEMANTIC_CLASSES_V2;
+export type EngineeringIntentSemanticClassV2 = GoalSemanticClassV2;
 
 export const ENGINEERING_INTENT_STATES = [
   "INTENT_DRAFT",
@@ -160,6 +169,22 @@ export interface EngineeringIntent {
   readonly revisionIdentity: EngineeringIntentRevisionIdentity;
 }
 
+/** A stable, typed semantic statement that can be materialized into GoalContractV2. */
+export interface EngineeringIntentSemanticRequirementV2 {
+  readonly semanticId: string;
+  readonly statement: string;
+  readonly semanticClass: EngineeringIntentSemanticClassV2;
+  readonly closureBlocking: boolean;
+}
+
+/** Additive V2 payload. The V1 interface and exact parser remain unchanged. */
+export interface EngineeringIntentV2 extends Omit<EngineeringIntent, "version"> {
+  readonly version: typeof ENGINEERING_INTENT_VERSION_V2;
+  readonly semanticRequirements: readonly EngineeringIntentSemanticRequirementV2[];
+}
+
+export type EngineeringIntentPayload = EngineeringIntent | EngineeringIntentV2;
+
 export interface PmEngineeringIntentProjection {
   readonly role: "WEB_GPT_PM";
   readonly source: "DERIVED_FROM_ENGINEERING_INTENT";
@@ -179,6 +204,7 @@ export interface PmEngineeringIntentProjection {
   readonly assumptions: readonly string[];
   readonly unresolvedMaterialDecisions: readonly EngineeringIntentMaterialDecision[];
   readonly engineeringQuestions: readonly EngineeringIntentQuestion[];
+  readonly semanticRequirements?: readonly EngineeringIntentSemanticRequirementV2[];
   readonly operatingContract: PmOperatingContract;
   readonly nextAction: "CONTINUE_DRAFT" | "REQUEST_ENGINEERING_READBACK" | "REQUEST_HUMAN_DECISION" | "ADMIT_GOAL";
 }
@@ -199,6 +225,7 @@ export interface CodexEngineeringIntentProjection {
   readonly assumptions: readonly string[];
   readonly engineeringQuestions: readonly EngineeringIntentQuestion[];
   readonly unresolvedMaterialDecisions: readonly EngineeringIntentMaterialDecision[];
+  readonly semanticRequirements?: readonly EngineeringIntentSemanticRequirementV2[];
   /** Whether Codex must remain in the readonly engineering-fact consult path. */
   readonly readonlyConsultRequired: boolean;
   /** Intent readiness permits Goal admission, but does not authorize execution. */
@@ -249,6 +276,8 @@ const INTENT_KEYS = [
   "unresolvedMaterialDecisions", "engineeringQuestions", "revisionIdentity",
 ] as const;
 const INTENT_OPTIONAL_KEYS = ["requestedPaths"] as const;
+const INTENT_V2_KEYS = [...INTENT_KEYS, "semanticRequirements"] as const;
+const SEMANTIC_REQUIREMENT_V2_KEYS = ["semanticId", "statement", "semanticClass", "closureBlocking"] as const;
 const REVISION_KEYS = ["revisionId", "revisionNumber", "reason"] as const;
 const DECISION_KEYS = ["decisionId", "question", "impact"] as const;
 const QUESTION_KEYS = ["questionId", "question"] as const;
@@ -410,6 +439,50 @@ export function parseEngineeringIntent(input: unknown): EngineeringIntent {
   return result;
 }
 
+function parseEngineeringIntentSemanticRequirementV2(value: unknown, index: number): EngineeringIntentSemanticRequirementV2 {
+  const root = record(value, `semanticRequirements[${index}]`);
+  exact(root, SEMANTIC_REQUIREMENT_V2_KEYS, `semanticRequirements[${index}]`);
+  if (typeof root.semanticClass !== "string" || !(ENGINEERING_INTENT_SEMANTIC_CLASSES_V2 as readonly string[]).includes(root.semanticClass)) {
+    throw new Error(`semanticRequirements[${index}].semanticClass is invalid`);
+  }
+  if (typeof root.closureBlocking !== "boolean") throw new Error(`semanticRequirements[${index}].closureBlocking must be boolean`);
+  return {
+    semanticId: id(root.semanticId, `semanticRequirements[${index}].semanticId`),
+    statement: text(root.statement, `semanticRequirements[${index}].statement`),
+    semanticClass: root.semanticClass as EngineeringIntentSemanticClassV2,
+    closureBlocking: root.closureBlocking,
+  };
+}
+
+export function parseEngineeringIntentV2(input: unknown): EngineeringIntentV2 {
+  const root = record(input, "EngineeringIntentV2");
+  exactWithOptional(root, INTENT_V2_KEYS, INTENT_OPTIONAL_KEYS, "EngineeringIntentV2");
+  if (root.kind !== ENGINEERING_INTENT_KIND || root.version !== ENGINEERING_INTENT_VERSION_V2) throw new Error("unsupported EngineeringIntent V2 version or kind");
+  const rawRequirements = list(root.semanticRequirements, "semanticRequirements", 256);
+  if (rawRequirements.length === 0) throw new Error("semanticRequirements must not be empty for EngineeringIntent V2");
+  const semanticRequirements = rawRequirements.map(parseEngineeringIntentSemanticRequirementV2);
+  assertUnique(semanticRequirements.map(item => item.semanticId), "semanticRequirements.semanticId");
+
+  // Reuse the exact V1 common-field validation while leaving its public parser
+  // and accepted V1 key set untouched.
+  const common: Record<string, unknown> = { ...root, version: ENGINEERING_INTENT_VERSION };
+  delete common.semanticRequirements;
+  const base = parseEngineeringIntent(common);
+  return {
+    ...base,
+    version: ENGINEERING_INTENT_VERSION_V2,
+    semanticRequirements: semanticRequirements.sort((left, right) => left.semanticId < right.semanticId ? -1 : left.semanticId > right.semanticId ? 1 : 0),
+  };
+}
+
+/** Explicit version dispatch; the V1 parser itself remains exact. */
+export function parseEngineeringIntentByVersion(input: unknown): EngineeringIntentPayload {
+  const root = record(input, "EngineeringIntent");
+  if (root.version === ENGINEERING_INTENT_VERSION) return parseEngineeringIntent(input);
+  if (root.version === ENGINEERING_INTENT_VERSION_V2) return parseEngineeringIntentV2(input);
+  throw new Error("unsupported EngineeringIntent version or kind");
+}
+
 export function parsePmOperatingContract(input: unknown): PmOperatingContract {
   const root = record(input, "PmOperatingContract");
   exact(root, PM_CONTRACT_KEYS, "PmOperatingContract");
@@ -464,15 +537,15 @@ export function pmOperatingContractDigest(value: PmOperatingContract = PM_OPERAT
   return createHash("sha256").update(canonicalPmOperatingContract(value), "utf8").digest("hex");
 }
 
-export function canonicalEngineeringIntent(value: EngineeringIntent): string {
-  return canonicalJson(value);
+export function canonicalEngineeringIntent(value: EngineeringIntentPayload): string {
+  return canonicalJson(value.version === ENGINEERING_INTENT_VERSION_V2 ? parseEngineeringIntentV2(value) : value);
 }
 
-export function engineeringIntentDigest(value: EngineeringIntent): string {
+export function engineeringIntentDigest(value: EngineeringIntentPayload): string {
   return createHash("sha256").update(canonicalEngineeringIntent(value), "utf8").digest("hex");
 }
 
-export function isEngineeringIntentReady(value: EngineeringIntent): boolean {
+export function isEngineeringIntentReady(value: EngineeringIntentPayload): boolean {
   return value.state === "INTENT_READY"
     && value.unresolvedMaterialDecisions.length === 0
     && value.engineeringQuestions.length === 0
@@ -480,8 +553,11 @@ export function isEngineeringIntentReady(value: EngineeringIntent): boolean {
     && value.acceptance.some(criterion => criterion.required);
 }
 
-export function validateEngineeringIntentRevision(previous: EngineeringIntent, next: EngineeringIntent): void {
+export function validateEngineeringIntentRevision(previous: EngineeringIntentPayload, next: EngineeringIntentPayload): void {
   if (previous.intentId !== next.intentId) throw new Error("EngineeringIntent revisions must retain intentId");
+  if (previous.version === ENGINEERING_INTENT_VERSION_V2 && next.version === ENGINEERING_INTENT_VERSION) {
+    throw new Error("EngineeringIntent revisions cannot downgrade from V2 to V1");
+  }
   if (next.revisionIdentity.revisionNumber !== previous.revisionIdentity.revisionNumber + 1) throw new Error("EngineeringIntent revisionNumber must increment by one");
   const originalChanged = previous.originalHumanIntentReference !== next.originalHumanIntentReference;
   if (originalChanged && next.revisionIdentity.reason !== "HUMAN_REQUIREMENT_CHANGED") throw new Error("changed human intent requires HUMAN_REQUIREMENT_CHANGED");
@@ -496,7 +572,7 @@ function nextAction(state: EngineeringIntentState): PmEngineeringIntentProjectio
   return "CONTINUE_DRAFT";
 }
 
-export function projectEngineeringIntentForPm(intent: EngineeringIntent): PmEngineeringIntentProjection {
+export function projectEngineeringIntentForPm(intent: EngineeringIntentPayload): PmEngineeringIntentProjection {
   return {
     role: "WEB_GPT_PM",
     source: "DERIVED_FROM_ENGINEERING_INTENT",
@@ -516,12 +592,13 @@ export function projectEngineeringIntentForPm(intent: EngineeringIntent): PmEngi
     assumptions: intent.assumptions,
     unresolvedMaterialDecisions: intent.unresolvedMaterialDecisions,
     engineeringQuestions: intent.engineeringQuestions,
+    ...("semanticRequirements" in intent ? { semanticRequirements: intent.semanticRequirements } : {}),
     operatingContract: PM_OPERATING_CONTRACT,
     nextAction: nextAction(intent.state),
   };
 }
 
-export function projectEngineeringIntentForCodex(intent: EngineeringIntent): CodexEngineeringIntentProjection {
+export function projectEngineeringIntentForCodex(intent: EngineeringIntentPayload): CodexEngineeringIntentProjection {
   const needsEngineeringReadback = intent.state === "NEEDS_ENGINEERING_READBACK";
   const goalAdmissionEligible = isEngineeringIntentReady(intent);
   return {
@@ -540,6 +617,7 @@ export function projectEngineeringIntentForCodex(intent: EngineeringIntent): Cod
     assumptions: intent.assumptions,
     engineeringQuestions: intent.engineeringQuestions,
     unresolvedMaterialDecisions: intent.unresolvedMaterialDecisions,
+    ...("semanticRequirements" in intent ? { semanticRequirements: intent.semanticRequirements } : {}),
     readonlyConsultRequired: needsEngineeringReadback,
     goalAdmissionEligible,
     executionAuthority: "NOT_PROVEN",
@@ -576,9 +654,9 @@ export function engineeringIntentToGoalContractPayload(intent: EngineeringIntent
  * the compatibility path; callers opt into this function together with
  * `contractSchemaVersion: 2` and the existing GoalVersion writer.
  */
-export function engineeringIntentToGoalContractPayloadV2(intent: EngineeringIntent): GoalContractPayloadV2 {
+export function engineeringIntentToGoalContractPayloadV2(intent: EngineeringIntentPayload): GoalContractPayloadV2 {
   if (!isEngineeringIntentReady(intent)) throw new Error("INTENT_READY is required before Goal conversion");
-  return parseGoalContractV2Payload({
+  const base = {
     objective: intent.desiredOutcome,
     acceptanceClaims: intent.acceptance.map((criterion) => ({
       claimId: criterion.criterionId,
@@ -604,8 +682,6 @@ export function engineeringIntentToGoalContractPayloadV2(intent: EngineeringInte
       intentId: intent.intentId,
       intentRevisionId: intent.revisionIdentity.revisionId,
     },
-    invariants: [],
-    forbiddenEffects: [],
     realityRequirements: [intent.currentReality],
     capabilityRequirements: [intent.targetCapability],
     authorityRequirements: ["CLOUD_AUTHORITATIVE_GOAL_VERSION"],
@@ -614,11 +690,49 @@ export function engineeringIntentToGoalContractPayloadV2(intent: EngineeringInte
       ...intent.engineeringQuestions.map((question) => question.question),
       ...intent.unresolvedMaterialDecisions.map((decision) => decision.question),
     ],
+  };
+  if (intent.version === ENGINEERING_INTENT_VERSION) {
+    return parseGoalContractV2Payload({ ...base, invariants: [], forbiddenEffects: [] });
+  }
+
+  const semanticRequirements = intent.semanticRequirements;
+  const semanticClaims = semanticRequirements.filter((item) => item.closureBlocking).map((item) => ({
+    claimId: `semantic:${item.semanticId}`,
+    proposition: item.statement,
+    scope: { semanticId: item.semanticId, semanticClass: item.semanticClass },
+    required: true,
+    criticality: "REQUIRED",
+    applicability: "APPLICABLE",
+  }));
+  const semanticObligations = semanticRequirements.filter((item) => item.closureBlocking).map((item) => ({
+    obligationId: `semantic:${item.semanticId}:proof`,
+    claimId: `semantic:${item.semanticId}`,
+    acceptableEvidenceClasses: ["VERIFICATION", "TEST", "ARTIFACT"],
+    freshnessRequirement: "REQUIRED",
+    independenceRequirement: "REQUIRED",
+    completenessRequirement: "REQUIRED",
+  }));
+  const semanticsByClass = (semanticClass: EngineeringIntentSemanticClassV2): string[] =>
+    semanticRequirements.filter((item) => item.semanticClass === semanticClass).map((item) => item.statement);
+
+  return parseGoalContractV2Payload({
+    ...base,
+    acceptanceClaims: [...base.acceptanceClaims, ...semanticClaims],
+    proofObligations: [...base.proofObligations, ...semanticObligations],
+    verificationPolicy: { ...base.verificationPolicy, engineeringIntentVersion: ENGINEERING_INTENT_VERSION_V2 },
+    invariants: semanticsByClass("INVARIANT"),
+    forbiddenEffects: semanticsByClass("FORBIDDEN_EFFECT"),
+    realityRequirements: [...base.realityRequirements, ...semanticsByClass("REALITY_REQUIREMENT")],
+    capabilityRequirements: [...base.capabilityRequirements, ...semanticsByClass("CAPABILITY_REQUIREMENT")],
+    authorityRequirements: [...base.authorityRequirements, ...semanticsByClass("AUTHORITY_REQUIREMENT")],
+    assumptions: [...(base.assumptions ?? []), ...semanticsByClass("ASSUMPTION")],
+    uncertainties: [...(base.uncertainties ?? []), ...semanticsByClass("UNCERTAINTY")],
+    semanticDeclarations: semanticRequirements.map((item) => ({ ...item })),
   });
 }
 
 export function buildEngineeringReadonlyConsultRequest(
-  intent: EngineeringIntent,
+  intent: EngineeringIntentPayload,
   input: { requestId: string; repositoryAlias: string },
 ): EngineeringReadonlyConsultRequest {
   if (intent.state !== "NEEDS_ENGINEERING_READBACK" || intent.engineeringQuestions.length === 0) throw new Error("engineering readonly consult requires NEEDS_ENGINEERING_READBACK");

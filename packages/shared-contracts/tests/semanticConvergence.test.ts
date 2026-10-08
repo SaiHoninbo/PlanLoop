@@ -8,11 +8,13 @@ import {
   projectGoalClaimCoverage,
   parseGoalContractPayload,
   parseGoalContractPayloadByVersion,
+  parseGoalContractV2Payload,
   parseSemanticEventEnvelope,
   parseResourceLedgerEntry,
   projectHistoricalCriterionState,
   projectResourceLedger,
   engineeringIntentToGoalContractPayloadV2,
+  parseEngineeringIntentV2,
   type Claim,
   type EvidenceItem,
   type Verification,
@@ -72,6 +74,90 @@ describe("semantic runtime convergence", () => {
     expect(compiled.acceptanceClaims[0]).toMatchObject({ claimId: "c1", criticality: "REQUIRED" });
     expect(compiled.proofObligations[0].claimId).toBe("c1");
     expect(compiled.assumptions).toContain("the repository is fresh");
+    expect(compiled.invariants).toEqual([]);
+    expect(compiled.forbiddenEffects).toEqual([]);
+    expect(compiled).not.toHaveProperty("semanticDeclarations");
+  });
+
+  it("materializes V2 semantic identity deterministically and requires proof only for closure blockers", () => {
+    const base = {
+      kind: "planloop.engineering-intent" as const,
+      version: 2 as const,
+      intentId: "intent-v2-semantics",
+      state: "INTENT_READY" as const,
+      originalHumanIntentReference: "human-request-semantics",
+      problem: "resolved product semantics must survive compilation",
+      desiredOutcome: "Goal contract preserves stable semantics",
+      currentReality: "the V1 compiler drops semantic identity",
+      targetCapability: "deterministic semantic materialization",
+      engineeringDelta: "add EngineeringIntent V2",
+      nonGoals: [],
+      acceptance: [{ ...v1.acceptanceCriteria[0], verification: { ...v1.acceptanceCriteria[0].verification, freeFormCommand: false as const } }],
+      assumptions: [],
+      unresolvedMaterialDecisions: [],
+      engineeringQuestions: [],
+      revisionIdentity: { revisionId: "revision-v2-semantics", revisionNumber: 1, reason: "HUMAN_REQUIREMENT_CHANGED" as const },
+      semanticRequirements: [
+        { semanticId: "sem.fill", statement: "The secondary action fills only.", semanticClass: "ACCEPTANCE_REQUIREMENT", closureBlocking: false },
+        { semanticId: "sem.send-once", statement: "Sending occurs exactly once after content is ready.", semanticClass: "INVARIANT", closureBlocking: true },
+        { semanticId: "sem.documented-invariant", statement: "The semantic declaration remains canonical without blocking closure.", semanticClass: "INVARIANT", closureBlocking: false },
+        { semanticId: "sem.no-duplicate-effects", statement: "No duplicate send effect is permitted.", semanticClass: "FORBIDDEN_EFFECT", closureBlocking: true },
+        { semanticId: "sem.note", statement: "This is an informative assumption only.", semanticClass: "ASSUMPTION", closureBlocking: false },
+      ],
+    };
+    const intent = parseEngineeringIntentV2(base);
+    const compiled = engineeringIntentToGoalContractPayloadV2(intent);
+    const reversed = engineeringIntentToGoalContractPayloadV2(parseEngineeringIntentV2({ ...base, semanticRequirements: [...base.semanticRequirements].reverse() }));
+    expect(compiled).toEqual(reversed);
+    expect(compiled.semanticDeclarations?.map(item => item.semanticId)).toEqual(["sem.documented-invariant", "sem.fill", "sem.no-duplicate-effects", "sem.note", "sem.send-once"]);
+    expect(compiled.invariants).toEqual([
+      "The semantic declaration remains canonical without blocking closure.",
+      "Sending occurs exactly once after content is ready.",
+    ]);
+    expect(compiled.forbiddenEffects).toEqual(["No duplicate send effect is permitted."]);
+    expect(compiled.assumptions).toContain("This is an informative assumption only.");
+    expect(compiled.acceptanceClaims.filter(item => item.claimId.startsWith("semantic:"))).toEqual([
+      expect.objectContaining({ claimId: "semantic:sem.no-duplicate-effects", proposition: "No duplicate send effect is permitted.", required: true }),
+      expect.objectContaining({ claimId: "semantic:sem.send-once", proposition: "Sending occurs exactly once after content is ready.", required: true }),
+    ]);
+    expect(compiled.proofObligations.filter(item => item.obligationId.startsWith("semantic:"))).toEqual([
+      expect.objectContaining({ obligationId: "semantic:sem.no-duplicate-effects:proof", claimId: "semantic:sem.no-duplicate-effects" }),
+      expect.objectContaining({ obligationId: "semantic:sem.send-once:proof", claimId: "semantic:sem.send-once" }),
+    ]);
+    expect(compiled.acceptanceClaims.some(item => item.claimId === "semantic:sem.fill")).toBe(false);
+    expect(compiled.acceptanceClaims.some(item => item.claimId === "semantic:sem.documented-invariant")).toBe(false);
+    expect(compiled.proofObligations.some(item => item.obligationId === "semantic:sem.documented-invariant:proof")).toBe(false);
+    expect(compiled.verificationPolicy).toMatchObject({ engineeringIntentVersion: 2 });
+
+    const missingClaim = {
+      ...compiled,
+      acceptanceClaims: compiled.acceptanceClaims.filter(item => item.claimId !== "semantic:sem.send-once"),
+    };
+    expect(() => parseGoalContractV2Payload(missingClaim)).toThrow();
+    const missingObligation = {
+      ...compiled,
+      proofObligations: compiled.proofObligations.filter(item => item.obligationId !== "semantic:sem.send-once:proof"),
+    };
+    expect(() => parseGoalContractPayloadByVersion(missingObligation, 2)).toThrow(/closure-blocking.*proof obligation/i);
+    const optionalBlockingClaim = {
+      ...compiled,
+      acceptanceClaims: compiled.acceptanceClaims.map(item => item.claimId === "semantic:sem.send-once" ? { ...item, required: false } : item),
+    };
+    expect(() => parseGoalContractV2Payload(optionalBlockingClaim)).toThrow(/closure-blocking.*acceptance claim/i);
+    const mismatchedClaim = {
+      ...compiled,
+      acceptanceClaims: compiled.acceptanceClaims.map(item => item.claimId === "semantic:sem.send-once"
+        ? { ...item, scope: { semanticId: "sem.other", semanticClass: "INVARIANT" } }
+        : item),
+    };
+    expect(() => parseGoalContractV2Payload(mismatchedClaim)).toThrow(/closure-blocking.*acceptance claim/i);
+    const misboundObligation = {
+      ...compiled,
+      proofObligations: compiled.proofObligations.map(item => item.obligationId === "semantic:sem.send-once:proof"
+        ? { ...item, claimId: "c1" }
+        : item),
+    };
+    expect(() => parseGoalContractV2Payload(misboundObligation)).toThrow(/closure-blocking.*proof obligation/i);
   });
 
   it("keeps historical BLOCKED projection separate from provider operability", () => {

@@ -6,6 +6,7 @@ import {
   engineeringIntentDigest,
   pmOperatingContractDigest,
   parseEngineeringIntent,
+  parseEngineeringIntentV2,
 } from "../src/index.js";
 import { parseEngineeringIntentBootstrap, pmBootstrapBatonForState, pmBootstrapNextActionForState } from "../src/engineeringIntentBootstrap.js";
 
@@ -74,5 +75,29 @@ describe("Engineering Intent PM bootstrap contract", () => {
     expect(() => parseEngineeringIntentBootstrap({ ...bootstrap, responsibility: { ...bootstrap.responsibility, cloud: [] } })).toThrow();
     expect(() => parseEngineeringIntentBootstrap({ ...bootstrap, unresolved: { engineeringQuestions: [], materialDecisions: [] } })).toThrow();
     expect(() => parseEngineeringIntentBootstrap({ ...bootstrap, goal: { id: "goal-1", authority: "NOT_PROVEN", relationship: "NONE" } })).toThrow();
+  });
+
+  it("accepts a version-dispatched V2 payload without changing bootstrap authority", () => {
+    const current = parseEngineeringIntentV2({
+      ...payload("INTENT_DRAFT"),
+      version: 2,
+      semanticRequirements: [{ semanticId: "bootstrap.v2", statement: "V2 semantic data is preserved.", semanticClass: "ACCEPTANCE_REQUIREMENT", closureBlocking: false }],
+    });
+    const bootstrap = {
+      kind: "planloop.engineering-intent-pm-bootstrap" as const,
+      version: 1 as const,
+      operatingContract: { id: "ENGINEERING_INTENT_AND_PM_OPERATING_CONTRACT_V1" as const, version: 1 as const, digest: pmOperatingContractDigest(), contract: PM_OPERATING_CONTRACT },
+      identity: { role: "WEB_GPT_PM" as const },
+      intent: { id: current.intentId, revision: 1, revisionId: current.revisionIdentity.revisionId, state: current.state, payloadDigest: engineeringIntentDigest(current), payload: current },
+      goal: { id: null, authority: "NOT_PROVEN" as const, relationship: "NONE" as const },
+      baton: { owner: "WEB_GPT_PM" as const, state: current.state },
+      nextAction: "CONTINUE_DRAFT" as const,
+      responsibility: PM_OPERATING_CONTRACT.responsibilities,
+      unresolved: { engineeringQuestions: current.engineeringQuestions, materialDecisions: current.unresolvedMaterialDecisions },
+      provenance: { intent: "CLOUD_AUTHORITATIVE" as const, goal: "NOT_PROVEN" as const },
+      authority: { executionAuthorized: false as const },
+    };
+    expect(parseEngineeringIntentBootstrap(bootstrap)).toEqual(bootstrap);
+    expect(bootstrap.authority.executionAuthorized).toBe(false);
   });
 });

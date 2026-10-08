@@ -7,7 +7,7 @@ import {
   engineeringIntentToGoalContractPayloadV2,
   GOAL_CONTRACT_SCHEMA_VERSION_V2,
   parseGoalContractPayloadByVersion,
-  parseEngineeringIntent,
+  parseEngineeringIntentByVersion,
   parsePmOperatingContract,
   PM_OPERATING_CONTRACT,
   pmOperatingContractDigest,
@@ -17,6 +17,7 @@ import {
   type EngineeringProposalPromotionBasis,
   type EngineeringProposalRequestedDisposition,
   type EngineeringIntent,
+  type EngineeringIntentPayload,
   type GoalContractPayloadV2,
 } from "@planloop/shared-contracts";
 import {
@@ -94,7 +95,7 @@ export interface EngineeringIntentReadback {
     state: EngineeringIntent["state"];
     payloadDigest: string;
     frozenScopeDigest: string | null;
-    payload: EngineeringIntent;
+    payload: EngineeringIntentPayload;
     createdAt: string;
     updatedAt: string;
   };
@@ -289,9 +290,9 @@ async function appendAudit(tx: Tx, actorUserId: string, organizationId: string, 
   } });
 }
 
-function parsedPayload(input: unknown, expectedDigest: unknown): { payload: EngineeringIntent; digest: string } {
-  let payload: EngineeringIntent;
-  try { payload = parseEngineeringIntent(input); } catch { domain("INTENT_PAYLOAD_INVALID", "Engineering Intent payload is invalid", 400); }
+function parsedPayload(input: unknown, expectedDigest: unknown): { payload: EngineeringIntentPayload; digest: string } {
+  let payload: EngineeringIntentPayload;
+  try { payload = parseEngineeringIntentByVersion(input); } catch { domain("INTENT_PAYLOAD_INVALID", "Engineering Intent payload is invalid", 400); }
   const digest = engineeringIntentDigest(payload);
   if (digest !== assertDigest(expectedDigest, "payloadDigest")) domain("INTENT_DIGEST_MISMATCH", "payloadDigest does not match the canonical Engineering Intent payload", 409);
   return { payload, digest };

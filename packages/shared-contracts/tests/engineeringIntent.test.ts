@@ -9,6 +9,8 @@ import {
   getPmOperatingContract,
   isEngineeringIntentReady,
   parseEngineeringIntent,
+  parseEngineeringIntentByVersion,
+  parseEngineeringIntentV2,
   parseEngineeringReadonlyConsultReadback,
   parseEngineeringReadonlyConsultRequest,
   parsePmOperatingContract,
@@ -134,6 +136,27 @@ describe("PM operating contract and Engineering Intent", () => {
     expect(() => intent({ requestedPaths: Array.from({ length: 65 }, (_, index) => `src/${index}.swift`) })).toThrow(/bounded/i);
   });
 
+  it("keeps V1 exact and parses V2 semantic requirements with stable identity", () => {
+    const base = intent();
+    const semanticRequirements = [
+      { semanticId: "ui.primary-send", statement: "The primary action sends once.", semanticClass: "INVARIANT", closureBlocking: true },
+      { semanticId: "ui.secondary-fill", statement: "The secondary action fills without sending.", semanticClass: "ACCEPTANCE_REQUIREMENT", closureBlocking: false },
+    ];
+    const parsed = parseEngineeringIntentV2({ ...base, version: 2, semanticRequirements });
+    expect(parsed.semanticRequirements.map(item => item.semanticId)).toEqual(["ui.primary-send", "ui.secondary-fill"]);
+    expect(parseEngineeringIntentByVersion(parsed)).toEqual(parsed);
+    expect(() => parseEngineeringIntent({ ...base, version: 2, semanticRequirements })).toThrow();
+    expect(() => parseEngineeringIntentV2({ ...parsed, semanticRequirements: [...semanticRequirements, semanticRequirements[0]] })).toThrow(/duplicate/i);
+    expect(() => parseEngineeringIntentV2({ ...parsed, unknown: true })).toThrow(/unknown field/i);
+    expect(() => parseEngineeringIntentV2({ ...parsed, semanticRequirements: [{ ...semanticRequirements[0], semanticClass: "NEW_AUTHORITY" }] })).toThrow(/semanticClass/i);
+    expect(() => parseEngineeringIntentV2({ ...parsed, semanticRequirements: [{ ...semanticRequirements[0], unexpected: true }] })).toThrow(/unknown field/i);
+    const reversed = parseEngineeringIntentV2({ ...base, version: 2, semanticRequirements: [...semanticRequirements].reverse() });
+    expect(engineeringIntentDigest(parsed)).toBe(engineeringIntentDigest(reversed));
+    expect(projectEngineeringIntentForPm(parsed).semanticRequirements).toEqual(parsed.semanticRequirements);
+    expect(projectEngineeringIntentForCodex(parsed).semanticRequirements).toEqual(parsed.semanticRequirements);
+    expect(projectEngineeringIntentForPm(base)).not.toHaveProperty("semanticRequirements");
+  });
+
   it("converts only INTENT_READY into the existing Goal contract shape", () => {
     const payload = engineeringIntentToGoalContractPayload(intent());
     expect(payload.objective).toBe(intent().desiredOutcome);
@@ -195,5 +218,18 @@ describe("PM operating contract and Engineering Intent", () => {
     expect(() => validateEngineeringIntentRevision(previous, intent({ revisionIdentity: { revisionId: "revision-3", revisionNumber: 3, reason: "PM_INTENT_RESOLUTION_ERROR" } }))).toThrow();
     expect(() => validateEngineeringIntentRevision(previous, intent({ originalHumanIntentReference: "human-request-2", revisionIdentity: { revisionId: "revision-2", revisionNumber: 2, reason: "PM_INTENT_RESOLUTION_ERROR" } }))).toThrow();
     expect(engineeringIntentDigest(previous)).toHaveLength(64);
+  });
+
+  it("allows additive V1-to-V2 revision upgrades and rejects a schema downgrade", () => {
+    const previous = intent();
+    const upgraded = parseEngineeringIntentV2({
+      ...previous,
+      version: 2,
+      revisionIdentity: { revisionId: "revision-2-v2", revisionNumber: 2, reason: "PM_INTENT_RESOLUTION_ERROR" },
+      semanticRequirements: [{ semanticId: "revision.upgrade", statement: "New semantics are now explicit.", semanticClass: "INVARIANT", closureBlocking: true }],
+    });
+    expect(() => validateEngineeringIntentRevision(previous, upgraded)).not.toThrow();
+    const downgrade = intent({ revisionIdentity: { revisionId: "revision-3-v1", revisionNumber: 3, reason: "VERIFICATION_GAP" } });
+    expect(() => validateEngineeringIntentRevision(upgraded, downgrade)).toThrow(/downgrade/i);
   });
 });

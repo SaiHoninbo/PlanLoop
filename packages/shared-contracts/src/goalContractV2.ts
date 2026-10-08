@@ -40,6 +40,27 @@ export type GoalClaimApplicability = typeof GOAL_CLAIM_APPLICABILITIES[number];
 
 export type GoalClaimScope = readonly string[] | Record<string, unknown>;
 
+/** Canonical semantic declaration classes materialized from EngineeringIntent V2. */
+export const GOAL_SEMANTIC_CLASSES_V2 = [
+  "ACCEPTANCE_REQUIREMENT",
+  "INVARIANT",
+  "FORBIDDEN_EFFECT",
+  "REALITY_REQUIREMENT",
+  "CAPABILITY_REQUIREMENT",
+  "AUTHORITY_REQUIREMENT",
+  "ASSUMPTION",
+  "UNCERTAINTY",
+] as const;
+export type GoalSemanticClassV2 = typeof GOAL_SEMANTIC_CLASSES_V2[number];
+
+/** Stable, source-addressable semantic material carried by GoalContractV2. */
+export interface GoalSemanticDeclarationV2 {
+  semanticId: string;
+  statement: string;
+  semanticClass: GoalSemanticClassV2;
+  closureBlocking: boolean;
+}
+
 export interface GoalAcceptanceClaim {
   claimId: string;
   proposition: string;
@@ -92,16 +113,19 @@ export interface GoalContractPayloadV2 {
   authorityRequirements?: readonly string[];
   assumptions?: readonly string[];
   uncertainties?: readonly string[];
+  semanticDeclarations?: readonly GoalSemanticDeclarationV2[];
 }
 export type GoalContractV2 = GoalContractPayloadV2;
 
 const V2_KEYS = [
   "objective", "acceptanceClaims", "proofObligations", "constraints", "nonGoals", "stopConditions", "verificationPolicy",
   "invariants", "forbiddenEffects", "realityRequirements", "capabilityRequirements", "authorityRequirements", "assumptions", "uncertainties",
+  "semanticDeclarations",
 ] as const;
 const CLAIM_KEYS = ["claimId", "proposition", "scope", "required", "criticality", "applicability"] as const;
 const OBLIGATION_KEYS = ["obligationId", "claimId", "acceptableEvidenceClasses", "freshnessRequirement", "independenceRequirement", "completenessRequirement", "requiredContradictionSearches"] as const;
 const CONTRADICTION_SEARCH_REQUIREMENT_KEYS = ["requirementId", "surfaceId", "strategyId"] as const;
+const SEMANTIC_DECLARATION_KEYS = ["semanticId", "statement", "semanticClass", "closureBlocking"] as const;
 
 function record(value: unknown, name: string): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`${name} must be an object`);
@@ -164,6 +188,60 @@ function optionalLists(root: Record<string, unknown>): Pick<GoalContractPayloadV
   const result: Record<string, readonly string[]> = {};
   for (const field of fields) if (root[field] !== undefined) result[field] = list(root[field], field);
   return result as Pick<GoalContractPayloadV2, "invariants" | "forbiddenEffects" | "realityRequirements" | "capabilityRequirements" | "authorityRequirements" | "assumptions" | "uncertainties">;
+}
+
+function semanticDeclarations(value: unknown): GoalSemanticDeclarationV2[] {
+  if (!Array.isArray(value) || value.length > 256) throw new Error("semanticDeclarations must be a bounded array");
+  const ids = new Set<string>();
+  const parsed = value.map((raw, index) => {
+    const item = record(raw, `semanticDeclarations[${index}]`);
+    exact(item, SEMANTIC_DECLARATION_KEYS, `semanticDeclarations[${index}]`);
+    const semanticId = text(item.semanticId, `semanticDeclarations[${index}].semanticId`, 128);
+    if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u.test(semanticId)) throw new Error(`semanticDeclarations[${index}].semanticId is invalid`);
+    if (ids.has(semanticId)) throw new Error(`duplicate semantic declaration ${semanticId}`);
+    ids.add(semanticId);
+    if (typeof item.semanticClass !== "string" || !(GOAL_SEMANTIC_CLASSES_V2 as readonly string[]).includes(item.semanticClass)) {
+      throw new Error(`semanticDeclarations[${index}].semanticClass is invalid`);
+    }
+    if (typeof item.closureBlocking !== "boolean") throw new Error(`semanticDeclarations[${index}].closureBlocking must be boolean`);
+    return {
+      semanticId,
+      statement: text(item.statement, `semanticDeclarations[${index}].statement`),
+      semanticClass: item.semanticClass as GoalSemanticClassV2,
+      closureBlocking: item.closureBlocking,
+    };
+  });
+  return parsed.sort((left, right) => compareUtf8Bytes(left.semanticId, right.semanticId));
+}
+
+function assertSemanticClosureConsistency(
+  declarations: readonly GoalSemanticDeclarationV2[] | undefined,
+  claims: readonly GoalAcceptanceClaim[],
+  obligations: readonly GoalProofObligation[],
+): void {
+  if (!declarations) return;
+  for (const declaration of declarations) {
+    if (!declaration.closureBlocking) continue;
+    const claimId = `semantic:${declaration.semanticId}`;
+    const claim = claims.find((candidate) => candidate.claimId === claimId);
+    const claimScope = claim?.scope;
+    const claimScopeRecord = claimScope && !Array.isArray(claimScope)
+      ? claimScope as Record<string, unknown>
+      : null;
+    if (!claim
+      || claim.required !== true
+      || claim.proposition !== declaration.statement
+      || !claimScopeRecord
+      || claimScopeRecord.semanticId !== declaration.semanticId
+      || claimScopeRecord.semanticClass !== declaration.semanticClass) {
+      throw new Error(`closure-blocking semantic declaration ${declaration.semanticId} requires its matching required acceptance claim`);
+    }
+    const obligationId = `semantic:${declaration.semanticId}:proof`;
+    const obligation = obligations.find((candidate) => candidate.obligationId === obligationId);
+    if (!obligation || obligation.claimId !== claimId) {
+      throw new Error(`closure-blocking semantic declaration ${declaration.semanticId} requires its matching proof obligation`);
+    }
+  }
 }
 
 export function parseGoalContractV2Payload(input: unknown): GoalContractPayloadV2 {
@@ -237,6 +315,8 @@ export function parseGoalContractV2Payload(input: unknown): GoalContractPayloadV
   });
   const verificationPolicy = record(root.verificationPolicy, "verificationPolicy");
   canonicalJson(verificationPolicy);
+  const declarations = root.semanticDeclarations === undefined ? undefined : semanticDeclarations(root.semanticDeclarations);
+  assertSemanticClosureConsistency(declarations, claims, proofObligations);
   // Validate only the explicitly named extension. Semantic-only V2 remains
   // valid and makes no executable-verifier claim.
   readGoalExecutableVerifierBindingsV1({ acceptanceClaims: claims, proofObligations, verificationPolicy });
@@ -249,6 +329,7 @@ export function parseGoalContractV2Payload(input: unknown): GoalContractPayloadV
     stopConditions: list(root.stopConditions, "stopConditions"),
     verificationPolicy,
     ...optionalLists(root),
+    ...(declarations === undefined ? {} : { semanticDeclarations: declarations }),
   };
 }
 

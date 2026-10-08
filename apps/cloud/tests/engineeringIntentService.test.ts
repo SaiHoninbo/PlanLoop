@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { canonicalGoalVersionBytes, engineeringIntentDigest, engineeringIntentToGoalContractPayload, engineeringIntentToGoalContractPayloadV2, GOAL_CONTRACT_SCHEMA_VERSION_V2, type EngineeringIntent } from "@planloop/shared-contracts";
+import { canonicalGoalVersionBytes, engineeringIntentDigest, engineeringIntentToGoalContractPayload, engineeringIntentToGoalContractPayloadV2, GOAL_CONTRACT_SCHEMA_VERSION_V2, parseEngineeringIntentV2, type EngineeringIntent } from "@planloop/shared-contracts";
 import {
   appendEngineeringIntentRevision,
   createEngineeringIntent,
@@ -134,6 +134,58 @@ describe("Engineering Intent Cloud persistence", () => {
     expect(bootstrap.baton.owner).toBe("CODEX_READONLY");
     expect(bootstrap.nextAction).toBe("REQUEST_ENGINEERING_READBACK");
     expect(bootstrap.authority.executionAuthorized).toBe(false);
+  });
+
+  it("persists V2 semantics and re-derives the exact linked GoalVersion digest on readback", async () => {
+    const prisma = store();
+    const readyV2 = parseEngineeringIntentV2({
+      ...payload({ state: "INTENT_READY", revisionIdentity: { revisionId: "revision-v2-ready", revisionNumber: 1, reason: "HUMAN_REQUIREMENT_CHANGED" } }),
+      version: 2,
+      semanticRequirements: [
+        { semanticId: "intent-v2.invariant", statement: "Required semantics remain in the Goal contract.", semanticClass: "INVARIANT", closureBlocking: true },
+        { semanticId: "intent-v2.note", statement: "The PM may retain this informative note.", semanticClass: "ASSUMPTION", closureBlocking: false },
+      ],
+    });
+    const created = await createEngineeringIntent(prisma, actorUserId, { organizationId, workspaceId, payload: readyV2, payloadDigest: engineeringIntentDigest(readyV2) });
+    expect(created.intent.payload).toEqual(readyV2);
+    expect(prisma.state.revisions.get(`${readyV2.intentId}:1`).payload.version).toBe(2);
+    const goalId = randomUUID();
+    prisma.state.goals.set(goalId, { id: goalId, organizationId, workspaceId });
+    const contract = engineeringIntentToGoalContractPayloadV2(readyV2);
+    expect(contract.invariants).toContain("Required semantics remain in the Goal contract.");
+    expect(contract.assumptions).toContain("The PM may retain this informative note.");
+    prisma.state.goalVersions.set("goal-version-v2-intent", {
+      id: "goal-version-v2-intent", goalId, organizationId, workspaceId, status: "ACTIVE", version: 1,
+      contractPayload: contract,
+      contractDigest: createHash("sha256").update(canonicalGoalVersionBytes(contract, GOAL_CONTRACT_SCHEMA_VERSION_V2)).digest("hex"),
+      contractSchemaVersion: GOAL_CONTRACT_SCHEMA_VERSION_V2,
+    });
+    seedExecutionTarget(prisma, readyV2.intentId, goalId, "goal-version-v2-intent");
+    const linked = await linkEngineeringIntentGoal(prisma, actorUserId, { intentId: readyV2.intentId, organizationId, workspaceId, actorMembershipId, expectedCurrentRevision: 1, goalId });
+    expect(linked.goal).toMatchObject({ linkedGoalId: goalId, relationship: "LINKED_FROM_INTENT_REVISION" });
+    expect(linked.intent.payload).toEqual(readyV2);
+    const readback = await readEngineeringIntent(prisma, readyV2.intentId, organizationId, workspaceId);
+    expect(projectPmBootstrap(readback).intent.payload).toEqual(readyV2);
+    expect(readback.goal.linkedGoalId).toBe(goalId);
+  });
+
+  it("appends an additive V1-to-V2 Intent revision through the same JSON ledger", async () => {
+    const prisma = store();
+    const first = payload();
+    await createEngineeringIntent(prisma, actorUserId, { organizationId, workspaceId, payload: first, payloadDigest: engineeringIntentDigest(first) });
+    const upgraded = parseEngineeringIntentV2({
+      ...payload({ revisionIdentity: { revisionId: "revision-2-v2-upgrade", revisionNumber: 2, reason: "PM_INTENT_RESOLUTION_ERROR" } }),
+      version: 2,
+      semanticRequirements: [{ semanticId: "revision.v2-semantic", statement: "The revision carries stable product semantics.", semanticClass: "INVARIANT", closureBlocking: true }],
+    });
+    const appended = await appendEngineeringIntentRevision(prisma, actorUserId, {
+      intentId: first.intentId, organizationId, workspaceId, expectedCurrentRevision: 1,
+      payload: upgraded, payloadDigest: engineeringIntentDigest(upgraded),
+    });
+    expect(appended.intent.revision).toBe(2);
+    expect(appended.intent.payload).toEqual(upgraded);
+    expect(prisma.state.revisions.get(`${first.intentId}:2`).payload.version).toBe(2);
+    expect((await readEngineeringIntent(prisma, first.intentId, organizationId, workspaceId)).intent.payload).toEqual(upgraded);
   });
 
   it("rejects stale writers, invalid digests, and detects stored corruption", async () => {

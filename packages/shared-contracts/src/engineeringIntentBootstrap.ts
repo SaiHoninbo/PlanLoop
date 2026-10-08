@@ -4,10 +4,10 @@ import {
   PM_OPERATING_CONTRACT_ID,
   PM_OPERATING_CONTRACT_VERSION,
   engineeringIntentDigest,
-  parseEngineeringIntent,
+  parseEngineeringIntentByVersion,
   parsePmOperatingContract,
   pmOperatingContractDigest,
-  type EngineeringIntent,
+  type EngineeringIntentPayload,
   type EngineeringIntentMaterialDecision,
   type EngineeringIntentQuestion,
   type EngineeringIntentState,
@@ -42,7 +42,7 @@ export interface EngineeringIntentBootstrapContext {
     readonly revisionId: string;
     readonly state: EngineeringIntentState;
     readonly payloadDigest: string;
-    readonly payload: EngineeringIntent;
+    readonly payload: EngineeringIntentPayload;
   };
   readonly goal: EngineeringIntentBootstrapGoal;
   readonly baton: { readonly owner: EngineeringIntentBootstrapBaton; readonly state: EngineeringIntentState };
@@ -121,7 +121,7 @@ export function parseEngineeringIntentBootstrap(input: unknown): EngineeringInte
   const intentId = text(intent.id, "intent.id");
   const revisionId = text(intent.revisionId, "intent.revisionId");
   if (!ID.test(intentId) || !ID.test(revisionId) || !Number.isInteger(intent.revision) || (intent.revision as number) < 1 || typeof intent.payloadDigest !== "string" || !DIGEST.test(intent.payloadDigest) || !STATES.has(intent.state as string)) throw new Error("invalid PM bootstrap intent");
-  const parsedIntent = parseEngineeringIntent(intent.payload);
+  const parsedIntent = parseEngineeringIntentByVersion(intent.payload);
   if (parsedIntent.intentId !== intentId || parsedIntent.revisionIdentity.revisionId !== revisionId || parsedIntent.revisionIdentity.revisionNumber !== intent.revision || parsedIntent.state !== intent.state || engineeringIntentDigest(parsedIntent) !== intent.payloadDigest) throw new Error("PM bootstrap Intent payload integrity mismatch");
   const goal = object(root.goal, "goal");
   exact(goal, ["id", "authority", "relationship"], "goal");

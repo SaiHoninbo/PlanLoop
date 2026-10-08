@@ -126,6 +126,19 @@ describe("Engineering Intent Cloud API", () => {
     const bootstrap = await app.inject({ method: "GET", url: "/v1/pm/bootstrap?intentId=intent-api-1&workspaceId=" + workspaceId, headers: { authorization } });
     expect(bootstrap.statusCode).toBe(200);
     expect(bootstrap.json()).toMatchObject({ identity: { role: "WEB_GPT_PM" }, intent: { id: "intent-api-1", state: "INTENT_DRAFT" }, authority: { executionAuthorized: false }, nextAction: "CONTINUE_DRAFT" });
+    const v2Payload = {
+      ...draftPayload(),
+      version: 2,
+      intentId: "intent-api-v2",
+      revisionIdentity: { revisionId: "revision-api-v2", revisionNumber: 1, reason: "HUMAN_REQUIREMENT_CHANGED" },
+      semanticRequirements: [{ semanticId: "api.v2-declaration", statement: "V2 semantics survive Cloud readback.", semanticClass: "ACCEPTANCE_REQUIREMENT", closureBlocking: false }],
+    };
+    const v2Created = await app.inject({ method: "POST", url: "/v1/engineering-intents", headers: { authorization }, payload: { organizationId, workspaceId, payload: v2Payload, payloadDigest: engineeringIntentDigest(v2Payload as any) } });
+    expect(v2Created.statusCode).toBe(201);
+    expect(v2Created.json()).toMatchObject({ intent: { id: "intent-api-v2", payload: { version: 2, semanticRequirements: [{ semanticId: "api.v2-declaration" }] } } });
+    const v2Bootstrap = await app.inject({ method: "GET", url: "/v1/pm/bootstrap?intentId=intent-api-v2&workspaceId=" + workspaceId, headers: { authorization } });
+    expect(v2Bootstrap.statusCode).toBe(200);
+    expect(v2Bootstrap.json()).toMatchObject({ intent: { payload: { version: 2, semanticRequirements: [{ semanticId: "api.v2-declaration" }] } }, authority: { executionAuthorized: false } });
     const cloudflareReadback = await app.inject({ method: "GET", url: "/v1/pm/bootstrap?intentId=intent-api-1&workspaceId=" + workspaceId, headers: { "cf-access-jwt-assertion": await cloudflareAssertion() } });
     expect(cloudflareReadback.statusCode).toBe(401);
     expect(cloudflareReadback.json()).toEqual({ error: "MISSING_BEARER_TOKEN" });
