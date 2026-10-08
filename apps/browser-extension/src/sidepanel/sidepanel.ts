@@ -1131,6 +1131,7 @@ settingsForm.addEventListener("click", event => {
     const next = [...readQuickActionEditors(settingsForm), {
       id: createQuickActionId(),
       label: "新快速鈕",
+      displayLabel: "新快速鈕",
       prompt: "",
       enabled: false,
       clickMode: "fill" as const,

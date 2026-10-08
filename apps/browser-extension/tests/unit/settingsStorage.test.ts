@@ -42,6 +42,38 @@ describe("settings storage", () => {
     });
   });
 
+  it("migrates the toolbar label in legacy settings while retaining pins and usage", async () => {
+    const storage = new MemorySettingsStorage();
+    storage.values.quickActions = [{
+      id: "custom-effect",
+      label: "這改動的效果是？",
+      prompt: "原提示詞不可變更",
+      enabled: true,
+      clickMode: "fill",
+    }];
+    storage.values.quickActionPinnedIds = ["custom-effect"];
+    storage.values.quickActionUsage = { "custom-effect": 9 };
+
+    const loaded = await loadSharedSettings(storage);
+    expect(loaded.quickActions).toEqual([{
+      id: "custom-effect",
+      label: "這改動的效果是？",
+      displayLabel: "改動效果",
+      prompt: "原提示詞不可變更",
+      enabled: true,
+      clickMode: "fill",
+    }]);
+    expect(loaded.quickActionPinnedIds).toEqual(["custom-effect"]);
+    expect(loaded.quickActionUsage).toEqual({ "custom-effect": 9 });
+
+    await saveSharedSettings(storage, { diagnosticsEnabled: true });
+    expect(storage.values[SETTINGS_SNAPSHOT_KEY]).toMatchObject({
+      quickActions: [{ id: "custom-effect", displayLabel: "改動效果", prompt: "原提示詞不可變更" }],
+      quickActionPinnedIds: ["custom-effect"],
+      quickActionUsage: { "custom-effect": 9 },
+    });
+  });
+
   it("round-trips custom quick actions through the versioned snapshot", async () => {
     const storage = new MemorySettingsStorage();
     const quickActions = [{
@@ -74,7 +106,7 @@ describe("settings storage", () => {
       quickActionUsage: { "custom-repo": 7 },
     });
 
-    expect(storage.values.quickActions).toEqual(quickActions);
+    expect(storage.values.quickActions).toEqual(quickActions.map(action => ({ ...action, displayLabel: action.label })));
     expect(storage.values.quickActionPinnedIds).toEqual(["custom-repo"]);
     expect(storage.values.quickActionUsage).toEqual({ "custom-repo": 7 });
     await expect(loadSharedSettings(storage)).resolves.toMatchObject({

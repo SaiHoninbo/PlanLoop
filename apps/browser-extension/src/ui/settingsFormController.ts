@@ -2,6 +2,7 @@ import {
   createQuickActionId,
   normalizeQuickActionClickMode,
   normalizeQuickActions,
+  QUICK_ACTION_DISPLAY_LABEL_MAX_LENGTH,
   type QuickAction,
 } from "../shared/quickActions.js";
 import type { ExtensionSettings } from "../shared/settingsSchema.js";
@@ -47,18 +48,34 @@ function createEditor(action: QuickAction, index: number, ownerDocument: Documen
     header.append(button);
   }
 
+  const displayLabel = ownerDocument.createElement("input");
+  displayLabel.type = "text";
+  displayLabel.maxLength = QUICK_ACTION_DISPLAY_LABEL_MAX_LENGTH;
+  displayLabel.value = action.displayLabel?.trim() || action.label;
+  displayLabel.dataset.field = "displayLabel";
+  displayLabel.setAttribute("aria-label", "工具列顯示名稱");
+  const displayLabelField = ownerDocument.createElement("label");
+  displayLabelField.className = "quick-action-editor-field";
+  const displayLabelHelp = ownerDocument.createElement("small");
+  displayLabelHelp.textContent = "主列使用的短標籤；滑鼠提示和設定中會顯示完整名稱。";
+  displayLabelField.append(
+    Object.assign(ownerDocument.createElement("span"), { textContent: "工具列短標籤" }),
+    displayLabel,
+    displayLabelHelp,
+  );
+
   const label = ownerDocument.createElement("input");
   label.type = "text";
   label.maxLength = 32;
   label.value = action.label;
   label.dataset.field = "label";
-  label.setAttribute("aria-label", "快速鈕名稱");
+  label.setAttribute("aria-label", "快速鈕完整名稱");
   const labelField = ownerDocument.createElement("label");
   labelField.className = "quick-action-editor-field";
   const labelHelp = ownerDocument.createElement("small");
-  labelHelp.textContent = "這是工具列上的短名稱，建議 8 個中文字內；完整指令請填在下方，名稱不會改變指令內容。";
+  labelHelp.textContent = "完整名稱會顯示在滑鼠提示；不會改變實際指令內容。";
   labelField.append(
-    Object.assign(ownerDocument.createElement("span"), { textContent: "顯示名稱" }),
+    Object.assign(ownerDocument.createElement("span"), { textContent: "完整名稱" }),
     label,
     labelHelp,
   );
@@ -83,7 +100,7 @@ function createEditor(action: QuickAction, index: number, ownerDocument: Documen
   enabled.dataset.field = "enabled";
   enabledLabel.append(enabled, ownerDocument.createTextNode("啟用"));
 
-  card.append(header, labelField, promptField, enabledLabel);
+  card.append(header, displayLabelField, labelField, promptField, enabledLabel);
   return card;
 }
 
@@ -101,6 +118,7 @@ export function readQuickActionEditors(form: HTMLFormElement): QuickAction[] {
   const raw = [...list.querySelectorAll<HTMLElement>(".quick-action-editor")].map(card => ({
     id: card.dataset.actionId ?? createQuickActionId(),
     label: card.querySelector<HTMLInputElement>('[data-field="label"]')?.value ?? "",
+    displayLabel: card.querySelector<HTMLInputElement>('[data-field="displayLabel"]')?.value ?? "",
     prompt: card.querySelector<HTMLTextAreaElement>('[data-field="prompt"]')?.value ?? "",
     enabled: card.querySelector<HTMLInputElement>('[data-field="enabled"]')?.checked === true,
     clickMode: normalizeQuickActionClickMode(card.dataset.clickMode),

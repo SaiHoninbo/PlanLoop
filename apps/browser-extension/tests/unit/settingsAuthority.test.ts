@@ -17,6 +17,7 @@ describe("shared settings authority", () => {
     expect(settings.quickActions).toEqual([{
       id: "a",
       label: "A",
+      displayLabel: "A",
       prompt: "P",
       enabled: true,
       clickMode: "send",

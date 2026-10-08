@@ -2,7 +2,10 @@ export type QuickActionClickMode = "fill" | "send";
 
 export interface QuickAction {
   id: string;
+  /** Complete action name shown in the tooltip and settings. */
   label: string;
+  /** Short, explicit name shown in the toolbar. Older settings are migrated on read. */
+  displayLabel?: string;
   prompt: string;
   enabled: boolean;
   clickMode: QuickActionClickMode;
@@ -22,8 +25,23 @@ export interface PinnedAssistantMessage {
 
 const MAX_QUICK_ACTIONS = 24;
 const MAX_LABEL_LENGTH = 32;
+export const QUICK_ACTION_DISPLAY_LABEL_MAX_LENGTH = 20;
 const MAX_PROMPT_LENGTH = 4000;
 export const MAX_PINNED_MESSAGES = 10;
+
+const LEGACY_QUICK_ACTION_DISPLAY_LABEL_MIGRATIONS: readonly [RegExp, string][] = [
+  [/^比對本地\s*repo/i, "比對 Repo"],
+  [/^以上面討論[，,]?\s*細/, "開發下一步"],
+  [/^簡易\s*客觀\s*收斂/, "客觀收斂"],
+  [/^深度\s*收斂/, "深度收斂"],
+  [/^這改動的效果是[?？]?$/, "改動效果"],
+  [/^完成了[?？]?\s*下一步[?？]?$/, "下一步"],
+];
+
+function migratedQuickActionDisplayLabel(label: string): string {
+  const normalized = label.normalize("NFKC").trim();
+  return LEGACY_QUICK_ACTION_DISPLAY_LABEL_MIGRATIONS.find(([pattern]) => pattern.test(normalized))?.[1] ?? label;
+}
 
 export const DEFAULT_QUICK_ACTIONS: readonly QuickAction[] = [
   {
@@ -149,6 +167,10 @@ export function normalizeQuickActions(
     const record = candidate as Record<string, unknown>;
     const label = stringValue(record.label)?.slice(0, MAX_LABEL_LENGTH) ?? "";
     if (!label) continue;
+    const displayLabel = stringValue(record.displayLabel)?.slice(0, QUICK_ACTION_DISPLAY_LABEL_MAX_LENGTH)
+      || (Object.prototype.hasOwnProperty.call(record, "displayLabel")
+        ? label
+        : migratedQuickActionDisplayLabel(label).slice(0, QUICK_ACTION_DISPLAY_LABEL_MAX_LENGTH));
     const prompt = stringValue(record.prompt)?.slice(0, MAX_PROMPT_LENGTH) ?? "";
     const rawId = stringValue(record.id);
     if (rawId && seen.has(rawId)) continue;
@@ -158,6 +180,7 @@ export function normalizeQuickActions(
     normalized.push({
       id,
       label,
+      displayLabel,
       prompt,
       enabled: prompt.length > 0 && record.enabled === true,
       clickMode: normalizeQuickActionClickMode(record.clickMode ?? legacyClickMode),

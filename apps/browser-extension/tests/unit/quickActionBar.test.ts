@@ -1564,9 +1564,16 @@ describe("pin visibility", () => {
 });
 
 describe("direct quick-action toolbar", () => {
-  const action = (id: string, label: string, prompt: string, clickMode: "fill" | "send" = "fill"): QuickAction => ({
+  const action = (
+    id: string,
+    label: string,
+    prompt: string,
+    clickMode: "fill" | "send" = "fill",
+    displayLabel?: string,
+  ): QuickAction => ({
     id,
     label,
+    ...(displayLabel ? { displayLabel } : {}),
     prompt,
     enabled: true,
     clickMode,
@@ -1701,6 +1708,24 @@ describe("direct quick-action toolbar", () => {
       { actionId: "summary", mode: "fill" },
       { actionId: "summary", mode: "send" },
     ]);
+    handle.dispose();
+    dom.window.close();
+  });
+
+  it("uses the configured short label and keeps pin control outside the action text", () => {
+    const { dom, root, handle } = createToolbarTest(false, [
+      action("review", "這改動的效果是？", "完整提示詞不能被顯示標籤修改。", "fill", "改動效果"),
+    ]);
+    const group = root.querySelector<HTMLElement>(".planloop-quick-action-priority-main")!;
+    const main = group.querySelector<HTMLButtonElement>("[data-quick-action-main='true']")!;
+    const pin = group.querySelector<HTMLButtonElement>("[data-quick-action-pin]")!;
+
+    expect(main.textContent).toBe("改動效果");
+    expect(main.title).toBe("這改動的效果是？");
+    expect(main.dataset.quickActionPrompt).toBe("完整提示詞不能被顯示標籤修改。");
+    expect(pin.parentElement).toBe(group);
+    expect(main.contains(pin)).toBe(false);
+
     handle.dispose();
     dom.window.close();
   });

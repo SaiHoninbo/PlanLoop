@@ -28,8 +28,49 @@ describe("quick action contracts", () => {
     ], []);
 
     expect(result).toEqual([
-      { id: "a", label: "A", prompt: "do", enabled: true, clickMode: "fill" },
-      { id: "b", label: "empty prompt", prompt: "", enabled: false, clickMode: "fill" },
+      { id: "a", label: "A", displayLabel: "A", prompt: "do", enabled: true, clickMode: "fill" },
+      { id: "b", label: "empty prompt", displayLabel: "empty prompt", prompt: "", enabled: false, clickMode: "fill" },
+    ]);
+  });
+
+  it("keeps the toolbar display label independent from the full name and prompt", () => {
+    const result = normalizeQuickActions([{
+      id: "custom-review",
+      label: "這改動的效果是？",
+      displayLabel: "改動效果",
+      prompt: "請用原始完整提示詞檢查。",
+      enabled: true,
+    }], []);
+
+    expect(result).toEqual([{
+      id: "custom-review",
+      label: "這改動的效果是？",
+      displayLabel: "改動效果",
+      prompt: "請用原始完整提示詞檢查。",
+      enabled: true,
+      clickMode: "fill",
+    }]);
+  });
+
+  it("migrates known legacy toolbar names without changing full names or prompts", () => {
+    const result = normalizeQuickActions([
+      { id: "repo", label: "比對本地repo給 Codex", prompt: "保留 Repo 提示詞", enabled: true },
+      { id: "development", label: "以上面討論，細看本地repo給下一段開發", prompt: "保留開發提示詞", enabled: true },
+      { id: "simple", label: "簡易 客觀 收斂與思考", prompt: "保留客觀提示詞", enabled: true },
+      { id: "deep", label: "深度 收斂、再計畫", prompt: "保留深度提示詞", enabled: true },
+      { id: "effect", label: "這改動的效果是？", prompt: "保留原提示詞", enabled: true },
+      { id: "next", label: "完成了?下一步?", prompt: "保留第二個提示詞", enabled: true },
+      { id: "pinned-custom", label: "自訂釘選", prompt: "保留第三個提示詞", enabled: true },
+    ], []);
+
+    expect(result.map(action => [action.label, action.displayLabel, action.prompt])).toEqual([
+      ["比對本地repo給 Codex", "比對 Repo", "保留 Repo 提示詞"],
+      ["以上面討論，細看本地repo給下一段開發", "開發下一步", "保留開發提示詞"],
+      ["簡易 客觀 收斂與思考", "客觀收斂", "保留客觀提示詞"],
+      ["深度 收斂、再計畫", "深度收斂", "保留深度提示詞"],
+      ["這改動的效果是？", "改動效果", "保留原提示詞"],
+      ["完成了?下一步?", "下一步", "保留第二個提示詞"],
+      ["自訂釘選", "自訂釘選", "保留第三個提示詞"],
     ]);
   });
 

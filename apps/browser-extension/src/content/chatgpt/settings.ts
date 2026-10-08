@@ -5,7 +5,7 @@ import {
   saveSharedSettings,
 } from "../../shared/settingsStorage.js";
 import { QUICK_ACTION_PIN_LIMIT, type ExtensionSettings } from "../../shared/settingsSchema.js";
-import type { QuickAction } from "../../shared/quickActions.js";
+import { QUICK_ACTION_DISPLAY_LABEL_MAX_LENGTH, type QuickAction } from "../../shared/quickActions.js";
 
 export type { ExtensionSettings } from "../../shared/settingsSchema.js";
 
@@ -137,16 +137,19 @@ export function applyPinnedAssistantMessages(
 
 export async function persistQuickActionDefinition(
   actionId: string,
-  patch: Pick<QuickAction, "label" | "prompt" | "enabled" | "clickMode">,
+  patch: Pick<QuickAction, "label" | "displayLabel" | "prompt" | "enabled" | "clickMode">,
 ): Promise<boolean> {
   const label = patch.label.trim();
   const prompt = patch.prompt.trim();
   if (!label || !prompt) return false;
   const current = extensionSettings.quickActions.find(action => action.id === actionId);
   if (!current) return false;
+  const displayLabel = patch.displayLabel === undefined
+    ? current.displayLabel?.trim() || label
+    : patch.displayLabel.trim().slice(0, QUICK_ACTION_DISPLAY_LABEL_MAX_LENGTH) || label;
   const previous = extensionSettings;
   const quickActions = extensionSettings.quickActions.map(action =>
-    action.id === actionId ? { ...action, ...patch, label, prompt } : action,
+    action.id === actionId ? { ...action, ...patch, label, displayLabel, prompt } : action,
   );
   extensionSettings = Object.freeze({ ...extensionSettings, quickActions });
   try {

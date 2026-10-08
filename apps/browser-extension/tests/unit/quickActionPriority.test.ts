@@ -26,7 +26,8 @@ describe("quick-action priority metadata", () => {
 
     expect(normalized.quickActionPinnedIds).toEqual(["a", "b", "c", "d", "e"]);
     expect(normalized.quickActionUsage).toEqual({ a: 3, b: 0, c: 0, d: 0, e: 0, disabled: 8 });
-    expect(normalized.quickActions).toEqual(quickActions);
+    expect(normalized.quickActions).toEqual(quickActions.map(action => ({ ...action, displayLabel: action.label })));
+    expect(quickActions).toEqual(["a", "b", "c", "d", "e", "f", "disabled"].map(id => action(id, id !== "disabled")));
 
     const disabledPin = normalizeExtensionSettings({
       quickActions,

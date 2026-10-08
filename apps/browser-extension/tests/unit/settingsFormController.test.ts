@@ -63,10 +63,12 @@ describe("settings drawer controller", () => {
 
     (form.elements.namedItem("pinnedPreviewLength") as HTMLInputElement).value = "220";
     const label = form.querySelector<HTMLInputElement>('[data-field="label"]')!;
+    const displayLabel = form.querySelector<HTMLInputElement>('[data-field="displayLabel"]')!;
     label.value = "重答";
+    displayLabel.value = "重新回答";
     expect(readSettingsDrawer(form, settings)).toMatchObject({
       pinnedPreviewLength: 220,
-      quickActions: [{ id: "a", label: "重答", clickMode: "send", enabled: true }],
+      quickActions: [{ id: "a", label: "重答", displayLabel: "重新回答", clickMode: "send", enabled: true }],
     });
   });
 
@@ -86,7 +88,7 @@ describe("settings drawer controller", () => {
 
     expect(form.querySelector('[data-field="clickMode"]')).toBeNull();
     expect(readSettingsDrawer(form, settings).quickActions).toEqual([
-      { id: "a", label: "摘要", prompt: "整理重點", enabled: true, clickMode: "send" },
+      { id: "a", label: "摘要", displayLabel: "摘要", prompt: "整理重點", enabled: true, clickMode: "send" },
     ]);
   });
 });

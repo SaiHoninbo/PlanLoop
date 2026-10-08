@@ -2433,25 +2433,13 @@ function createModeButton(
   return button;
 }
 
-const QUICK_ACTION_DISPLAY_LABEL_OVERRIDES: readonly [RegExp, string][] = [
-  [/^比對本地\s*repo/i, "比對 Repo"],
-  [/^以上面討論[，,]?\s*細/, "開發下一步"],
-  [/^簡易\s*客觀\s*收斂/, "客觀收斂"],
-  [/^深度\s*收斂/, "深度收斂"],
-];
-
-function displayLabelForQuickAction(label: string): string {
-  const normalized = label.normalize("NFKC").trim();
-  return QUICK_ACTION_DISPLAY_LABEL_OVERRIDES.find(([pattern]) => pattern.test(normalized))?.[1] ?? label;
-}
-
 function updateActionLabelElement(element: HTMLElement, action: QuickAction): void {
-  const displayLabel = displayLabelForQuickAction(action.label);
+  const displayLabel = action.displayLabel?.trim() || action.label;
   element.textContent = displayLabel;
   element.dataset.quickActionDisplayLabel = displayLabel;
   element.dataset.quickActionPrompt = action.prompt;
   element.title = action.label;
-  element.setAttribute("aria-label", `${action.label}（插入到游標；沒有游標時加到內容最後）`);
+  element.setAttribute("aria-label", `${displayLabel}；${action.label}（插入到游標；沒有游標時加到內容最後）`);
 }
 
 function reportQuickActionResult(
