@@ -196,7 +196,7 @@ struct PlanLoopControlPopoverView: View {
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
-            Button { openWindow(id: "codex-hud") } label: {
+            Button { NotificationCenter.default.post(name: .showCodexExecutionHUD, object: nil) } label: {
                 Label("HUD", systemImage: "rectangle.inset.filled")
             }
             .buttonStyle(.bordered)
@@ -274,6 +274,10 @@ struct PlanLoopControlPopoverView: View {
 
     private var identitySymbol: String { identityLifecycleService.snapshot.state == .active ? "checkmark.circle" : "person.crop.circle.badge.exclamationmark" }
     private var identityTint: Color { identityLifecycleService.snapshot.state == .active ? .green : .secondary }
+}
+
+extension Notification.Name {
+    static let showCodexExecutionHUD = Notification.Name("PlanLoop.showCodexExecutionHUD")
 }
 
 struct FloatingCodexHUDView: View {

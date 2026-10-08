@@ -6,6 +6,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var onDidFinishLaunching: (() -> Void)?
     var onWillTerminate: (() -> Void)?
     var onOpenURL: ((URL) -> Void)?
+    var codexHUDController: FloatingCodexHUDController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -29,6 +30,7 @@ struct PlanLoopDesktopApp: App {
     init() {
         let store = DesktopStore()
         _store = StateObject(wrappedValue: store)
+        appDelegate.codexHUDController = FloatingCodexHUDController(store: store)
         appDelegate.onDidFinishLaunching = { store.autoStartIfConfigured() }
         appDelegate.onWillTerminate = { store.stopEverything() }
         appDelegate.onOpenURL = { url in store.receiveGenesisDeepLink(url) }
@@ -43,6 +45,10 @@ struct PlanLoopDesktopApp: App {
             CommandGroup(after: .newItem) {
                 Button("加入專案") { store.addFolders() }
                     .keyboardShortcut("o", modifiers: [.command, .shift])
+                Button("顯示 Codex 執行追蹤 HUD") {
+                    NotificationCenter.default.post(name: .showCodexExecutionHUD, object: nil)
+                }
+                .keyboardShortcut("h", modifiers: [.command, .option])
             }
             CommandGroup(replacing: .appInfo) {
                 Button("開啟 ChatGPT") { store.openGPTWebSettings() }
@@ -53,12 +59,6 @@ struct PlanLoopDesktopApp: App {
             MenuBarView(store: store)
         }
 
-        Window("Codex 執行追蹤", id: "codex-hud") {
-            FloatingCodexHUDView(store: store)
-                .padding(8)
-                .background(.regularMaterial)
-        }
-        .windowResizability(.contentSize)
     }
 }
 
