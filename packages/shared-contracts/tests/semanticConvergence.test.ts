@@ -13,6 +13,7 @@ import {
   parseResourceLedgerEntry,
   projectHistoricalCriterionState,
   projectResourceLedger,
+  engineeringIntentDigest,
   engineeringIntentToGoalContractPayloadV2,
   parseEngineeringIntentV2,
   type Claim,
@@ -158,6 +159,60 @@ describe("semantic runtime convergence", () => {
         : item),
     };
     expect(() => parseGoalContractV2Payload(misboundObligation)).toThrow(/closure-blocking.*proof obligation/i);
+  });
+
+  it("projects UI identity references into GoalContractV2 without duplicating semantics", () => {
+    const base = {
+      kind: "planloop.engineering-intent" as const,
+      version: 2 as const,
+      intentId: "intent-v2-ui-identity",
+      state: "INTENT_READY" as const,
+      originalHumanIntentReference: "human-request-ui-identity",
+      problem: "UI semantic identity is not represented in the Goal contract.",
+      desiredOutcome: "The existing semantic model has stable UI identity references.",
+      currentReality: "EngineeringIntent V2 contains semantic requirements only.",
+      targetCapability: "typed UI semantic identity",
+      engineeringDelta: "add UI identities as references to semantic requirements",
+      nonGoals: [],
+      acceptance: [{ ...v1.acceptanceCriteria[0], verification: { ...v1.acceptanceCriteria[0].verification, freeFormCommand: false as const } }],
+      assumptions: [],
+      unresolvedMaterialDecisions: [],
+      engineeringQuestions: [],
+      revisionIdentity: { revisionId: "revision-ui-identity", revisionNumber: 1, reason: "HUMAN_REQUIREMENT_CHANGED" as const },
+      semanticRequirements: [
+        { semanticId: "ui.compose", statement: "The composer is available.", semanticClass: "ACCEPTANCE_REQUIREMENT", closureBlocking: false },
+        { semanticId: "ui.send", statement: "Sending transitions from ready to sent.", semanticClass: "INVARIANT", closureBlocking: true },
+      ],
+      uiSemanticIdentities: [
+        { semanticId: "ui.send", uiSurfaceId: "composer", transitionId: "send", fromStateId: "ready", toStateId: "sent" },
+        { semanticId: "ui.compose", uiSurfaceId: "composer", stateId: "ready" },
+      ],
+    };
+    const intent = parseEngineeringIntentV2(base);
+    const reorderedIntent = parseEngineeringIntentV2({
+      ...base,
+      semanticRequirements: [...base.semanticRequirements].reverse(),
+      uiSemanticIdentities: [...base.uiSemanticIdentities].reverse(),
+    });
+    const compiled = engineeringIntentToGoalContractPayloadV2(intent);
+
+    expect(compiled.uiSemanticIdentities).toEqual([
+      { semanticId: "ui.compose", uiSurfaceId: "composer", stateId: "ready" },
+      { semanticId: "ui.send", uiSurfaceId: "composer", transitionId: "send", fromStateId: "ready", toStateId: "sent" },
+    ]);
+    expect(compiled.semanticDeclarations).toEqual(intent.semanticRequirements);
+    expect(compiled.uiSemanticIdentities?.[0]).not.toHaveProperty("closureBlocking");
+    expect(engineeringIntentDigest(intent)).toBe(engineeringIntentDigest(reorderedIntent));
+    expect(engineeringIntentToGoalContractPayloadV2(intent)).toEqual(engineeringIntentToGoalContractPayloadV2(reorderedIntent));
+
+    expect(() => parseGoalContractV2Payload({
+      ...compiled,
+      uiSemanticIdentities: [{ semanticId: "ui.missing", uiSurfaceId: "composer" }],
+    })).toThrow(/unknown semanticId/i);
+    expect(() => parseGoalContractV2Payload({
+      ...compiled,
+      semanticDeclarations: [],
+    })).toThrow(/require semanticDeclarations/i);
   });
 
   it("keeps historical BLOCKED projection separate from provider operability", () => {

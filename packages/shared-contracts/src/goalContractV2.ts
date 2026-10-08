@@ -61,6 +61,16 @@ export interface GoalSemanticDeclarationV2 {
   closureBlocking: boolean;
 }
 
+/** UI identity for an existing semantic declaration; it carries no product semantics of its own. */
+export interface GoalUiSemanticIdentityV2 {
+  readonly semanticId: string;
+  readonly uiSurfaceId: string;
+  readonly stateId?: string;
+  readonly transitionId?: string;
+  readonly fromStateId?: string;
+  readonly toStateId?: string;
+}
+
 export interface GoalAcceptanceClaim {
   claimId: string;
   proposition: string;
@@ -114,18 +124,22 @@ export interface GoalContractPayloadV2 {
   assumptions?: readonly string[];
   uncertainties?: readonly string[];
   semanticDeclarations?: readonly GoalSemanticDeclarationV2[];
+  uiSemanticIdentities?: readonly GoalUiSemanticIdentityV2[];
 }
 export type GoalContractV2 = GoalContractPayloadV2;
 
 const V2_KEYS = [
   "objective", "acceptanceClaims", "proofObligations", "constraints", "nonGoals", "stopConditions", "verificationPolicy",
   "invariants", "forbiddenEffects", "realityRequirements", "capabilityRequirements", "authorityRequirements", "assumptions", "uncertainties",
-  "semanticDeclarations",
+  "semanticDeclarations", "uiSemanticIdentities",
 ] as const;
 const CLAIM_KEYS = ["claimId", "proposition", "scope", "required", "criticality", "applicability"] as const;
 const OBLIGATION_KEYS = ["obligationId", "claimId", "acceptableEvidenceClasses", "freshnessRequirement", "independenceRequirement", "completenessRequirement", "requiredContradictionSearches"] as const;
 const CONTRADICTION_SEARCH_REQUIREMENT_KEYS = ["requirementId", "surfaceId", "strategyId"] as const;
 const SEMANTIC_DECLARATION_KEYS = ["semanticId", "statement", "semanticClass", "closureBlocking"] as const;
+const UI_SEMANTIC_IDENTITY_KEYS = ["semanticId", "uiSurfaceId"] as const;
+const UI_SEMANTIC_IDENTITY_OPTIONAL_KEYS = ["stateId", "transitionId", "fromStateId", "toStateId"] as const;
+const STABLE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u;
 
 function record(value: unknown, name: string): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`${name} must be an object`);
@@ -135,6 +149,16 @@ function record(value: unknown, name: string): Record<string, unknown> {
 function exact(value: Record<string, unknown>, keys: readonly string[], name: string): void {
   const allowed = new Set(keys);
   for (const key of Object.keys(value)) if (!allowed.has(key)) throw new Error(`${name} contains unknown field ${key}`);
+}
+
+function exactWithOptional(
+  value: Record<string, unknown>,
+  requiredKeys: readonly string[],
+  optionalKeys: readonly string[],
+  name: string,
+): void {
+  exact(value, [...requiredKeys, ...optionalKeys], name);
+  for (const key of requiredKeys) if (!Object.prototype.hasOwnProperty.call(value, key)) throw new Error(`${name}.${key} is required`);
 }
 
 function text(value: unknown, name: string, max = 4096): string {
@@ -212,6 +236,66 @@ function semanticDeclarations(value: unknown): GoalSemanticDeclarationV2[] {
     };
   });
   return parsed.sort((left, right) => compareUtf8Bytes(left.semanticId, right.semanticId));
+}
+
+/** Parse and canonically order UI identities that reference semantic declarations. */
+export function parseGoalUiSemanticIdentitiesV2(value: unknown): GoalUiSemanticIdentityV2[] {
+  if (!Array.isArray(value) || value.length > 256) throw new Error("uiSemanticIdentities must be a bounded array");
+  const stateIdentityKeys = new Set<string>();
+  const transitionIdentityKeys = new Set<string>();
+  const parsed = value.map((raw, index) => {
+    const name = `uiSemanticIdentities[${index}]`;
+    const item = record(raw, name);
+    exactWithOptional(item, UI_SEMANTIC_IDENTITY_KEYS, UI_SEMANTIC_IDENTITY_OPTIONAL_KEYS, name);
+    const parseId = (candidate: unknown, field: string): string => {
+      const result = text(candidate, `${name}.${field}`, 128);
+      if (!STABLE_ID_PATTERN.test(result)) throw new Error(`${name}.${field} is invalid`);
+      return result;
+    };
+    const hasTransitionId = Object.prototype.hasOwnProperty.call(item, "transitionId");
+    const hasFromStateId = Object.prototype.hasOwnProperty.call(item, "fromStateId");
+    const hasToStateId = Object.prototype.hasOwnProperty.call(item, "toStateId");
+    if (hasTransitionId !== hasFromStateId || hasTransitionId !== hasToStateId) {
+      throw new Error(`${name} transitionId, fromStateId, and toStateId must be provided together`);
+    }
+    const identity: GoalUiSemanticIdentityV2 = {
+      semanticId: parseId(item.semanticId, "semanticId"),
+      uiSurfaceId: parseId(item.uiSurfaceId, "uiSurfaceId"),
+      ...(Object.prototype.hasOwnProperty.call(item, "stateId") ? { stateId: parseId(item.stateId, "stateId") } : {}),
+      ...(hasTransitionId ? {
+        transitionId: parseId(item.transitionId, "transitionId"),
+        fromStateId: parseId(item.fromStateId, "fromStateId"),
+        toStateId: parseId(item.toStateId, "toStateId"),
+      } : {}),
+    };
+    if (identity.transitionId !== undefined) {
+      const key = `${identity.uiSurfaceId}\u0000${identity.transitionId}`;
+      if (transitionIdentityKeys.has(key)) throw new Error(`duplicate UI transition identity ${identity.uiSurfaceId}/${identity.transitionId}`);
+      transitionIdentityKeys.add(key);
+    } else {
+      const key = `${identity.uiSurfaceId}\u0000${identity.semanticId}\u0000${identity.stateId ?? ""}`;
+      if (stateIdentityKeys.has(key)) throw new Error(`duplicate UI surface semantic identity ${identity.uiSurfaceId}/${identity.semanticId}`);
+      stateIdentityKeys.add(key);
+    }
+    return identity;
+  });
+  return parsed.sort((left, right) =>
+    compareUtf8Bytes(left.uiSurfaceId, right.uiSurfaceId)
+      || compareUtf8Bytes(left.semanticId, right.semanticId)
+      || compareUtf8Bytes(left.stateId ?? "", right.stateId ?? "")
+      || compareUtf8Bytes(left.transitionId ?? "", right.transitionId ?? ""));
+}
+
+function assertUiSemanticIdentityReferences(
+  identities: readonly GoalUiSemanticIdentityV2[] | undefined,
+  declarations: readonly GoalSemanticDeclarationV2[] | undefined,
+): void {
+  if (!identities?.length) return;
+  if (!declarations?.length) throw new Error("uiSemanticIdentities require semanticDeclarations");
+  const semanticIds = new Set(declarations.map((declaration) => declaration.semanticId));
+  for (const identity of identities) {
+    if (!semanticIds.has(identity.semanticId)) throw new Error(`uiSemanticIdentities references unknown semanticId ${identity.semanticId}`);
+  }
 }
 
 function assertSemanticClosureConsistency(
@@ -316,6 +400,8 @@ export function parseGoalContractV2Payload(input: unknown): GoalContractPayloadV
   const verificationPolicy = record(root.verificationPolicy, "verificationPolicy");
   canonicalJson(verificationPolicy);
   const declarations = root.semanticDeclarations === undefined ? undefined : semanticDeclarations(root.semanticDeclarations);
+  const uiIdentities = root.uiSemanticIdentities === undefined ? undefined : parseGoalUiSemanticIdentitiesV2(root.uiSemanticIdentities);
+  assertUiSemanticIdentityReferences(uiIdentities, declarations);
   assertSemanticClosureConsistency(declarations, claims, proofObligations);
   // Validate only the explicitly named extension. Semantic-only V2 remains
   // valid and makes no executable-verifier claim.
@@ -330,6 +416,7 @@ export function parseGoalContractV2Payload(input: unknown): GoalContractPayloadV
     verificationPolicy,
     ...optionalLists(root),
     ...(declarations === undefined ? {} : { semanticDeclarations: declarations }),
+    ...(uiIdentities === undefined ? {} : { uiSemanticIdentities: uiIdentities }),
   };
 }
 

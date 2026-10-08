@@ -3,8 +3,8 @@ import { GOAL_CANONICAL_STATES, type GoalCanonicalState } from "./goalOperabilit
 import { parseGoalVerificationContract } from "./goalVerificationContract.js";
 export { parseGoalVerificationContract } from "./goalVerificationContract.js";
 
-export { parseGoalContractV2Payload, parseGoalContractV2, canonicalGoalContractV2Bytes, GOAL_CONTRACT_SCHEMA_VERSION_V1, GOAL_CONTRACT_SCHEMA_VERSION_V2, GOAL_SEMANTIC_CLASSES_V2 } from "./goalContractV2.js";
-export type { GoalContractPayloadV2, GoalContractV2, GoalAcceptanceClaim, AcceptanceClaim, GoalProofObligation, ProofObligation, GoalClaimCriticality, GoalClaimApplicability, GoalClaimScope, GoalProofRequirement, GoalSemanticClassV2, GoalSemanticDeclarationV2 } from "./goalContractV2.js";
+export { parseGoalContractV2Payload, parseGoalContractV2, parseGoalUiSemanticIdentitiesV2, canonicalGoalContractV2Bytes, GOAL_CONTRACT_SCHEMA_VERSION_V1, GOAL_CONTRACT_SCHEMA_VERSION_V2, GOAL_SEMANTIC_CLASSES_V2 } from "./goalContractV2.js";
+export type { GoalContractPayloadV2, GoalContractV2, GoalAcceptanceClaim, AcceptanceClaim, GoalProofObligation, ProofObligation, GoalClaimCriticality, GoalClaimApplicability, GoalClaimScope, GoalProofRequirement, GoalSemanticClassV2, GoalSemanticDeclarationV2, GoalUiSemanticIdentityV2 } from "./goalContractV2.js";
 
 export const GOAL_VERSION_STATUSES = ["DRAFT", "ACTIVE", "SUPERSEDED", "ARCHIVED"] as const;
 export type GoalVersionStatus = typeof GOAL_VERSION_STATUSES[number];

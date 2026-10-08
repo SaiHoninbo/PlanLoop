@@ -157,6 +157,84 @@ describe("PM operating contract and Engineering Intent", () => {
     expect(projectEngineeringIntentForPm(base)).not.toHaveProperty("semanticRequirements");
   });
 
+  it("parses UI semantic identities as references with deterministic identity and transition validation", () => {
+    const base = intent();
+    const semanticRequirements = [
+      { semanticId: "action.send", statement: "The send action submits exactly once.", semanticClass: "INVARIANT", closureBlocking: true },
+      { semanticId: "action.fill", statement: "The fill action only populates the composer.", semanticClass: "ACCEPTANCE_REQUIREMENT", closureBlocking: false },
+    ];
+    const uiSemanticIdentities = [
+      { semanticId: "action.send", uiSurfaceId: "composer", transitionId: "submit", fromStateId: "ready", toStateId: "sent" },
+      { semanticId: "action.fill", uiSurfaceId: "composer", stateId: "ready" },
+      { semanticId: "action.send", uiSurfaceId: "composer", transitionId: "retry", fromStateId: "failed", toStateId: "sending" },
+      { semanticId: "action.send", uiSurfaceId: "toolbar", stateId: "idle" },
+    ];
+    const parsed = parseEngineeringIntentV2({ ...base, version: 2, semanticRequirements, uiSemanticIdentities });
+    const reordered = parseEngineeringIntentV2({
+      ...base,
+      version: 2,
+      semanticRequirements: [...semanticRequirements].reverse(),
+      uiSemanticIdentities: [...uiSemanticIdentities].reverse(),
+    });
+
+    expect(parsed.uiSemanticIdentities).toEqual([
+      { semanticId: "action.fill", uiSurfaceId: "composer", stateId: "ready" },
+      { semanticId: "action.send", uiSurfaceId: "composer", transitionId: "retry", fromStateId: "failed", toStateId: "sending" },
+      { semanticId: "action.send", uiSurfaceId: "composer", transitionId: "submit", fromStateId: "ready", toStateId: "sent" },
+      { semanticId: "action.send", uiSurfaceId: "toolbar", stateId: "idle" },
+    ]);
+    expect(parsed.uiSemanticIdentities?.[0]).not.toHaveProperty("closureBlocking");
+    expect(engineeringIntentDigest(parsed)).toBe(engineeringIntentDigest(reordered));
+    expect(projectEngineeringIntentForPm(parsed).uiSemanticIdentities).toEqual(parsed.uiSemanticIdentities);
+    expect(projectEngineeringIntentForCodex(parsed).uiSemanticIdentities).toEqual(parsed.uiSemanticIdentities);
+
+    expect(() => parseEngineeringIntentV2({
+      ...base,
+      version: 2,
+      semanticRequirements,
+      uiSemanticIdentities: [{ semanticId: "action.missing", uiSurfaceId: "composer" }],
+    })).toThrow(/unknown semanticId/i);
+    expect(() => parseEngineeringIntentV2({
+      ...base,
+      version: 2,
+      semanticRequirements,
+      uiSemanticIdentities: [
+        { semanticId: "action.send", uiSurfaceId: "composer", stateId: "ready" },
+        { semanticId: "action.send", uiSurfaceId: "composer", stateId: "ready" },
+      ],
+    })).toThrow(/duplicate/i);
+    expect(() => parseEngineeringIntentV2({
+      ...base,
+      version: 2,
+      semanticRequirements,
+      uiSemanticIdentities: [
+        { semanticId: "action.send", uiSurfaceId: "composer", transitionId: "submit", fromStateId: "ready", toStateId: "sent" },
+        { semanticId: "action.fill", uiSurfaceId: "composer", transitionId: "submit", fromStateId: "ready", toStateId: "filled" },
+      ],
+    })).toThrow(/duplicate.*transition/i);
+    expect(() => parseEngineeringIntentV2({
+      ...base,
+      version: 2,
+      semanticRequirements,
+      uiSemanticIdentities: [{ semanticId: "action.send", uiSurfaceId: "composer", transitionId: "submit" }],
+    })).toThrow(/provided together/i);
+    expect(() => parseEngineeringIntentV2({
+      ...base,
+      version: 2,
+      semanticRequirements,
+      uiSemanticIdentities: [{ semanticId: "action.send", uiSurfaceId: "composer", fromStateId: "ready", toStateId: "sent" }],
+    })).toThrow(/provided together/i);
+    expect(() => parseEngineeringIntentV2({
+      ...base,
+      version: 2,
+      semanticRequirements,
+      uiSemanticIdentities: [{ semanticId: "action.send", surfaceId: "composer" }],
+    })).toThrow(/unknown field/i);
+    expect(() => parseEngineeringIntent({ ...base, uiSemanticIdentities: [] })).toThrow(/unknown field/i);
+    const withoutUiIdentity = parseEngineeringIntentV2({ ...base, version: 2, semanticRequirements });
+    expect(withoutUiIdentity).not.toHaveProperty("uiSemanticIdentities");
+  });
+
   it("converts only INTENT_READY into the existing Goal contract shape", () => {
     const payload = engineeringIntentToGoalContractPayload(intent());
     expect(payload.objective).toBe(intent().desiredOutcome);
