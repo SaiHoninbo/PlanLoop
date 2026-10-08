@@ -983,6 +983,8 @@ model AcceptedCandidateEscrowAuthority {
   job                       EngineeringExecutionJob @relation(fields: [jobId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict, onUpdate: Restrict)
   pmAcceptance              EngineeringExecutionPmAcceptance @relation(fields: [pmAcceptanceId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict, onUpdate: Restrict)
   externalDurableAdmission ExternalDurableEscrowAdmission?
+  expectedCommitTreeAuthority ExpectedCommitTreeAuthority? @relation("ExpectedCommitTreeAuthorityScope")
+  expectedCommitTreeAuthoritiesByJobRun ExpectedCommitTreeAuthority[] @relation("ExpectedCommitTreeAuthorityJobRun")
   @@unique([id, organizationId, workspaceId], map: "AcceptedCandidateEscrowAuthority_id_scope_key")
   @@unique([jobId, executionRunId], map: "AcceptedCandidateEscrowAuthority_job_run_key")
   @@unique([pmAcceptanceId, organizationId, workspaceId], map: "AcceptedCandidateEscrowAuthority_pm_acceptance_scope_key")
@@ -1041,6 +1043,49 @@ model ExternalDurableEscrowAdmission {
   @@unique([jobId, executionRunId], map: "ExternalDurableEscrowAdmission_job_run_key")
   @@unique([jobId, idempotencyKey], map: "ExternalDurableEscrowAdmission_idempotency_key")
   @@index([goalId, goalVersionId, createdAt], map: "ExternalDurableEscrowAdmission_goal_time_idx")
+}
+
+/// Immutable pre-commit Git tree authority. The expected tree OID is captured
+/// from a device-signed observation before commit and is compared with a later
+/// independently observed commit tree. It stores identities only, never Git
+/// objects, candidate bytes, credentials, or provider data.
+model ExpectedCommitTreeAuthority {
+  id                                  String   @id @default(uuid()) @db.Uuid
+  schemaVersion                       Int      @default(1)
+  organizationId                      String   @db.Uuid
+  workspaceId                         String   @db.Uuid
+  goalId                              String   @db.Uuid
+  goalVersionId                       String   @db.Uuid
+  repositoryBindingId                 String   @db.Uuid
+  repositoryId                        String   @db.Uuid
+  deviceId                            String   @db.Uuid
+  jobId                               String   @db.Uuid
+  executionRunId                      String   @db.Uuid
+  acceptedCandidateEscrowAuthorityId  String   @unique(map: "ExpectedCommitTreeAuthority_authority_key") @db.Uuid
+  writerLeaseId                       String
+  writerEpoch                         Int
+  writerFencingToken                  Int
+  terminalProofDigest                 String
+  candidateContentDigest              String
+  custodyRevision                     Int
+  baselineCommit                      String
+  expectedCommitTreeOid               String
+  acceptedEscrowDigest                String
+  acceptedDiffSha256                  String
+  changedPathsDigest                  String
+  eligibilityDecisionDigest           String
+  requestDigest                       String
+  idempotencyKey                      String
+  auditEventId                        String   @unique(map: "ExpectedCommitTreeAuthority_audit_event_key") @db.Uuid
+  observedAt                          DateTime
+  createdAt                           DateTime @default(now())
+  acceptedAuthority                   AcceptedCandidateEscrowAuthority @relation("ExpectedCommitTreeAuthorityScope", fields: [acceptedCandidateEscrowAuthorityId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict, onUpdate: Restrict, map: "ExpectedCommitTreeAuthority_authority_scope_fk")
+  acceptedAuthorityByJobRun           AcceptedCandidateEscrowAuthority @relation("ExpectedCommitTreeAuthorityJobRun", fields: [jobId, executionRunId], references: [jobId, executionRunId], onDelete: Restrict, onUpdate: Restrict, map: "ExpectedCommitTreeAuthority_authority_job_run_fk")
+  auditEvent                          AuditEvent @relation("ExpectedCommitTreeAuthorityAudit", fields: [auditEventId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "ExpectedCommitTreeAuthority_audit_event_fk")
+  @@unique([acceptedCandidateEscrowAuthorityId, organizationId, workspaceId], map: "ExpectedCommitTreeAuthority_authority_scope_key")
+  @@unique([jobId, executionRunId], map: "ExpectedCommitTreeAuthority_job_run_key")
+  @@unique([jobId, idempotencyKey], map: "ExpectedCommitTreeAuthority_idempotency_key")
+  @@index([goalId, goalVersionId, createdAt], map: "ExpectedCommitTreeAuthority_goal_time_idx")
 }
 
 /// Immutable decision metadata for one proposal against an Engineering Intent
@@ -1657,6 +1702,7 @@ model AuditEvent {
   engineeringExecutionPmAcceptance EngineeringExecutionPmAcceptance? @relation("EngineeringExecutionPmAcceptanceAudit")
   acceptedCandidateEscrowAuthority AcceptedCandidateEscrowAuthority? @relation("AcceptedCandidateEscrowAuthorityAudit")
   externalDurableEscrowAdmission ExternalDurableEscrowAdmission? @relation("ExternalDurableEscrowAdmissionAudit")
+  expectedCommitTreeAuthority ExpectedCommitTreeAuthority? @relation("ExpectedCommitTreeAuthorityAudit")
   @@index([organizationId, createdAt])
 }
 

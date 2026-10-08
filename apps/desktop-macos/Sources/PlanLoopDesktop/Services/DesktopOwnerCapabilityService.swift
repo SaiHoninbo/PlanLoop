@@ -27,6 +27,24 @@ struct DesktopMaterialAuthorizationExpectation: Equatable, Sendable {
         planDigest = grant.planDigest
         authorityRevision = grant.authorityRevision
     }
+
+    init(
+        approvalRef: String,
+        goalId: String,
+        operation: String,
+        scopeDigest: String,
+        targetDigest: String?,
+        planDigest: String?,
+        authorityRevision: Int,
+    ) {
+        self.approvalRef = approvalRef
+        self.goalId = goalId
+        self.operation = operation
+        self.scopeDigest = scopeDigest
+        self.targetDigest = targetDigest
+        self.planDigest = planDigest
+        self.authorityRevision = authorityRevision
+    }
 }
 
 /// Dependency seam for the existing Cloud material-authorization read and

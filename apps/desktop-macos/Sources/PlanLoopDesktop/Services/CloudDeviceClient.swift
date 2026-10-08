@@ -149,6 +149,7 @@ struct GoalGitCustodyObservationV1Facts: Codable, Equatable, Sendable {
     let terminalProofDigest: String
     let custodyRevision: Int
     let baselineCommit: String
+    let expectedCommitTreeOid: String
     let escrowDigest: String
     let diffSha256: String
     let changedPathsDigest: String
@@ -217,12 +218,24 @@ struct PreparedGoalGitCustodyObservationRequest: Codable, Equatable, Sendable {
               request.purpose == "GOAL_GIT_CUSTODY_OBSERVATION",
               request.facts == facts,
               request.signature.range(of: "^[A-Za-z0-9_-]{86}$", options: .regularExpression) != nil,
-              let exactBody = try? JSONEncoder().encode(request) else {
+              let encodedExpectedBody = try? JSONEncoder().encode(request),
+              let canonicalRetainedBody = Self.canonicalJSONBody(encodedBody),
+              let canonicalExpectedBody = Self.canonicalJSONBody(encodedExpectedBody) else {
             return false
         }
-        // Round-tripping rejects unknown fields and altered serialization while
-        // keeping the original signed bytes for every retry.
-        return exactBody == encodedBody
+        // JSON object key order is unspecified, so a byte-for-byte re-encode
+        // can differ even when the retained signed facts are identical. Compare
+        // normalized JSON values to reject unknown or altered fields, while
+        // retaining and resubmitting the original body bytes on every retry.
+        return canonicalRetainedBody == canonicalExpectedBody
+    }
+
+    private static func canonicalJSONBody(_ body: Data) -> Data? {
+        guard let object = try? JSONSerialization.jsonObject(with: body),
+              let canonical = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else {
+            return nil
+        }
+        return canonical
     }
 }
 
@@ -243,6 +256,10 @@ struct CloudVerifiedExternalDurableEscrowAdmissionV1: Sendable {
         terminalContext: DesktopVerifiedTerminalExecutionContext,
     ) -> Bool {
         projection.matches(acceptedAuthority: acceptedAuthority, terminalContext: terminalContext)
+    }
+
+    func hasSameAuthenticatedReadback(as other: CloudVerifiedExternalDurableEscrowAdmissionV1) -> Bool {
+        projection == other.projection
     }
 
     func authorizes(
@@ -278,6 +295,596 @@ struct GoalGitCustodyObservationCloudReadback: Codable, Equatable, Sendable {
         revision = try value.decode(Int.self, forKey: .revision)
         state = try value.decode(String.self, forKey: .state)
         decisionDigest = try value.decode(String.self, forKey: .decisionDigest)
+    }
+}
+
+struct GoalGitCustodyObservationBindingWriterLeaseV1: Codable, Equatable, Sendable {
+    let leaseId: String
+    let epoch: Int
+    let fencingToken: Int
+}
+
+struct GoalGitCustodyObservationBindingCustodyV1: Codable, Equatable, Sendable {
+    let custodyId: String
+    let revisionId: String
+    let revision: Int
+}
+
+struct GoalGitCustodyObservationBindingIntegrityV1: Codable, Equatable, Sendable {
+    let requestDigest: String
+    let evaluationDigest: String
+    let decisionDigest: String
+    let auditEventId: String
+    let writerLeaseAuditEventId: String?
+}
+
+/// Authenticated Cloud readback of the complete persisted device-signed
+/// observation plus the exact custody/revision ledger references. The digest
+/// is an integrity checksum over this projection, not a Cloud signature.
+struct GoalGitCustodyObservationBindingV1: Codable, Equatable, Sendable {
+    let schemaVersion: Int
+    let purpose: String
+    let signedObservation: GoalGitCustodyObservationV1Request
+    let writerLease: GoalGitCustodyObservationBindingWriterLeaseV1
+    let custody: GoalGitCustodyObservationBindingCustodyV1
+    let integrity: GoalGitCustodyObservationBindingIntegrityV1
+    let bindingDigest: String
+
+    func hasValidBindingDigest() -> Bool {
+        guard schemaVersion == 1,
+              purpose == "GOAL_GIT_CUSTODY_OBSERVATION_BINDING",
+              integrity.requestDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              integrity.evaluationDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              integrity.decisionDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              UUID(uuidString: integrity.auditEventId) != nil,
+              integrity.writerLeaseAuditEventId.map({ UUID(uuidString: $0) != nil }) ?? true,
+              UUID(uuidString: custody.custodyId) != nil,
+              UUID(uuidString: custody.revisionId) != nil,
+              custody.revision > 0,
+              writerLease.epoch > 0,
+              writerLease.fencingToken > 0,
+              writerLease.leaseId.range(of: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$", options: .regularExpression) != nil,
+              signedObservation.requestVersion == 1,
+              signedObservation.purpose == "GOAL_GIT_CUSTODY_OBSERVATION",
+              signedObservation.signature.range(of: "^[A-Za-z0-9_-]{86}$", options: .regularExpression) != nil else {
+            return false
+        }
+        return Self.computedBindingDigest(
+            schemaVersion: schemaVersion,
+            purpose: purpose,
+            signedObservation: signedObservation,
+            writerLease: writerLease,
+            custody: custody,
+            integrity: integrity,
+        ) == bindingDigest
+    }
+
+    static func computedBindingDigest(
+        schemaVersion: Int,
+        purpose: String,
+        signedObservation: GoalGitCustodyObservationV1Request,
+        writerLease: GoalGitCustodyObservationBindingWriterLeaseV1,
+        custody: GoalGitCustodyObservationBindingCustodyV1,
+        integrity: GoalGitCustodyObservationBindingIntegrityV1,
+    ) -> String? {
+        guard let signedBytes = try? JSONEncoder().encode(signedObservation),
+              let signedObject = try? JSONSerialization.jsonObject(with: signedBytes) else { return nil }
+        let object: [String: Any] = [
+            "domain": "PLANLOOP_GOAL_GIT_CUSTODY_OBSERVATION_BINDING_V1",
+            "schemaVersion": schemaVersion,
+            "purpose": purpose,
+            "signedObservation": signedObject,
+            "writerLease": [
+                "leaseId": writerLease.leaseId,
+                "epoch": writerLease.epoch,
+                "fencingToken": writerLease.fencingToken,
+            ],
+            "custody": [
+                "custodyId": custody.custodyId,
+                "revisionId": custody.revisionId,
+                "revision": custody.revision,
+            ],
+            "integrity": [
+                "requestDigest": integrity.requestDigest,
+                "evaluationDigest": integrity.evaluationDigest,
+                "decisionDigest": integrity.decisionDigest,
+                "auditEventId": integrity.auditEventId,
+                "writerLeaseAuditEventId": integrity.writerLeaseAuditEventId as Any? ?? NSNull(),
+            ],
+        ]
+        guard let bytes = try? JSONSerialization.data(
+            withJSONObject: object,
+            options: [.sortedKeys, .withoutEscapingSlashes],
+        ) else { return nil }
+        return SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+struct GoalGitCustodyCurrentCloudReadbackV1: Decodable, Sendable {
+    let custodyId: String
+    let organizationId: String
+    let workspaceId: String
+    let goalId: String
+    let repositoryId: String
+    let repositoryBindingId: String
+    let goalVersionId: String
+    let mode: String
+    let custodyRevision: Int?
+    let identityDigest: String
+    let currentRevision: Int
+    let currentState: String
+    let currentDecisionDigest: String
+    let revisionId: String
+    let revision: Int
+    let auditEventId: String
+    let writerLeaseAuditEventId: String?
+    let signedObservationBinding: GoalGitCustodyObservationBindingV1?
+    let expectedCommitTreeOid: String?
+
+    func exactlyMatchesCurrentReceipt(
+        _ receipt: GoalGitCustodyObservationCloudReadback,
+        preparedRequest: PreparedGoalGitCustodyObservationRequest,
+        terminalContext: DesktopVerifiedTerminalExecutionContext,
+    ) -> Bool {
+        exactlyMatchesReceipt(
+            receipt,
+            preparedRequest: preparedRequest,
+            terminalContext: terminalContext,
+            requiredState: "COMMIT_ELIGIBLE",
+        )
+    }
+
+    func exactlyMatchesIntegrationReceipt(
+        _ receipt: GoalGitCustodyObservationCloudReadback,
+        preparedRequest: PreparedGoalGitCustodyObservationRequest,
+        terminalContext: DesktopVerifiedTerminalExecutionContext,
+    ) -> Bool {
+        guard exactlyMatchesReceipt(
+            receipt,
+            preparedRequest: preparedRequest,
+            terminalContext: terminalContext,
+            requiredState: "INTEGRATION_PROVEN",
+        ),
+        let prepared = try? JSONDecoder().decode(GoalGitCustodyObservationV1Request.self, from: preparedRequest.encodedBody),
+        prepared.facts.observation.remoteContainment == "PROVEN",
+        prepared.facts.observation.integrationContainment == "PROVEN",
+        prepared.facts.observation.remoteHead?.caseInsensitiveCompare(prepared.facts.observation.committedSha ?? "") == .orderedSame else {
+            return false
+        }
+        return true
+    }
+
+    private func exactlyMatchesReceipt(
+        _ receipt: GoalGitCustodyObservationCloudReadback,
+        preparedRequest: PreparedGoalGitCustodyObservationRequest,
+        terminalContext: DesktopVerifiedTerminalExecutionContext,
+        requiredState: String,
+    ) -> Bool {
+        guard terminalContext.isValid,
+              let binding = signedObservationBinding,
+              let prepared = try? JSONDecoder().decode(GoalGitCustodyObservationV1Request.self, from: preparedRequest.encodedBody) else {
+            return false
+        }
+        let facts = prepared.facts
+        let expectedTreeMatches = requiredState != "COMMIT_ELIGIBLE"
+            || (expectedCommitTreeOid?.caseInsensitiveCompare(facts.expectedCommitTreeOid) == .orderedSame
+                && expectedCommitTreeOid?.range(of: "^(?:[a-f0-9]{40}|[a-f0-9]{64})$", options: .regularExpression) != nil)
+        guard
+              expectedTreeMatches,
+              receipt.state == requiredState,
+              organizationId == facts.organizationId,
+              workspaceId == facts.workspaceId,
+              goalId == facts.goalId,
+              repositoryId == facts.repositoryId,
+              repositoryBindingId == facts.repositoryBindingId,
+              goalVersionId == facts.goalVersionId,
+              currentState == receipt.state,
+              currentRevision == receipt.revision,
+              revision == receipt.revision,
+              custodyId == receipt.custodyId,
+              revisionId == receipt.revisionId,
+              currentDecisionDigest == receipt.decisionDigest,
+              custodyId == binding.custody.custodyId,
+              revisionId == binding.custody.revisionId,
+              revision == binding.custody.revision,
+              auditEventId == binding.integrity.auditEventId,
+              writerLeaseAuditEventId == binding.integrity.writerLeaseAuditEventId,
+              currentDecisionDigest == binding.integrity.decisionDigest,
+              mode == "SOURCE_CHANGE",
+              custodyRevision == facts.custodyRevision,
+              identityDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              binding.hasValidBindingDigest(),
+              binding.signedObservation == prepared,
+              facts.organizationId == terminalContext.organizationId,
+              facts.workspaceId == terminalContext.workspaceId,
+              facts.sessionId == terminalContext.sessionId,
+              facts.deviceId == terminalContext.deviceId,
+              facts.intentId == terminalContext.intentId,
+              facts.repositoryId == terminalContext.repositoryId,
+              facts.goalId == terminalContext.goalId,
+              facts.goalVersionId == terminalContext.goalVersionId,
+              facts.repositoryBindingId == terminalContext.repositoryBindingId,
+              facts.engineeringExecutionJobId == terminalContext.engineeringExecutionJobId,
+              facts.executionRunId == terminalContext.executionRunId,
+              facts.writerLeaseId == terminalContext.writerLeaseId,
+              facts.terminalProofDigest.caseInsensitiveCompare(terminalContext.terminalProofDigest) == .orderedSame,
+              facts.baselineCommit.caseInsensitiveCompare(terminalContext.expectedHead) == .orderedSame,
+              facts.observation.currentCandidateBytesDigest.caseInsensitiveCompare(terminalContext.candidateContentDigest ?? "") == .orderedSame,
+              facts.observation.escrowBytesDigest.caseInsensitiveCompare(facts.observation.currentCandidateBytesDigest) == .orderedSame,
+              facts.observation.changedPathsDigest.caseInsensitiveCompare(terminalContext.changedPathsDigest) == .orderedSame,
+              binding.writerLease.leaseId == terminalContext.writerLeaseId,
+              binding.writerLease.epoch == terminalContext.writerEpoch,
+              binding.writerLease.fencingToken == terminalContext.writerFencingToken else {
+            return false
+        }
+        return true
+    }
+}
+
+/// Opaque authenticated current-state readback. Only CloudDeviceClient can
+/// construct it, after validating the HTTP response and exact persisted signed
+/// observation against the local retained request.
+struct CloudVerifiedGoalGitCustodyCurrentReadbackV1: Sendable {
+    fileprivate let projection: GoalGitCustodyCurrentCloudReadbackV1
+
+    fileprivate init(projection: GoalGitCustodyCurrentCloudReadbackV1) {
+        self.projection = projection
+    }
+
+    var state: String { projection.currentState }
+    var custodyId: String { projection.custodyId }
+    var revisionId: String { projection.revisionId }
+    var revision: Int { projection.currentRevision }
+    var decisionDigest: String { projection.currentDecisionDigest }
+    var expectedCommitTreeOid: String? { projection.expectedCommitTreeOid }
+    var requestDigest: String? { projection.signedObservationBinding?.integrity.requestDigest }
+    var bindingDigest: String? { projection.signedObservationBinding?.bindingDigest }
+}
+
+/// Opaque authenticated Cloud proof that this exact persisted signed custody
+/// revision is currently INTEGRATION_PROVEN. Only CloudDeviceClient creates it.
+/// The caller cannot supply or promote the revision from local state.
+struct CloudVerifiedGoalGitCustodyIntegrationReceiptV1: Sendable {
+    fileprivate let projection: GoalGitCustodyCurrentCloudReadbackV1
+
+    fileprivate init(projection: GoalGitCustodyCurrentCloudReadbackV1) {
+        self.projection = projection
+    }
+
+    var custodyId: String { projection.custodyId }
+    var revisionId: String { projection.revisionId }
+    var revision: Int { projection.currentRevision }
+    var decisionDigest: String { projection.currentDecisionDigest }
+
+    func matches(
+        receipt: GoalGitCustodyObservationCloudReadback,
+        preparedRequest: PreparedGoalGitCustodyObservationRequest,
+        terminalContext: DesktopVerifiedTerminalExecutionContext,
+    ) -> Bool {
+        receipt.state == "INTEGRATION_PROVEN"
+            && projection.exactlyMatchesIntegrationReceipt(
+                receipt,
+                preparedRequest: preparedRequest,
+                terminalContext: terminalContext,
+            )
+            && custodyId == receipt.custodyId
+            && revisionId == receipt.revisionId
+            && revision == receipt.revision
+            && decisionDigest == receipt.decisionDigest
+    }
+}
+
+/// Strict JSON projection of the ephemeral Cloud-issued push authority.
+/// This value is decoded only after an authenticated no-store readback and is
+/// never persisted by Desktop.
+struct GoalGitCustodyPushAuthorityV1Readback: Decodable, Sendable {
+    struct WriterLease: Decodable, Sendable { let leaseId: String; let epoch: Int; let fencingToken: Int; let leaseDigest: String }
+    struct AcceptedCandidate: Decodable, Sendable { let baselineCommit: String; let escrowDigest: String; let diffSha256: String; let changedPathsDigest: String }
+    struct CustodyIdentity: Decodable, Sendable {
+        let repositoryBindingId: String
+        let goalId: String
+        let goalVersionId: String
+        let custodyRevision: Int
+        let writerLease: WriterLease
+        let acceptedCandidate: AcceptedCandidate
+    }
+    struct CommittedReadback: Decodable, Sendable { let revisionId: String; let revision: Int; let decisionDigest: String }
+    struct Commit: Decodable, Sendable { let sha: String; let tree: String; let expectedParent: String }
+    struct RemoteObservation: Decodable, Sendable { let requestId: String; let observedAt: String; let bindingDigest: String }
+    struct Target: Decodable, Sendable { let remoteIdentity: String; let ref: String; let expectedRemoteHead: String }
+    struct PushPolicy: Decodable, Sendable { let updateMode: String; let forcePushAllowed: Bool }
+
+    let schemaVersion: Int
+    let purpose: String
+    let authorityId: String
+    let organizationId: String
+    let workspaceId: String
+    let repositoryId: String
+    let goalGitCustodyId: String
+    let deviceId: String
+    let sessionId: String
+    let custodyIdentity: CustodyIdentity
+    let committedReadback: CommittedReadback
+    let jobId: String
+    let executionRunId: String
+    let terminalProofDigest: String
+    let candidateContentDigest: String
+    let commit: Commit
+    let remoteObservation: RemoteObservation
+    let target: Target
+    let pushPolicy: PushPolicy
+    let requestId: String
+    let idempotencyKey: String
+    let issuedAt: String
+    let expiresAt: String
+
+    private enum CodingKeys: String, CodingKey, CaseIterable {
+        case schemaVersion, purpose, authorityId, organizationId, workspaceId, repositoryId, goalGitCustodyId,
+             deviceId, sessionId, custodyIdentity, committedReadback, jobId, executionRunId, terminalProofDigest,
+             candidateContentDigest, commit, remoteObservation, target, pushPolicy, requestId, idempotencyKey,
+             issuedAt, expiresAt
+    }
+
+    func matches(
+        receipt: GoalGitCustodyObservationCloudReadback,
+        preparedRequest: PreparedGoalGitCustodyObservationRequest,
+        facts: GoalGitCustodyObservationV1Facts,
+        acceptedAuthority: AcceptedCandidateEscrowAuthorityReadback,
+        terminalContext: DesktopVerifiedTerminalExecutionContext,
+        now: Date = Date(),
+    ) -> Bool {
+        guard terminalContext.isValid,
+              receipt.state == "COMMITTED",
+              preparedRequest.goalId.caseInsensitiveCompare(terminalContext.goalId) == .orderedSame,
+              preparedRequest.requestId == facts.requestId,
+              let signed = try? JSONDecoder().decode(GoalGitCustodyObservationV1Request.self, from: preparedRequest.encodedBody),
+              signed.requestVersion == 1,
+              signed.purpose == "GOAL_GIT_CUSTODY_OBSERVATION",
+              signed.facts == facts,
+              signed.signature.range(of: "^[A-Za-z0-9_-]{86}$", options: .regularExpression) != nil,
+              schemaVersion == 1,
+              purpose == "GOAL_GIT_CUSTODY_PUSH_AUTHORITY",
+              UUID(uuidString: authorityId) != nil,
+              idempotencyKey == authorityId,
+              organizationId.caseInsensitiveCompare(terminalContext.organizationId) == .orderedSame,
+              workspaceId.caseInsensitiveCompare(terminalContext.workspaceId) == .orderedSame,
+              repositoryId.caseInsensitiveCompare(terminalContext.repositoryId) == .orderedSame,
+              goalGitCustodyId.caseInsensitiveCompare(receipt.custodyId) == .orderedSame,
+              deviceId.caseInsensitiveCompare(terminalContext.deviceId) == .orderedSame,
+              sessionId.caseInsensitiveCompare(terminalContext.sessionId) == .orderedSame,
+              jobId.caseInsensitiveCompare(terminalContext.engineeringExecutionJobId) == .orderedSame,
+              executionRunId.caseInsensitiveCompare(terminalContext.executionRunId) == .orderedSame,
+              terminalProofDigest.caseInsensitiveCompare(terminalContext.terminalProofDigest) == .orderedSame,
+              candidateContentDigest.caseInsensitiveCompare(terminalContext.candidateContentDigest ?? "") == .orderedSame,
+              acceptedAuthority.durableEscrowProven == false,
+              acceptedAuthority.manifest.durableEscrowProven == false,
+              acceptedAuthority.organizationId.caseInsensitiveCompare(terminalContext.organizationId) == .orderedSame,
+              acceptedAuthority.workspaceId.caseInsensitiveCompare(terminalContext.workspaceId) == .orderedSame,
+              acceptedAuthority.goalId.caseInsensitiveCompare(terminalContext.goalId) == .orderedSame,
+              acceptedAuthority.goalVersionId.caseInsensitiveCompare(terminalContext.goalVersionId) == .orderedSame,
+              acceptedAuthority.repositoryBindingId.caseInsensitiveCompare(terminalContext.repositoryBindingId) == .orderedSame,
+              acceptedAuthority.repositoryId.caseInsensitiveCompare(terminalContext.repositoryId) == .orderedSame,
+              acceptedAuthority.deviceId.caseInsensitiveCompare(terminalContext.deviceId) == .orderedSame,
+              acceptedAuthority.jobId.caseInsensitiveCompare(terminalContext.engineeringExecutionJobId) == .orderedSame,
+              acceptedAuthority.executionRunId.caseInsensitiveCompare(terminalContext.executionRunId) == .orderedSame,
+              acceptedAuthority.terminalProofDigest.caseInsensitiveCompare(terminalContext.terminalProofDigest) == .orderedSame,
+              acceptedAuthority.candidateContentDigest.caseInsensitiveCompare(candidateContentDigest) == .orderedSame,
+              custodyIdentity.repositoryBindingId.caseInsensitiveCompare(terminalContext.repositoryBindingId) == .orderedSame,
+              custodyIdentity.goalId.caseInsensitiveCompare(terminalContext.goalId) == .orderedSame,
+              custodyIdentity.goalVersionId.caseInsensitiveCompare(terminalContext.goalVersionId) == .orderedSame,
+              custodyIdentity.custodyRevision == acceptedAuthority.custodyRevision,
+              custodyIdentity.writerLease.leaseId == terminalContext.writerLeaseId,
+              custodyIdentity.writerLease.epoch == terminalContext.writerEpoch,
+              custodyIdentity.writerLease.fencingToken == terminalContext.writerFencingToken,
+              custodyIdentity.writerLease.leaseDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              custodyIdentity.acceptedCandidate.baselineCommit.caseInsensitiveCompare(terminalContext.expectedHead) == .orderedSame,
+              custodyIdentity.acceptedCandidate.escrowDigest.caseInsensitiveCompare(acceptedAuthority.acceptedEscrowDigest) == .orderedSame,
+              custodyIdentity.acceptedCandidate.diffSha256.caseInsensitiveCompare(acceptedAuthority.acceptedDiffSha256) == .orderedSame,
+              custodyIdentity.acceptedCandidate.changedPathsDigest.caseInsensitiveCompare(terminalContext.changedPathsDigest) == .orderedSame,
+              committedReadback.revisionId.caseInsensitiveCompare(receipt.revisionId) == .orderedSame,
+              committedReadback.revision == receipt.revision,
+              committedReadback.decisionDigest.caseInsensitiveCompare(receipt.decisionDigest) == .orderedSame,
+              UUID(uuidString: committedReadback.revisionId) != nil,
+              commit.sha.caseInsensitiveCompare(facts.observation.committedSha ?? "") == .orderedSame,
+              commit.tree.caseInsensitiveCompare(facts.observation.commitTree ?? "") == .orderedSame,
+              commit.expectedParent.caseInsensitiveCompare(facts.baselineCommit) == .orderedSame,
+              commit.sha.caseInsensitiveCompare(terminalContext.canonicalHead) == .orderedSame,
+              target.ref == facts.observation.branchRef,
+              target.remoteIdentity == target.remoteIdentity.trimmingCharacters(in: .whitespacesAndNewlines),
+              !target.remoteIdentity.isEmpty,
+              target.expectedRemoteHead.caseInsensitiveCompare(facts.observation.remoteHead ?? "") == .orderedSame,
+              remoteObservation.requestId.caseInsensitiveCompare(facts.requestId) == .orderedSame,
+              remoteObservation.observedAt == facts.observation.remoteObservedAt,
+              remoteObservation.bindingDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              pushPolicy.updateMode == "FAST_FORWARD_ONLY",
+              pushPolicy.forcePushAllowed == false,
+              !requestId.isEmpty,
+              requestId == requestId.trimmingCharacters(in: .whitespacesAndNewlines),
+              isFresh(issuedAt: issuedAt, expiresAt: expiresAt, now: now) else {
+            return false
+        }
+        return true
+    }
+
+    /// The JSON shape is checked separately because Decodable otherwise ignores
+    /// unknown object members. This mirrors the shared TypeScript exact-key parser.
+    static func hasExactContractShape(_ data: Data) -> Bool {
+        func hasKeys(_ value: Any?, _ expected: Set<String>) -> [String: Any]? {
+            guard let object = value as? [String: Any], Set(object.keys) == expected else { return nil }
+            return object
+        }
+        guard let json = try? JSONSerialization.jsonObject(with: data),
+              let root = hasKeys(json, Set(CodingKeys.allCases.map(\.rawValue))),
+              let identity = hasKeys(root["custodyIdentity"], ["repositoryBindingId", "goalId", "goalVersionId", "custodyRevision", "writerLease", "acceptedCandidate"]),
+              hasKeys(identity["writerLease"], ["leaseId", "epoch", "fencingToken", "leaseDigest"]) != nil,
+              hasKeys(identity["acceptedCandidate"], ["baselineCommit", "escrowDigest", "diffSha256", "changedPathsDigest"]) != nil,
+              hasKeys(root["committedReadback"], ["revisionId", "revision", "decisionDigest"]) != nil,
+              hasKeys(root["commit"], ["sha", "tree", "expectedParent"]) != nil,
+              hasKeys(root["remoteObservation"], ["requestId", "observedAt", "bindingDigest"]) != nil,
+              hasKeys(root["target"], ["remoteIdentity", "ref", "expectedRemoteHead"]) != nil,
+              hasKeys(root["pushPolicy"], ["updateMode", "forcePushAllowed"]) != nil else { return false }
+        return true
+    }
+
+    private func isFresh(issuedAt: String, expiresAt: String, now: Date) -> Bool {
+        func parse(_ value: String) -> Date? {
+            let fractional = ISO8601DateFormatter()
+            fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            if let date = fractional.date(from: value) { return date }
+            let wholeSeconds = ISO8601DateFormatter()
+            wholeSeconds.formatOptions = [.withInternetDateTime]
+            return wholeSeconds.date(from: value)
+        }
+        guard let issued = parse(issuedAt), let expires = parse(expiresAt) else { return false }
+        let ttl = expires.timeIntervalSince(issued)
+        return ttl > 0 && ttl <= 15 && issued <= now && expires > now
+    }
+}
+
+/// Only CloudDeviceClient can construct this non-Codable process-memory token.
+struct CloudVerifiedGoalGitCustodyPushAuthorityV1: Sendable {
+    fileprivate let projection: GoalGitCustodyPushAuthorityV1Readback
+
+    fileprivate init(projection: GoalGitCustodyPushAuthorityV1Readback) { self.projection = projection }
+
+    var authorityId: String { projection.authorityId }
+    var remoteIdentity: String { projection.target.remoteIdentity }
+    var ref: String { projection.target.ref }
+    var expectedRemoteHead: String { projection.target.expectedRemoteHead }
+    var commitSha: String { projection.commit.sha }
+    var commitTree: String { projection.commit.tree }
+    var expiresAt: String { projection.expiresAt }
+
+    func matches(
+        receipt: GoalGitCustodyObservationCloudReadback,
+        preparedRequest: PreparedGoalGitCustodyObservationRequest,
+        facts: GoalGitCustodyObservationV1Facts,
+        acceptedAuthority: AcceptedCandidateEscrowAuthorityReadback,
+        terminalContext: DesktopVerifiedTerminalExecutionContext,
+        now: Date = Date(),
+    ) -> Bool {
+        projection.matches(
+            receipt: receipt,
+            preparedRequest: preparedRequest,
+            facts: facts,
+            acceptedAuthority: acceptedAuthority,
+            terminalContext: terminalContext,
+            now: now,
+        )
+    }
+}
+
+/// A process-memory-only admission for the exact local commit action. It is
+/// deliberately not Codable: after restart Desktop must perform a new
+/// authenticated current-revision readback before exposing this action.
+struct GoalGitCustodyCommitActionAdmissionV1: Equatable, Sendable {
+    let terminalContextKey: String
+    let custodyId: String
+    let revisionId: String
+    let revision: Int
+    let state: String
+    let decisionDigest: String
+    let requestDigest: String
+    let observationBindingDigest: String
+    let baselineCommit: String
+    let expectedCommitTreeOid: String
+    let candidateContentDigest: String
+    let changedPathsDigest: String
+    let jobId: String
+    let executionRunId: String
+    let writerLeaseId: String
+    let writerEpoch: Int
+    let writerFencingToken: Int
+    let admittedAt: Date
+
+    func isFresh(at now: Date = Date()) -> Bool {
+        now >= admittedAt && now.timeIntervalSince(admittedAt) <= 15
+    }
+
+    var stateMatchesCommitEligible: Bool { state == "COMMIT_ELIGIBLE" }
+
+    fileprivate init(
+        terminalContext: DesktopVerifiedTerminalExecutionContext,
+        readback: CloudVerifiedGoalGitCustodyCurrentReadbackV1,
+        facts: GoalGitCustodyObservationV1Facts,
+    ) {
+        terminalContextKey = terminalContext.key
+        custodyId = readback.custodyId
+        revisionId = readback.revisionId
+        revision = readback.revision
+        state = readback.state
+        decisionDigest = readback.decisionDigest
+        requestDigest = readback.requestDigest ?? ""
+        observationBindingDigest = readback.bindingDigest ?? ""
+        baselineCommit = facts.baselineCommit
+        expectedCommitTreeOid = readback.expectedCommitTreeOid ?? ""
+        candidateContentDigest = facts.observation.currentCandidateBytesDigest
+        changedPathsDigest = facts.changedPathsDigest
+        jobId = facts.engineeringExecutionJobId
+        executionRunId = facts.executionRunId
+        writerLeaseId = facts.writerLeaseId
+        writerEpoch = terminalContext.writerEpoch
+        writerFencingToken = terminalContext.writerFencingToken
+        admittedAt = Date()
+    }
+}
+
+enum GoalGitCustodyCommitActionRouterV1 {
+    static func admit(
+        readback: CloudVerifiedGoalGitCustodyCurrentReadbackV1,
+        receipt: GoalGitCustodyObservationCloudReadback,
+        preparedRequest: PreparedGoalGitCustodyObservationRequest,
+        facts: GoalGitCustodyObservationV1Facts,
+        acceptedAuthority: AcceptedCandidateEscrowAuthorityReadback,
+        externalDurableAdmission: CloudVerifiedExternalDurableEscrowAdmissionV1,
+        terminalContext: DesktopVerifiedTerminalExecutionContext,
+    ) -> GoalGitCustodyCommitActionAdmissionV1? {
+        guard readback.state == "COMMIT_ELIGIBLE",
+              receipt.state == "COMMIT_ELIGIBLE",
+              readback.custodyId == receipt.custodyId,
+              readback.revisionId == receipt.revisionId,
+              readback.revision == receipt.revision,
+              readback.decisionDigest == receipt.decisionDigest,
+              preparedRequest.matches(
+                facts: facts,
+                acceptedAuthority: acceptedAuthority,
+                externalDurableAdmission: externalDurableAdmission,
+                terminalContext: terminalContext,
+              ),
+              acceptedAuthority.organizationId == terminalContext.organizationId,
+              acceptedAuthority.workspaceId == terminalContext.workspaceId,
+              acceptedAuthority.goalId == terminalContext.goalId,
+              acceptedAuthority.goalVersionId == terminalContext.goalVersionId,
+              acceptedAuthority.repositoryBindingId == terminalContext.repositoryBindingId,
+              acceptedAuthority.repositoryId == terminalContext.repositoryId,
+              acceptedAuthority.deviceId == terminalContext.deviceId,
+              acceptedAuthority.jobId == terminalContext.engineeringExecutionJobId,
+              acceptedAuthority.executionRunId == terminalContext.executionRunId,
+              acceptedAuthority.candidateContentDigest.caseInsensitiveCompare(facts.observation.currentCandidateBytesDigest) == .orderedSame,
+              acceptedAuthority.acceptedEscrowDigest.caseInsensitiveCompare(facts.escrowDigest) == .orderedSame,
+              externalDurableAdmission.authorizes(
+                facts: facts,
+                acceptedAuthority: acceptedAuthority,
+                terminalContext: terminalContext,
+              ),
+              facts.engineeringExecutionJobId == terminalContext.engineeringExecutionJobId,
+              facts.executionRunId == terminalContext.executionRunId,
+              facts.writerLeaseId == terminalContext.writerLeaseId,
+              facts.terminalProofDigest.caseInsensitiveCompare(terminalContext.terminalProofDigest) == .orderedSame,
+              facts.custodyRevision == acceptedAuthority.custodyRevision,
+              facts.baselineCommit.caseInsensitiveCompare(terminalContext.expectedHead) == .orderedSame,
+              readback.expectedCommitTreeOid?.caseInsensitiveCompare(facts.expectedCommitTreeOid) == .orderedSame,
+              facts.expectedCommitTreeOid.range(of: "^(?:[a-f0-9]{40}|[a-f0-9]{64})$", options: .regularExpression) != nil,
+              facts.observation.currentCandidateBytesDigest.caseInsensitiveCompare(terminalContext.candidateContentDigest ?? "") == .orderedSame,
+              let projectionFacts = try? JSONDecoder().decode(GoalGitCustodyObservationV1Request.self, from: preparedRequest.encodedBody).facts,
+              projectionFacts == facts else {
+            return nil
+        }
+        return GoalGitCustodyCommitActionAdmissionV1(
+            terminalContext: terminalContext,
+            readback: readback,
+            facts: facts,
+        )
     }
 }
 
@@ -1022,6 +1629,8 @@ private enum CloudRequestOperation {
     case materialAuthorizationConsume
     case executionAdmission
     case goalGitCustodyObservation
+    case goalGitCustodyReadback
+    case goalGitCustodyPushAuthorityReadback
     case trustedExecutionIntent
     case writerLeaseAuthority
     case writerLeaseTerminal
@@ -1039,6 +1648,8 @@ private enum CloudRequestOperation {
     case runtimeBuildIdentityReadback
     case repositoryDeclaration
     case repositoryDiscovery
+    case candidateVerifierAuthority
+    case candidateIntegrityEvidence
     case repositoryBinding
     case providerGoalAdoption
     case genesisAdmission
@@ -1057,6 +1668,8 @@ private enum CloudRequestOperation {
         case .materialAuthorizationConsume: return "materialAuthorizationConsume"
         case .executionAdmission: return "executionAdmission"
         case .goalGitCustodyObservation: return "goalGitCustodyObservation"
+        case .goalGitCustodyReadback: return "goalGitCustodyReadback"
+        case .goalGitCustodyPushAuthorityReadback: return "goalGitCustodyPushAuthorityReadback"
         case .trustedExecutionIntent: return "trustedExecutionIntent"
         case .writerLeaseAuthority: return "writerLeaseAuthority"
         case .writerLeaseTerminal: return "writerLeaseTerminal"
@@ -1074,6 +1687,8 @@ private enum CloudRequestOperation {
         case .runtimeBuildIdentityReadback: return "runtimeBuildIdentityReadback"
         case .repositoryDeclaration: return "repositoryDeclaration"
         case .repositoryDiscovery: return "repositoryDiscovery"
+        case .candidateVerifierAuthority: return "candidateVerifierAuthority"
+        case .candidateIntegrityEvidence: return "candidateIntegrityEvidence"
         case .repositoryBinding: return "repositoryBinding"
         case .providerGoalAdoption: return "providerGoalAdoption"
         case .genesisAdmission: return "genesisAdmission"
@@ -1093,6 +1708,8 @@ private enum CloudRequestOperation {
         case .materialAuthorizationConsume: return "/v1/control-capabilities/material-authorizations/:approvalRef/consume"
         case .executionAdmission: return "/v1/execution-admissions"
         case .goalGitCustodyObservation: return "/v1/goals/:goalId/git-custody/observations"
+        case .goalGitCustodyReadback: return "/v1/goals/:goalId/git-custody"
+        case .goalGitCustodyPushAuthorityReadback: return "/v1/goals/:goalId/git-custody/push-authority"
         case .trustedExecutionIntent: return "/v1/execution-admissions/:requestId/trusted-intent"
         case .writerLeaseAuthority: return "/v1/writer-leases/authority"
         case .writerLeaseTerminal: return "/v1/writer-leases/terminal"
@@ -1111,6 +1728,8 @@ private enum CloudRequestOperation {
         case .runtimeBuildIdentityReadback: return "/v1/admin/runtime/readback"
         case .repositoryDeclaration: return "/v1/repositories/declarations"
         case .repositoryDiscovery: return "/v1/repositories/discovery"
+        case .candidateVerifierAuthority: return "/v1/control-capabilities/goal-repo-bindings/current/:sessionId/candidate-verifier"
+        case .candidateIntegrityEvidence: return "/v1/goals/:goalId/candidate-integrity-evidence"
         case .repositoryBinding: return "/v1/repositories/bind"
         case .providerGoalAdoption: return "/v1/provider-goals/adoption"
         case .genesisAdmission: return "/v1/genesis"
@@ -1191,7 +1810,7 @@ private struct AcceptedCandidateEscrowAuthorityComposeBody: Encodable {
     let idempotencyKey: String
 }
 
-final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadonlyCapabilityIssuanceCloudAPI, DesktopMaterialAuthorizationCloudAPI, DesktopWriterLeaseAuthorityCloudAPI, DesktopEngineeringExecutionJobCloudAPI, @unchecked Sendable {
+final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadonlyCapabilityIssuanceCloudAPI, DesktopMaterialAuthorizationCloudAPI, DesktopWriterLeaseAuthorityCloudAPI, DesktopEngineeringExecutionJobCloudAPI, DesktopCandidateVerifierCloudAPI, DesktopCandidateIntegrityEvidenceCloudAPI, @unchecked Sendable {
     private static let desktopOAuthRedirectURI = "com.planloop.desktop://oauth/callback"
     private let baseURL: URL
     private let session: URLSession
@@ -1438,6 +2057,54 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
             redactingCredential: capability.token,
         )
         return try projectMaterialAuthorizationGrant(response, owner: owner, expectation: expectation)
+    }
+
+    func fetchCandidateVerifierAuthority(
+        capability: DesktopReadonlyCapabilityGrant,
+        jobId: String,
+        executionRunId: String,
+    ) async throws -> CandidateVerifierCloudAuthorityV1 {
+        guard capability.scope == .readonlyFilesystem, capability.expiresAt > Date(),
+              [capability.sessionId, jobId, executionRunId].allSatisfy({ UUID(uuidString: $0) != nil }),
+              isBoundedOpaqueValue(capability.token, maximumUTF8Length: 4_096),
+              var components = URLComponents(url: baseURL.appendingPathComponent("v1/control-capabilities/goal-repo-bindings/current/\(capability.sessionId)/candidate-verifier"), resolvingAgainstBaseURL: false) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        components.queryItems = [URLQueryItem(name: "jobId", value: jobId), URLQueryItem(name: "executionRunId", value: executionRunId)]
+        guard let url = components.url else { throw CloudDeviceClientError.invalidResponse }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("Bearer \(capability.token)", forHTTPHeaderField: "Authorization")
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        let response: CandidateVerifierCloudAuthorityV1 = try await execute(request, operation: .candidateVerifierAuthority, redactingCredential: capability.token)
+        guard response.sessionId == capability.sessionId, response.jobId == jobId, response.executionRunId == executionRunId else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        return response
+    }
+
+    func prepareCandidateIntegrityEvidence(facts: CandidateIntegrityEvidenceFactsV1) async throws -> PreparedCandidateIntegrityEvidenceRequestV1 {
+        guard facts.isValid, facts.isFresh(now: Date()) else { throw CloudDeviceClientError.invalidResponse }
+        let bytes = try facts.canonicalBytes()
+        let signature: String
+        if let signer = identity as? any AsyncDeviceProofSigner { signature = try await signer.signAsync(bytes) }
+        else { signature = try identity.sign(bytes) }
+        let envelope = CandidateIntegrityEvidenceEnvelopeV1(schemaVersion: 1, purpose: CandidateIntegrityEvidenceFactsV1.purpose, facts: facts, signature: signature)
+        let prepared = PreparedCandidateIntegrityEvidenceRequestV1(envelope: envelope, encodedBody: try JSONEncoder().encode(envelope))
+        guard prepared.isValid() else { throw CloudDeviceClientError.invalidResponse }
+        return prepared
+    }
+
+    func submitCandidateIntegrityEvidence(request prepared: PreparedCandidateIntegrityEvidenceRequestV1) async throws -> CandidateIntegrityEvidenceCloudReceiptV1 {
+        guard prepared.isValid() else { throw CloudDeviceClientError.invalidResponse }
+        var request = URLRequest(url: baseURL.appendingPathComponent("v1/goals/\(prepared.envelope.facts.goalId)/candidate-integrity-evidence"))
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        request.httpBody = prepared.encodedBody
+        let receipt: CandidateIntegrityEvidenceCloudReceiptV1 = try await execute(request, operation: .candidateIntegrityEvidence)
+        guard receipt.matches(prepared.envelope.facts) else { throw CloudDeviceClientError.invalidResponse }
+        return receipt
     }
 
     func fetchWriterLeaseAuthority(
@@ -2299,6 +2966,172 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
         return result
     }
 
+    /// Reads the current Cloud custody revision for the exact persisted receipt.
+    /// The returned opaque value exists only after Cloud confirms the same
+    /// current revision, the exact device-signed request, and COMMIT_ELIGIBLE.
+    /// It is never persisted and does not execute a Git operation.
+    func fetchGoalGitCustodyCurrentReadback(
+        accessToken: String,
+        workspaceId: String,
+        goalId: String,
+        receipt: GoalGitCustodyObservationCloudReadback,
+        preparedRequest: PreparedGoalGitCustodyObservationRequest,
+        terminalContext: DesktopVerifiedTerminalExecutionContext,
+    ) async throws -> CloudVerifiedGoalGitCustodyCurrentReadbackV1 {
+        guard isBoundedOpaqueValue(accessToken, maximumUTF8Length: 4_096),
+              UUID(uuidString: workspaceId) != nil,
+              UUID(uuidString: goalId) != nil,
+              terminalContext.isValid,
+              receipt.state == "COMMIT_ELIGIBLE",
+              UUID(uuidString: receipt.custodyId) != nil,
+              UUID(uuidString: receipt.revisionId) != nil,
+              receipt.revision > 0,
+              receipt.decisionDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              preparedRequest.goalId.caseInsensitiveCompare(goalId) == .orderedSame,
+              !preparedRequest.requestId.isEmpty,
+              var components = URLComponents(
+                  url: baseURL.appendingPathComponent("v1/goals/\(goalId.lowercased())/git-custody"),
+                  resolvingAgainstBaseURL: false,
+              ) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        components.queryItems = [
+            URLQueryItem(name: "workspaceId", value: workspaceId.lowercased()),
+            URLQueryItem(name: "custodyId", value: receipt.custodyId.lowercased()),
+            URLQueryItem(name: "revision", value: String(receipt.revision)),
+        ]
+        guard let url = components.url else { throw CloudDeviceClientError.invalidResponse }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        let readback: GoalGitCustodyCurrentCloudReadbackV1 = try await execute(
+            request,
+            operation: .goalGitCustodyReadback,
+            redactingCredential: accessToken,
+        )
+        guard readback.exactlyMatchesCurrentReceipt(
+            receipt,
+            preparedRequest: preparedRequest,
+            terminalContext: terminalContext,
+        ) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        return CloudVerifiedGoalGitCustodyCurrentReadbackV1(projection: readback)
+    }
+
+    /// Re-reads the exact latest post-push custody revision from authenticated
+    /// Cloud and returns a non-forgeable integration-receipt wrapper only when
+    /// the persisted signed observation and Cloud evaluation both prove
+    /// INTEGRATION_PROVEN. No revision from Companion is accepted here.
+    func fetchGoalGitCustodyIntegrationReceipt(
+        accessToken: String,
+        workspaceId: String,
+        goalId: String,
+        receipt: GoalGitCustodyObservationCloudReadback,
+        preparedRequest: PreparedGoalGitCustodyObservationRequest,
+        terminalContext: DesktopVerifiedTerminalExecutionContext,
+    ) async throws -> CloudVerifiedGoalGitCustodyIntegrationReceiptV1 {
+        guard isBoundedOpaqueValue(accessToken, maximumUTF8Length: 4_096),
+              UUID(uuidString: workspaceId) != nil,
+              UUID(uuidString: goalId) != nil,
+              terminalContext.isValid,
+              receipt.state == "INTEGRATION_PROVEN",
+              UUID(uuidString: receipt.custodyId) != nil,
+              UUID(uuidString: receipt.revisionId) != nil,
+              receipt.revision > 0,
+              receipt.decisionDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              preparedRequest.goalId.caseInsensitiveCompare(goalId) == .orderedSame,
+              !preparedRequest.requestId.isEmpty,
+              var components = URLComponents(
+                  url: baseURL.appendingPathComponent("v1/goals/\(goalId.lowercased())/git-custody"),
+                  resolvingAgainstBaseURL: false,
+              ) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        components.queryItems = [
+            URLQueryItem(name: "workspaceId", value: workspaceId.lowercased()),
+            URLQueryItem(name: "custodyId", value: receipt.custodyId.lowercased()),
+            URLQueryItem(name: "revision", value: String(receipt.revision)),
+        ]
+        guard let url = components.url else { throw CloudDeviceClientError.invalidResponse }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        let readback: GoalGitCustodyCurrentCloudReadbackV1 = try await execute(
+            request,
+            operation: .goalGitCustodyReadback,
+            redactingCredential: accessToken,
+        )
+        guard readback.exactlyMatchesIntegrationReceipt(
+            receipt,
+            preparedRequest: preparedRequest,
+            terminalContext: terminalContext,
+        ) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        return CloudVerifiedGoalGitCustodyIntegrationReceiptV1(projection: readback)
+    }
+
+    /// Reads a short-lived push grant only from the authenticated Cloud route.
+    /// This creates an in-memory opaque value; it performs no Git operation and
+    /// does not push or persist the grant.
+    func fetchGoalGitCustodyPushAuthority(
+        accessToken: String,
+        workspaceId: String,
+        goalId: String,
+        receipt: GoalGitCustodyObservationCloudReadback,
+        preparedRequest: PreparedGoalGitCustodyObservationRequest,
+        facts: GoalGitCustodyObservationV1Facts,
+        acceptedAuthority: AcceptedCandidateEscrowAuthorityReadback,
+        terminalContext: DesktopVerifiedTerminalExecutionContext,
+    ) async throws -> CloudVerifiedGoalGitCustodyPushAuthorityV1 {
+        guard isBoundedOpaqueValue(accessToken, maximumUTF8Length: 4_096),
+              UUID(uuidString: workspaceId) != nil,
+              UUID(uuidString: goalId) != nil,
+              terminalContext.isValid,
+              receipt.state == "COMMITTED",
+              UUID(uuidString: receipt.custodyId) != nil,
+              UUID(uuidString: receipt.revisionId) != nil,
+              receipt.revision > 0,
+              receipt.decisionDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              preparedRequest.goalId.caseInsensitiveCompare(goalId) == .orderedSame,
+              preparedRequest.requestId == facts.requestId,
+              var components = URLComponents(
+                  url: baseURL.appendingPathComponent("v1/goals/\(goalId.lowercased())/git-custody/push-authority"),
+                  resolvingAgainstBaseURL: false,
+              ) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        components.queryItems = [
+            URLQueryItem(name: "workspaceId", value: workspaceId.lowercased()),
+            URLQueryItem(name: "custodyId", value: receipt.custodyId.lowercased()),
+            URLQueryItem(name: "revision", value: String(receipt.revision)),
+        ]
+        guard let url = components.url else { throw CloudDeviceClientError.invalidResponse }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        let (readback, payload): (GoalGitCustodyPushAuthorityV1Readback, Data) = try await executeWithBody(
+            request,
+            operation: .goalGitCustodyPushAuthorityReadback,
+            redactingCredential: accessToken,
+        )
+        guard GoalGitCustodyPushAuthorityV1Readback.hasExactContractShape(payload),
+              readback.matches(
+                receipt: receipt,
+                preparedRequest: preparedRequest,
+                facts: facts,
+                acceptedAuthority: acceptedAuthority,
+                terminalContext: terminalContext,
+              ) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        return CloudVerifiedGoalGitCustodyPushAuthorityV1(projection: readback)
+    }
+
     static func isValidGoalGitCustodyObservation(_ facts: GoalGitCustodyObservationV1Facts) -> Bool {
         let uuidFields = [facts.organizationId, facts.workspaceId, facts.sessionId, facts.deviceId, facts.repositoryId,
                           facts.goalId, facts.goalVersionId, facts.repositoryBindingId, facts.engineeringExecutionJobId, facts.executionRunId]
@@ -2309,7 +3142,7 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
                                facts.escrowDigest, facts.diffSha256, facts.changedPathsDigest,
                                observation.changedPathsDigest, observation.currentCandidateBytesDigest, observation.escrowBytesDigest]
         let optionalDigests = [observation.worktreeStatusDigest, observation.escrowManifestDigest, observation.retirementReferenceDigest]
-        let commits = [facts.head, facts.baselineCommit, observation.currentHead, observation.canonicalHead, observation.remoteHead,
+        let commits = [facts.head, facts.baselineCommit, facts.expectedCommitTreeOid, observation.currentHead, observation.canonicalHead, observation.remoteHead,
                        observation.committedSha, observation.commitTree, observation.expectedParent]
         let arrays = [observation.canonicalAncestors, observation.remoteAncestors, observation.uniqueCommits]
         let pathsValid = observation.changedPaths.count <= 2_048

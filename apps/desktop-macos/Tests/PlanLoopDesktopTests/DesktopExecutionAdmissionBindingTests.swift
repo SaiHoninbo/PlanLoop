@@ -57,6 +57,12 @@ struct DesktopExecutionAdmissionBindingTests {
         let decoded = try DesktopExecutionOwnerProtocolV2.decodeRequest(encodedRequest(terminalProof: terminalProof), now: now)
         #expect(decoded.terminalProof?.candidateContentDigest == candidateDigest)
 
+        var releaseRevisionClaim = terminalProof
+        releaseRevisionClaim["integrationCustodyRevision"] = 9
+        #expect(throws: DesktopExecutionOwnerProtocolV2.ParseError.self) {
+            try DesktopExecutionOwnerProtocolV2.decodeRequest(encodedRequest(terminalProof: releaseRevisionClaim), now: now)
+        }
+
         var workspaceProof = terminalProof
         workspaceProof["workspaceObservation"] = [
             "branchRef": "goal/run-1",

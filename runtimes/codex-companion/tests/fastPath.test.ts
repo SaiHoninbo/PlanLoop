@@ -11,21 +11,12 @@ const base: FastPathPlanningContext = {
   readonlyVerifierAvailable: true,
   cleanWorktree: true,
   operationClasses: ["CHECK", "TEST", "BUILD"],
-  evidenceBaseline: {
-    baselineDigest: "b".repeat(64),
-    currentBaselineDigest: "b".repeat(64),
-    canonicalHead: "a".repeat(40),
-    capturedAt: "2026-09-07T00:00:00.000Z",
-    verificationStatus: "VERIFIED",
-    stale: false,
-  },
 };
 
-test("plans all three fast paths as readonly, non-authoritative metadata", () => {
+test("plans only prewarm paths as readonly, non-authoritative metadata", () => {
   const decisions = planFastPaths(base);
   assert.deepEqual(decisions.map(decision => [decision.kind, decision.eligible]), [
     ["VERIFIER_PREWARM", true],
-    ["EVIDENCE_BASELINE_DELTA_REUSE", true],
     ["TEST_BUILD_PREWARM", true],
   ]);
   for (const decision of decisions) {
@@ -42,9 +33,9 @@ test("plans all three fast paths as readonly, non-authoritative metadata", () =>
   }
 });
 
-test("fails closed when authority, HEAD, cleanliness, or evidence baseline is unsafe", () => {
-  const decisions = planFastPaths({ ...base, leaseStatus: "FENCED", currentHead: "c".repeat(40), cleanWorktree: false, evidenceBaseline: { ...base.evidenceBaseline!, stale: true } });
-  assert.deepEqual(decisions.map(decision => decision.eligible), [false, false, false]);
+test("fails closed when authority, HEAD, or cleanliness is unsafe", () => {
+  const decisions = planFastPaths({ ...base, leaseStatus: "FENCED", currentHead: "c".repeat(40), cleanWorktree: false });
+  assert.deepEqual(decisions.map(decision => decision.eligible), [false, false]);
   assert.ok(decisions.every(decision => decision.mode === "READONLY_PLAN"));
 });
 

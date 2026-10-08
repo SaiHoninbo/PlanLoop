@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -91,6 +92,84 @@ test("capacity exhaustion parks and durably checkpoints the same Goal", async ()
     assert.equal(readbackCheckpoint?.executionResilience?.status, "WAITING_EXTERNAL_CAPACITY");
     assert.equal(readbackCheckpoint?.executionResilience?.reason, "QUOTA_EXHAUSTED");
     assert.equal(readbackCheckpoint?.executionResilience?.executionRunId, BASE.executionRunId);
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("fail-closed executor result survives abrupt process termination and fresh-process readback", async () => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-checkpoint-crash-"));
+  try {
+    const checkpointPath = path.join(tempDir, "checkpoint.json");
+    const checkpoint = {
+      checkpointVersion: 1 as const,
+      goalId: BASE.goalId,
+      repositoryId: BASE.repositoryId,
+      authorityRecordId: "authority-crash-proof",
+      lanes: [{ laneId: "crash-proof", mode: "READONLY" as const, status: "WAITING" as const, dependencies: [], scope: ["src"] }],
+      criteria: [{ criterionId: "crash-proof-criterion", status: "PENDING" as const, required: true }],
+      lastOutcome: "WAIT_FOR_DEPENDENCY" as const,
+      updatedAt: NOW,
+    };
+    const moduleUrl = new URL("../src/index.js", import.meta.url).href;
+    const writeAndCrash = [
+      `const { ExecutionResilienceSupervisor, FileContinuationCheckpointStore, createContinuationResiliencePersistence } = await import(${JSON.stringify(moduleUrl)});`,
+      "const store = new FileContinuationCheckpointStore(process.env.PLANLOOP_CHECKPOINT_PATH);",
+      "const checkpoint = JSON.parse(process.env.PLANLOOP_CHECKPOINT_JSON);",
+      "await store.write(checkpoint);",
+      "const supervisor = new ExecutionResilienceSupervisor({ goalId: checkpoint.goalId, repositoryId: checkpoint.repositoryId, executionRunId: 'run-crash-proof', executorId: 'executor-crash-proof', authorityRevision: 9, maxRecoveryAttempts: 1, now: () => new Date('2026-09-19T00:00:00.000Z'), persist: createContinuationResiliencePersistence(store, checkpoint) });",
+      "const decision = await supervisor.observe({ kind: 'SAFE_ERROR', error: { code: 'INVALID_REQUEST', retryable: false, retryAfterMs: null, resetAt: null, message: 'rejected executor result' } });",
+      "if (decision.action !== 'FAIL_CLOSED') process.exit(17);",
+      'process.kill(process.pid, "SIGKILL");',
+    ].join("\n");
+    const crashed = spawnSync(process.execPath, ["--input-type=module", "-e", writeAndCrash], {
+      encoding: "utf8",
+      timeout: 10_000,
+      env: {
+        PLANLOOP_CHECKPOINT_PATH: checkpointPath,
+        PLANLOOP_CHECKPOINT_JSON: JSON.stringify(checkpoint),
+      },
+    });
+    assert.equal(crashed.error, undefined, crashed.error?.message);
+    assert.equal(crashed.signal, "SIGKILL", crashed.stderr);
+
+    const readInFreshProcess = [
+      `const { FileContinuationCheckpointStore } = await import(${JSON.stringify(moduleUrl)});`,
+      "const checkpoint = await new FileContinuationCheckpointStore(process.env.PLANLOOP_CHECKPOINT_PATH).read();",
+      "process.stdout.write(JSON.stringify(checkpoint));",
+    ].join("\n");
+    const readback = spawnSync(process.execPath, ["--input-type=module", "-e", readInFreshProcess], {
+      encoding: "utf8",
+      timeout: 10_000,
+      env: { PLANLOOP_CHECKPOINT_PATH: checkpointPath },
+    });
+    assert.equal(readback.error, undefined, readback.error?.message);
+    assert.equal(readback.status, 0, readback.stderr);
+    const persisted = JSON.parse(readback.stdout);
+    assert.equal(persisted.goalId, checkpoint.goalId);
+    assert.equal(persisted.repositoryId, checkpoint.repositoryId);
+    assert.equal(persisted.authorityRecordId, checkpoint.authorityRecordId);
+    assert.equal(persisted.lastOutcome, checkpoint.lastOutcome);
+    assert.deepEqual(persisted.lanes, checkpoint.lanes);
+    assert.deepEqual(persisted.criteria, checkpoint.criteria);
+    assert.deepEqual(persisted.executionResilience, {
+      contractVersion: 1,
+      goalId: checkpoint.goalId,
+      repositoryId: checkpoint.repositoryId,
+      executionRunId: "run-crash-proof",
+      executorId: "executor-crash-proof",
+      authorityRevision: 9,
+      status: "FAIL_CLOSED",
+      reason: "UNKNOWN_EXECUTOR_STATE",
+      recoveryAttempts: 0,
+      maxRecoveryAttempts: 1,
+      heartbeatTimeoutMs: 60_000,
+      lastMeaningfulProgressAt: NOW,
+      lastEventAt: NOW,
+      retryAfterMs: null,
+      resetAt: null,
+      updatedAt: NOW,
+    });
   } finally {
     await fs.rm(tempDir, { recursive: true, force: true });
   }

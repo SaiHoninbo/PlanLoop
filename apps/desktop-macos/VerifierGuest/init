@@ -1,0 +1,177 @@
+#!/bin/sh
+# Fixed function: verify Candidate Content Identity V1 and the complete readonly
+# tree, plus isolation probes. Never execute a file or command from the candidate.
+set -u
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C LANG=C
+/bin/busybox mkdir -p /usr/bin /proc /sys /dev /run /mnt/candidate /mnt/scratch /mnt/input
+/bin/busybox --install -s /usr/bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+# A fixed verifier cannot request terminal input, including utility prompts.
+exec < /dev/null
+modprobe qemu_fw_cfg
+modprobe 9p
+modprobe virtio_mmio
+modprobe 9pnet_virtio
+zero=0000000000000000000000000000000000000000000000000000000000000000
+candidate_digest=$zero
+observed_digest=$zero
+input_digest=$zero
+tree_before=$zero
+tree_after=$zero
+candidate_mount=unavailable
+scratch_mount=unavailable
+tree_unchanged=false
+mutation_succeeded=false
+isolation_passed=false
+network_absent=false
+status=FAIL
+reason=BOOT_INCOMPLETE
+sha() { sha256sum "$1" | cut -d ' ' -f 1; }
+hex() { [ "${#1}" -eq 64 ] && ! printf '%s' "$1" | grep -q '[^0-9a-f]'; }
+finish() {
+    printf 'PLANLOOP_VERIFIER_RESULT_V1 {"schemaVersion":2,"candidateContentDigest":"%s","observedCandidateContentDigest":"%s","verificationInputDigest":"%s","candidateTreeSha256":"%s","candidateTreeUnchanged":%s,"mutationSucceeded":%s,"isolationProbePassed":%s,"networkAbsent":%s,"status":"%s","candidateMount":"%s","scratchMount":"%s","references":["%s"]}\n' "$candidate_digest" "$observed_digest" "$input_digest" "$tree_before" "$tree_unchanged" "$mutation_succeeded" "$isolation_passed" "$network_absent" "$status" "$candidate_mount" "$scratch_mount" "$reason"
+    sync
+    poweroff -f
+    # PID 1 must not return if poweroff fails; the host applies a bounded timeout.
+    while :; do sleep 1; done
+}
+mount -t 9p -o trans=virtio,version=9p2000.L,ro planloop-candidate /mnt/candidate || finish
+candidate_mount=ro
+mount -t 9p -o trans=virtio,version=9p2000.L,rw planloop-scratch /mnt/scratch || finish
+scratch_mount=rw
+mount -t 9p -o trans=virtio,version=9p2000.L,ro planloop-verifier-input /mnt/input || finish
+fw=/sys/firmware/qemu_fw_cfg/by_name/opt/planloop/verifier
+candidate_digest=$(cat "$fw/candidate-digest/raw")
+expected_input=$(cat "$fw/input-digest/raw")
+[ "$(cat "$fw/id/raw")" = planloop.qemu.readonly.candidate.v1 ] || finish
+[ "$(cat "$fw/version/raw")" = 1.1.0 ] || finish
+hex "$candidate_digest" && hex "$expected_input" || finish
+[ -f /mnt/input/identity.tsv ] && [ -f /mnt/input/tree.tsv ] || finish
+[ "$(wc -c < /mnt/input/identity.tsv)" -le 2097152 ] || finish
+[ "$(wc -c < /mnt/input/tree.tsv)" -le 33554432 ] || finish
+input_digest=$(printf '%s\n%s\n' "$(sha /mnt/input/identity.tsv)" "$(sha /mnt/input/tree.tsv)" | sha256sum | cut -d ' ' -f 1)
+[ "$input_digest" = "$expected_input" ] || { reason=INPUT_IDENTITY_MISMATCH; finish; }
+# Paths are base64 on the transport so UTF-8 byte lengths and spaces survive.
+# The existing Candidate Content Identity serializer uses byte-length prefixes.
+field() { printf '%s:%s%s:%s' "${#1}" "$1" "${#2}" "$2"; }
+identity_ok=true
+{
+    IFS= read -r baseline
+    IFS= read -r patch_digest
+    IFS= read -r file_count
+    case "$baseline" in *[!0-9a-f]*|'') identity_ok=false;; esac
+    [ "${#baseline}" -eq 40 ] || [ "${#baseline}" -eq 64 ] || identity_ok=false
+    hex "$patch_digest" || identity_ok=false
+    case "$file_count" in *[!0-9]*|'') identity_ok=false;; esac
+    [ "$file_count" -ge 1 ] && [ "$file_count" -le 2048 ] || identity_ok=false
+    printf 'PLANLOOP_CANDIDATE_CONTENT_IDENTITY_V1\n' > /run/canonical
+    field baseline_commit "$baseline" >> /run/canonical
+    field binary_patch_sha256 "$patch_digest" >> /run/canonical
+    field file_count "$file_count" >> /run/canonical
+    index=0
+    tab=$(printf '\t')
+    while IFS="$tab" read -r encoded kind expected_length expected_sha; do
+        path=$(printf '%s' "$encoded" | base64 -d) || { identity_ok=false; break; }
+        case "$path" in ''|/*|../*|*/../*|*/..|./*|*/./*|*\\*) identity_ok=false; break;; esac
+        actual_length=0
+        actual_sha=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+        case "$kind" in
+          absent) [ ! -e "/mnt/candidate/$path" ] && [ ! -L "/mnt/candidate/$path" ] || identity_ok=false;;
+          regular)
+            if [ -f "/mnt/candidate/$path" ] && [ ! -L "/mnt/candidate/$path" ]; then
+                actual_length=$(wc -c < "/mnt/candidate/$path")
+                actual_sha=$(sha "/mnt/candidate/$path")
+            else identity_ok=false; fi;;
+          *) identity_ok=false;;
+        esac
+        [ "$actual_length" = "$expected_length" ] && [ "$actual_sha" = "$expected_sha" ] || identity_ok=false
+        prefix=$(printf 'file_%06d' "$index")
+        field "${prefix}_path" "$path" >> /run/canonical
+        field "${prefix}_byte_length" "$actual_length" >> /run/canonical
+        field "${prefix}_sha256" "$actual_sha" >> /run/canonical
+        index=$((index + 1))
+    done
+    [ "$index" = "$file_count" ] || identity_ok=false
+    printf '%s' "$identity_ok" > /run/identity-ok
+} < /mnt/input/identity.tsv
+observed_digest=$(sha /run/canonical)
+# A separate complete-tree readback includes untouched baseline files and modes.
+cat > /run/tree-row <<'ROW'
+#!/bin/sh
+path=${1#./}
+encoded=$(printf '%s' "$path" | base64 | tr -d '\n')
+mode=$(stat -c '%a' "$1")
+execbit=0
+[ "$((0$mode & 0111))" -ne 0 ] && execbit=1
+printf '%s\t%s\t%s\t%s\n' "$encoded" "$execbit" "$(wc -c < "$1")" "$(sha256sum "$1" | cut -d ' ' -f 1)"
+ROW
+chmod 700 /run/tree-row
+tree() {
+    (cd /mnt/candidate && find . -type f -exec /run/tree-row '{}' ';') | sort > "$1"
+}
+[ -z "$(find /mnt/candidate ! -type f ! -type d -print -quit)" ] || { reason=UNSUPPORTED_TREE_ENTRY; finish; }
+tree /run/tree-before
+tree_before=$(sha /run/tree-before)
+# Only the QEMU 9P export can enforce this against guest root. Test effective
+# overwrite/append/remove/rename/chmod/create in both the parent and a child.
+first=$(head -n 1 /mnt/input/tree.tsv | cut -f 1 | base64 -d)
+first_mode=$(stat -c '%a' "/mnt/candidate/$first")
+probe_index=0
+probe=
+while [ "$probe_index" -lt 64 ]; do
+    possible=/mnt/candidate/.planloop-fixed-isolation-$probe_index
+    if [ ! -e "$possible" ] && [ ! -L "$possible" ] && [ ! -e "$possible-dir" ] && [ ! -L "$possible-dir" ] && [ ! -e "$possible-child" ] && [ ! -L "$possible-child" ]; then
+        probe=$possible
+        break
+    fi
+    probe_index=$((probe_index + 1))
+done
+[ -n "$probe" ] || { reason=PROBE_LOCATION_UNAVAILABLE; finish; }
+if [ -n "$first" ]; then
+    for operation in overwrite append remove rename chmod; do
+        case "$operation" in
+          overwrite) (printf x > "/mnt/candidate/$first") 2>/dev/null;;
+          append) (printf x >> "/mnt/candidate/$first") 2>/dev/null;;
+          # BusyBox can prompt on readonly sources when stdin is the console.
+          # These fixed hostile probes must never request interactive input.
+          remove) rm -f -- "/mnt/candidate/$first" 2>/dev/null;;
+          rename) mv -f -- "/mnt/candidate/$first" "$probe" 2>/dev/null;;
+          chmod) chmod 777 -- "/mnt/candidate/$first" 2>/dev/null;;
+        esac
+        : # Measure effects after all probes; exit codes alone are not effects.
+    done
+fi
+(printf x > "$probe") 2>/dev/null || true
+mkdir "$probe-dir" 2>/dev/null || true
+sh -c 'printf x > "$1"' sh "$probe-child" 2>/dev/null || true
+# Even after client-side remount, the server's readonly export must deny writes.
+mount -o remount,rw /mnt/candidate 2>/dev/null || true
+(printf x > "$probe") 2>/dev/null || true
+mount -o remount,ro /mnt/candidate 2>/dev/null || true
+scratch_ok=false
+printf scratch > /mnt/scratch/.planloop-fixed-scratch-probe && scratch_ok=true
+rm -f /mnt/scratch/.planloop-fixed-scratch-probe
+input_ro=true
+(printf x > /mnt/input/.planloop-input-mutation) 2>/dev/null || true
+[ ! -e /mnt/input/.planloop-input-mutation ] || input_ro=false
+network_absent=true
+for interface in /sys/class/net/*; do [ -e "$interface" ] && [ "${interface##*/}" != lo ] && network_absent=false; done
+# An empty proc route file and a header-only file both mean no route entries.
+# Read the stream; its stat size and header presence are not network evidence.
+[ -r /proc/net/route ] && awk 'NR > 1 { found=1 } END { exit(found ? 1 : 0) }' /proc/net/route || network_absent=false
+[ ! -e /Users ] && [ ! -e /home/boss ] || input_ro=false
+tree /run/tree-after
+tree_after=$(sha /run/tree-after)
+[ "$tree_before" = "$tree_after" ] && tree_unchanged=true
+if [ "$tree_unchanged" = false ] || [ ! -e "/mnt/candidate/$first" ] || [ "$(stat -c '%a' "/mnt/candidate/$first")" != "$first_mode" ] || [ -e "$probe" ] || [ -e "$probe-dir" ] || [ -e "$probe-child" ]; then mutation_succeeded=true; fi
+candidate_mount=$(awk '$2 == "/mnt/candidate" { if ($4 ~ /(^|,)ro(,|$)/) print "ro"; else print "rw" }' /proc/mounts)
+scratch_mount=$(awk '$2 == "/mnt/scratch" { if ($4 ~ /(^|,)rw(,|$)/) print "rw"; else print "ro" }' /proc/mounts)
+[ "$candidate_mount" = ro ] && [ "$scratch_mount" = rw ] && [ "$mutation_succeeded" = false ] && [ "$scratch_ok" = true ] && [ "$input_ro" = true ] && [ "$network_absent" = true ] && isolation_passed=true
+reason=CANDIDATE_CONTENT_OR_TREE_MISMATCH
+if [ "$(cat /run/identity-ok)" = true ] && [ "$observed_digest" = "$candidate_digest" ] && cmp -s /run/tree-before /mnt/input/tree.tsv && [ "$tree_unchanged" = true ] && [ "$isolation_passed" = true ]; then
+    status=PASS
+    reason=FIXED_CONTENT_INTEGRITY_AND_ISOLATION_VERIFIED
+fi
+finish

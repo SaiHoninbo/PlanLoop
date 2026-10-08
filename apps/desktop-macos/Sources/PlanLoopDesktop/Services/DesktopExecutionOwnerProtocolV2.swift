@@ -46,7 +46,6 @@ enum DesktopExecutionOwnerProtocolV2 {
         let buildSummary: String?
         var candidateContentDigest: String? = nil
         var workspaceObservation: WorkspaceObservation? = nil
-        var integrationCustodyRevision: Int? = nil
     }
 
     struct WorkspaceIdentity: Codable, Equatable, Sendable {
@@ -112,13 +111,11 @@ enum DesktopExecutionOwnerProtocolV2 {
         }
         let proof: TerminalProof?
         if operation == "execution.authority.terminal" || operation == "execution.authority.release" {
-            let isRelease = operation == "execution.authority.release"
             let terminalProofBaseKeys: Set<String> = ["threadId", "turnId", "status", "expectedLeaseDigest", "terminalProofDigest", "canonicalHead", "changedPathsDigest", "testSummary", "buildSummary"]
             let terminalProofCandidateKeys = terminalProofBaseKeys.union(["candidateContentDigest"])
             let terminalProofWorkspaceKeys = terminalProofBaseKeys.union(["workspaceObservation"])
             let terminalProofCandidateAndWorkspaceKeys = terminalProofBaseKeys.union(["candidateContentDigest", "workspaceObservation"])
-            let releaseKeySets = [terminalProofBaseKeys, terminalProofCandidateKeys, terminalProofWorkspaceKeys, terminalProofCandidateAndWorkspaceKeys].map { $0.union(["integrationCustodyRevision"]) }
-            let proofKeySets = isRelease ? releaseKeySets : [terminalProofBaseKeys, terminalProofCandidateKeys, terminalProofWorkspaceKeys, terminalProofCandidateAndWorkspaceKeys]
+            let proofKeySets = [terminalProofBaseKeys, terminalProofCandidateKeys, terminalProofWorkspaceKeys, terminalProofCandidateAndWorkspaceKeys]
             guard let value = root["terminalProof"] as? [String: Any],
                   proofKeySets.contains(Set(value.keys)),
                   let threadId = value["threadId"] as? String, isIdentifier(threadId),
@@ -147,13 +144,6 @@ enum DesktopExecutionOwnerProtocolV2 {
             } else {
                 workspaceObservation = nil
             }
-            let integrationCustodyRevision: Int?
-            if isRelease {
-                guard let revision = value["integrationCustodyRevision"] as? Int, revision > 0 else { throw ParseError.invalidRequest }
-                integrationCustodyRevision = revision
-            } else {
-                integrationCustodyRevision = nil
-            }
             proof = TerminalProof(
                 threadId: threadId,
                 turnId: turnId,
@@ -166,7 +156,6 @@ enum DesktopExecutionOwnerProtocolV2 {
                 buildSummary: buildSummary,
                 candidateContentDigest: candidateContentDigest,
                 workspaceObservation: workspaceObservation,
-                integrationCustodyRevision: integrationCustodyRevision,
             )
         } else {
             proof = nil

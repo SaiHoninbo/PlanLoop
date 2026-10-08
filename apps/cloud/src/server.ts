@@ -1,4 +1,5 @@
 import { buildCloudApp, type DeviceRevokedTransportInput, type MembershipResolutionDiagnostic } from "./app.js";
+import type { CandidateIntegrityApprovedRuntimeV1 } from "@planloop/shared-contracts";
 import { JwksResolver } from "./jwksResolver.js";
 import { createPrismaClient, assertDatabaseReady } from "./prismaClient.js";
 import type { PrismaClient } from "@prisma/client";
@@ -64,6 +65,7 @@ export function resolveCloudListenPort(env: { PORT?: string } = process.env): nu
 }
 
 export interface ProductionServerOptions {
+  candidateIntegrityApprovedRuntime?: CandidateIntegrityApprovedRuntimeV1;
   /** Provider-specific secret/API implementation; never constructed from UI input. */
   managedTransportProvider?: ManagedTransportBootstrapProvider;
   /** Durable replay implementation supplied by the deployment/runtime owner. */
@@ -259,6 +261,7 @@ export async function createProductionServer(
     );
   };
   const app = buildCloudApp({
+    candidateIntegrityApprovedRuntime: options.candidateIntegrityApprovedRuntime ?? config.candidateIntegrityApprovedRuntime,
     providerStore,
     deviceStore: new PrismaDeviceStore(prisma),
     controlPlaneStore: new PrismaControlPlaneStore(prisma),

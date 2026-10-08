@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   deriveGoalGitCustodyDurableEscrowProof,
+  deriveGoalGitCustodyCommitProofs,
   deriveGoalGitCustodyExternalDurableAdmissionProof,
   deriveGoalGitCustodyEscrowProofs,
   externalDurableAdmissionMatchesCustody,
@@ -48,6 +49,7 @@ function externalDurableFacts() {
     diffSha256: acceptedDiffSha256,
     changedPathsDigest,
     escrowDigest: acceptedEscrowDigest,
+    expectedCommitTreeOid: "f".repeat(40),
     observation: {
       currentCandidateBytesDigest: candidateBytes,
       escrowBytesDigest: candidateBytes,
@@ -199,6 +201,49 @@ describe("Goal Git custody observation composition", () => {
       signedObservationProof: true,
       externalAdmissionDurableEscrowProven: true,
     })).toBe(true);
+  });
+
+  it("derives post-commit proofs from signed observation facts without inferring accepted tree identity", () => {
+    const baselineCommit = "5".repeat(40);
+    const committedSha = "a".repeat(40);
+    const facts = {
+      ...externalDurableFacts(),
+      baselineCommit,
+      observation: {
+        ...externalDurableFacts().observation,
+        committedSha,
+        canonicalHead: "b".repeat(40),
+        canonicalAncestors: [committedSha, baselineCommit],
+        expectedParent: baselineCommit,
+        commitTree: "c".repeat(40),
+      },
+    } as unknown as GoalGitCustodyObservationV1Facts;
+
+    expect(deriveGoalGitCustodyCommitProofs(facts)).toEqual({
+      matchingCommitObserved: true,
+      expectedParentMatches: true,
+      commitTreeMatchesAcceptedRevision: false,
+    });
+
+    const staleParent = {
+      ...facts,
+      observation: { ...facts.observation, expectedParent: "d".repeat(40) },
+    };
+    expect(deriveGoalGitCustodyCommitProofs(staleParent)).toEqual({
+      matchingCommitObserved: true,
+      expectedParentMatches: false,
+      commitTreeMatchesAcceptedRevision: false,
+    });
+
+    const absentCommit = {
+      ...facts,
+      observation: { ...facts.observation, committedSha: null, commitTree: null },
+    };
+    expect(deriveGoalGitCustodyCommitProofs(absentCommit)).toEqual({
+      matchingCommitObserved: false,
+      expectedParentMatches: true,
+      commitTreeMatchesAcceptedRevision: false,
+    });
   });
 
   it("accepts only the exact 0032 admission joined to candidate, manifest, lease, terminal and accepted authority", () => {

@@ -1,0 +1,188 @@
+import { describe, expect, it } from "vitest";
+import {
+  INFORMATION_GAIN_KEYS_V1,
+  MAX_NO_NEW_EVIDENCE_ATTEMPTS_V1,
+  deriveInformationGainV1,
+  evaluateNoNewEvidenceShadowV1,
+  isInformationGainObservationV1,
+  type InformationGainAttemptV1,
+  type InformationGainObservationV1,
+  type NoNewEvidenceReadbackV1,
+} from "../src/agentAccelerationAcc2NoNewEvidenceV1.js";
+
+const at = "2026-10-04T00:00:00.000Z";
+function attempt(n = 1, changes: Partial<InformationGainAttemptV1> = {}): InformationGainAttemptV1 {
+  return {
+    goalId: "goal-1", repositoryId: "repo-1", executionRunId: "run-1", authorityRevision: 3,
+    laneId: `lane-${n}`, strategyId: "strategy-A", turn: 1,
+    attemptOrdinal: n * 2 - 1, completionOrdinal: n * 2, startedAt: at, completedAt: at, ...changes,
+  };
+}
+function observation(context = attempt()): InformationGainObservationV1 {
+  return {
+    contractVersion: 1, attempt: { ...context },
+    gains: Object.fromEntries(INFORMATION_GAIN_KEYS_V1.map(key => [key, {
+      value: false, sourceRefs: [`source:${key}`], observedAt: at,
+    }])) as unknown as InformationGainObservationV1["gains"],
+  };
+}
+function readback(n = 1, changes: Partial<InformationGainAttemptV1> = {}): NoNewEvidenceReadbackV1 {
+  const context = attempt(n, changes);
+  return { attempt: context, observation: observation(context), observedThrough: at };
+}
+function withGain(row: NoNewEvidenceReadbackV1, key: typeof INFORMATION_GAIN_KEYS_V1[number], value: boolean | "NOT_PROVEN"): NoNewEvidenceReadbackV1 {
+  const obs = row.observation as InformationGainObservationV1;
+  return { ...row, observation: { ...obs, gains: { ...obs.gains, [key]: { ...obs.gains[key], value } } } };
+}
+
+describe("ACC-2 evidence derivation", () => {
+  it("derives NONE only from all six explicit sourced false observations and freezes evidence", () => {
+    const result = deriveInformationGainV1(readback());
+    expect(result.informationGain).toBe("NONE");
+    expect(Object.isFrozen(result.observation?.gains.NEW_EVIDENCE.sourceRefs)).toBe(true);
+    expect(result.reasonCode).toBe("ALL_SIX_GAINS_FALSE");
+    const input = readback();
+    const evaluation = evaluateNoNewEvidenceShadowV1("SHADOW", [input]);
+    expect(evaluateNoNewEvidenceShadowV1("SHADOW", [input])).toEqual(evaluation);
+    expect(Object.isFrozen(evaluation.observations[0])).toBe(true);
+  });
+  for (const key of INFORMATION_GAIN_KEYS_V1) {
+    it(`${key}: NOT_PROVEN prevents NONE`, () => {
+      expect(deriveInformationGainV1(withGain(readback(), key, "NOT_PROVEN")).informationGain).toBe("NOT_PROVEN");
+    });
+    it(`${key}: explicit sourced true proves some information gain`, () => {
+      expect(deriveInformationGainV1(withGain(readback(), key, true)).informationGain).toBe("PRESENT");
+    });
+  }
+  it("does not erase a proven gain when a different dimension is unknown", () => {
+    expect(deriveInformationGainV1(withGain(withGain(readback(), "NEW_EVIDENCE", true), "NEW_STATE", "NOT_PROVEN")).informationGain).toBe("PRESENT");
+  });
+  it("rejects changing and throwing accessors instead of reading a second set of facts", () => {
+    for (const throws of [false, true]) {
+      const obs = observation();
+      const gain = { ...obs.gains.NEW_EVIDENCE, sourceRefs: [] };
+      let reads = 0;
+      Object.defineProperty(gain, "value", { enumerable: true, get: () => {
+        reads += 1;
+        if (throws) throw new Error("untrusted accessor");
+        return reads <= 4 ? "NOT_PROVEN" : false;
+      } });
+      const bad = { ...obs, gains: { ...obs.gains, NEW_EVIDENCE: gain } };
+      expect(isInformationGainObservationV1(bad)).toBe(false);
+      expect(deriveInformationGainV1({ ...readback(), observation: bad }).informationGain).toBe("NOT_PROVEN");
+      expect(reads).toBe(0);
+    }
+    const badRow = Object.defineProperty({}, "attempt", { enumerable: true, get: () => { throw new Error("untrusted row"); } });
+    expect(deriveInformationGainV1(badRow as NoNewEvidenceReadbackV1).informationGain).toBe("NOT_PROVEN");
+    expect(evaluateNoNewEvidenceShadowV1("SHADOW", [badRow as NoNewEvidenceReadbackV1]).wouldBlockStrategyIds).toEqual([]);
+  });
+  it("rejects missing dimensions, empty provenance for false, duplicate refs and lane status payloads", () => {
+    const good = observation();
+    for (const bad of [
+      { ...good, gains: { NEW_EVIDENCE: good.gains.NEW_EVIDENCE } },
+      { ...good, gains: { ...good.gains, NEW_STATE: { ...good.gains.NEW_STATE, sourceRefs: [] } } },
+      { ...good, gains: { ...good.gains, NEW_CLAIM: { ...good.gains.NEW_CLAIM, sourceRefs: ["same", "same"] } } },
+      { ...good, status: "PASS", reason: "unchanged" },
+      { laneId: "lane-1", status: "FAIL", reason: "same failure" },
+    ]) {
+      expect(isInformationGainObservationV1(bad)).toBe(false);
+      expect(deriveInformationGainV1({ ...readback(), observation: bad }).informationGain).toBe("NOT_PROVEN");
+    }
+  });
+  for (const [key, value] of Object.entries({
+    goalId: "other-goal", repositoryId: "other-repo", executionRunId: "other-run", authorityRevision: 4,
+    laneId: "other-lane", strategyId: "other-strategy", turn: 2, attemptOrdinal: 2, completionOrdinal: 3,
+    startedAt: "2026-10-03T23:59:59.000Z", completedAt: "2026-10-04T00:00:01.000Z",
+  })) {
+    it(`rejects wrong observation ${key}`, () => {
+      const input = readback();
+      const obs = input.observation as InformationGainObservationV1;
+      expect(deriveInformationGainV1({ ...input, observation: { ...obs, attempt: { ...obs.attempt, [key]: value } } }).informationGain).toBe("NOT_PROVEN");
+    });
+  }
+  it("rejects observations before completion or after the readback finished", () => {
+    for (const observedAt of ["2026-10-03T23:59:59.000Z", "2026-10-04T00:00:01.000Z"]) {
+      const row = readback();
+      const obs = row.observation as InformationGainObservationV1;
+      const result = deriveInformationGainV1({ ...row, observation: { ...obs, gains: { ...obs.gains, NEW_ARTIFACT: { ...obs.gains.NEW_ARTIFACT, observedAt } } } });
+      expect(result.reasonCode).toBe("OBSERVATION_TIME_MISMATCH");
+      expect(result.informationGain).toBe("NOT_PROVEN");
+    }
+  });
+});
+
+describe("ACC-2 Shadow repetition", () => {
+  it("observes only strategy A after two sequential NONE attempts; independent B remains observable", () => {
+    const rows = [readback(1), withGain(readback(2, { strategyId: "strategy-B" }), "NEW_ARTIFACT", true), readback(3)];
+    const result = evaluateNoNewEvidenceShadowV1("SHADOW", rows);
+    expect(result.wouldBlockStrategyIds).toEqual(["strategy-A"]);
+    expect(result.observations.map(row => row.disposition)).toEqual(["OBSERVE_STRATEGY", "OBSERVE_STRATEGY", "WOULD_BLOCK_STRATEGY"]);
+    expect(result.executionControl).toBe("NONE");
+    expect(result.enforcement).toBe("DISABLED");
+    expect(result.normalPathDisposition).toBe("CONTINUE_NORMAL_GOVERNED_PATH");
+  });
+  for (const value of [true, "NOT_PROVEN"] as const) {
+    it(`${value} breaks the consecutive NONE streak`, () => {
+      const result = evaluateNoNewEvidenceShadowV1("SHADOW", [readback(1), withGain(readback(2), "NEW_DEPENDENCY", value), readback(3)]);
+      expect(result.wouldBlockStrategyIds).toEqual([]);
+      expect(result.observations.map(row => row.consecutiveNoneCount)).toEqual([1, 0, 1]);
+    });
+  }
+  it("wrong identity breaks, rather than skips, an observation in the streak", () => {
+    const second = readback(2);
+    const obs = second.observation as InformationGainObservationV1;
+    const result = evaluateNoNewEvidenceShadowV1("SHADOW", [readback(1), { ...second, observation: { ...obs, attempt: { ...obs.attempt, executionRunId: "other-run" } } }, readback(3)]);
+    expect(result.wouldBlockStrategyIds).toEqual([]);
+    expect(result.observations.map(row => row.consecutiveNoneCount)).toEqual([1, 0, 1]);
+  });
+  it("duplicate/replayed and reversed attempts cannot create a NONE streak", () => {
+    for (const rows of [[readback(1), readback(1)], [readback(2), readback(1)]]) {
+      const result = evaluateNoNewEvidenceShadowV1("SHADOW", rows);
+      expect(result.wouldBlockStrategyIds).toEqual([]);
+      expect(result.observations.length === 0 || result.observations.at(-1)?.informationGain === "NOT_PROVEN").toBe(true);
+    }
+  });
+  it("a missing attempt is detected from the complete start/end event sequence", () => {
+    const result = evaluateNoNewEvidenceShadowV1("SHADOW", [readback(1), readback(3)]);
+    expect(result.wouldBlockStrategyIds).toEqual([]);
+    expect(result.reasonCodes).toEqual(["ATTEMPT_ORDER_INVALID"]);
+  });
+  it("same lane/turn replay with fresh ordinals cannot fabricate a repetition", () => {
+    const result = evaluateNoNewEvidenceShadowV1("SHADOW", [readback(1), readback(2, { laneId: "lane-1" })]);
+    expect(result.wouldBlockStrategyIds).toEqual([]);
+    expect(result.observations.every(row => row.reasonCodes.includes("ATTEMPT_REPLAYED"))).toBe(true);
+  });
+  it("missing or malformed readback resets a strategy rather than skipping the attempt", () => {
+    for (const observation of [null, {}, { status: "PASS" }]) {
+      const result = evaluateNoNewEvidenceShadowV1("SHADOW", [readback(1), { ...readback(2), observation }, readback(3)]);
+      expect(result.wouldBlockStrategyIds).toEqual([]);
+      expect(result.observations.map(row => row.consecutiveNoneCount)).toEqual([1, 0, 1]);
+    }
+  });
+  it("different run, authority or Goal never adds to the current streak", () => {
+    for (const changes of [{ executionRunId: "other-run" }, { authorityRevision: 4 }, { goalId: "other-goal" }]) {
+      const result = evaluateNoNewEvidenceShadowV1("SHADOW", [readback(1), readback(2, changes), readback(3)]);
+      expect(result.wouldBlockStrategyIds).toEqual([]);
+    }
+  });
+  it("same-strategy concurrent attempts cannot be classified as repetition even in one wall-clock millisecond", () => {
+    const result = evaluateNoNewEvidenceShadowV1("SHADOW", [readback(1, { completionOrdinal: 3 }), readback(2, { attemptOrdinal: 2 })]);
+    expect(result.wouldBlockStrategyIds).toEqual([]);
+    expect(result.observations[1].reasonCodes).toEqual(["STRATEGY_ATTEMPTS_OVERLAP"]);
+  });
+  it("oversized attempt history fails comparison without creating enforcement", () => {
+    const result = evaluateNoNewEvidenceShadowV1("SHADOW", Array.from({ length: MAX_NO_NEW_EVIDENCE_ATTEMPTS_V1 + 1 }, (_, i) => readback(i + 1)));
+    expect(result.observations).toEqual([]);
+    expect(result.reasonCodes).toEqual(["ATTEMPT_CAPACITY_EXCEEDED"]);
+    expect(result.executionControl).toBe("NONE");
+  });
+  for (const mode of ["DISABLED", "ENFORCE", "ACTIVE", undefined]) {
+    it(`mode ${mode} cannot activate control`, () => {
+      const result = evaluateNoNewEvidenceShadowV1(mode, [readback(1), readback(2)]);
+      expect(result.observations).toEqual([]);
+      expect(result.wouldBlockStrategyIds).toEqual([]);
+      expect(result.executionControl).toBe("NONE");
+      expect(result.enforcement).toBe("DISABLED");
+    });
+  }
+});

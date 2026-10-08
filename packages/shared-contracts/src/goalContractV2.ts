@@ -1,3 +1,5 @@
+import { readGoalExecutableVerifierBindingsV1 } from "./goalExecutableVerifierBindingV1.js";
+
 function compareUtf8Bytes(left: string, right: string): number {
   const a = new TextEncoder().encode(left);
   const b = new TextEncoder().encode(right);
@@ -235,6 +237,9 @@ export function parseGoalContractV2Payload(input: unknown): GoalContractPayloadV
   });
   const verificationPolicy = record(root.verificationPolicy, "verificationPolicy");
   canonicalJson(verificationPolicy);
+  // Validate only the explicitly named extension. Semantic-only V2 remains
+  // valid and makes no executable-verifier claim.
+  readGoalExecutableVerifierBindingsV1({ acceptanceClaims: claims, proofObligations, verificationPolicy });
   return {
     objective: text(root.objective, "objective"),
     acceptanceClaims: claims,

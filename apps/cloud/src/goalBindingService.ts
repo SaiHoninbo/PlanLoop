@@ -296,7 +296,12 @@ export function getAuthoritativeGoalRepoBindingReadback(prisma: PrismaClient, se
 export function getAuthoritativeGoalRepoBindingReadback(prisma: PrismaClient, sessionId: string, readbackVersion?: 2): Promise<AuthoritativeGoalRepoBindingReadbackV2>;
 export async function getAuthoritativeGoalRepoBindingReadback(prisma: PrismaClient, sessionId: string, readbackVersion: 1 | 2 = 2): Promise<AuthoritativeGoalRepoBindingReadbackV1 | AuthoritativeGoalRepoBindingReadbackV2> {
   if (readbackVersion !== 1 && readbackVersion !== 2) throw new CloudDomainError("GOAL_REPO_BINDING_READBACK_VERSION_INVALID", "the requested GoalRepoBinding readback version is invalid", 400);
-  return (prisma as Db).$transaction(async (tx: any) => {
+  return (prisma as Db).$transaction(tx => readAuthoritativeGoalRepoBindingInTransaction(tx, sessionId, readbackVersion), { isolationLevel: "Serializable" });
+}
+
+/** Reuse the existing authority checks within a caller's coherent transaction. */
+export async function readAuthoritativeGoalRepoBindingInTransaction(tx: any, sessionId: string, readbackVersion: 1 | 2 = 2): Promise<AuthoritativeGoalRepoBindingReadbackV1 | AuthoritativeGoalRepoBindingReadbackV2> {
+  if (readbackVersion !== 1 && readbackVersion !== 2) throw new CloudDomainError("GOAL_REPO_BINDING_READBACK_VERSION_INVALID", "the requested GoalRepoBinding readback version is invalid", 400);
     const session = await tx.controlSession.findUnique({ where: { id: sessionId }, include: { currentGoalRepoBinding: true } });
     if (!session || session.status !== "ACTIVE") throw new CloudDomainError("SESSION_NOT_ACTIVE", "control session is not active", 409);
     const binding = session.currentGoalRepoBinding;
@@ -330,5 +335,4 @@ export async function getAuthoritativeGoalRepoBindingReadback(prisma: PrismaClie
     const common = { authority: "CLOUD_AUTHORITATIVE" as const, source: "cloud_control_plane" as const, goal: { goalId: goal.id, workspaceId: goal.workspaceId, organizationId: goal.organizationId, codexGoalId: goal.codexGoalId, planloopDisposition, providerState }, goalVersion: { goalVersionId: goalVersion.id, goalVersion: goalVersion.version, contractDigest: goalVersion.contractDigest.toLowerCase(), contractSchemaVersion: goalVersion.contractSchemaVersion }, binding: { bindingId: binding.id, workspaceId: binding.workspaceId, sessionId: binding.sessionId, goalId: binding.goalId, goalVersionId: binding.goalVersionId, goalVersion: binding.goalVersion, legacyActiveGoalRef: binding.legacyActiveGoalRef, repositoryId: binding.repositoryId, canonicalRemoteIdentity: binding.canonicalRemoteIdentity, branch: binding.branch, inheritedHead: binding.inheritedHead, inheritedStatusDigest: binding.inheritedStatusDigest, authorityRevision: binding.authorityRevision, boundAt: new Date(binding.boundAt).toISOString() } };
     if (readbackVersion === 1) return common satisfies AuthoritativeGoalRepoBindingReadbackV1;
     return { ...common, goal: { ...common.goal, status: goalStatus as AuthoritativeGoalRepoBindingReadbackV2["goal"]["status"] } } satisfies AuthoritativeGoalRepoBindingReadbackV2;
-  }, { isolationLevel: "Serializable" });
 }

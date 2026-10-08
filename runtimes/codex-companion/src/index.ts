@@ -1,6 +1,7 @@
 export * from "./admission.js";
 export * from "./codexAppServerProcess.js";
 export * from "./codexExecutionHost.js";
+export * from "./commandCompletionObservationV1.js";
 export * from "./executionBinding.js";
 export * from "./cloudAuthority.js";
 export * from "./isolatedWorkspace.js";

@@ -365,7 +365,14 @@ test("snapshot requested without an authoritative job ID fails closed before ter
     const lifecycle = new ManagedExecutionWorkspaceLifecycle({ provider: realProvider, authority: authority() });
     let releaseCallbackCalled = false;
     await assert.rejects(() => lifecycle.run(
-      binding(fixture.baselineCommit, { engineeringExecutionJobId: undefined }),
+      binding(fixture.baselineCommit, {
+        engineeringExecutionJobId: undefined,
+        // This lifecycle observes a named Goal branch before snapshot capture.
+        // Use the production V2 workspace shape so the test reaches the
+        // missing-job admission it is intended to verify.
+        expectedBranch: "planloop/candidate-snapshot-missing-job",
+        branchRef: "planloop/candidate-snapshot-missing-job",
+      }),
       async context => {
         await writeFile(join(context.repositoryPath, "src", "feature.txt"), "candidate\n");
       },

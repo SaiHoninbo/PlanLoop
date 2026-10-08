@@ -249,6 +249,18 @@ struct DesktopPendingGoalGitCustodyReadback: Codable, Equatable, Sendable {
     let terminalContext: DesktopVerifiedTerminalExecutionContext
     var preparedCustodyObservationRequest: PreparedGoalGitCustodyObservationRequest? = nil
     var custodyObservationReceipt: GoalGitCustodyObservationCloudReadback? = nil
+    /// Exact Git readback persisted immediately after the one local commit.
+    /// This is a local execution result only; it carries no push authority.
+    var postCommitReadback: GoalGitCustodyPostCommitReadbackV1? = nil
+    /// Separate idempotency slot for the COMMITTED revision. The initial
+    /// COMMIT_ELIGIBLE request and receipt remain immutable for audit/retry.
+    var postCommitPreparedCustodyObservationRequest: PreparedGoalGitCustodyObservationRequest? = nil
+    var postCommitCustodyObservationReceipt: GoalGitCustodyObservationCloudReadback? = nil
+    /// Exact post-push facts and signed request are retained before HTTP submit
+    /// so recovery can retry the identical bytes and request identity.
+    var postPushCustodyFacts: GoalGitCustodyObservationV1Facts? = nil
+    var postPushPreparedCustodyObservationRequest: PreparedGoalGitCustodyObservationRequest? = nil
+    var postPushCustodyObservationReceipt: GoalGitCustodyObservationCloudReadback? = nil
 }
 
 protocol DesktopEngineeringExecutionJobCloudAPI: Sendable {
@@ -321,6 +333,35 @@ protocol DesktopEngineeringExecutionJobCloudAPI: Sendable {
     func submitGoalGitCustodyObservation(
         _ preparedRequest: PreparedGoalGitCustodyObservationRequest,
     ) async throws -> GoalGitCustodyObservationCloudReadback
+
+    func fetchGoalGitCustodyCurrentReadback(
+        accessToken: String,
+        workspaceId: String,
+        goalId: String,
+        receipt: GoalGitCustodyObservationCloudReadback,
+        preparedRequest: PreparedGoalGitCustodyObservationRequest,
+        terminalContext: DesktopVerifiedTerminalExecutionContext,
+    ) async throws -> CloudVerifiedGoalGitCustodyCurrentReadbackV1
+
+    func fetchGoalGitCustodyIntegrationReceipt(
+        accessToken: String,
+        workspaceId: String,
+        goalId: String,
+        receipt: GoalGitCustodyObservationCloudReadback,
+        preparedRequest: PreparedGoalGitCustodyObservationRequest,
+        terminalContext: DesktopVerifiedTerminalExecutionContext,
+    ) async throws -> CloudVerifiedGoalGitCustodyIntegrationReceiptV1
+
+    func fetchGoalGitCustodyPushAuthority(
+        accessToken: String,
+        workspaceId: String,
+        goalId: String,
+        receipt: GoalGitCustodyObservationCloudReadback,
+        preparedRequest: PreparedGoalGitCustodyObservationRequest,
+        facts: GoalGitCustodyObservationV1Facts,
+        acceptedAuthority: AcceptedCandidateEscrowAuthorityReadback,
+        terminalContext: DesktopVerifiedTerminalExecutionContext,
+    ) async throws -> CloudVerifiedGoalGitCustodyPushAuthorityV1
 }
 
 extension DesktopEngineeringExecutionJobCloudAPI {
@@ -369,6 +410,41 @@ extension DesktopEngineeringExecutionJobCloudAPI {
     func submitGoalGitCustodyObservation(
         _ preparedRequest: PreparedGoalGitCustodyObservationRequest,
     ) async throws -> GoalGitCustodyObservationCloudReadback {
+        throw CloudDeviceClientError.invalidResponse
+    }
+
+    func fetchGoalGitCustodyCurrentReadback(
+        accessToken: String,
+        workspaceId: String,
+        goalId: String,
+        receipt: GoalGitCustodyObservationCloudReadback,
+        preparedRequest: PreparedGoalGitCustodyObservationRequest,
+        terminalContext: DesktopVerifiedTerminalExecutionContext,
+    ) async throws -> CloudVerifiedGoalGitCustodyCurrentReadbackV1 {
+        throw CloudDeviceClientError.invalidResponse
+    }
+
+    func fetchGoalGitCustodyIntegrationReceipt(
+        accessToken: String,
+        workspaceId: String,
+        goalId: String,
+        receipt: GoalGitCustodyObservationCloudReadback,
+        preparedRequest: PreparedGoalGitCustodyObservationRequest,
+        terminalContext: DesktopVerifiedTerminalExecutionContext,
+    ) async throws -> CloudVerifiedGoalGitCustodyIntegrationReceiptV1 {
+        throw CloudDeviceClientError.invalidResponse
+    }
+
+    func fetchGoalGitCustodyPushAuthority(
+        accessToken: String,
+        workspaceId: String,
+        goalId: String,
+        receipt: GoalGitCustodyObservationCloudReadback,
+        preparedRequest: PreparedGoalGitCustodyObservationRequest,
+        facts: GoalGitCustodyObservationV1Facts,
+        acceptedAuthority: AcceptedCandidateEscrowAuthorityReadback,
+        terminalContext: DesktopVerifiedTerminalExecutionContext,
+    ) async throws -> CloudVerifiedGoalGitCustodyPushAuthorityV1 {
         throw CloudDeviceClientError.invalidResponse
     }
 }

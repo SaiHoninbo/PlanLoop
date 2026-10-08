@@ -122,6 +122,15 @@ final class DesktopStore: ObservableObject {
     @Published private(set) var desktopBuildIdentity: DesktopBuildIdentity?
     @Published private(set) var productReadiness: DesktopProductReadinessSnapshot = .empty
     @Published private(set) var engineeringWorkStatus: EngineeringWorkStatusReadback = .empty
+    @Published private(set) var candidateVerifierStatus = "等待具備正式驗證契約與產品 runtime 的 exact candidate。"
+    private(set) var candidateVerifierResults: [CandidateBoundVerifierProductResultV1] = []
+    private(set) var candidateIntegrityEvidenceReceipts: [CandidateIntegrityEvidenceCloudReceiptV1] = []
+    private var pendingCandidateIntegrityEvidence = CandidateIntegrityEvidencePendingV1()
+    private var candidateIntegritySubmissionContexts: [String: (DesktopVerifiedTerminalExecutionContext, RepoRoot)] = [:]
+    private var isSubmittingCandidateIntegrityEvidence = false
+    private let candidateBoundVerifierProduct = CandidateBoundVerifierProductV1()
+    private var candidateVerifierTask: Task<Void, Never>?
+    private var pendingCandidateVerifierContexts = CandidateVerifierPendingContextsV1()
     @Published private(set) var pendingGenesisAdmission: PendingGenesisAdmission? = nil
     @Published private(set) var pendingMaterialOperation: PendingMaterialOperationEvent? = nil
     @Published private(set) var materialApprovalState: MaterialApprovalUIState = .idle
@@ -173,6 +182,7 @@ final class DesktopStore: ObservableObject {
     private var trustedExecutionIntent: DesktopTrustedExecutionIntentReadback?
     private var executionAdmissionExpiryTask: Task<Void, Never>?
     private var pendingGoalGitCustodyReadbacks: [DesktopPendingGoalGitCustodyReadback] = []
+    private let goalGitCustodyPushAuthorityConsumption = GoalGitCustodyPushAuthorityConsumptionV1()
     private var pmAcceptanceReadbackDecisions: [String: String] = [:]
     /// Process-memory projection of the exact Cloud escrow authority readback.
     /// It contains metadata only and is deliberately not persisted as proof of
@@ -183,8 +193,12 @@ final class DesktopStore: ObservableObject {
     private var validatedUnsignedGoalGitCustodyFacts: [String: ValidatedUnsignedGoalGitCustodyObservationV1] = [:]
     /// Process-memory only exact join of the authenticated 0032 admission,
     /// 0031 accepted candidate authority, unsigned facts and retained terminal
-    /// context. No signing or submission consumes this projection yet.
+    /// context. The custody caller may sign and submit only while this join and
+    /// the current Desktop authority still match.
     private var validatedExternalDurableCustodyCompositions: [String: ValidatedExternalDurableCustodyComposition] = [:]
+    /// Cloud-issued push authority is a short-lived opaque in-memory value.
+    /// It is never encoded into the pending custody queue or written to disk.
+    private var processGoalGitCustodyPushAuthorities: [String: CloudVerifiedGoalGitCustodyPushAuthorityV1] = [:]
     private var isRefreshingCustodyPmAcceptance = false
     private(set) var writerLeaseCustodyReadback: DesktopWriterLeaseCustodyReadback?
     private var ownerCapabilitySocketAdapter: OwnerCapabilitySocketAdapter?
@@ -316,10 +330,37 @@ final class DesktopStore: ObservableObject {
             pendingMaterialOperation = nil
             materialApprovalState = .approved
             notice = "已批准並取得 exact durable approval；同一 operation 不會重複詢問。"
+            if event.operation == .push {
+                await continueApprovedGoalGitCustodyPush(for: event)
+            }
         } catch {
             materialApprovalState = .failed(error.localizedDescription)
             notice = "Material approval 維持 fail closed：\(error.localizedDescription)"
         }
+    }
+
+    /// Continue the exact custody push only after the user approved the
+    /// authoritative PUSH card. Ambiguous or missing local COMMITTED custody
+    /// records leave the approval unused by the Git adapter.
+    private func continueApprovedGoalGitCustodyPush(for event: PendingMaterialOperationEvent) async {
+        guard event.source == .cloudAuthoritative,
+              event.operation == .push,
+              let authority = identityLifecycleService.currentAuthority,
+              authority.goalId == event.goalId,
+              authority.authorityRevision == event.authorityRevision else {
+            custodyObservationStatus = "Approved PUSH does not match the current Cloud Goal authority; no local adapter ran."
+            return
+        }
+        let candidates = pendingGoalGitCustodyReadbacks.filter { record in
+            record.terminalContext.goalId == event.goalId
+                && record.terminalContext.authorityRevision == event.authorityRevision
+                && record.postCommitCustodyObservationReceipt?.state == "COMMITTED"
+        }
+        guard candidates.count == 1, let record = candidates.first else {
+            custodyObservationStatus = "Approved PUSH has no single exact COMMITTED custody target; no local adapter ran."
+            return
+        }
+        _ = await executeAuthorizedGoalGitCustodyPush(for: record.terminalContext.key)
     }
 
     func addFolders() {
@@ -1534,6 +1575,7 @@ final class DesktopStore: ObservableObject {
         acceptedCandidateEscrowAuthorityReadbacks = acceptedCandidateEscrowAuthorityReadbacks.filter { retainedKeys.contains($0.key) }
         validatedUnsignedGoalGitCustodyFacts = validatedUnsignedGoalGitCustodyFacts.filter { retainedKeys.contains($0.key) }
         validatedExternalDurableCustodyCompositions = validatedExternalDurableCustodyCompositions.filter { retainedKeys.contains($0.key) }
+        processGoalGitCustodyPushAuthorities = processGoalGitCustodyPushAuthorities.filter { retainedKeys.contains($0.key) }
         if let existing = pendingGoalGitCustodyReadbacks.first(where: { $0.terminalContext.key == context.key }) {
             guard existing.terminalContext == context else {
                 custodyObservationStatus = "同一 job/run 的 terminal facts 發生衝突；保留原記錄並 fail closed。"
@@ -1551,11 +1593,96 @@ final class DesktopStore: ObservableObject {
             return
         }
         custodyObservationStatus = "已保留 completed Job 的受限 terminal facts；等待精確 PM acceptance 唯讀回讀。"
+        // Independent local verification does not authorize Custody or alter
+        // the existing PM/release chain. Missing runtime/contract stays local.
+        scheduleCandidateBoundVerification(context)
+    }
+
+    private func scheduleCandidateBoundVerification(_ context: DesktopVerifiedTerminalExecutionContext) {
+        guard pendingCandidateVerifierContexts.enqueue(context) else {
+            candidateVerifierStatus = "candidate verifier queue unavailable; no result accepted"
+            return
+        }
+        guard candidateVerifierTask == nil else { return }
+        candidateVerifierTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.candidateVerifierTask = nil }
+            while !Task.isCancelled, let context = self.pendingCandidateVerifierContexts.takeNext() {
+                await self.verifyPendingCandidate(context)
+                self.pendingCandidateVerifierContexts.completeActive()
+            }
+        }
+    }
+
+    private func verifyPendingCandidate(_ context: DesktopVerifiedTerminalExecutionContext) async {
+        self.candidateVerifierResults = []
+        do {
+            guard let current = self.identityLifecycleService.currentAuthority,
+                  let binding = current.repositoryBindings.first(where: { $0.repositoryId == context.repositoryId }),
+                  let candidateBytesRoot = self.managedCompanionWorkspaceRoot.candidateBytesURL else {
+                throw CandidateBoundVerifierProductV1Error.authorityMismatch
+            }
+            let run = try await self.candidateBoundVerifierProduct.verify(
+                context: context, repository: binding.root, candidateBytesRoot: candidateBytesRoot,
+                scratchRoot: FileManager.default.temporaryDirectory.resolvingSymlinksInPath(),
+                readAuthority: { try await self.identityLifecycleService.fetchCandidateVerifierAuthority(for: context, repository: binding.root) },
+            )
+            guard self.identityLifecycleService.currentAuthority == current else { throw CandidateBoundVerifierProductV1Error.authorityMismatch }
+            self.candidateVerifierResults = run.executedResults
+            self.candidateVerifierStatus = run.reusedEvidence.isEmpty
+                ? "exact candidate 的本機驗證結果已取得；未建立 Cloud TEST Evidence。"
+                : "exact candidate 的 Cloud Candidate Integrity Evidence 已核對可重用；未重跑該 QEMU 驗證器，也未建立重複 Evidence。"
+            await publishCandidateIntegrityResults(run.executedResults, context: context, repository: binding.root)
+        } catch is ProductVerifierRuntimeRegistryV1Error {
+            self.candidateVerifierStatus = "PRODUCT_VERIFIER_ARTIFACT_UNAVAILABLE：尚無受產品管理的 QEMU／guest manifest；未啟動驗證器。"
+        } catch {
+            self.candidateVerifierStatus = "candidate verifier 的當前權威／契約／bytes 讀回未通過；未接受驗證結果。"
+        }
+    }
+
+    /// A rejected observation leaves every local result intact and does not stop
+    /// a later exact result. This caller only publishes the dedicated proof class.
+    func publishCandidateIntegrityResults(_ results: [CandidateBoundVerifierProductResultV1], context: DesktopVerifiedTerminalExecutionContext, repository: RepoRoot) async {
+        for result in results where result.result.executionResult == .passed && result.authority.contractSchemaVersion == 2 {
+            do {
+                let prepared = try await self.identityLifecycleService.prepareCandidateIntegrityEvidence(result: result, context: context, repository: repository)
+                guard pendingCandidateIntegrityEvidence.retain(prepared) else { throw CandidateIntegrityEvidenceV1Error.rejected }
+                candidateIntegritySubmissionContexts[prepared.envelope.facts.requestId] = (context, repository)
+            } catch {
+                candidateVerifierStatus = "本機候選驗證結果保留；這筆 proof 的語義／當前權威未通過，未發布 Evidence。"
+            }
+    }
+    await refreshCandidateIntegrityEvidence()
     }
 
     private func schedulePendingGoalGitCustodyPmReadback() {
         Task { @MainActor [weak self] in
             await self?.refreshPendingGoalGitCustodyPmReadbacks()
+        }
+        Task { @MainActor [weak self] in await self?.refreshCandidateIntegrityEvidence() }
+    }
+
+    /// Observation publication cannot change normal execution or Custody.
+    /// Ambiguous failures keep the exact signed request in bounded process memory.
+    func refreshCandidateIntegrityEvidence() async {
+        guard !isSubmittingCandidateIntegrityEvidence else { return }
+        isSubmittingCandidateIntegrityEvidence = true
+        defer { isSubmittingCandidateIntegrityEvidence = false }
+        for request in pendingCandidateIntegrityEvidence.requests.values.sorted(by: { $0.envelope.facts.requestId < $1.envelope.facts.requestId }) {
+            guard let (context, repository) = candidateIntegritySubmissionContexts[request.envelope.facts.requestId] else { continue }
+            do {
+                let receipt = try await identityLifecycleService.submitCandidateIntegrityEvidence(request: request, context: context, repository: repository)
+                guard pendingCandidateIntegrityEvidence.accept(receipt) else { throw CandidateIntegrityEvidenceV1Error.rejected }
+                candidateIntegritySubmissionContexts.removeValue(forKey: receipt.requestId)
+                if candidateIntegrityEvidenceReceipts.count == 32 { candidateIntegrityEvidenceReceipts.removeFirst() }
+                candidateIntegrityEvidenceReceipts.append(receipt)
+                candidateVerifierStatus = "Cloud 已建立精確候選完整性 Evidence 與依賴證明；不代表專案功能測試通過。"
+            } catch {
+                if pendingCandidateIntegrityEvidence.rejectUnadmitted(request.envelope.facts.requestId, error: error) {
+                    candidateIntegritySubmissionContexts.removeValue(forKey: request.envelope.facts.requestId)
+                }
+                candidateVerifierStatus = "候選完整性 proof 尚未取得匹配的 Cloud receipt；只保留未確定結果的精確請求供重試。"
+            }
         }
     }
 
@@ -1630,11 +1757,35 @@ final class DesktopStore: ObservableObject {
                 }) else {
                     continue
                 }
+                let repositoryBindings = authority.repositoryBindings.filter {
+                    $0.repositoryId == context.repositoryId
+                }
+                guard let managedWorkspacesRoot = managedCompanionWorkspaceRoot.rootURL,
+                      repositoryBindings.count == 1,
+                      let registeredRepository = repositoryBindings.first?.root,
+                      configuration.roots.contains(where: { $0 == registeredRepository }) else {
+                    throw GoalGitCustodyLocalCommitAdapterV1Error.identityMismatch
+                }
+                let expectedCommitTreeOid = try await Task.detached(priority: .utility) {
+                    try GoalGitCustodyLocalCommitAdapterV1.deriveExpectedCommitTreeOid(
+                        registeredRepository: registeredRepository,
+                        managedWorkspacesRoot: managedWorkspacesRoot,
+                        terminalContext: context,
+                        acceptedCandidate: localCandidate,
+                    )
+                }.value
+                guard identityLifecycleService.currentAuthority == authority,
+                      pendingGoalGitCustodyReadbacks.contains(where: {
+                          $0.terminalContext.key == context.key && $0.terminalContext == context
+                      }) else {
+                    continue
+                }
                 let validatedUnsignedFacts = try GoalGitCustodyObservationV1FactsProducer.produce(
                     terminalContext: context,
                     pmAcceptance: readback,
                     localCandidate: localCandidate,
                     acceptedAuthority: escrowReadback,
+                    expectedCommitTreeOid: expectedCommitTreeOid,
                 )
                 acceptedCandidateEscrowAuthorityReadbacks[context.key] = escrowReadback
                 validatedUnsignedGoalGitCustodyFacts[context.key] = validatedUnsignedFacts
@@ -1807,6 +1958,730 @@ final class DesktopStore: ObservableObject {
                 custodyObservationStatus = "custody POST 結果未能確認；保留同一 requestId／nonce／signature／body，下次只重送此 exact request。"
             }
         }
+
+        await processCommitEligibleCustodyReadbacks()
+    }
+
+    /// Advances only a persisted, exact COMMIT_ELIGIBLE receipt. A fresh
+    /// authenticated current-revision readback produces the 15-second permit;
+    /// the local Git adapter rechecks it immediately before its one commit.
+    /// The post-commit signed request is persisted in a separate queue slot
+    /// before POST and reused byte-for-byte after an ambiguous response.
+    private func processCommitEligibleCustodyReadbacks() async {
+        guard let authority = identityLifecycleService.currentAuthority else { return }
+        let candidates = pendingGoalGitCustodyReadbacks
+            .filter { record in
+                record.custodyObservationReceipt?.state == "COMMIT_ELIGIBLE"
+                    && record.postCommitCustodyObservationReceipt == nil
+            }
+            .prefix(4)
+
+        for snapshot in candidates {
+            let context = snapshot.terminalContext
+            guard identityLifecycleService.currentAuthority == authority,
+                  context.organizationId == authority.organizationId,
+                  context.workspaceId == authority.workspaceId,
+                  context.sessionId == authority.sessionId,
+                  context.membershipId == authority.membershipId,
+                  context.deviceId == authority.deviceId,
+                  context.repositoryId == authority.repositoryId,
+                  context.goalId == authority.goalId,
+                  context.goalVersionId == authority.goalVersionId,
+                  context.repositoryBindingId == authority.goalRepoBindingId,
+                  context.authorityRevision == authority.authorityRevision,
+                  let acceptedAuthority = acceptedCandidateEscrowAuthorityReadbacks[context.key],
+                  let composition = validatedExternalDurableCustodyCompositions[context.key],
+                  let initialReceipt = snapshot.custodyObservationReceipt,
+                  initialReceipt.state == "COMMIT_ELIGIBLE",
+                  pendingGoalGitCustodyReadbacks.contains(where: {
+                      $0.terminalContext == context
+                          && $0.custodyObservationReceipt == initialReceipt
+                  }) else { continue }
+            let originalFacts = composition.facts.facts
+            guard composition.isValid,
+                  composition.terminalContext == context else { continue }
+
+            do {
+                let prepared: PreparedGoalGitCustodyObservationRequest
+                let postCommitFacts: GoalGitCustodyObservationV1Facts
+
+                if let retained = snapshot.postCommitPreparedCustodyObservationRequest {
+                    guard let readback = snapshot.postCommitReadback,
+                          let request = try? JSONDecoder().decode(
+                              GoalGitCustodyObservationV1Request.self,
+                              from: retained.encodedBody,
+                          ),
+                          request.requestVersion == 1,
+                          request.purpose == "GOAL_GIT_CUSTODY_OBSERVATION",
+                          retained.requestId == request.facts.requestId,
+                          GoalGitCustodyObservationV1FactsProducer.postCommitFactsMatch(
+                              request.facts,
+                              from: originalFacts,
+                              readback: readback,
+                          ),
+                          retained.matches(
+                              facts: request.facts,
+                              acceptedAuthority: acceptedAuthority,
+                              externalDurableAdmission: composition.admission,
+                              terminalContext: context,
+                          ) else {
+                        custodyObservationStatus = "已保存的 post-commit signed request 與精確 Git readback／Cloud admission 不一致；停止重送。"
+                        continue
+                    }
+                    prepared = retained
+                    postCommitFacts = request.facts
+                } else {
+                    let matchingRepositoryBindings = authority.repositoryBindings.filter {
+                        $0.repositoryId == context.repositoryId
+                    }
+                    guard let candidateBytesRoot = managedCompanionWorkspaceRoot.candidateBytesURL,
+                          let managedWorkspacesRoot = managedCompanionWorkspaceRoot.rootURL,
+                          matchingRepositoryBindings.count == 1,
+                          let registeredRepository = matchingRepositoryBindings.first?.root,
+                          configuration.roots.contains(where: { $0 == registeredRepository }) else {
+                        custodyObservationStatus = "缺少精確 registered repository 或 managed worktree root；未執行本機 commit。"
+                        continue
+                    }
+
+                    let localCandidate = try await Task.detached(priority: .utility) {
+                        try AcceptedCandidateEscrowLocalReadbackV1.read(
+                            rootURL: candidateBytesRoot,
+                            terminalContext: context,
+                            expectedCandidateContentDigest: originalFacts.observation.currentCandidateBytesDigest,
+                            expectedChangedPathsDigest: originalFacts.changedPathsDigest,
+                        )
+                    }.value
+                    guard localCandidate.candidateContentDigest.caseInsensitiveCompare(
+                              acceptedAuthority.candidateContentDigest,
+                          ) == .orderedSame,
+                          localCandidate.acceptedDiffSha256.caseInsensitiveCompare(originalFacts.diffSha256) == .orderedSame,
+                          localCandidate.changedPaths == originalFacts.observation.changedPaths,
+                          localCandidate.changedPathsDigest.caseInsensitiveCompare(context.changedPathsDigest) == .orderedSame,
+                          identityLifecycleService.currentAuthority == authority,
+                          pendingGoalGitCustodyReadbacks.contains(where: {
+                              $0.terminalContext == context
+                                  && $0.custodyObservationReceipt == initialReceipt
+                          }) else {
+                        custodyObservationStatus = "E1 candidate bytes 不再與 accepted authority／terminal facts 完全一致；未執行本機 commit。"
+                        continue
+                    }
+
+                    guard let permit = await authorizeExactLocalCustodyCommitAction(
+                        for: context.key,
+                    ),
+                          permit.isFresh(),
+                          identityLifecycleService.currentAuthority == authority else {
+                        custodyObservationStatus = "Fresh authenticated COMMIT_ELIGIBLE readback 未通過；未執行本機 commit。"
+                        continue
+                    }
+
+                    let postCommitReadback: GoalGitCustodyPostCommitReadbackV1
+                    if let retainedReadback = snapshot.postCommitReadback {
+                        postCommitReadback = retainedReadback
+                    } else {
+                        postCommitReadback = try await Task.detached(priority: .utility) {
+                            try GoalGitCustodyLocalCommitAdapterV1.commitExactCandidate(
+                                registeredRepository: registeredRepository,
+                                managedWorkspacesRoot: managedWorkspacesRoot,
+                                terminalContext: context,
+                                permit: permit,
+                                acceptedCandidate: localCandidate,
+                            )
+                        }.value
+
+                        guard identityLifecycleService.currentAuthority == authority,
+                              let index = pendingGoalGitCustodyReadbacks.firstIndex(where: {
+                                  $0.terminalContext == context
+                                      && $0.custodyObservationReceipt == initialReceipt
+                              }) else {
+                            custodyObservationStatus = "Local commit readback returned after authority or queue state changed; no signing or POST."
+                            continue
+                        }
+                        pendingGoalGitCustodyReadbacks[index].postCommitReadback = postCommitReadback
+                        guard persistPendingGoalGitCustodyReadbacks() else {
+                            pendingGoalGitCustodyReadbacks[index].postCommitReadback = nil
+                            custodyObservationStatus = "Local commit 已完成，但 exact post-commit readback 無法持久保存；未簽署或 POST，將以同一 candidate 做唯讀恢復驗證。"
+                            continue
+                        }
+                    }
+
+                    let unsigned = try GoalGitCustodyObservationV1FactsProducer.producePostCommit(
+                        from: originalFacts,
+                        admission: permit,
+                        readback: postCommitReadback,
+                    )
+                    let enrichedPostCommitFacts: GoalGitCustodyObservationV1Facts
+                    do {
+                        let remoteObservation = try await Task.detached(priority: .utility) {
+                            try GoalGitCustodyLocalCommitAdapterV1.observeExactPostCommitRemote(
+                                registeredRepository: registeredRepository,
+                                managedWorkspacesRoot: managedWorkspacesRoot,
+                                terminalContext: context,
+                                readback: postCommitReadback,
+                            )
+                        }.value
+                        enrichedPostCommitFacts = try remoteObservation.applying(to: unsigned.facts)
+                    } catch {
+                        // Remote observation is a separate lane. Its failure
+                        // must not undo the exact local COMMITTED custody path.
+                        enrichedPostCommitFacts = unsigned.facts
+                    }
+                    guard identityLifecycleService.currentAuthority == authority,
+                          let currentComposition = validatedExternalDurableCustodyCompositions[context.key],
+                          currentComposition.isValid,
+                          currentComposition.terminalContext == context,
+                          currentComposition.acceptedAuthority == acceptedAuthority,
+                          currentComposition.facts == composition.facts,
+                          currentComposition.admission.hasSameAuthenticatedReadback(as: composition.admission) else {
+                        custodyObservationStatus = "Cloud custody composition changed after local Git readback; no post-commit signing or POST."
+                        continue
+                    }
+                    let newRequest = try await identityLifecycleService.prepareGoalGitCustodyObservation(
+                        facts: enrichedPostCommitFacts,
+                        acceptedAuthority: acceptedAuthority,
+                        externalDurableAdmission: composition.admission,
+                        terminalContext: context,
+                    )
+                    guard identityLifecycleService.currentAuthority == authority,
+                          newRequest.matches(
+                              facts: enrichedPostCommitFacts,
+                              acceptedAuthority: acceptedAuthority,
+                              externalDurableAdmission: composition.admission,
+                              terminalContext: context,
+                          ),
+                          let index = pendingGoalGitCustodyReadbacks.firstIndex(where: {
+                              $0.terminalContext == context
+                                  && $0.custodyObservationReceipt == initialReceipt
+                          }) else {
+                        custodyObservationStatus = "Post-commit custody request lost its exact authority join; no POST."
+                        continue
+                    }
+                    pendingGoalGitCustodyReadbacks[index].postCommitPreparedCustodyObservationRequest = newRequest
+                    guard persistPendingGoalGitCustodyReadbacks() else {
+                        pendingGoalGitCustodyReadbacks[index].postCommitPreparedCustodyObservationRequest = nil
+                        custodyObservationStatus = "Exact post-commit signed request 無法安全持久保存；沒有送出 POST。"
+                        continue
+                    }
+                    prepared = newRequest
+                    postCommitFacts = enrichedPostCommitFacts
+                }
+
+                guard identityLifecycleService.currentAuthority == authority,
+                      let currentComposition = validatedExternalDurableCustodyCompositions[context.key],
+                      currentComposition.isValid,
+                      currentComposition.terminalContext == context,
+                      currentComposition.acceptedAuthority == acceptedAuthority,
+                      currentComposition.facts == composition.facts,
+                      currentComposition.admission.hasSameAuthenticatedReadback(as: composition.admission),
+                      pendingGoalGitCustodyReadbacks.contains(where: {
+                          $0.terminalContext == context
+                              && $0.custodyObservationReceipt == initialReceipt
+                              && $0.postCommitPreparedCustodyObservationRequest == prepared
+                              && $0.postCommitCustodyObservationReceipt == nil
+                      }) else {
+                    custodyObservationStatus = "Post-commit request authority changed before submission; request remains queued without POST."
+                    continue
+                }
+
+                let receipt = try await identityLifecycleService.submitGoalGitCustodyObservation(
+                    prepared,
+                    facts: postCommitFacts,
+                    acceptedAuthority: acceptedAuthority,
+                    externalDurableAdmission: composition.admission,
+                    terminalContext: context,
+                )
+                guard receipt.state == "COMMITTED",
+                      receipt.custodyId == initialReceipt.custodyId,
+                      receipt.revision > initialReceipt.revision,
+                      receipt.revisionId != initialReceipt.revisionId,
+                      receipt.decisionDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+                      identityLifecycleService.currentAuthority == authority,
+                      let receiptIndex = pendingGoalGitCustodyReadbacks.firstIndex(where: {
+                          $0.terminalContext == context
+                              && $0.custodyObservationReceipt == initialReceipt
+                              && $0.postCommitPreparedCustodyObservationRequest == prepared
+                              && $0.postCommitCustodyObservationReceipt == nil
+                      }) else {
+                    custodyObservationStatus = "Cloud returned no exact COMMITTED receipt for the post-commit request; exact request remains queued and Goal closeout is not advanced."
+                    continue
+                }
+
+                pendingGoalGitCustodyReadbacks[receiptIndex].postCommitCustodyObservationReceipt = receipt
+                guard persistPendingGoalGitCustodyReadbacks() else {
+                    pendingGoalGitCustodyReadbacks[receiptIndex].postCommitCustodyObservationReceipt = nil
+                    custodyObservationStatus = "Cloud COMMITTED receipt 回讀成功但無法本機持久保存；保留同一 signed request 供冪等重試。"
+                    continue
+                }
+                if postCommitFacts.observation.remoteObservedAt != nil {
+                    do {
+                        let pushAuthority = try await identityLifecycleService.fetchGoalGitCustodyPushAuthority(
+                            receipt: receipt,
+                            preparedRequest: prepared,
+                            facts: postCommitFacts,
+                            acceptedAuthority: acceptedAuthority,
+                            externalDurableAdmission: composition.admission,
+                            terminalContext: context,
+                        )
+                        guard identityLifecycleService.currentAuthority == authority,
+                              let currentComposition = validatedExternalDurableCustodyCompositions[context.key],
+                              currentComposition.isValid,
+                              currentComposition.terminalContext == context,
+                              currentComposition.acceptedAuthority == acceptedAuthority,
+                              currentComposition.admission.hasSameAuthenticatedReadback(as: composition.admission),
+                              pendingGoalGitCustodyReadbacks.contains(where: {
+                                  $0.terminalContext == context
+                                      && $0.postCommitPreparedCustodyObservationRequest == prepared
+                                      && $0.postCommitCustodyObservationReceipt == receipt
+                              }),
+                              pushAuthority.matches(
+                                  receipt: receipt,
+                                  preparedRequest: prepared,
+                                  facts: postCommitFacts,
+                                  acceptedAuthority: acceptedAuthority,
+                                  terminalContext: context,
+                              ) else {
+                            processGoalGitCustodyPushAuthorities.removeValue(forKey: context.key)
+                            custodyObservationStatus = "Cloud COMMITTED custody 已保存，但 push authority readback 在最後身分比對時失效；沒有 push。"
+                            continue
+                        }
+                        processGoalGitCustodyPushAuthorities[context.key] = pushAuthority
+                        custodyObservationStatus = "Exact local commit 與 Cloud COMMITTED custody receipt 已持久保存；Cloud fast-forward-only push authority 僅留在記憶體，未執行 push。"
+                    } catch {
+                        processGoalGitCustodyPushAuthorities.removeValue(forKey: context.key)
+                        custodyObservationStatus = "Exact local commit 與 Cloud COMMITTED custody receipt 已持久保存；Cloud 未簽發可用 push authority，未執行 push。"
+                    }
+                } else {
+                    processGoalGitCustodyPushAuthorities.removeValue(forKey: context.key)
+                    custodyObservationStatus = "Exact local commit 與 Cloud COMMITTED custody receipt 已持久保存；缺少 fresh remote observation，未請求 push authority，未執行 push。"
+                }
+            } catch {
+                // Keep only bounded status. The exact signed request, if one
+                // was durably queued, is retried unchanged on the next pulse.
+                custodyObservationStatus = "Local commit／post-commit custody progress 未能完整確認；保留同一 job/run 與已持久證據，未推送或宣稱 closeout。"
+            }
+        }
+    }
+
+    /// Returns a still-current Cloud-issued push grant to a future exact Git
+    /// adapter. The opaque grant is removed from this process-memory cache on
+    /// consumption and is never persisted. This method performs no push.
+    func takeGoalGitCustodyPushAuthority(
+        for terminalContextKey: String,
+        now: Date = Date(),
+    ) -> CloudVerifiedGoalGitCustodyPushAuthorityV1? {
+        guard let authority = identityLifecycleService.currentAuthority,
+              let record = pendingGoalGitCustodyReadbacks.first(where: {
+                  $0.terminalContext.key == terminalContextKey
+              }) else { return nil }
+        let repositoryBindings = authority.repositoryBindings.filter {
+            $0.repositoryId == record.terminalContext.repositoryId
+        }
+        guard let grant = processGoalGitCustodyPushAuthorities[terminalContextKey],
+              let receipt = record.postCommitCustodyObservationReceipt,
+              let prepared = record.postCommitPreparedCustodyObservationRequest,
+              receipt.state == "COMMITTED",
+              let acceptedAuthority = acceptedCandidateEscrowAuthorityReadbacks[terminalContextKey],
+              let composition = validatedExternalDurableCustodyCompositions[terminalContextKey],
+              composition.isValid,
+              composition.terminalContext == record.terminalContext,
+              let request = try? JSONDecoder().decode(
+                  GoalGitCustodyObservationV1Request.self,
+                  from: prepared.encodedBody,
+              ),
+              request.requestVersion == 1,
+              request.purpose == "GOAL_GIT_CUSTODY_OBSERVATION",
+              prepared.requestId == request.facts.requestId,
+              prepared.matches(
+                  facts: request.facts,
+                  acceptedAuthority: acceptedAuthority,
+                  externalDurableAdmission: composition.admission,
+                  terminalContext: record.terminalContext,
+              ),
+              record.terminalContext.organizationId == authority.organizationId,
+              record.terminalContext.workspaceId == authority.workspaceId,
+              record.terminalContext.sessionId == authority.sessionId,
+              record.terminalContext.membershipId == authority.membershipId,
+              record.terminalContext.deviceId == authority.deviceId,
+              record.terminalContext.repositoryId == authority.repositoryId,
+              record.terminalContext.goalId == authority.goalId,
+              record.terminalContext.goalVersionId == authority.goalVersionId,
+              record.terminalContext.repositoryBindingId == authority.goalRepoBindingId,
+              record.terminalContext.authorityRevision == authority.authorityRevision,
+              repositoryBindings.count == 1,
+              let registeredRepository = repositoryBindings.first?.root,
+              configuration.roots.contains(where: { $0 == registeredRepository }),
+              let remoteIdentity = registeredRepository.normalizedRemoteIdentity,
+              Self.normalizeRemoteIdentity(remoteIdentity) == grant.remoteIdentity,
+              let defaultBranch = registeredRepository.defaultBranch,
+              request.facts.branch == defaultBranch,
+              request.facts.observation.branchRef == grant.ref,
+              request.facts.observation.remoteHead?.caseInsensitiveCompare(grant.expectedRemoteHead) == .orderedSame,
+              request.facts.observation.committedSha?.caseInsensitiveCompare(grant.commitSha) == .orderedSame,
+              grant.matches(
+                  receipt: receipt,
+                  preparedRequest: prepared,
+                  facts: request.facts,
+                  acceptedAuthority: acceptedAuthority,
+                  terminalContext: record.terminalContext,
+                  now: now,
+              ) else {
+            processGoalGitCustodyPushAuthorities.removeValue(forKey: terminalContextKey)
+            return nil
+        }
+
+        processGoalGitCustodyPushAuthorities.removeValue(forKey: terminalContextKey)
+        return grant
+    }
+
+    /// Product caller for the exact custody push. The Cloud PUSH authorization
+    /// is consumed before the one-shot Cloud grant is taken or the Git adapter
+    /// can run. Tests inject mock runners; this method is not invoked by the
+    /// current automatic custody readback loop.
+    @discardableResult
+    func executeAuthorizedGoalGitCustodyPush(
+        for terminalContextKey: String,
+        now: Date = Date(),
+        commandRunner: any GoalGitCustodyPushGitCommandRunningV1 = GoalGitCustodyPushGitProcessRunnerV1(),
+        remoteCommandRunner: any GoalGitCustodyRemoteGitCommandRunningV1 = GoalGitCustodyRemoteGitProcessRunnerV1(),
+        scratchRoot: URL = FileManager.default.temporaryDirectory,
+    ) async -> GoalGitCustodyObservationCloudReadback? {
+        guard materialApprovalState == .approved,
+              pendingMaterialOperation == nil,
+              let materialReadback = materialAuthorizationReadback,
+              materialReadback.operation == .push,
+              let authority = identityLifecycleService.currentAuthority,
+              let record = pendingGoalGitCustodyReadbacks.first(where: {
+                  $0.terminalContext.key == terminalContextKey
+              }),
+              let receipt = record.postCommitCustodyObservationReceipt,
+              receipt.state == "COMMITTED",
+              let prepared = record.postCommitPreparedCustodyObservationRequest,
+              let postCommit = record.postCommitReadback,
+              let acceptedAuthority = acceptedCandidateEscrowAuthorityReadbacks[terminalContextKey],
+              let composition = validatedExternalDurableCustodyCompositions[terminalContextKey],
+              composition.isValid,
+              composition.terminalContext == record.terminalContext,
+              composition.acceptedAuthority == acceptedAuthority,
+              let rootURL = managedCompanionWorkspaceRoot.rootURL,
+              let capability = identityLifecycleService.currentReadonlyCapabilityGrant(now: now),
+              let materialBackend = identityLifecycleService.currentMaterialAuthorizationCloudAPI(),
+              let request = try? JSONDecoder().decode(GoalGitCustodyObservationV1Request.self, from: prepared.encodedBody),
+              request.requestVersion == 1,
+              request.purpose == "GOAL_GIT_CUSTODY_OBSERVATION",
+              prepared.requestId == request.facts.requestId,
+              prepared.matches(
+                  facts: request.facts,
+                  acceptedAuthority: acceptedAuthority,
+                  externalDurableAdmission: composition.admission,
+                  terminalContext: record.terminalContext,
+              ),
+              record.terminalContext.organizationId == authority.organizationId,
+              record.terminalContext.workspaceId == authority.workspaceId,
+              record.terminalContext.sessionId == authority.sessionId,
+              record.terminalContext.membershipId == authority.membershipId,
+              record.terminalContext.deviceId == authority.deviceId,
+              record.terminalContext.repositoryId == authority.repositoryId,
+              record.terminalContext.goalId == authority.goalId,
+              record.terminalContext.goalVersionId == authority.goalVersionId,
+              record.terminalContext.repositoryBindingId == authority.goalRepoBindingId,
+              record.terminalContext.authorityRevision == authority.authorityRevision else {
+            custodyObservationStatus = "Exact PUSH material authorization, committed custody, or active Cloud identity is unavailable; no push was attempted."
+            return nil
+        }
+
+        let terminalContext = record.terminalContext
+        let facts = request.facts
+        let pushContext = GoalGitCustodyPushContextV1(
+            receipt: receipt,
+            preparedRequest: prepared,
+            facts: facts,
+            acceptedAuthority: acceptedAuthority,
+            terminalContext: terminalContext,
+        )
+        do {
+            // Refresh the ephemeral Cloud push authority immediately before
+            // the material-authorization consume, since its TTL is only 15 s.
+            let previewGrant = try await identityLifecycleService.fetchGoalGitCustodyPushAuthority(
+                receipt: receipt,
+                preparedRequest: prepared,
+                facts: facts,
+                acceptedAuthority: acceptedAuthority,
+                externalDurableAdmission: composition.admission,
+                terminalContext: terminalContext,
+            )
+            guard identityLifecycleService.currentAuthority == authority,
+                  pendingGoalGitCustodyReadbacks.contains(where: { $0 == record }),
+                  acceptedCandidateEscrowAuthorityReadbacks[terminalContextKey] == acceptedAuthority,
+                  let currentComposition = validatedExternalDurableCustodyCompositions[terminalContextKey],
+                  currentComposition.isValid,
+                  currentComposition.terminalContext == terminalContext,
+                  currentComposition.admission.hasSameAuthenticatedReadback(as: composition.admission) else {
+                throw GoalGitCustodyPushMaterialAuthorizationError.authorizationMismatch
+            }
+            processGoalGitCustodyPushAuthorities[terminalContextKey] = previewGrant
+            let identity = try GoalGitCustodyPushAuthorizationIdentityV1.derive(
+                context: pushContext,
+                grant: previewGrant,
+                now: Date(),
+            )
+            let binding = GoalGitCustodyPushAuthorizationBindingV1(
+                identity: identity,
+                terminalContext: terminalContext,
+                grant: previewGrant,
+            )
+            let registeredBindings = authority.repositoryBindings.filter {
+                $0.repositoryId == terminalContext.repositoryId
+            }
+            guard registeredBindings.count == 1,
+                  let registeredRepository = registeredBindings.first?.root,
+                  configuration.roots.contains(where: { $0 == registeredRepository }),
+                  let workspaceIdentity = terminalContext.workspaceObservation?.workspaceIdentity else {
+                throw GoalGitCustodyPushMaterialAuthorizationError.authorizationMismatch
+            }
+            let candidateWorktree = try GoalGitCustodyLocalCommitAdapterV1.resolveExactManagedWorktree(
+                root: rootURL,
+                identity: workspaceIdentity,
+                registeredRepository: try GoalGitCustodyLocalCommitAdapterV1.canonicalDirectory(registeredRepository.path),
+                commandRunner: GoalGitCustodyLocalGitProcessRunnerV1(),
+            )
+
+            let pushResult = try await GoalGitCustodyPushMaterialAuthorizationV1.run(
+                readback: materialReadback,
+                binding: binding,
+                previewGrant: previewGrant,
+                capability: capability,
+                backend: materialBackend,
+                now: Date(),
+                takeGrant: { [weak self] in
+                    guard let self,
+                          let grant = self.takeGoalGitCustodyPushAuthority(for: terminalContextKey, now: Date()) else {
+                        throw GoalGitCustodyPushMaterialAuthorizationError.authorizationUnavailable
+                    }
+                    return grant
+                },
+                invokeAdapter: { [self] grant, materialAuthorization in
+                    guard let cloudGrant = grant as? CloudVerifiedGoalGitCustodyPushAuthorityV1 else {
+                        throw GoalGitCustodyPushMaterialAuthorizationError.authorizationMismatch
+                    }
+                    return try GoalGitCustodyFastForwardPushAdapterV1.pushExactCommit(
+                        registeredRepository: registeredRepository,
+                        managedWorkspacesRoot: rootURL,
+                        terminalContext: terminalContext,
+                        postCommit: postCommit,
+                        context: pushContext,
+                        grant: cloudGrant,
+                        materialAuthorization: materialAuthorization,
+                        consumption: goalGitCustodyPushAuthorityConsumption,
+                        remoteObservation: {
+                            try GoalGitCustodyRemoteObservationProducerV1.observe(
+                                registeredRepository: registeredRepository,
+                                candidateCommit: cloudGrant.commitSha,
+                                baselineCommit: facts.baselineCommit,
+                                candidateWorktree: candidateWorktree,
+                                scratchRoot: scratchRoot,
+                                commandRunner: remoteCommandRunner,
+                            )
+                        },
+                        commandRunner: commandRunner,
+                    )
+                },
+            )
+            guard identityLifecycleService.currentAuthority == authority,
+                  pendingGoalGitCustodyReadbacks.contains(where: {
+                      $0.terminalContext == terminalContext
+                          && $0.postCommitCustodyObservationReceipt == receipt
+                          && $0.postCommitPreparedCustodyObservationRequest == prepared
+                  }) else {
+                custodyObservationStatus = "Push returned after custody identity changed; post-push observation was not submitted."
+                return nil
+            }
+            return await submitPostPushGoalGitCustodyObservation(
+                pushResult: pushResult,
+                terminalContextKey: terminalContextKey,
+                priorReceipt: receipt,
+                acceptedAuthority: acceptedAuthority,
+                composition: composition,
+                registeredRepository: registeredRepository,
+                candidateWorktree: candidateWorktree,
+                remoteCommandRunner: remoteCommandRunner,
+                scratchRoot: scratchRoot,
+            )
+        } catch {
+            custodyObservationStatus = "Exact PUSH authorization or custody preflight failed closed; no custody completion was recorded."
+            return nil
+        }
+    }
+
+    private func submitPostPushGoalGitCustodyObservation(
+        pushResult: GoalGitCustodyPushResultV1,
+        terminalContextKey: String,
+        priorReceipt: GoalGitCustodyObservationCloudReadback,
+        acceptedAuthority: AcceptedCandidateEscrowAuthorityReadback,
+        composition: ValidatedExternalDurableCustodyComposition,
+        registeredRepository: RepoRoot,
+        candidateWorktree: URL,
+        remoteCommandRunner: any GoalGitCustodyRemoteGitCommandRunningV1,
+        scratchRoot: URL,
+        now: Date = Date(),
+    ) async -> GoalGitCustodyObservationCloudReadback? {
+        guard priorReceipt.state == "COMMITTED",
+              let record = pendingGoalGitCustodyReadbacks.first(where: { $0.terminalContext.key == terminalContextKey }),
+              let context = validatedExternalDurableCustodyCompositions[terminalContextKey],
+              context.isValid,
+              context.terminalContext == record.terminalContext,
+              context.acceptedAuthority == acceptedAuthority,
+              context.admission.hasSameAuthenticatedReadback(as: composition.admission),
+              let postCommitRequest = record.postCommitPreparedCustodyObservationRequest,
+              let committedRequest = try? JSONDecoder().decode(
+                  GoalGitCustodyObservationV1Request.self,
+                  from: postCommitRequest.encodedBody,
+              ) else {
+            return nil
+        }
+        let currentFacts = committedRequest.facts
+        do {
+            let facts: GoalGitCustodyObservationV1Facts
+            let prepared: PreparedGoalGitCustodyObservationRequest
+            if let retainedFacts = record.postPushCustodyFacts,
+               let retainedRequest = record.postPushPreparedCustodyObservationRequest {
+                facts = retainedFacts
+                prepared = retainedRequest
+            } else {
+                let result = try await identityLifecycleService.preparePostPushGoalGitCustodyObservation(
+                    pushResult: pushResult,
+                    currentFacts: currentFacts,
+                    priorReceipt: priorReceipt,
+                    acceptedAuthority: acceptedAuthority,
+                    externalDurableAdmission: composition.admission,
+                    terminalContext: record.terminalContext,
+                    registeredRepository: registeredRepository,
+                    candidateWorktree: candidateWorktree,
+                    scratchRoot: scratchRoot,
+                    remoteCommandRunner: remoteCommandRunner,
+                    now: now,
+                )
+                facts = result.facts
+                prepared = result.preparedRequest
+                guard let index = pendingGoalGitCustodyReadbacks.firstIndex(where: {
+                    $0.terminalContext == record.terminalContext
+                        && $0.postCommitCustodyObservationReceipt == priorReceipt
+                        && $0.postCommitPreparedCustodyObservationRequest == record.postCommitPreparedCustodyObservationRequest
+                }) else { return nil }
+                pendingGoalGitCustodyReadbacks[index].postPushCustodyFacts = facts
+                pendingGoalGitCustodyReadbacks[index].postPushPreparedCustodyObservationRequest = prepared
+                guard persistPendingGoalGitCustodyReadbacks() else { return nil }
+            }
+
+            guard prepared.matches(
+                facts: facts,
+                acceptedAuthority: acceptedAuthority,
+                externalDurableAdmission: composition.admission,
+                terminalContext: record.terminalContext,
+            ) else { return nil }
+            let receipt = try await identityLifecycleService.submitPostPushGoalGitCustodyObservation(
+                facts: facts,
+                preparedRequest: prepared,
+                priorReceipt: priorReceipt,
+                acceptedAuthority: acceptedAuthority,
+                externalDurableAdmission: composition.admission,
+                terminalContext: record.terminalContext,
+            )
+            guard identityLifecycleService.currentAuthority != nil,
+                  GoalGitCustodyPostPushObservationV1.isPostPushReceipt(receipt, priorReceipt: priorReceipt),
+                  let index = pendingGoalGitCustodyReadbacks.firstIndex(where: {
+                      $0.terminalContext == record.terminalContext
+                          && $0.postCommitCustodyObservationReceipt == priorReceipt
+                          && $0.postPushCustodyFacts == facts
+                          && $0.postPushPreparedCustodyObservationRequest == prepared
+                  }) else { return nil }
+            pendingGoalGitCustodyReadbacks[index].postPushCustodyObservationReceipt = receipt
+            guard persistPendingGoalGitCustodyReadbacks() else { return nil }
+            custodyObservationStatus = "Post-push signed observation is durably queued and Cloud returned an exact PUSH_OBSERVED or INTEGRATION_PROVEN receipt."
+            return receipt
+        } catch {
+            // Preserve the exact signed request if it was already durably
+            // queued; a later retry must not rescan Git or mint new bytes.
+            custodyObservationStatus = "Post-push observation did not complete; exact prepared request is retained for an idempotent retry."
+            return nil
+        }
+    }
+
+    /// Requests a fresh authenticated Cloud readback and returns a short-lived,
+    /// process-memory-only admission for the exact local commit action. This is
+    /// an authorization seam only: it does not invoke Git, mutate the index, or
+    /// push. A caller must request it immediately before any future local Git
+    /// adapter action; it cannot be restored from the persisted receipt queue.
+    func authorizeExactLocalCustodyCommitAction(
+        for terminalContextKey: String,
+    ) async -> GoalGitCustodyCommitActionAdmissionV1? {
+        guard let authority = identityLifecycleService.currentAuthority,
+              let record = pendingGoalGitCustodyReadbacks.first(where: {
+                  $0.terminalContext.key == terminalContextKey
+              }),
+              let receipt = record.custodyObservationReceipt,
+              let prepared = record.preparedCustodyObservationRequest,
+              receipt.state == "COMMIT_ELIGIBLE" else {
+            return nil
+        }
+        let context = record.terminalContext
+        guard let acceptedAuthority = acceptedCandidateEscrowAuthorityReadbacks[context.key],
+              let composition = validatedExternalDurableCustodyCompositions[context.key],
+              composition.isValid,
+              composition.terminalContext == context,
+              context.organizationId == authority.organizationId,
+              context.workspaceId == authority.workspaceId,
+              context.sessionId == authority.sessionId,
+              context.membershipId == authority.membershipId,
+              context.deviceId == authority.deviceId,
+              context.repositoryId == authority.repositoryId,
+              context.goalId == authority.goalId,
+              context.goalVersionId == authority.goalVersionId,
+              context.repositoryBindingId == authority.goalRepoBindingId,
+              context.authorityRevision == authority.authorityRevision else {
+            return nil
+        }
+
+        do {
+            let facts = composition.facts.facts
+            let readback = try await identityLifecycleService.fetchGoalGitCustodyCurrentReadback(
+                receipt: receipt,
+                preparedRequest: prepared,
+                facts: facts,
+                acceptedAuthority: acceptedAuthority,
+                externalDurableAdmission: composition.admission,
+                terminalContext: context,
+            )
+            guard identityLifecycleService.currentAuthority == authority,
+                  let currentRecord = pendingGoalGitCustodyReadbacks.first(where: {
+                      $0.terminalContext.key == terminalContextKey
+                  }),
+                  currentRecord == record,
+                  acceptedCandidateEscrowAuthorityReadbacks[context.key] == acceptedAuthority,
+                  let currentComposition = validatedExternalDurableCustodyCompositions[context.key],
+                  currentComposition.isValid,
+                  currentComposition.terminalContext == context,
+                  currentComposition.facts.facts == facts else {
+                custodyObservationStatus = "Cloud commit eligibility readback returned after local authority or custody facts changed; no Git action admitted."
+                return nil
+            }
+            guard let admission = GoalGitCustodyCommitActionRouterV1.admit(
+                readback: readback,
+                receipt: receipt,
+                preparedRequest: prepared,
+                facts: facts,
+                acceptedAuthority: acceptedAuthority,
+                externalDurableAdmission: currentComposition.admission,
+                terminalContext: context,
+            ), admission.isFresh() else {
+                custodyObservationStatus = "Current Cloud custody state is not an exact COMMIT_ELIGIBLE match; no Git action admitted."
+                return nil
+            }
+            custodyObservationStatus = "Authenticated current Cloud readback admits this exact local commit action for 15 seconds; no Git command or push was executed."
+            return admission
+        } catch {
+            custodyObservationStatus = "Current Cloud custody readback could not be verified; no Git action admitted."
+            return nil
+        }
     }
 
     @discardableResult
@@ -1829,6 +2704,7 @@ final class DesktopStore: ObservableObject {
     }
 
     private func scheduleAutomaticExecutionJobPoll() {
+        Task { @MainActor [weak self] in await self?.refreshCandidateIntegrityEvidence() }
         Task { @MainActor [weak self] in
             await self?.refreshPendingGoalGitCustodyPmReadbacks()
             await self?.pollAutomaticExecutionJob()
@@ -2324,17 +3200,75 @@ final class DesktopStore: ObservableObject {
 
         case "execution.authority.release":
             guard let terminalProof = request.terminalProof,
-                  let integrationRevision = terminalProof.integrationCustodyRevision,
-                  trustedExecutionIntent?.directiveIntent.planVersionId == request.identity.planVersionId else {
+                  trustedExecutionIntent?.directiveIntent.planVersionId == request.identity.planVersionId,
+                  terminalProof.status == "completed",
+                  let candidateDigest = terminalProof.candidateContentDigest,
+                  let record = pendingGoalGitCustodyReadbacks.first(where: {
+                      $0.terminalContext.engineeringExecutionJobId == admission.engineeringExecutionJobId
+                          && $0.terminalContext.executionRunId == admission.writerLease.executionRunId
+                  }),
+                  record.terminalContext.isValid,
+                  let integrationReceipt = record.postPushCustodyObservationReceipt,
+                  integrationReceipt.state == "INTEGRATION_PROVEN",
+                  let integrationFacts = record.postPushCustodyFacts,
+                  let integrationPreparedRequest = record.postPushPreparedCustodyObservationRequest,
+                  let acceptedAuthority = acceptedCandidateEscrowAuthorityReadbacks[record.terminalContext.key],
+                  let composition = validatedExternalDurableCustodyCompositions[record.terminalContext.key],
+                  composition.isValid,
+                  composition.terminalContext == record.terminalContext,
+                  composition.acceptedAuthority == acceptedAuthority,
+                  integrationPreparedRequest.matches(
+                      facts: integrationFacts,
+                      acceptedAuthority: acceptedAuthority,
+                      externalDurableAdmission: composition.admission,
+                      terminalContext: record.terminalContext,
+                  ),
+                  terminalProof.terminalProofDigest.caseInsensitiveCompare(record.terminalContext.terminalProofDigest) == .orderedSame,
+                  terminalProof.canonicalHead.caseInsensitiveCompare(record.terminalContext.canonicalHead) == .orderedSame,
+                  terminalProof.changedPathsDigest.caseInsensitiveCompare(record.terminalContext.changedPathsDigest) == .orderedSame,
+                  candidateDigest.caseInsensitiveCompare(record.terminalContext.candidateContentDigest ?? "") == .orderedSame,
+                  record.terminalContext.writerLeaseId == admission.writerLease.leaseId,
+                  record.terminalContext.writerEpoch == admission.writerLease.epoch,
+                  record.terminalContext.writerFencingToken == admission.writerLease.fencingToken else {
                 throw DesktopExecutionOwnerCallbackError("BINDING_MISMATCH")
             }
             let observation = try currentFreshExecutionAdmissionObservation()
+            let verifiedIntegrationReceipt: CloudVerifiedGoalGitCustodyIntegrationReceiptV1
+            do {
+                verifiedIntegrationReceipt = try await identityLifecycleService.fetchGoalGitCustodyIntegrationReceipt(
+                    receipt: integrationReceipt,
+                    preparedRequest: integrationPreparedRequest,
+                    facts: integrationFacts,
+                    acceptedAuthority: acceptedAuthority,
+                    externalDurableAdmission: composition.admission,
+                    terminalContext: record.terminalContext,
+                )
+            } catch {
+                throw DesktopExecutionOwnerCallbackError("RELEASE_REJECTED")
+            }
+            guard activeCompanionOwnerBinding == owner,
+                  acceptedExecutionAdmission == admission,
+                  pendingGoalGitCustodyReadbacks.contains(where: { $0 == record }),
+                  acceptedCandidateEscrowAuthorityReadbacks[record.terminalContext.key] == acceptedAuthority,
+                  let currentComposition = validatedExternalDurableCustodyCompositions[record.terminalContext.key],
+                  currentComposition.isValid,
+                  currentComposition.terminalContext == record.terminalContext,
+                  verifiedIntegrationReceipt.matches(
+                      receipt: integrationReceipt,
+                      preparedRequest: integrationPreparedRequest,
+                      terminalContext: record.terminalContext,
+                  ) else {
+                throw DesktopExecutionOwnerCallbackError("RELEASE_REJECTED")
+            }
             let released = try await identityLifecycleService.releaseWriterLeaseAfterVerifiedTerminal(
                 for: owner,
                 admission: admission,
                 localObservation: observation,
                 terminalProof: terminalProof,
-                integrationCustodyRevision: integrationRevision,
+                integrationReceipt: verifiedIntegrationReceipt,
+                integrationObservationReceipt: integrationReceipt,
+                integrationPreparedRequest: integrationPreparedRequest,
+                terminalContext: record.terminalContext,
             )
             guard activeCompanionOwnerBinding == owner,
                   acceptedExecutionAdmission == admission,

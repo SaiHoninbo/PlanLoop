@@ -16,6 +16,8 @@ import {
   type TurnAdmissionRequest,
 } from "./admission.js";
 import { CodexAppServerExitError, type CodexAppServerTransport, type JsonRpcMessage } from "./codexAppServerProcess.js";
+import type { ExecutionCommandObservationBatchV1 } from "@planloop/shared-contracts";
+import { CommandCompletionObservationV1 } from "./commandCompletionObservationV1.js";
 
 export type CompanionHostState = "IDLE" | "RUNNING" | "FENCED" | "TERMINAL" | "NOT_PROVEN";
 export type TurnTerminalStatus = "completed" | "interrupted" | "failed" | "cancelled";
@@ -30,6 +32,8 @@ export interface CodexExecutionHostOptions {
   /** Production-managed runs must provide an isolated workspace proof. */
   isolatedWorkspace?: { path: string; baselineHead: string; canonicalPath?: string };
   requireIsolatedWorkspace?: boolean;
+  /** Optional local receipt clock. Errors only discard observation metadata. */
+  commandObservationNow?: () => number;
 }
 
 export interface TurnTerminalProof {
@@ -39,6 +43,8 @@ export interface TurnTerminalProof {
   /** Bounded counts from completed commandExecution items only; no output is retained. */
   testSummary?: string;
   buildSummary?: string;
+  /** Exact command receipts only. They cannot qualify TEST evidence. */
+  commandObservations?: ExecutionCommandObservationBatchV1;
   /** Present only after the managed lifecycle's post-run WriterLease check. */
   terminalEvidence?: {
     canonicalHead: string;
@@ -142,6 +148,7 @@ export class CodexExecutionHost {
   private interruptIssued = false;
   private readonly earlyTerminalProofs = new Map<string, TurnTerminalProof>();
   private readonly verificationByTurnId = new Map<string, TurnVerificationSummaryCounts>();
+  private readonly commandObservationsByTurnId = new Map<string, CommandCompletionObservationV1>();
   private startingTurn = false;
   private readonly removeNotification: () => void;
   private readonly removeExit: () => void;
@@ -184,6 +191,7 @@ export class CodexExecutionHost {
     const admission: TurnAdmissionRequest = { binding: this.binding, repository: this.options.repository, lease: this.options.lease };
     await this.options.admission.admitTurnStart(admission);
     this.verificationByTurnId.clear();
+    this.commandObservationsByTurnId.clear();
     this.startingTurn = true;
     let result: JsonRpcMessage;
     try {
@@ -240,6 +248,7 @@ export class CodexExecutionHost {
   }
 
   async close(): Promise<void> {
+    this.commandObservationsByTurnId.clear();
     this.removeNotification();
     this.removeExit();
     this.options.transport.close();
@@ -269,6 +278,16 @@ export class CodexExecutionHost {
     if (message.method === "item/completed") {
       const turnId = typeof p.turnId === "string" ? p.turnId : undefined;
       if (!turnId || (activeTurnId ? turnId !== activeTurnId : !this.startingTurn)) return;
+      // This sidecar does not change admission, counts, turn state or terminal
+      // recording. Incomplete observations must never become TEST authority.
+      try {
+        let observations = this.commandObservationsByTurnId.get(turnId);
+        if (!observations && this.commandObservationsByTurnId.size < 1) {
+          observations = new CommandCompletionObservationV1();
+          this.commandObservationsByTurnId.set(turnId, observations);
+        }
+        observations?.observe(p.item, this.options.commandObservationNow ?? Date.now);
+      } catch { /* Observation failures leave normal execution unchanged. */ }
       const categories = verificationCategories(p.item);
       if (categories.length === 0) return;
       let counts = this.verificationByTurnId.get(turnId);
@@ -312,11 +331,14 @@ export class CodexExecutionHost {
 
   private completeTurn(proof: TurnTerminalProof): void {
     const summaries = this.verificationByTurnId.get(proof.turnId);
+    const commandObservations = this.commandObservationsByTurnId.get(proof.turnId)?.finish(this.binding, proof.threadId, proof.turnId);
     const terminalProof: TurnTerminalProof = summaries ? {
       ...proof,
       ...(formatCommandSummary("test", summaries.test) ? { testSummary: formatCommandSummary("test", summaries.test) } : {}),
       ...(formatCommandSummary("build", summaries.build) ? { buildSummary: formatCommandSummary("build", summaries.build) } : {}),
     } : proof;
+    if (commandObservations) terminalProof.commandObservations = commandObservations;
+    this.commandObservationsByTurnId.clear();
     this.verificationByTurnId.delete(proof.turnId);
     this.terminalBinding = this.binding;
     this.state = "TERMINAL";

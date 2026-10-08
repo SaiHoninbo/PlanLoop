@@ -834,8 +834,10 @@ test("bundled child hands buffered frames to V2 owner dispatch and lazy managed 
   const socketPath = join("/tmp", `pl-owner-${randomUUID().slice(0, 8)}.sock`);
   const isolatedWorkspaceRoot = join(tempRoot, "workspace");
   const codexHomePath = join(tempRoot, "codex-home");
+  const candidateBytesRoot = join(tempRoot, "candidate-bytes");
   mkdirSync(isolatedWorkspaceRoot);
   mkdirSync(codexHomePath);
+  mkdirSync(candidateBytesRoot, { mode: 0o700 });
   const requests: Record<string, unknown>[] = [];
   const runtimeContext = trustedDirectiveV2OwnerContext();
   const socketServer = createServer(socket => {
@@ -880,6 +882,7 @@ test("bundled child hands buffered frames to V2 owner dispatch and lazy managed 
       PLANLOOP_ISOLATED_WORKSPACE_ROOT: isolatedWorkspaceRoot,
       PLANLOOP_OWNER_CAPABILITY_SOCKET: socketPath,
       PLANLOOP_RUNTIME_DIRECTORY: resolve(repoRoot, "apps/desktop-macos/Runtime"),
+      PLANLOOP_CANDIDATE_BYTES_ROOT: candidateBytesRoot,
     },
   });
   const stdout: Buffer[] = [];

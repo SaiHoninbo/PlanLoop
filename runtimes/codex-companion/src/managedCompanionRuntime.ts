@@ -10,6 +10,9 @@ import type {
 import {
   ContinuationCoordinator,
   type ContinuationCoordinatorInput,
+  type ContinuationAccelerationShadowInputV1,
+  type ContinuationNoNewEvidenceInputV1,
+  type ContinuationImpactScopedVerificationInputV1,
   type ContinuationRunResult,
   type FileContinuationCheckpointStore,
   type FileMaterialAuthorizationStore,
@@ -30,6 +33,20 @@ import type { ManagedExecutionWorkspaceContext } from "./managedExecutionWorkspa
  */
 export interface ManagedCompanionContinuationInput {
   readonly input: ContinuationCoordinatorInput;
+  /**
+   * Owner-composed, read-only authoritative projection source for ACC-1.
+   * The coordinator reads it after Normal completion and recompiles a fresh
+   * Capsule; incomplete source versions remain NOT_COMPARABLE. Product wiring
+   * must provide current authority readbacks, not fixture or saved projections.
+   */
+  readonly accelerationProjectionProvider?: {
+    readonly mode: "DISABLED" | "SHADOW";
+    readonly readCurrentProjection: ContinuationAccelerationShadowInputV1["readCurrentProjection"];
+  };
+  /** Optional read-only ACC-2 observations; no product progress producer is inferred. */
+  readonly semanticProgressProvider?: ContinuationNoNewEvidenceInputV1;
+  /** Optional ACC-3 projection; absent product mappings stay NOT_PROVEN. */
+  readonly impactScopedVerificationProvider?: ContinuationImpactScopedVerificationInputV1;
   readonly runner: (lane: ContinuationLane) => Promise<LaneRunResult>;
   readonly checkpointStore?: FileContinuationCheckpointStore;
   readonly materialAuthorizationStore?: FileMaterialAuthorizationStore;
@@ -282,9 +299,12 @@ export function createManagedCompanionRuntime(
   const continuation = input.continuation
     ? new ContinuationCoordinator(input.continuation.checkpointStore, input.continuation.materialAuthorizationStore)
     : null;
+  const continuationInput = input.continuation
+    ? managedContinuationInputWithAccelerationProvider(input.continuation)
+    : null;
   const continueUntilStop = input.continuation && continuation
     ? async (): Promise<ContinuationRunResult> => continuation.runUntilStop(
-      input.continuation!.input,
+      continuationInput!,
       input.continuation!.runner,
       input.continuation!.now?.() ?? new Date(),
       input.continuation!.maxTurns ?? 32,
@@ -297,4 +317,65 @@ export function createManagedCompanionRuntime(
     recoverPending: trustedOperatorRuntime.recoverPending,
     ...(continueUntilStop ? { continueUntilStop } : {}),
   });
+}
+
+function managedContinuationInputWithAccelerationProvider(
+  continuation: ManagedCompanionContinuationInput,
+): ContinuationCoordinatorInput {
+  let traceObserver: NonNullable<ContinuationCoordinatorInput["accelerationV1"]>["onTraceEvent"];
+  try {
+    traceObserver = continuation.input.accelerationV1?.onTraceEvent;
+  } catch {
+    // Optional observation configuration is isolated from the governed path.
+  }
+  let provider: ManagedCompanionContinuationInput["accelerationProjectionProvider"];
+  let providerReadFailed = false;
+  try {
+    provider = continuation.accelerationProjectionProvider;
+  } catch {
+    providerReadFailed = true;
+  }
+  let providerMode: "DISABLED" | "SHADOW" | undefined;
+  let readCurrentProjection: ContinuationAccelerationShadowInputV1["readCurrentProjection"] | undefined;
+  if (!providerReadFailed && provider) {
+    try {
+      providerMode = provider.mode;
+      if (providerMode === "SHADOW") readCurrentProjection = provider.readCurrentProjection;
+    } catch {
+      providerReadFailed = true;
+    }
+  }
+  if (providerReadFailed && providerMode === undefined) providerMode = "SHADOW";
+  const accelerationV1 = {
+    ...(traceObserver ? { onTraceEvent: traceObserver } : {}),
+    ...(providerMode === "SHADOW" ? {
+      shadow: {
+        mode: "SHADOW" as const,
+        compileFreshCapsule: true as const,
+        readCurrentProjection: providerReadFailed || typeof readCurrentProjection !== "function"
+          ? async () => { throw new Error("SHADOW_PROJECTION_PROVIDER_UNAVAILABLE"); }
+          : readCurrentProjection,
+      },
+    } : {}),
+  };
+  const input = continuation.input;
+  const governedInput: ContinuationCoordinatorInput = {
+    authority: input.authority,
+    request: input.request,
+    materialAuthorization: input.materialAuthorization,
+    lanes: input.lanes,
+    ...(input.criteria === undefined ? {} : { criteria: input.criteria }),
+    ...(input.operation === undefined ? {} : { operation: input.operation }),
+    ...(input.successor === undefined ? {} : { successor: input.successor }),
+    ...(input.executionResilience === undefined ? {} : { executionResilience: input.executionResilience }),
+    ...(Object.keys(accelerationV1).length > 0 ? { accelerationV1 } : {}),
+  };
+  // Defer optional provider access until all Normal turns and checkpoint writes finish.
+  Object.defineProperty(governedInput, "accelerationNoNewEvidenceV1", {
+    get: () => continuation.semanticProgressProvider,
+  });
+  Object.defineProperty(governedInput, "accelerationDeltaVerificationV1", {
+    get: () => continuation.impactScopedVerificationProvider,
+  });
+  return governedInput;
 }

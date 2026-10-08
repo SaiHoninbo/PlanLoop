@@ -1,5 +1,34 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import {
+  compileMinimumSufficientExecutionCapsuleV1,
+  deriveAccelerationTraceLatencyBreakdownV1,
+  evaluateAgentAccelerationShadowV1,
+  isAccelerationTraceEventV1,
+  type AccelerationTraceEventV1,
+  type AccelerationTraceObserverV1,
+  type AgentAccelerationSemanticOutputsV1,
+  type AgentAccelerationShadowEvaluationV1,
+  type FastExecutionModeV1,
+  type MinimumSufficientExecutionCapsuleV1,
+  type MinimumSufficientExecutionCapsuleV1Input,
+  type NoNewEvidenceShadowEvaluationV1,
+  type ImpactScopedVerificationContextV1,
+  type ImpactScopedVerificationShadowPlanV1,
+} from "@planloop/shared-contracts";
+import {
+  createContinuationProgressAttemptBufferV1,
+  observeContinuationNoNewEvidenceShadowV1,
+  retainCompletedContinuationAttemptV1,
+  type ContinuationNoNewEvidenceInputV1,
+  type ContinuationProgressAttemptBufferV1,
+} from "./continuationNoNewEvidenceShadowV1.js";
+export type { ContinuationNoNewEvidenceInputV1 } from "./continuationNoNewEvidenceShadowV1.js";
+import {
+  observeContinuationImpactScopedVerificationShadowV1,
+  type ContinuationImpactScopedVerificationInputV1,
+} from "./continuationImpactScopedVerificationShadowV1.js";
+export type { ContinuationImpactScopedVerificationInputV1 } from "./continuationImpactScopedVerificationShadowV1.js";
 
 /**
  * Canonical continuation decision engine for the execution companion.
@@ -297,6 +326,53 @@ export interface ContinuationCoordinatorInput {
   operation?: ContinuationOperation;
   successor?: SuccessorCandidate | null;
   executionResilience?: ExecutionResilienceState | null;
+  /** Optional ACC-1 comparison inputs are projections only and never enter evaluation/checkpoints. */
+  accelerationV1?: ContinuationAccelerationInputV1;
+  /** ACC-2 is an optional observation sidecar, never governance or checkpoint state. */
+  accelerationNoNewEvidenceV1?: ContinuationNoNewEvidenceInputV1;
+  /** ACC-3 only proposes a verifier plan after Normal execution; it cannot skip tests. */
+  accelerationDeltaVerificationV1?: ContinuationImpactScopedVerificationInputV1;
+}
+
+export interface ContinuationAccelerationShadowInputV1 {
+  readonly mode: FastExecutionModeV1;
+  /** Static capsule is retained for direct coordinator callers; managed product wiring recompiles from fresh input. */
+  readonly capsule?: MinimumSufficientExecutionCapsuleV1;
+  /** Recompile an immutable projection from the current authoritative snapshot for this comparison. */
+  readonly compileFreshCapsule?: true;
+  /** Must load one coherent fresh Normal/capsule projection after the normal turn. */
+  readonly readCurrentProjection: (normalPath: ContinuationAccelerationNormalPathV1) => Promise<ContinuationAccelerationShadowProjectionV1> | ContinuationAccelerationShadowProjectionV1;
+}
+
+/** Read-only summary of the just-completed Normal path passed to ACC providers. */
+export interface ContinuationAccelerationNormalPathV1 {
+  readonly before: ContinuationEvaluation;
+  readonly after: ContinuationEvaluation;
+  readonly lanes: readonly ContinuationLane[];
+  readonly results: readonly LaneRunResult[];
+  readonly authority: AuthoritySatisfactionRecord | null;
+  readonly request: AuthorityEnvelopeRequest;
+  readonly criteria: readonly CriterionState[];
+  readonly operation: ContinuationOperation | undefined;
+}
+
+export interface ContinuationAccelerationShadowProjectionV1 {
+  /** Rebuilt from current authoritative inputs, not reused from the saved capsule. */
+  readonly currentCapsuleInput: MinimumSufficientExecutionCapsuleV1Input;
+  readonly normalSourceVersions: MinimumSufficientExecutionCapsuleV1Input["sourceVersions"];
+  /** Projection from the Normal Governed Path's existing semantic outputs. */
+  readonly normalSemanticOutputs: AgentAccelerationSemanticOutputsV1;
+}
+
+export interface ContinuationAccelerationInputV1 {
+  readonly onTraceEvent?: AccelerationTraceObserverV1;
+  readonly shadow?: ContinuationAccelerationShadowInputV1;
+}
+
+export interface ContinuationAccelerationObservationV1 {
+  readonly traceEvents: readonly AccelerationTraceEventV1[];
+  readonly latencyBreakdown: ReturnType<typeof deriveAccelerationTraceLatencyBreakdownV1>;
+  readonly shadowEvaluation: AgentAccelerationShadowEvaluationV1 | null;
 }
 
 export interface ContinuationCoordinatorResult {
@@ -305,10 +381,252 @@ export interface ContinuationCoordinatorResult {
   lanes: readonly ContinuationLane[];
   results: readonly LaneRunResult[];
   checkpoint: ContinuationCheckpoint | null;
+  /** Observation-only result sidecar. Never serialized into the checkpoint. */
+  accelerationV1?: ContinuationAccelerationObservationV1;
+  accelerationNoNewEvidenceV1?: NoNewEvidenceShadowEvaluationV1;
+  accelerationDeltaVerificationV1?: ImpactScopedVerificationShadowPlanV1;
 }
 
 export interface ContinuationRunResult extends ContinuationCoordinatorResult {
   turns: number;
+}
+
+const ACCELERATION_TRACE_STRATEGY_V1 = "NORMAL_GOVERNED_CONTINUATION_V1";
+const ACCELERATION_SHADOW_PROJECTION_READ_TIMEOUT_MS = 250;
+
+async function readCurrentAccelerationProjectionWithTimeoutV1(
+  readCurrentProjection: ContinuationAccelerationShadowInputV1["readCurrentProjection"],
+  normalPath: ContinuationAccelerationNormalPathV1,
+): Promise<ContinuationAccelerationShadowProjectionV1> {
+  let timeout: ReturnType<typeof setTimeout> | null = null;
+  try {
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timeout = setTimeout(() => reject(new Error("SHADOW_PROJECTION_READ_TIMEOUT")), ACCELERATION_SHADOW_PROJECTION_READ_TIMEOUT_MS);
+    });
+    return await Promise.race([
+      Promise.resolve().then(() => readCurrentProjection(normalPath)),
+      timeoutPromise,
+    ]);
+  } finally {
+    if (timeout !== null) clearTimeout(timeout);
+  }
+}
+
+function notComparableAccelerationShadowV1(mode: FastExecutionModeV1, reason: string): AgentAccelerationShadowEvaluationV1 {
+  const disabled = mode === "DISABLED";
+  return Object.freeze({
+    contractVersion: 1,
+    eligibility: Object.freeze({
+      contractVersion: 1,
+      mode: disabled ? "DISABLED" : "SHADOW",
+      disposition: disabled ? "DISABLED" : "NORMAL_GOVERNED_PATH",
+      executionControl: "NONE",
+      reasonCodes: Object.freeze([reason]),
+    }),
+    comparison: disabled ? null : Object.freeze({
+      contractVersion: 1,
+      state: "NOT_COMPARABLE",
+      divergedOutputs: Object.freeze([]),
+      reasonCodes: Object.freeze([reason]),
+    }),
+    capsuleDigest: null,
+    normalPathDisposition: "CONTINUE_NORMAL_GOVERNED_PATH",
+    executionControl: "NONE",
+  });
+}
+
+function exactContinuationTraceRunId(input: ContinuationCoordinatorInput, authority: AuthoritySatisfactionRecord | null): string | null {
+  const state = input.executionResilience;
+  if (!state || !authority
+    || state.goalId !== input.request.goalId
+    || state.repositoryId !== input.request.repositoryId
+    || state.authorityRevision !== input.request.authorityRevision
+    || authority.goalId !== input.request.goalId
+    || authority.repositoryId !== input.request.repositoryId
+    || authority.authorityRevision !== input.request.authorityRevision
+    || !IDENTIFIER.test(state.executionRunId)) return null;
+  try {
+    validateExecutionResilienceState(state);
+  } catch {
+    return null;
+  }
+  return state.executionRunId;
+}
+
+function coordinatorShadowContextMatches(
+  input: ContinuationCoordinatorInput,
+  before: ContinuationEvaluation,
+  capsule: MinimumSufficientExecutionCapsuleV1,
+  currentProjection: ContinuationAccelerationShadowProjectionV1,
+): boolean {
+  const authority = input.authority;
+  const projection = currentProjection.currentCapsuleInput;
+  const normal = currentProjection.normalSemanticOutputs;
+  if (!authority || capsule.identity.goalId !== input.request.goalId
+    || capsule.identity.repositoryId !== input.request.repositoryId
+    || projection.identity.goalId !== input.request.goalId
+    || projection.identity.repositoryId !== input.request.repositoryId
+    || projection.authority.authorityRevision !== input.request.authorityRevision
+    || projection.authority.authorityRevision !== authority.authorityRevision
+    || projection.authority.scopeApprovalId !== authority.approvalEvidenceRef
+    || projection.continuation.readyLaneSet.slice().sort().join("\u0000") !== before.schedule.readyLaneIds.slice().sort().join("\u0000")
+    || projection.continuation.blockedLaneSet.slice().sort().join("\u0000") !== before.schedule.blockedLaneIds.slice().sort().join("\u0000")) return false;
+  return normal.AUTHORITY_DISPOSITION.authorityRevision === input.request.authorityRevision
+    && normal.AUTHORITY_DISPOSITION.scopeApprovalId === authority.approvalEvidenceRef
+    && normal.AUTHORITY_DISPOSITION.disposition === (before.authority.valid ? "AUTHORIZED" : "BLOCKED")
+    && normal.READY_LANE_SET.slice().sort().join("\u0000") === before.schedule.readyLaneIds.slice().sort().join("\u0000");
+}
+
+function continuationAccelerationObservation(
+  traceEvents: readonly AccelerationTraceEventV1[],
+  shadowEvaluation: AgentAccelerationShadowEvaluationV1 | null,
+): ContinuationAccelerationObservationV1 {
+  return Object.freeze({
+    traceEvents: Object.freeze([...traceEvents]),
+    latencyBreakdown: deriveAccelerationTraceLatencyBreakdownV1(traceEvents),
+    shadowEvaluation,
+  });
+}
+
+function mergeContinuationAccelerationRun(
+  result: ContinuationCoordinatorResult,
+  traceEvents: readonly AccelerationTraceEventV1[],
+  shadowEvaluation: AgentAccelerationShadowEvaluationV1 | null,
+): ContinuationCoordinatorResult {
+  if (!result.accelerationV1 && traceEvents.length === 0 && shadowEvaluation === null) return result;
+  return {
+    ...result,
+    accelerationV1: continuationAccelerationObservation(traceEvents, shadowEvaluation),
+  };
+}
+
+function continuationInputWithLanes(
+  input: ContinuationCoordinatorInput,
+  lanes: readonly ContinuationLane[],
+): ContinuationCoordinatorInput {
+  return {
+    authority: input.authority,
+    request: input.request,
+    materialAuthorization: input.materialAuthorization,
+    lanes,
+    ...(input.criteria === undefined ? {} : { criteria: input.criteria }),
+    ...(input.operation === undefined ? {} : { operation: input.operation }),
+    ...(input.successor === undefined ? {} : { successor: input.successor }),
+    ...(input.executionResilience === undefined ? {} : { executionResilience: input.executionResilience }),
+  };
+}
+
+function dispatchAccelerationTraceEventsBestEffort(
+  config: ContinuationAccelerationInputV1 | undefined,
+  events: readonly AccelerationTraceEventV1[],
+): void {
+  if (!config || events.length === 0) return;
+  let observer: AccelerationTraceObserverV1 | undefined;
+  try {
+    observer = config.onTraceEvent;
+  } catch {
+    return;
+  }
+  if (!observer) return;
+  for (const event of events) {
+    try {
+      setImmediate(() => {
+        try {
+          void Promise.resolve(observer?.(event)).catch(() => undefined);
+        } catch {
+          // An observation sink is never on the continuation decision path.
+        }
+      });
+    } catch {
+      // Failure to schedule an observation is intentionally ignored.
+    }
+  }
+}
+
+function dispatchInputAccelerationTraceEventsBestEffort(
+  input: ContinuationCoordinatorInput,
+  events: readonly AccelerationTraceEventV1[],
+): void {
+  let config: ContinuationAccelerationInputV1 | undefined;
+  try {
+    config = input.accelerationV1;
+  } catch {
+    return;
+  }
+  dispatchAccelerationTraceEventsBestEffort(config, events);
+}
+
+async function continuationAccelerationObservationForTurn(
+  input: ContinuationCoordinatorInput,
+  before: ContinuationEvaluation,
+  executable: boolean,
+  traceRunId: string | null,
+  events: readonly AccelerationTraceEventV1[],
+  evaluateShadow: boolean,
+  dispatchTrace: boolean,
+  configurationInput: ContinuationCoordinatorInput = input,
+  normalPath: ContinuationAccelerationNormalPathV1 = continuationAccelerationNormalPathV1(input, before, before, input.lanes, []),
+): Promise<ContinuationAccelerationObservationV1 | null> {
+  if (!evaluateShadow && !dispatchTrace) {
+    if (events.length === 0) return null;
+    try {
+      return continuationAccelerationObservation(events, null);
+    } catch {
+      return continuationAccelerationObservation([], null);
+    }
+  }
+  let config: ContinuationAccelerationInputV1 | undefined;
+  let configReadFailed = false;
+  try {
+    config = configurationInput.accelerationV1;
+  } catch {
+    configReadFailed = true;
+  }
+  let shadowInput: ContinuationAccelerationShadowInputV1 | undefined;
+  let shadowInputReadFailed = false;
+  if (evaluateShadow) {
+    try {
+      shadowInput = config?.shadow;
+    } catch {
+      shadowInputReadFailed = true;
+    }
+  }
+  if (traceRunId === null && config === undefined && !configReadFailed) return null;
+
+  let shadowEvaluation: AgentAccelerationShadowEvaluationV1 | null = null;
+  if (evaluateShadow && (configReadFailed || shadowInputReadFailed)) {
+    shadowEvaluation = notComparableAccelerationShadowV1("SHADOW", "SHADOW_COMPILER_ERROR");
+  } else if (evaluateShadow && shadowInput) {
+    try {
+      const mode = shadowInput.mode;
+      if (!executable) {
+        shadowEvaluation = notComparableAccelerationShadowV1(mode, "NORMAL_PATH_NOT_EXECUTABLE");
+      } else {
+        const currentProjection = await readCurrentAccelerationProjectionWithTimeoutV1(shadowInput.readCurrentProjection, normalPath);
+        const compilation = shadowInput.compileFreshCapsule === true
+          ? compileMinimumSufficientExecutionCapsuleV1(currentProjection.currentCapsuleInput)
+          : shadowInput.capsule
+            ? { state: "COMPILED" as const, capsule: shadowInput.capsule, reasonCodes: [] as const }
+            : { state: "NOT_PROVEN" as const, capsule: null, reasonCodes: ["SHADOW_CAPSULE_NOT_PROVEN"] };
+        shadowEvaluation = compilation.state !== "COMPILED"
+          ? notComparableAccelerationShadowV1(mode, compilation.reasonCodes[0] ?? "SHADOW_CAPSULE_NOT_PROVEN")
+          : coordinatorShadowContextMatches(input, before, compilation.capsule, currentProjection)
+            ? evaluateAgentAccelerationShadowV1({ ...currentProjection, mode, capsule: compilation.capsule })
+            : notComparableAccelerationShadowV1(mode, "CURRENT_GOVERNED_CONTEXT_MISMATCH");
+      }
+    } catch (error) {
+      const reasonCode = error instanceof Error && error.message === "SHADOW_PROJECTION_READ_TIMEOUT"
+        ? "SHADOW_PROJECTION_READ_TIMEOUT"
+        : "SHADOW_COMPILER_ERROR";
+      shadowEvaluation = notComparableAccelerationShadowV1("SHADOW", reasonCode);
+    }
+  }
+  if (dispatchTrace) dispatchAccelerationTraceEventsBestEffort(config, events);
+  try {
+    return continuationAccelerationObservation(events, shadowEvaluation);
+  } catch {
+    return continuationAccelerationObservation([], shadowEvaluation);
+  }
 }
 
 const IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u;
@@ -436,6 +754,25 @@ export function createAuthoritySatisfactionRecord(input: CreateAuthoritySatisfac
     sourceAuthority: "HUMAN",
     executionContextId: identifier(input.executionContextId, "executionContextId"),
   };
+}
+
+function continuationAccelerationNormalPathV1(
+  input: ContinuationCoordinatorInput,
+  before: ContinuationEvaluation,
+  after: ContinuationEvaluation,
+  lanes: readonly ContinuationLane[],
+  results: readonly LaneRunResult[],
+): ContinuationAccelerationNormalPathV1 {
+  return Object.freeze({
+    before,
+    after,
+    lanes: Object.freeze([...lanes]),
+    results: Object.freeze([...results]),
+    authority: input.authority,
+    request: input.request,
+    criteria: Object.freeze([...(input.criteria ?? [])]),
+    operation: input.operation,
+  });
 }
 
 function materialOperation(value: unknown, field = "operation"): MaterialOperation {
@@ -1102,6 +1439,20 @@ export class ContinuationCoordinator {
     runner: (lane: ContinuationLane) => Promise<LaneRunResult>,
     now = new Date(),
   ): Promise<ContinuationCoordinatorResult> {
+    const attempts = createContinuationProgressAttemptBufferV1();
+    const result = await this.advanceInternal(input, runner, now, true, true, attempts, 1);
+    return this.withAccelerationObservations(input, attempts, result);
+  }
+
+  private async advanceInternal(
+    input: ContinuationCoordinatorInput,
+    runner: (lane: ContinuationLane) => Promise<LaneRunResult>,
+    now: Date,
+    evaluateShadow: boolean,
+    dispatchTrace: boolean,
+    progressAttempts: ContinuationProgressAttemptBufferV1,
+    turn: number,
+  ): Promise<ContinuationCoordinatorResult> {
     // An omitted grant means "read the durable continuation record" when a
     // store is configured. An explicit null remains an intentional denial and
     // must not be silently replaced by a persisted approval.
@@ -1110,7 +1461,18 @@ export class ContinuationCoordinator {
     const materialAuthorization = input.materialAuthorization === undefined && needsMaterialAuthorization && this.materialAuthorizationStore
       ? await this.materialAuthorizationStore.read()
       : input.materialAuthorization;
-    const effectiveInput = { ...input, materialAuthorization };
+    // Keep optional ACC fields out of the governance input projection. In
+    // particular, reading an ACC accessor must not prevent normal evaluation.
+    const effectiveInput: ContinuationCoordinatorInput = {
+      authority: input.authority,
+      request: input.request,
+      materialAuthorization,
+      lanes: input.lanes,
+      ...(input.criteria === undefined ? {} : { criteria: input.criteria }),
+      ...(input.operation === undefined ? {} : { operation: input.operation }),
+      ...(input.successor === undefined ? {} : { successor: input.successor }),
+      ...(input.executionResilience === undefined ? {} : { executionResilience: input.executionResilience }),
+    };
     const before = evaluateContinuation({
       authority: effectiveInput.authority,
       request: effectiveInput.request,
@@ -1120,16 +1482,96 @@ export class ContinuationCoordinator {
       criteria: effectiveInput.criteria,
       successor: effectiveInput.successor,
     }, now);
+    const traceRunId = before.authority.valid ? exactContinuationTraceRunId(effectiveInput, effectiveInput.authority) : null;
+    const accelerationTraceEvents: AccelerationTraceEventV1[] = [];
     const executable = before.outcome === "CONTINUE_READY_LANES" || before.outcome === "AUTO_REPAIR" || before.outcome === "RUN_VERIFIER";
     if (!executable) {
       const checkpoint = this.checkpointStore && before.authority.valid && effectiveInput.authority
         ? this.makeCheckpoint(effectiveInput, effectiveInput.lanes, effectiveInput.criteria ?? [], before.outcome, now, effectiveInput.authority)
         : null;
       if (checkpoint && this.checkpointStore) await this.checkpointStore.write(checkpoint);
-      return { before, after: before, lanes: effectiveInput.lanes, results: [], checkpoint };
+      const result: ContinuationCoordinatorResult = { before, after: before, lanes: effectiveInput.lanes, results: [], checkpoint };
+      const accelerationV1 = await continuationAccelerationObservationForTurn(
+        input,
+        before,
+        executable,
+        traceRunId,
+        accelerationTraceEvents,
+        evaluateShadow,
+        dispatchTrace,
+        input,
+        continuationAccelerationNormalPathV1(effectiveInput, before, before, effectiveInput.lanes, []),
+      );
+      return accelerationV1 ? { ...result, accelerationV1 } : result;
     }
 
-    const results = await runReadySchedule(before.schedule, effectiveInput.lanes, runner);
+    const observedRunner = async (lane: ContinuationLane): Promise<LaneRunResult> => {
+      if (!traceRunId) return runner(lane);
+      let startedAt: string | null = null;
+      let startMonotonicMs: number | null = null;
+      const attemptOrdinal = ++progressAttempts.eventOrdinal;
+      try {
+        startedAt = new Date().toISOString();
+        startMonotonicMs = performance.now();
+      } catch {
+        // Clock failure omits this observation but never skips the lane.
+        progressAttempts.incomplete = true;
+      }
+      let failed = false;
+      try {
+        const result = await runner(lane);
+        failed = result.status === "FAIL";
+        return result;
+      } catch (error) {
+        failed = true;
+        throw error;
+      } finally {
+        const completionOrdinal = ++progressAttempts.eventOrdinal;
+        if (startedAt !== null && startMonotonicMs !== null) try {
+          const completedAt = new Date().toISOString();
+          retainCompletedContinuationAttemptV1(progressAttempts, {
+            goalId: effectiveInput.request.goalId,
+            repositoryId: effectiveInput.request.repositoryId,
+            executionRunId: traceRunId,
+            authorityRevision: effectiveInput.request.authorityRevision,
+            laneId: lane.laneId,
+            turn,
+            attemptOrdinal,
+            completionOrdinal,
+            startedAt,
+            completedAt,
+          });
+          const durationMs = Math.max(0, Math.round(performance.now() - startMonotonicMs));
+          const eventClass = lane.mode === "VERIFIER" ? "VERIFICATION_EXECUTION"
+            : lane.mode === "REPAIR" ? "REPAIR_EXECUTION"
+              : "USEFUL_EXECUTION";
+          const classificationReason = eventClass === "VERIFICATION_EXECUTION" ? "REQUIRED_VERIFICATION_EXECUTED"
+            : eventClass === "REPAIR_EXECUTION" ? "REPAIR_EXECUTED"
+              : failed ? "NORMAL_GOVERNED_LANE_FAILED" : "NORMAL_GOVERNED_LANE_COMPLETED";
+          const event: AccelerationTraceEventV1 = Object.freeze({
+            goalId: effectiveInput.request.goalId,
+            executionRunId: traceRunId,
+            laneId: lane.laneId,
+            strategyId: ACCELERATION_TRACE_STRATEGY_V1,
+            eventClass,
+            startedAt,
+            completedAt,
+            durationMs,
+            classificationReason,
+            provenance: "OBSERVED",
+            sourceRefs: Object.freeze(["continuationEngine.runReadySchedule", "continuationEngine.laneResult"]),
+            latencyDisposition: "UNKNOWN",
+          });
+          if (isAccelerationTraceEventV1(event)) {
+            accelerationTraceEvents.push(event);
+          }
+        } catch {
+          // Trace construction and its optional sink are observation-only.
+          progressAttempts.incomplete = true;
+        }
+      }
+    };
+    const results = await runReadySchedule(before.schedule, effectiveInput.lanes, observedRunner);
     const resultById = new Map(results.map(result => [result.laneId, result]));
     const lanes = effectiveInput.lanes.map(lane => {
       const result = resultById.get(lane.laneId);
@@ -1148,7 +1590,45 @@ export class ContinuationCoordinator {
       ? this.makeCheckpoint(effectiveInput, lanes, effectiveInput.criteria ?? [], after.outcome, now, effectiveInput.authority)
       : null;
     if (checkpoint && this.checkpointStore) await this.checkpointStore.write(checkpoint);
-    return { before, after, lanes, results, checkpoint };
+    const result: ContinuationCoordinatorResult = { before, after, lanes, results, checkpoint };
+    const accelerationV1 = await continuationAccelerationObservationForTurn(
+      input,
+      before,
+      executable,
+      traceRunId,
+      accelerationTraceEvents,
+      evaluateShadow,
+      dispatchTrace,
+      input,
+      continuationAccelerationNormalPathV1(effectiveInput, before, after, lanes, results),
+    );
+    return accelerationV1 ? { ...result, accelerationV1 } : result;
+  }
+
+  private async withAccelerationObservations<T extends ContinuationCoordinatorResult>(
+    input: ContinuationCoordinatorInput,
+    attempts: ContinuationProgressAttemptBufferV1,
+    result: T,
+  ): Promise<T> {
+    let context: ImpactScopedVerificationContextV1 | null = null;
+    try {
+      const executionRunId = exactContinuationTraceRunId(input, input.authority);
+      if (result.before.authority.valid && executionRunId) context = Object.freeze({
+        goalId: input.request.goalId, repositoryId: input.request.repositoryId, executionRunId,
+        authorityRevision: input.request.authorityRevision,
+        observedAt: new Date().toISOString(),
+        normalVerifierLaneIds: Object.freeze([...new Set(result.lanes.filter(lane => lane.mode === "VERIFIER").map(lane => lane.laneId))].sort()),
+      });
+    } catch { /* Missing observation identity never affects a completed Normal result. */ }
+    const [progress, verification] = await Promise.all([
+      observeContinuationNoNewEvidenceShadowV1(() => input.accelerationNoNewEvidenceV1, attempts),
+      observeContinuationImpactScopedVerificationShadowV1(() => input.accelerationDeltaVerificationV1, context),
+    ]);
+    return {
+      ...result,
+      ...(progress ? { accelerationNoNewEvidenceV1: progress } : {}),
+      ...(verification ? { accelerationDeltaVerificationV1: verification } : {}),
+    };
   }
 
   private makeCheckpoint(
@@ -1182,11 +1662,36 @@ export class ContinuationCoordinator {
     if (!Number.isSafeInteger(maxTurns) || maxTurns < 1 || maxTurns > 256) throw new Error("CONTINUATION_MAX_TURNS_INVALID");
     let current = input;
     let last: ContinuationCoordinatorResult | null = null;
+    const accelerationTraceEvents: AccelerationTraceEventV1[] = [];
+    const progressAttempts = createContinuationProgressAttemptBufferV1();
     for (let turn = 1; turn <= maxTurns; turn += 1) {
-      last = await this.advance(current, runner, turn === 1 ? now : new Date());
+      // ACC-1 is deferred until all Normal turns finish so projection I/O can
+      // never consume authority lifetime between governed turns.
+      last = await this.advanceInternal(current, runner, turn === 1 ? now : new Date(), false, false, progressAttempts, turn);
+      if (last.accelerationV1) {
+        accelerationTraceEvents.push(...last.accelerationV1.traceEvents);
+      }
       const continueOutcomes = new Set<ContinuationOutcome>(["CONTINUE_READY_LANES", "AUTO_REPAIR", "RUN_VERIFIER"]);
-      if (!continueOutcomes.has(last.after.outcome) || last.results.length === 0) return { ...last, turns: turn };
-      current = { ...current, lanes: last.lanes };
+      if (!continueOutcomes.has(last.after.outcome) || last.results.length === 0) {
+        const stoppedInput = continuationInputWithLanes(current, last.lanes);
+        const shadowObservation = await continuationAccelerationObservationForTurn(
+          stoppedInput,
+          last.after,
+          last.after.outcome !== "HUMAN_MATERIAL_GATE" && last.after.outcome !== "FAIL_CLOSED",
+          exactContinuationTraceRunId(stoppedInput, stoppedInput.authority ?? null),
+          [],
+          true,
+          false,
+          input,
+          continuationAccelerationNormalPathV1(stoppedInput, last.before, last.after, last.lanes, last.results),
+        );
+        dispatchInputAccelerationTraceEventsBestEffort(input, accelerationTraceEvents);
+        return this.withAccelerationObservations(input, progressAttempts, {
+          ...mergeContinuationAccelerationRun(last, accelerationTraceEvents, shadowObservation?.shadowEvaluation ?? null),
+          turns: turn,
+        });
+      }
+      current = continuationInputWithLanes(current, last.lanes);
     }
     if (!last) throw new Error("CONTINUATION_NO_TURN");
     const terminalAfter: ContinuationEvaluation = {
@@ -1198,12 +1703,25 @@ export class ContinuationCoordinator {
       ? { ...last.checkpoint, lastOutcome: "FAIL_CLOSED" as const, updatedAt: new Date().toISOString() }
       : null;
     if (terminalCheckpoint && this.checkpointStore) await this.checkpointStore.write(terminalCheckpoint);
-    return {
-      ...last,
+    const stoppedInput = continuationInputWithLanes(current, last.lanes);
+    const shadowObservation = await continuationAccelerationObservationForTurn(
+      stoppedInput,
+      terminalAfter,
+      false,
+      exactContinuationTraceRunId(stoppedInput, stoppedInput.authority ?? null),
+      [],
+      true,
+      false,
+      input,
+      continuationAccelerationNormalPathV1(stoppedInput, last.before, terminalAfter, last.lanes, last.results),
+    );
+    dispatchInputAccelerationTraceEventsBestEffort(input, accelerationTraceEvents);
+    return this.withAccelerationObservations(input, progressAttempts, {
+      ...mergeContinuationAccelerationRun(last, accelerationTraceEvents, shadowObservation?.shadowEvaluation ?? null),
       turns: maxTurns,
       after: terminalAfter,
       checkpoint: terminalCheckpoint,
-    };
+    });
   }
 
   async resumeFromCheckpoint(

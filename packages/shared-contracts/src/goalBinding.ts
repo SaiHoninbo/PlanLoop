@@ -1,5 +1,7 @@
 import { parseGoalContractV2Payload, canonicalGoalContractV2Bytes, GOAL_CONTRACT_SCHEMA_VERSION_V2, type GoalContractPayloadV2, type GoalContractV2, type GoalAcceptanceClaim, type AcceptanceClaim, type GoalProofObligation, type ProofObligation, type GoalClaimCriticality, type GoalClaimApplicability, type GoalClaimScope, type GoalProofRequirement } from "./goalContractV2.js";
 import { GOAL_CANONICAL_STATES, type GoalCanonicalState } from "./goalOperability.js";
+import { parseGoalVerificationContract } from "./goalVerificationContract.js";
+export { parseGoalVerificationContract } from "./goalVerificationContract.js";
 
 export { parseGoalContractV2Payload, parseGoalContractV2, canonicalGoalContractV2Bytes, GOAL_CONTRACT_SCHEMA_VERSION_V1, GOAL_CONTRACT_SCHEMA_VERSION_V2 } from "./goalContractV2.js";
 export type { GoalContractPayloadV2, GoalContractV2, GoalAcceptanceClaim, AcceptanceClaim, GoalProofObligation, ProofObligation, GoalClaimCriticality, GoalClaimApplicability, GoalClaimScope, GoalProofRequirement } from "./goalContractV2.js";
@@ -291,21 +293,12 @@ export function parseGoalContractPayload(input: unknown): GoalContractPayload {
     const item = object(raw, `acceptanceCriteria[${index}]`);
     exact(item, ["criterionId", "description", "required", "verification"], `acceptanceCriteria[${index}]`);
     if (typeof item.required !== "boolean") throw new Error(`acceptanceCriteria[${index}].required must be boolean`);
-    const verification = object(item.verification, `acceptanceCriteria[${index}].verification`);
-    exact(verification, ["verifierId", "verifierVersion", "verifierPolicyVersion", "typedParameters", "expectedResult", "freeFormCommand"], "verification");
-    if (verification.freeFormCommand !== false) throw new Error("freeFormCommand must be false");
+    const verification = parseGoalVerificationContract(item.verification);
     return {
       criterionId: stringField(item.criterionId, "criterionId"),
       description: stringField(item.description, "description"),
       required: item.required,
-      verification: {
-        verifierId: stringField(verification.verifierId, "verifierId"),
-        verifierVersion: stringField(verification.verifierVersion, "verifierVersion"),
-        verifierPolicyVersion: stringField(verification.verifierPolicyVersion, "verifierPolicyVersion"),
-        typedParameters: object(verification.typedParameters, "typedParameters"),
-        expectedResult: object(verification.expectedResult, "expectedResult"),
-        freeFormCommand: false as const,
-      },
+      verification,
     };
   });
   const list = (value: unknown, name: string): string[] => {

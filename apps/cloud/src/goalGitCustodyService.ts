@@ -10,6 +10,7 @@ import {
   parseGoalContractPayloadByVersion,
   parseGoalVersionPredecessorAnchor,
   parseGoalGitCustodyEvaluationInput,
+  parseGoalGitCustodyObservationV1,
   type GoalVersionPredecessorAnchor,
   type GoalGitCustodyDecision,
   type GoalGitCustodyEvaluationInput,
@@ -58,12 +59,29 @@ export interface GoalGitCustodyReadback {
   revisionId: string;
   revision: number;
   evaluation: GoalGitCustodyEvaluationInput;
+  signedObservationBinding: GoalGitCustodyObservationBindingV1 | null;
   decision: GoalGitCustodyDecision;
   auditEventId: string;
   writerLeaseAuditEventId: string | null;
   recordedByUserId: string | null;
   observedAt: string;
   createdAt: string;
+}
+
+export interface GoalGitCustodyObservationBindingV1 {
+  schemaVersion: 1;
+  purpose: "GOAL_GIT_CUSTODY_OBSERVATION_BINDING";
+  signedObservation: NonNullable<Extract<GoalGitCustodyEvaluationInput, { mode: "SOURCE_CHANGE" }>["deviceAttestation"]>;
+  writerLease: { leaseId: string; epoch: number; fencingToken: number };
+  custody: { custodyId: string; revisionId: string; revision: number };
+  integrity: {
+    requestDigest: string;
+    evaluationDigest: string;
+    decisionDigest: string;
+    auditEventId: string;
+    writerLeaseAuditEventId: string | null;
+  };
+  bindingDigest: string;
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -98,6 +116,10 @@ function stableSerialize(value: unknown): string {
 
 function digest(value: unknown): string {
   return createHash("sha256").update(stableSerialize(value)).digest("hex");
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
 function iso(value: unknown, field: string): string {
@@ -256,7 +278,11 @@ async function assertWriterLeaseAuditEvent(tx: Tx, input: RecordGoalGitCustodyRe
   }
 }
 
-function readback(aggregate: any, revision: any): GoalGitCustodyReadback {
+function sameValue(left: unknown, right: unknown): boolean {
+  return stableSerialize(left) === stableSerialize(right);
+}
+
+async function readback(tx: Tx, aggregate: any, revision: any): Promise<GoalGitCustodyReadback> {
   if (!aggregate || !revision) fail("GOAL_GIT_CUSTODY_NOT_PROVEN", "the Goal has no authoritative durable custody revision");
   if (aggregate.currentRevision !== revision.revision || aggregate.currentDecisionDigest !== revision.decisionDigest || aggregate.identityDigest !== revision.identityDigest || aggregate.currentState !== revision.state) {
     fail("GOAL_GIT_CUSTODY_LEDGER_INTEGRITY_FAILURE", "the durable custody aggregate and revision ledger disagree", 500);
@@ -271,7 +297,34 @@ function readback(aggregate: any, revision: any): GoalGitCustodyReadback {
     fail("GOAL_GIT_CUSTODY_LEDGER_INTEGRITY_FAILURE", "the durable custody evaluation payload is invalid", 500);
   }
   if (evaluation.mode !== revision.mode) fail("GOAL_GIT_CUSTODY_LEDGER_INTEGRITY_FAILURE", "the durable custody mode is invalid", 500);
+  const expectedRequestDigest = digest({ evaluation: revision.evaluation, writerLeaseAuditEventId: revision.writerLeaseAuditEventId ?? null });
+  if (typeof revision.requestDigest !== "string" || revision.requestDigest !== expectedRequestDigest) {
+    fail("GOAL_GIT_CUSTODY_LEDGER_INTEGRITY_FAILURE", "the durable custody request digest is invalid", 500);
+  }
+  const auditEvent = typeof tx.auditEvent?.findUnique === "function"
+    ? await tx.auditEvent.findUnique({ where: { id: revision.auditEventId } })
+    : null;
+  const auditMetadata = auditEvent?.metadata;
+  const expectedAuditMetadata = {
+    custodyId: aggregate.id,
+    goalId: aggregate.goalId,
+    mode: revision.mode,
+    revision: revision.revision,
+    identityDigest: revision.identityDigest,
+    state: revision.state,
+    decisionDigest: revision.decisionDigest,
+    evaluationDigest: revision.evaluationDigest,
+    requestDigest: revision.requestDigest,
+    writerLeaseAuditEventId: revision.writerLeaseAuditEventId ?? null,
+  };
+  if (!auditEvent || auditEvent.id !== revision.auditEventId || auditEvent.organizationId !== revision.organizationId
+    || auditEvent.resourceType !== "GOAL_GIT_CUSTODY" || auditEvent.resourceId !== aggregate.id
+    || auditEvent.action !== "GOAL_GIT_CUSTODY_REVISION_RECORDED" || auditEvent.actorUserId !== (revision.recordedByUserId ?? null)
+    || !isRecord(auditMetadata) || !sameValue(auditMetadata, expectedAuditMetadata)) {
+    fail("GOAL_GIT_CUSTODY_LEDGER_INTEGRITY_FAILURE", "the durable custody audit metadata does not match its revision", 500);
+  }
   const decision = revision.decision as GoalGitCustodyDecision;
+  const signedObservationBinding = makeSignedObservationBinding(aggregate, revision, evaluation);
   return {
     custodyId: aggregate.id,
     organizationId: aggregate.organizationId,
@@ -289,6 +342,7 @@ function readback(aggregate: any, revision: any): GoalGitCustodyReadback {
     revisionId: revision.id,
     revision: revision.revision,
     evaluation,
+    signedObservationBinding,
     decision,
     auditEventId: revision.auditEventId,
     writerLeaseAuditEventId: revision.writerLeaseAuditEventId ?? null,
@@ -298,9 +352,71 @@ function readback(aggregate: any, revision: any): GoalGitCustodyReadback {
   };
 }
 
+function makeSignedObservationBinding(
+  aggregate: any,
+  revision: any,
+  evaluation: GoalGitCustodyEvaluationInput,
+): GoalGitCustodyObservationBindingV1 | null {
+  if (evaluation.mode !== "SOURCE_CHANGE" || !evaluation.deviceAttestation) return null;
+  let signedObservation: NonNullable<Extract<GoalGitCustodyEvaluationInput, { mode: "SOURCE_CHANGE" }>["deviceAttestation"]>;
+  try {
+    signedObservation = parseGoalGitCustodyObservationV1(evaluation.deviceAttestation);
+  } catch {
+    fail("GOAL_GIT_CUSTODY_LEDGER_INTEGRITY_FAILURE", "the persisted signed custody observation is invalid", 500);
+  }
+  const facts = signedObservation.facts;
+  const acceptedIdentity = evaluation.acceptedIdentity;
+  if (facts.organizationId !== aggregate.organizationId || facts.workspaceId !== aggregate.workspaceId
+    || facts.goalId !== aggregate.goalId || facts.repositoryId !== aggregate.repositoryId
+    || facts.repositoryBindingId !== aggregate.repositoryBindingId || facts.goalVersionId !== aggregate.goalVersionId
+    || facts.custodyRevision !== aggregate.custodyRevision || facts.requestId !== revision.idempotencyKey
+    || facts.goalId !== acceptedIdentity.goalId || facts.repositoryBindingId !== acceptedIdentity.repositoryBindingId
+    || facts.goalVersionId !== acceptedIdentity.goalVersionId || facts.custodyRevision !== acceptedIdentity.custodyRevision
+    || facts.writerLeaseId !== acceptedIdentity.writerLease.leaseId
+    || facts.baselineCommit !== acceptedIdentity.acceptedCandidate.baselineCommit.toLowerCase()
+    || facts.escrowDigest !== acceptedIdentity.acceptedCandidate.escrowDigest.toLowerCase()
+    || facts.diffSha256 !== acceptedIdentity.acceptedCandidate.diffSha256.toLowerCase()
+    || facts.changedPathsDigest !== acceptedIdentity.acceptedCandidate.changedPathsDigest.toLowerCase()
+    || !Number.isSafeInteger(acceptedIdentity.writerLease.epoch) || acceptedIdentity.writerLease.epoch < 0
+    || !Number.isSafeInteger(acceptedIdentity.writerLease.fencingToken) || acceptedIdentity.writerLease.fencingToken < 0) {
+    fail("GOAL_GIT_CUSTODY_LEDGER_INTEGRITY_FAILURE", "the persisted signed observation does not match its accepted custody identity", 500);
+  }
+  const writerLease = {
+    leaseId: acceptedIdentity.writerLease.leaseId,
+    epoch: acceptedIdentity.writerLease.epoch,
+    fencingToken: acceptedIdentity.writerLease.fencingToken,
+  };
+  const custody = { custodyId: aggregate.id, revisionId: revision.id, revision: revision.revision };
+  const integrity = {
+    requestDigest: revision.requestDigest,
+    evaluationDigest: revision.evaluationDigest,
+    decisionDigest: revision.decisionDigest,
+    auditEventId: revision.auditEventId,
+    writerLeaseAuditEventId: revision.writerLeaseAuditEventId ?? null,
+  };
+  const digestInput = {
+    domain: "PLANLOOP_GOAL_GIT_CUSTODY_OBSERVATION_BINDING_V1",
+    schemaVersion: 1 as const,
+    purpose: "GOAL_GIT_CUSTODY_OBSERVATION_BINDING" as const,
+    signedObservation,
+    writerLease,
+    custody,
+    integrity,
+  };
+  return {
+    schemaVersion: digestInput.schemaVersion,
+    purpose: digestInput.purpose,
+    signedObservation: digestInput.signedObservation,
+    writerLease: digestInput.writerLease,
+    custody: digestInput.custody,
+    integrity: digestInput.integrity,
+    bindingDigest: digest(digestInput),
+  };
+}
+
 async function readbackForCustody(tx: Tx, aggregate: any): Promise<GoalGitCustodyReadback> {
   const revision = await findRevision(tx, aggregate.id, { revision: aggregate.currentRevision });
-  return readback(aggregate, revision);
+  return readback(tx, aggregate, revision);
 }
 
 async function recordWithinTransaction(tx: Tx, input: RecordGoalGitCustodyRevisionInput): Promise<GoalGitCustodyReadback> {
@@ -369,7 +485,7 @@ async function recordWithinTransaction(tx: Tx, input: RecordGoalGitCustodyRevisi
   const existingRevision = await findRevision(tx, aggregate.id, { idempotencyKey: input.idempotencyKey });
   if (existingRevision) {
     if (existingRevision.requestDigest !== requestDigest) fail("GOAL_GIT_CUSTODY_IDEMPOTENCY_CONFLICT", "the custody idempotency key was reused with different evidence");
-    return readback(aggregate, existingRevision);
+    return readback(tx, aggregate, existingRevision);
   }
   if (input.expectedCurrentRevision !== undefined && input.expectedCurrentRevision !== aggregate.currentRevision) fail("GOAL_GIT_CUSTODY_REVISION_STALE", "the custody aggregate revision is stale");
 
@@ -431,7 +547,7 @@ async function recordWithinTransaction(tx: Tx, input: RecordGoalGitCustodyRevisi
     where: { id: aggregate.id },
     data: { currentRevision: revision, currentState: decision.state, currentDecisionDigest: decisionDigest },
   });
-  return readback(updated, created);
+  return readback(tx, updated, created);
 }
 
 async function serializable<T>(prisma: Db, work: (tx: Tx) => Promise<T>): Promise<T> {
@@ -622,7 +738,7 @@ export async function assertAuthoritativePredecessorAnchor(
 
     let read: GoalGitCustodyReadback;
     try {
-      read = readback(custody, revision);
+      read = await readback(tx, custody, revision);
     } catch (error) {
       if (error instanceof CloudDomainError) throw error;
       fail("GOAL_PREDECESSOR_HISTORICAL_STATE_MISMATCH", "the predecessor custody ledger is invalid", 500);

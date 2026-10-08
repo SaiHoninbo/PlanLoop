@@ -286,6 +286,7 @@ enum ProviderContractV11 {
             ("terminal_proof_digest", facts.terminalProofDigest.lowercased()),
             ("custody_revision", String(facts.custodyRevision)),
             ("baseline_commit", facts.baselineCommit.lowercased()),
+            ("expected_commit_tree_oid", facts.expectedCommitTreeOid.lowercased()),
             ("escrow_digest", facts.escrowDigest.lowercased()),
             ("diff_sha256", facts.diffSha256.lowercased()),
             ("changed_paths_digest", facts.changedPathsDigest.lowercased()),

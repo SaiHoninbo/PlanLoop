@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
+import { readCandidateIntegrityEvidenceApplicability } from "./candidateIntegrityEvidenceService.js";
+import { CANDIDATE_INTEGRITY_EVIDENCE_CLASS_V1, CANDIDATE_INTEGRITY_VERIFIER_V1, type CandidateIntegrityApprovedRuntimeV1 } from "@planloop/shared-contracts";
 import type { PrismaClient } from "@prisma/client";
 import {
   evaluateGoalClosure,
@@ -34,8 +36,15 @@ import {
   convergeGoalScopedGovernance,
   type GoalScopedClaimGovernanceInput,
   type GoalScopedGovernanceConvergenceProjection,
+  ENGINEERING_EVIDENCE_DEPENDENCY_ATTESTATION_V1_KEY,
+  createEngineeringEvidenceDependencyAttestationV1,
+  parseEngineeringEvidenceDependencyAttestationV1,
+  evaluateEngineeringEvidenceApplicability,
+  type EngineeringEvidenceDependencyAttestationV1,
+  type EngineeringEvidenceApplicabilityResult,
 } from "@planloop/shared-contracts";
 import { CloudDomainError } from "./errors.js";
+import { readAuthoritativeGoalRepoBindingInTransaction } from "./goalBindingService.js";
 
 type Db = PrismaClient & Record<string, any>;
 
@@ -175,8 +184,14 @@ export interface RecordEvidenceInput extends Omit<EvidenceItem, "id"> {
 export async function recordGoalEvidence(prisma: PrismaClient, input: RecordEvidenceInput): Promise<EvidenceItem> {
   const { organizationId, workspaceId, ...evidenceInput } = input;
   const parsed = parseEvidenceItem({ ...evidenceInput, id: input.id ?? randomUUID() });
+  if (parsed.evidenceClass === CANDIDATE_INTEGRITY_EVIDENCE_CLASS_V1 || parsed.provenance.kind === CANDIDATE_INTEGRITY_EVIDENCE_CLASS_V1) {
+    throw domain("CANDIDATE_INTEGRITY_EVIDENCE_CLOUD_OWNED", "candidate integrity evidence requires the validated producer", 409);
+  }
   if (parsed.evidenceClass === GOAL_CLAIM_GRAPH_CONTRADICTION_EVIDENCE_CLASS_V1) {
     throw domain("CONTRADICTION_SEARCH_PROOF_CLOUD_OWNED", "this evidence class is produced only by the Cloud claim-graph scanner", 409);
+  }
+  if (Object.prototype.hasOwnProperty.call(parsed.provenance, ENGINEERING_EVIDENCE_DEPENDENCY_ATTESTATION_V1_KEY)) {
+    throw domain("EVIDENCE_DEPENDENCY_ATTESTATION_CLOUD_OWNED", "dependency attestations require a validated producer path", 409);
   }
   const db = prisma as Db;
   return db.$transaction(async (tx: any) => {
@@ -203,6 +218,8 @@ export async function recordGoalVerification(prisma: PrismaClient, input: Record
     if (!claim || claim.goalId !== parsed.goalId || claim.organizationId !== organizationId || claim.workspaceId !== workspaceId) throw domain("CLAIM_NOT_FOUND", "claim is outside the Goal scope", 404);
     const evidenceRows = parsed.evidenceItemIds.length === 0 || !tx.evidenceItem?.findMany ? [] : await tx.evidenceItem.findMany({ where: { id: { in: [...parsed.evidenceItemIds] }, goalId: parsed.goalId, organizationId, workspaceId } });
     if (evidenceRows.length !== new Set(parsed.evidenceItemIds).size) throw domain("EVIDENCE_NOT_FOUND", "verification references evidence outside the Goal scope", 404);
+    if (parsed.verifierId === CANDIDATE_INTEGRITY_VERIFIER_V1.verifierId) throw domain("CANDIDATE_INTEGRITY_VERIFICATION_CLOUD_OWNED", "the reserved candidate verifier tuple can only be issued by its validated producer", 409);
+    if (evidenceRows.some((row: any) => row.evidenceClass === CANDIDATE_INTEGRITY_EVIDENCE_CLASS_V1)) throw domain("CANDIDATE_INTEGRITY_VERIFICATION_CLOUD_OWNED", "integrity verification is bound by the producer", 409);
     const now = Date.parse(parsed.evaluatedAt);
     const stale = evidenceRows.some((row: any) => row.freshnessExpiresAt && Date.parse(iso(row.freshnessExpiresAt)) <= now);
     const fresh = parsed.fresh && !stale;
@@ -226,6 +243,7 @@ export async function linkGoalClaimEvidence(prisma: PrismaClient, input: Omit<Cl
       tx.evidenceItem.findUnique({ where: { id: parsed.evidenceItemId } }),
     ]);
     if (!claim || !evidence || claim.goalId !== parsed.goalId || evidence.goalId !== parsed.goalId || claim.organizationId !== organizationId || evidence.organizationId !== organizationId || claim.workspaceId !== workspaceId || evidence.workspaceId !== workspaceId) throw domain("CLAIM_EVIDENCE_SCOPE_MISMATCH", "claim and evidence must share one Goal scope", 409);
+    if (evidence.evidenceClass === CANDIDATE_INTEGRITY_EVIDENCE_CLASS_V1) throw domain("CANDIDATE_INTEGRITY_EDGE_CLOUD_OWNED", "integrity evidence links are bound by the producer", 409);
     const created = await tx.claimEvidenceEdge.create({ data: { id: parsed.id, organizationId, workspaceId, goalId: parsed.goalId, claimId: parsed.claimId, evidenceItemId: parsed.evidenceItemId, relation: parsed.relation } });
     await touchGoal(tx, parsed.goalId, organizationId, workspaceId);
     return edgeFromRow(created);
@@ -241,6 +259,167 @@ export interface GoalClaimGraphReadback {
   goalClaimCoverage: GoalClaimCoverageReadback;
   contradictionSearch: GoalContradictionSearchReadback;
   goalGovernanceConvergence: GoalGovernanceConvergenceReadback;
+  evidenceDependencyApplicability: readonly GoalEvidenceDependencyApplicabilityReadback[];
+  claimEvidenceApplicability: readonly GoalClaimEvidenceApplicabilityReadback[];
+}
+
+export interface GoalEvidenceDependencyApplicabilityReadback extends EngineeringEvidenceApplicabilityResult {
+  evidenceId: string;
+  attestation: EngineeringEvidenceDependencyAttestationV1 | null;
+}
+
+export interface GoalClaimEvidenceApplicabilityReadback extends EngineeringEvidenceApplicabilityResult {
+  claimId: string;
+  evidenceIds: readonly string[];
+  obligationIds: readonly string[];
+}
+
+function claimDependencyResult(claimId: string, evidenceIds: readonly string[], obligationIds: readonly string[], applicability: EngineeringEvidenceApplicabilityResult["applicability"], reasons: readonly string[]): GoalClaimEvidenceApplicabilityReadback {
+  const core = { applicability, reasons: [...new Set(reasons)].sort() };
+  return { claimId, evidenceIds: [...evidenceIds].sort(), obligationIds: [...obligationIds].sort(), ...core, contentDigest: digest(core) };
+}
+
+/** Consume only evidence correlated by the existing verifier/obligation graph.
+ * A reusable contradiction search is not a substitute for a required TEST. */
+function projectClaimEvidenceApplicability(input: {
+  claims: readonly Claim[];
+  obligations: readonly GoalProofObligation[];
+  verifications: readonly Verification[];
+  evidenceItems: readonly EvidenceItem[];
+  coverage: GoalClaimCoverageProjection;
+  dependencies: readonly GoalEvidenceDependencyApplicabilityReadback[];
+}): GoalClaimEvidenceApplicabilityReadback[] {
+  return input.claims.map(claim => {
+    const obligations = input.obligations.filter(obligation => obligation.claimId === claim.id);
+    const obligationIds = obligations.map(obligation => obligation.obligationId);
+    const verifications = input.verifications.filter(verification => verification.claimId === claim.id)
+      .sort((left, right) => Date.parse(right.evaluatedAt) - Date.parse(left.evaluatedAt));
+    const latest = verifications[0];
+    const evidenceIds = latest?.evidenceItemIds ?? [];
+    const unproven = (reason: string) => claimDependencyResult(claim.id, evidenceIds, obligationIds, "NOT_PROVEN", [reason]);
+    if (!obligations.length) return unproven("PROOF_OBLIGATION_CORRELATION_MISSING");
+    if (!latest || evidenceIds.length === 0) return unproven("REQUIRED_PROOF_EVIDENCE_MISSING");
+    if (verifications.filter(verification => verification.evaluatedAt === latest.evaluatedAt).length !== 1) return unproven("PROOF_VERIFICATION_CORRELATION_AMBIGUOUS");
+    if (new Set(evidenceIds).size !== evidenceIds.length || evidenceIds.some(id => input.evidenceItems.filter(evidence => evidence.id === id).length !== 1)) return unproven("PROOF_EVIDENCE_CORRELATION_INVALID");
+    if (latest.epistemicState !== "SUPPORTED" || obligations.some(obligation => input.coverage.unresolvedObligationIds.includes(obligation.obligationId))) return unproven("REQUIRED_PROOF_OBLIGATION_NOT_PROVEN");
+    const results = evidenceIds.map(id => input.dependencies.filter(result => result.evidenceId === id));
+    if (results.some(matches => matches.length !== 1)) return unproven("PROOF_EVIDENCE_DEPENDENCY_FEED_MISSING");
+    const matched = results.map(matches => matches[0]);
+    if (matched.some(result => result.applicability === "NOT_PROVEN")) return unproven("REQUIRED_PROOF_EVIDENCE_DEPENDENCY_NOT_PROVEN");
+    const inapplicable = matched.filter(result => result.applicability === "INAPPLICABLE");
+    if (inapplicable.length) return claimDependencyResult(claim.id, evidenceIds, obligationIds, "INAPPLICABLE", inapplicable.flatMap(result => result.reasons));
+    const stale = matched.filter(result => result.applicability === "STALE");
+    if (stale.length) return claimDependencyResult(claim.id, evidenceIds, obligationIds, "STALE", stale.flatMap(result => result.reasons));
+    return claimDependencyResult(claim.id, evidenceIds, obligationIds, "REUSABLE", ["EXACT_PROOF_EVIDENCE_DEPENDENCIES_MATCH"]);
+  });
+}
+
+interface GoalEvidenceContextSelector {
+  organizationId: string;
+  workspaceId: string;
+  goalId: string;
+  /** Selects existing authority; no caller-supplied dependency values. */
+  sessionId?: string;
+  /** Injected by the authenticated route, never accepted from its body. */
+  actorMembershipId?: string;
+}
+
+interface VerifiedGoalEvidenceContext {
+  goalVersionId: string;
+  repositoryBindingId: string;
+}
+
+function attestGraphProof(input: GoalEvidenceContextSelector, context: VerifiedGoalEvidenceContext, evidenceId: string, proof: ContradictionSearchProof, observedAt: string): EngineeringEvidenceDependencyAttestationV1 {
+  return createEngineeringEvidenceDependencyAttestationV1({
+    organizationId: input.organizationId, workspaceId: input.workspaceId, goalId: input.goalId,
+    evidenceId, payloadDigest: digest(proof), producerId: GOAL_CLAIM_GRAPH_CONTRADICTION_VERIFIER_ID,
+    observedAt, sourceRevision: proof.sourceRevision, sourceDigest: proof.sourceDigest,
+    dependencies: context,
+    dependencySources: {
+      goalVersionId: { kind: "CLOUD_GOAL_AUTHORITY", sourceRef: `GoalVersion:${context.goalVersionId}` },
+      repositoryBindingId: { kind: "CLOUD_REPOSITORY_BINDING", sourceRef: `GoalRepoBinding:${context.repositoryBindingId}` },
+    },
+  });
+}
+
+async function readVerifiedGoalEvidenceContext(tx: any, input: GoalEvidenceContextSelector): Promise<VerifiedGoalEvidenceContext | null> {
+  if (!input.sessionId && !input.actorMembershipId) return null;
+  if (!input.sessionId || !input.actorMembershipId) throw domain("EVIDENCE_DEPENDENCY_SESSION_REQUIRED", "exact session and authenticated membership are required", 403);
+  const session = await tx.controlSession.findUnique({ where: { id: input.sessionId } });
+  if (!session || session.id !== input.sessionId || session.organizationId !== input.organizationId
+    || session.workspaceId !== input.workspaceId || session.membershipId !== input.actorMembershipId) {
+    throw domain("EVIDENCE_DEPENDENCY_SESSION_MISMATCH", "the selected session is outside authenticated membership scope", 403);
+  }
+  const authority = await readAuthoritativeGoalRepoBindingInTransaction(tx, input.sessionId, 2);
+  if (authority.goal.goalId !== input.goalId) throw domain("EVIDENCE_DEPENDENCY_GOAL_MISMATCH", "the session is bound to a different Goal", 409);
+  return { goalVersionId: authority.goalVersion.goalVersionId, repositoryBindingId: authority.binding.bindingId };
+}
+
+function unprovenEvidenceDependency(evidenceId: string, reason: string, applicability: "NOT_PROVEN" | "STALE" = "NOT_PROVEN"): GoalEvidenceDependencyApplicabilityReadback {
+  const core = { applicability, reasons: [reason] };
+  return { evidenceId, attestation: null, ...core, contentDigest: digest(core) };
+}
+
+/** Interpret only this supported Cloud producer, after revalidating its source. */
+function projectAttestedGraphEvidence(input: {
+  scope: GoalEvidenceContextSelector;
+  context: VerifiedGoalEvidenceContext | null;
+  evidenceItems: readonly EvidenceItem[];
+  evidenceRows: readonly any[];
+  edges: readonly ClaimEvidenceEdge[];
+  contradictionSearch: GoalContradictionSearchReadback;
+  now: number;
+}): GoalEvidenceDependencyApplicabilityReadback[] {
+  return input.evidenceItems.map(evidence => {
+    const raw = evidence.provenance[ENGINEERING_EVIDENCE_DEPENDENCY_ATTESTATION_V1_KEY];
+    if (!Object.prototype.hasOwnProperty.call(evidence.provenance, ENGINEERING_EVIDENCE_DEPENDENCY_ATTESTATION_V1_KEY)) return unprovenEvidenceDependency(evidence.id, "DEPENDENCY_ATTESTATION_MISSING");
+    if (!input.context) return unprovenEvidenceDependency(evidence.id, "DEPENDENCY_AUTHORITY_CONTEXT_REQUIRED");
+    try {
+      const attestation = parseEngineeringEvidenceDependencyAttestationV1(raw);
+      const proof = parseContradictionSearchProof(rawContradictionProof(evidence));
+      const row = input.evidenceRows.find(row => row.id === evidence.id);
+      if (evidence.evidenceClass !== GOAL_CLAIM_GRAPH_CONTRADICTION_EVIDENCE_CLASS_V1
+        || evidence.provenance.kind !== GOAL_CLAIM_GRAPH_CONTRADICTION_EVIDENCE_CLASS_V1
+        || attestation.producerId !== GOAL_CLAIM_GRAPH_CONTRADICTION_VERIFIER_ID
+        || !proof || proof.verifierId !== attestation.producerId
+        || proof.surfaceId !== GOAL_CLAIM_GRAPH_CONTRADICTION_SURFACE_V1
+        || proof.strategyId !== GOAL_CLAIM_GRAPH_CONTRADICTION_STRATEGY_V1
+        || attestation.organizationId !== input.scope.organizationId || attestation.workspaceId !== input.scope.workspaceId
+        || attestation.goalId !== input.scope.goalId || evidence.goalId !== input.scope.goalId
+        || row?.organizationId !== input.scope.organizationId || row?.workspaceId !== input.scope.workspaceId
+        || attestation.evidenceId !== evidence.id || attestation.payloadDigest !== evidence.payloadDigest
+        || digest(proof) !== evidence.payloadDigest || proof.executedAt !== evidence.observedAt
+        || Date.parse(attestation.observedAt) < Date.parse(proof.executedAt) || Date.parse(attestation.observedAt) > input.now
+        || proof.sourceRevision !== attestation.sourceRevision
+        || proof.sourceDigest !== attestation.sourceDigest
+        || Object.keys(attestation.dependencies).length !== 2
+        || attestation.dependencySources.goalVersionId.kind !== "CLOUD_GOAL_AUTHORITY"
+        || attestation.dependencySources.goalVersionId.sourceRef !== `GoalVersion:${attestation.dependencies.goalVersionId}`
+        || attestation.dependencySources.repositoryBindingId.kind !== "CLOUD_REPOSITORY_BINDING"
+        || attestation.dependencySources.repositoryBindingId.sourceRef !== `GoalRepoBinding:${attestation.dependencies.repositoryBindingId}`
+        || (evidence.scope as any)?.goalVersionId !== attestation.dependencies.goalVersionId
+        || (evidence.scope as any)?.claimId !== proof.claimId || (evidence.scope as any)?.requirementId !== proof.requirementId
+        || (evidence.scope as any)?.sourceDigest !== attestation.sourceDigest) {
+        return unprovenEvidenceDependency(evidence.id, "DEPENDENCY_ATTESTATION_INVALID");
+      }
+      const applicability = evaluateEngineeringEvidenceApplicability({ evidence: attestation.dependencies, current: input.context });
+      if (applicability.applicability !== "REUSABLE") return { evidenceId: evidence.id, attestation, ...applicability };
+      const source = input.contradictionSearch.sourceSnapshot;
+      if (!source || input.contradictionSearch.state !== "PROJECTED") return unprovenEvidenceDependency(evidence.id, "DEPENDENCY_SOURCE_NOT_PROVEN");
+      if (source.revision !== attestation.sourceRevision || source.digest !== attestation.sourceDigest) return unprovenEvidenceDependency(evidence.id, "DEPENDENCY_SOURCE_CHANGED", "STALE");
+      const evaluation = input.contradictionSearch.evaluations.find(evaluation => evaluation.requirement.requirementId === proof.requirementId);
+      const evidenceIds = new Set(input.evidenceItems.map(item => item.id));
+      const expectedContradictions = [...new Set(input.edges.filter(edge => edge.claimId === proof.claimId && edge.relation === "CONTRADICTS" && evidenceIds.has(edge.evidenceItemId)).map(edge => edge.evidenceItemId))].sort();
+      if (!evaluation || evaluation.state === "NOT_PROVEN" || evaluation.proof?.proofId !== proof.proofId
+        || canonicalJson(expectedContradictions) !== canonicalJson(proof.contradictionEvidenceIds)
+        || proof.result !== (expectedContradictions.length ? "FOUND_CONTRADICTION" : "NO_CONTRADICTION_FOUND_WITHIN_DECLARED_SURFACE")) {
+        return unprovenEvidenceDependency(evidence.id, "DEPENDENCY_PRODUCER_PROOF_NOT_PROVEN");
+      }
+      return { evidenceId: evidence.id, attestation, ...applicability };
+    } catch {
+      return unprovenEvidenceDependency(evidence.id, "DEPENDENCY_ATTESTATION_INVALID");
+    }
+  });
 }
 
 export type GoalGovernanceConvergenceReadback =
@@ -404,8 +583,28 @@ function projectGoalContradictionSearch(input: {
   };
 }
 
-export async function readGoalClaimGraph(prisma: PrismaClient, input: { organizationId: string; workspaceId: string; goalId: string; goalVersionId?: string; now?: Date | string | number }): Promise<GoalClaimGraphReadback> {
+/** Preserve the newest history row so a rejected proof cannot expose an older
+ * SUPPORTED fallback. Only this dedicated class consumes its producer readback. */
+function qualifyCandidateIntegrityVerifications(verifications: readonly Verification[], evidence: readonly EvidenceItem[], dependencies: readonly GoalEvidenceDependencyApplicabilityReadback[]): Verification[] {
+  return verifications.map(verification => {
+    const candidateIds = verification.evidenceItemIds.filter(id => evidence.some(item => item.id === id && item.evidenceClass === CANDIDATE_INTEGRITY_EVIDENCE_CLASS_V1));
+    if (!candidateIds.some(id => dependencies.filter(value => value.evidenceId === id && value.applicability === "REUSABLE").length !== 1)) return verification;
+    return { ...verification, epistemicState: "UNVERIFIED", classificationReason: "INSUFFICIENT_EVIDENCE", fresh: false };
+  });
+}
+
+type ReadGoalClaimGraphInput = GoalEvidenceContextSelector & { goalVersionId?: string; now?: Date | string | number;
+  jobId?: string; executionRunId?: string; candidateIntegrityApprovedRuntime?: CandidateIntegrityApprovedRuntimeV1 | null };
+
+export async function readGoalClaimGraph(prisma: PrismaClient, input: ReadGoalClaimGraphInput): Promise<GoalClaimGraphReadback> {
   const db = prisma as Db;
+  if (input.sessionId || input.actorMembershipId) {
+    return db.$transaction(async (tx: any) => readGoalClaimGraphSnapshot(tx, input, await readVerifiedGoalEvidenceContext(tx, input)), { isolationLevel: "Serializable" });
+  }
+  return readGoalClaimGraphSnapshot(db, input, null);
+}
+
+async function readGoalClaimGraphSnapshot(db: any, input: ReadGoalClaimGraphInput, context: VerifiedGoalEvidenceContext | null): Promise<GoalClaimGraphReadback> {
   const goal = await db.goal?.findUnique?.({ where: { id: input.goalId } });
   if (!goal || goal.organizationId !== input.organizationId || goal.workspaceId !== input.workspaceId) throw domain("GOAL_NOT_FOUND", "goal is outside the requested scope", 404);
   const [claims, evidenceItems, verifications, edges] = await Promise.all([
@@ -414,10 +613,13 @@ export async function readGoalClaimGraph(prisma: PrismaClient, input: { organiza
     db.verification.findMany({ where: { organizationId: input.organizationId, workspaceId: input.workspaceId, goalId: input.goalId }, orderBy: { evaluatedAt: "asc" } }),
     db.claimEvidenceEdge.findMany({ where: { organizationId: input.organizationId, workspaceId: input.workspaceId, goalId: input.goalId }, orderBy: { createdAt: "asc" } }),
   ]);
-  const semanticClaims = claims.map(claimFromRow);
-  const semanticEvidence = evidenceItems.map(evidenceFromRow);
-  const semanticVerifications = verifications.map(verificationFromRow);
-  const semanticEdges = edges.map(edgeFromRow);
+  const semanticClaims: Claim[] = claims.map(claimFromRow);
+  const semanticEvidence: EvidenceItem[] = evidenceItems.map(evidenceFromRow);
+  const semanticVerifications: Verification[] = verifications.map(verificationFromRow);
+  const semanticEdges: ClaimEvidenceEdge[] = edges.map(edgeFromRow);
+  let evidenceDependencyApplicability: readonly GoalEvidenceDependencyApplicabilityReadback[] = semanticEvidence.map((evidence: EvidenceItem) =>
+    unprovenEvidenceDependency(evidence.id, evidence.provenance[ENGINEERING_EVIDENCE_DEPENDENCY_ATTESTATION_V1_KEY] ? "DEPENDENCY_SOURCE_NOT_PROVEN" : "DEPENDENCY_ATTESTATION_MISSING"));
+  let claimEvidenceApplicability: readonly GoalClaimEvidenceApplicabilityReadback[] = semanticClaims.map(claim => claimDependencyResult(claim.id, [], [], "NOT_PROVEN", ["PROOF_DEPENDENCY_CONTEXT_NOT_PROVEN"]));
   let goalClaimCoverage: GoalClaimCoverageReadback;
   let contradictionSearch: GoalContradictionSearchReadback = {
     state: "NOT_PROVEN",
@@ -454,14 +656,14 @@ export async function readGoalClaimGraph(prisma: PrismaClient, input: { organiza
           goalClaimCoverage = { state: "NOT_PROVEN", reason: "GOAL_CLAIM_GRAPH_CONTRACT_MISMATCH", goalVersionId: version.id, goalVersionDigest: version.contractDigest.toLowerCase(), semanticRevision: Number.isSafeInteger(goal.semanticRevision) ? goal.semanticRevision : null, projection: null };
           contradictionSearch = { state: "NOT_PROVEN", reason: "GOAL_CLAIM_GRAPH_CONTRACT_MISMATCH", sourceSnapshot: null, evaluations: [] };
           goalGovernanceConvergence = unprovenGoalGovernanceConvergence("GOAL_CLAIM_GRAPH_CONTRACT_MISMATCH");
-          return { goalId: input.goalId, claims: semanticClaims, evidenceItems: semanticEvidence, verifications: semanticVerifications, edges: semanticEdges, goalClaimCoverage, contradictionSearch, goalGovernanceConvergence };
+          return { goalId: input.goalId, claims: semanticClaims, evidenceItems: semanticEvidence, verifications: semanticVerifications, edges: semanticEdges, goalClaimCoverage, contradictionSearch, goalGovernanceConvergence, evidenceDependencyApplicability, claimEvidenceApplicability };
         }
         const latestGoal = await db.goal?.findUnique?.({ where: { id: input.goalId } });
         if (!Number.isSafeInteger(goal.semanticRevision) || latestGoal?.semanticRevision !== goal.semanticRevision) {
           goalClaimCoverage = { state: "NOT_PROVEN", reason: "GOAL_SEMANTIC_REVISION_CHANGED", goalVersionId: version.id, goalVersionDigest: version.contractDigest.toLowerCase(), semanticRevision: Number.isSafeInteger(goal.semanticRevision) ? goal.semanticRevision : null, projection: null };
           contradictionSearch = { state: "NOT_PROVEN", reason: "GOAL_SEMANTIC_REVISION_CHANGED", sourceSnapshot: null, evaluations: [] };
           goalGovernanceConvergence = unprovenGoalGovernanceConvergence("GOAL_SEMANTIC_REVISION_CHANGED");
-          return { goalId: input.goalId, claims: semanticClaims, evidenceItems: semanticEvidence, verifications: semanticVerifications, edges: semanticEdges, goalClaimCoverage, contradictionSearch, goalGovernanceConvergence };
+          return { goalId: input.goalId, claims: semanticClaims, evidenceItems: semanticEvidence, verifications: semanticVerifications, edges: semanticEdges, goalClaimCoverage, contradictionSearch, goalGovernanceConvergence, evidenceDependencyApplicability, claimEvidenceApplicability };
         }
         try {
           contradictionSearch = projectGoalContradictionSearch({
@@ -478,21 +680,33 @@ export async function readGoalClaimGraph(prisma: PrismaClient, input: { organiza
         } catch {
           contradictionSearch = { state: "NOT_PROVEN", reason: "CONTRADICTION_SEARCH_PROJECTION_INVALID", sourceSnapshot: null, evaluations: [] };
         }
+        evidenceDependencyApplicability = projectAttestedGraphEvidence({ scope: input, context, evidenceItems: semanticEvidence, evidenceRows: evidenceItems, edges: semanticEdges, contradictionSearch,
+          now: typeof input.now === "number" ? input.now : input.now instanceof Date ? input.now.getTime() : input.now ? Date.parse(input.now) : Date.now() });
+        evidenceDependencyApplicability = await Promise.all(evidenceDependencyApplicability.map(async projection => {
+          const row = evidenceItems.find((item: any) => item.id === projection.evidenceId);
+          if (row?.evidenceClass !== CANDIDATE_INTEGRITY_EVIDENCE_CLASS_V1) return projection;
+          return readCandidateIntegrityEvidenceApplicability(db, { ...input, context, row,
+            approvedRuntime: input.candidateIntegrityApprovedRuntime,
+            now: typeof input.now === "number" ? input.now : input.now instanceof Date ? input.now.getTime() : input.now ? Date.parse(input.now) : Date.now() });
+        }));
         const proofObligations = contract.proofObligations.map(obligation => ({
           ...obligation,
           claimId: semanticClaims.find(claim => claim.id === obligation.claimId)?.id
             ?? semanticClaims.find(claim => claim.claimKey === obligation.claimId)?.id
             ?? obligation.claimId,
         }));
+        const qualifiedVerifications = qualifyCandidateIntegrityVerifications(semanticVerifications, semanticEvidence, evidenceDependencyApplicability);
         const projection = projectGoalClaimCoverage({
           claims: projectionClaims,
           evidenceItems: semanticEvidence,
-          verifications: semanticVerifications,
+          verifications: qualifiedVerifications,
           claimEvidenceEdges: semanticEdges,
           proofObligations,
           now: input.now ?? Date.now(),
         });
         goalClaimCoverage = { state: "PROJECTED", goalVersionId: version.id, goalVersionDigest: version.contractDigest.toLowerCase(), semanticRevision: Number.isSafeInteger(goal.semanticRevision) ? goal.semanticRevision : 0, projection };
+        claimEvidenceApplicability = projectClaimEvidenceApplicability({ claims: projectionClaims, obligations: proofObligations, verifications: qualifiedVerifications,
+          evidenceItems: semanticEvidence, coverage: projection, dependencies: evidenceDependencyApplicability });
         const governanceClaims: GoalScopedClaimGovernanceInput[] = goalContract.acceptanceClaims.map((accepted) => {
           const claim = projectionClaims.find((candidate) => candidate.claimKey === accepted.claimId)!;
           return {
@@ -504,9 +718,9 @@ export async function readGoalClaimGraph(prisma: PrismaClient, input: { organiza
             // EngineeringRealityGovernance evidence. Keep that absence explicit
             // instead of deriving PROVEN from the generic Goal evidence graph.
             governance: null,
-            // Evidence applicability is a separate dependency-aware feed and
-            // is not inferred from Goal claim coverage.
-            evidenceApplicability: null,
+            // Exact proof-evidence applicability is a dependency-aware feed.
+            // It supplies no claim governance or execution authority.
+            evidenceApplicability: claimEvidenceApplicability.find(result => result.claimId === claim.id)?.applicability ?? null,
           };
         });
         const requiredSearches = normalizeContradictionSearchRequirements(goalContract, semanticClaims).requirements;
@@ -527,14 +741,13 @@ export async function readGoalClaimGraph(prisma: PrismaClient, input: { organiza
     goalClaimCoverage = { state: "NOT_PROVEN", reason: "GOAL_CLAIM_COVERAGE_INVALID", goalVersionId: null, goalVersionDigest: null, semanticRevision: Number.isSafeInteger(goal.semanticRevision) ? goal.semanticRevision : null, projection: null };
     contradictionSearch = { state: "NOT_PROVEN", reason: "GOAL_CLAIM_GRAPH_READBACK_INVALID", sourceSnapshot: null, evaluations: [] };
     goalGovernanceConvergence = unprovenGoalGovernanceConvergence("GOAL_CLAIM_GRAPH_READBACK_INVALID");
+    evidenceDependencyApplicability = semanticEvidence.map((evidence: EvidenceItem) => unprovenEvidenceDependency(evidence.id, "DEPENDENCY_SOURCE_NOT_PROVEN"));
+    claimEvidenceApplicability = semanticClaims.map(claim => claimDependencyResult(claim.id, [], [], "NOT_PROVEN", ["PROOF_DEPENDENCY_CONTEXT_NOT_PROVEN"]));
   }
-  return { goalId: input.goalId, claims: semanticClaims, evidenceItems: semanticEvidence, verifications: semanticVerifications, edges: semanticEdges, goalClaimCoverage, contradictionSearch, goalGovernanceConvergence };
+  return { goalId: input.goalId, claims: semanticClaims, evidenceItems: semanticEvidence, verifications: semanticVerifications, edges: semanticEdges, goalClaimCoverage, contradictionSearch, goalGovernanceConvergence, evidenceDependencyApplicability, claimEvidenceApplicability };
 }
 
-export interface ExecuteGoalClaimGraphContradictionSearchesInput {
-  organizationId: string;
-  workspaceId: string;
-  goalId: string;
+export interface ExecuteGoalClaimGraphContradictionSearchesInput extends GoalEvidenceContextSelector {
   now?: Date | string | number;
 }
 
@@ -564,6 +777,7 @@ export async function scanGoalClaimGraphContradictions(
       throw domain("GOAL_NOT_FOUND", "goal is outside the requested scope", 404);
     }
     if (goal.status !== "ACTIVE") throw domain("GOAL_NOT_ACTIVE", "contradiction proofs can only be recorded for an ACTIVE Goal", 409);
+    const dependencyContext = await readVerifiedGoalEvidenceContext(tx, input);
 
     const version = await tx.goalVersion?.findFirst?.({
       where: { goalId: input.goalId, organizationId: input.organizationId, workspaceId: input.workspaceId, status: "ACTIVE" },
@@ -584,6 +798,7 @@ export async function scanGoalClaimGraphContradictions(
       throw domain("GOAL_VERSION_CONTRACT_INVALID", "the active GoalContractV2 digest is invalid", 409);
     }
     const goalContract = contract as GoalContractPayloadV2;
+    if (dependencyContext && dependencyContext.goalVersionId !== version.id) throw domain("EVIDENCE_DEPENDENCY_GOAL_VERSION_MISMATCH", "the selected session does not bind the current active GoalVersion", 409);
     const [claimRows, evidenceRows, verificationRows, edgeRows] = await Promise.all([
       tx.claim.findMany({ where: { organizationId: input.organizationId, workspaceId: input.workspaceId, goalId: input.goalId }, orderBy: { createdAt: "asc" } }),
       tx.evidenceItem.findMany({ where: { organizationId: input.organizationId, workspaceId: input.workspaceId, goalId: input.goalId }, orderBy: { observedAt: "asc" } }),
@@ -617,23 +832,51 @@ export async function scanGoalClaimGraphContradictions(
       if (unresolvedRequirementIds.has(requirement.requirementId)
         || requirement.surfaceId !== GOAL_CLAIM_GRAPH_CONTRADICTION_SURFACE_V1
         || requirement.strategyId !== GOAL_CLAIM_GRAPH_CONTRADICTION_STRATEGY_V1) continue;
-      const existingCurrent = evidenceItems
-        .filter((evidence) => evidence.evidenceClass === GOAL_CLAIM_GRAPH_CONTRADICTION_EVIDENCE_CLASS_V1)
-        .map((evidence) => parseContradictionSearchProof(rawContradictionProof(evidence)))
-        .filter((proof): proof is ContradictionSearchProof => Boolean(proof))
-        .filter((proof) => proof.requirementId === requirement.requirementId
-          && proof.surfaceId === GOAL_CLAIM_GRAPH_CONTRADICTION_SURFACE_V1
-          && proof.strategyId === GOAL_CLAIM_GRAPH_CONTRADICTION_STRATEGY_V1
-          && proof.verifierId === GOAL_CLAIM_GRAPH_CONTRADICTION_VERIFIER_ID
-          && proof.sourceRevision === sourceSnapshot.revision
-          && proof.sourceDigest === sourceSnapshot.digest);
-      if (existingCurrent.length > 0) continue;
-
       const contradictionEvidenceIds = [...new Set(edges
         .filter((edge) => edge.claimId === requirement.claimId
           && edge.relation === "CONTRADICTS"
           && evidenceIds.has(edge.evidenceItemId))
         .map((edge) => edge.evidenceItemId))].sort();
+      const existingCurrent = evidenceItems
+        .filter((evidence) => evidence.evidenceClass === GOAL_CLAIM_GRAPH_CONTRADICTION_EVIDENCE_CLASS_V1)
+        .map(evidence => ({ evidence, proof: parseContradictionSearchProof(rawContradictionProof(evidence)) }))
+        .filter((entry): entry is { evidence: EvidenceItem; proof: ContradictionSearchProof } => Boolean(entry.proof))
+        .filter(({ proof }) => proof.requirementId === requirement.requirementId
+          && proof.surfaceId === GOAL_CLAIM_GRAPH_CONTRADICTION_SURFACE_V1
+          && proof.strategyId === GOAL_CLAIM_GRAPH_CONTRADICTION_STRATEGY_V1
+          && proof.verifierId === GOAL_CLAIM_GRAPH_CONTRADICTION_VERIFIER_ID
+          && proof.sourceRevision === sourceSnapshot.revision
+          && proof.sourceDigest === sourceSnapshot.digest);
+      if (existingCurrent.length > 0) {
+        if (!dependencyContext || existingCurrent.length !== 1) continue;
+        const { evidence, proof } = existingCurrent[0];
+        const row = evidenceRows.find((row: any) => row.id === evidence.id);
+        // A fresh scan re-attests today's verified binding. It does not rewrite
+        // the historical proof/payload/time or create duplicate search proofs.
+        if (row?.organizationId !== input.organizationId || row?.workspaceId !== input.workspaceId || evidence.goalId !== input.goalId
+          || evidence.provenance.kind !== GOAL_CLAIM_GRAPH_CONTRADICTION_EVIDENCE_CLASS_V1
+          || digest(proof) !== evidence.payloadDigest || proof.executedAt !== evidence.observedAt || Date.parse(proof.executedAt) > nowMs
+          || proof.claimId !== requirement.claimId || (evidence.scope as any)?.goalVersionId !== version.id
+          || (evidence.scope as any)?.claimId !== proof.claimId || (evidence.scope as any)?.requirementId !== proof.requirementId
+          || (evidence.scope as any)?.sourceDigest !== sourceSnapshot.digest
+          || canonicalJson(proof.contradictionEvidenceIds) !== canonicalJson(contradictionEvidenceIds)
+          || proof.result !== (contradictionEvidenceIds.length ? "FOUND_CONTRADICTION" : "NO_CONTRADICTION_FOUND_WITHIN_DECLARED_SURFACE")) continue;
+        if (Object.prototype.hasOwnProperty.call(evidence.provenance, ENGINEERING_EVIDENCE_DEPENDENCY_ATTESTATION_V1_KEY)) {
+          const projected = projectAttestedGraphEvidence({ scope: input, context: dependencyContext, evidenceItems, evidenceRows, edges,
+            contradictionSearch: projectGoalContradictionSearch({ contract: goalContract, goalId: input.goalId, goalVersionId: version.id, goalVersionDigest: version.contractDigest.toLowerCase(), claims, evidenceItems, verifications, edges, now: nowMs }), now: nowMs })
+            .find(item => item.evidenceId === evidence.id)!;
+          if (projected.applicability === "REUSABLE" || projected.applicability === "NOT_PROVEN") continue;
+        }
+        const attestation = attestGraphProof(input, dependencyContext, evidence.id, proof, executedAt);
+        const updated = await tx.evidenceItem.updateMany({
+          where: { id: evidence.id, organizationId: input.organizationId, workspaceId: input.workspaceId, goalId: input.goalId,
+            payloadDigest: evidence.payloadDigest, provenance: { equals: evidence.provenance } },
+          data: { provenance: { ...evidence.provenance, [ENGINEERING_EVIDENCE_DEPENDENCY_ATTESTATION_V1_KEY]: attestation } },
+        });
+        if (updated.count !== 1) throw domain("EVIDENCE_DEPENDENCY_SOURCE_CHANGED", "the existing producer record changed during attestation", 409);
+        createdProof = true;
+        continue;
+      }
       const proof: ContradictionSearchProof = {
         contractVersion: CONTRADICTION_SEARCH_PROOF_VERSION,
         proofId: randomUUID(),
@@ -650,17 +893,21 @@ export async function scanGoalClaimGraphContradictions(
           : "NO_CONTRADICTION_FOUND_WITHIN_DECLARED_SURFACE",
         contradictionEvidenceIds,
       };
+      const evidenceId = randomUUID();
+      const payloadDigest = digest(proof);
+      const attestation = dependencyContext ? attestGraphProof(input, dependencyContext, evidenceId, proof, executedAt) : null;
       await tx.evidenceItem.create({
         data: {
-          id: randomUUID(),
+          id: evidenceId,
           organizationId: input.organizationId,
           workspaceId: input.workspaceId,
           goalId: input.goalId,
           evidenceClass: GOAL_CLAIM_GRAPH_CONTRADICTION_EVIDENCE_CLASS_V1,
-          payloadDigest: digest(proof),
+          payloadDigest,
           observedAt: new Date(executedAt),
           freshnessExpiresAt: null,
-          provenance: { kind: GOAL_CLAIM_GRAPH_CONTRADICTION_EVIDENCE_CLASS_V1, contradictionSearchProof: proof },
+          provenance: { kind: GOAL_CLAIM_GRAPH_CONTRADICTION_EVIDENCE_CLASS_V1, contradictionSearchProof: proof,
+            ...(attestation ? { [ENGINEERING_EVIDENCE_DEPENDENCY_ATTESTATION_V1_KEY]: attestation } : {}) },
           scope: { goalVersionId: version.id, claimId: requirement.claimId, requirementId: requirement.requirementId, sourceDigest: sourceSnapshot.digest },
           sourceRef: null,
           artifactRefs: [],
@@ -671,7 +918,7 @@ export async function scanGoalClaimGraphContradictions(
     if (createdProof) await touchGoal(tx, input.goalId, input.organizationId, input.workspaceId);
   }, { isolationLevel: "Serializable" });
 
-  return readGoalClaimGraph(db, { organizationId: input.organizationId, workspaceId: input.workspaceId, goalId: input.goalId, now: nowMs });
+  return readGoalClaimGraph(db, { ...input, now: nowMs });
 }
 
 function obligationsFromContract(contract: VersionedGoalContractPayload): readonly GoalProofObligation[] {
@@ -706,12 +953,22 @@ async function persistGoalClosureInTransaction(tx: any, input: GoalClosurePersis
   await lockGoalForClosure(tx, input.goalId, input.organizationId, input.workspaceId);
   const goal = await scopeGoal(tx, input.goalId, input.organizationId, input.workspaceId);
   let obligations: readonly GoalProofObligation[] = [];
+  let closureGoalVersionId = input.goalVersionId;
   if (input.goalVersionId) {
     const version = await tx.goalVersion.findUnique({ where: { id: input.goalVersionId } });
     if (!version || version.goalId !== input.goalId || version.organizationId !== input.organizationId || version.workspaceId !== input.workspaceId) throw domain("GOAL_VERSION_NOT_FOUND", "GoalVersion is outside the Goal scope", 404);
     try { obligations = obligationsFromContract(parseGoalContractPayloadByVersion(version.contractPayload, version.contractSchemaVersion)); } catch { throw domain("GOAL_VERSION_CONTRACT_INVALID", "GoalVersion contract is invalid", 409); }
+  } else {
+    // The closure graph already resolves the current ACTIVE GoalVersion. Use
+    // that same Cloud-owned version to retain every immutable proof obligation
+    // when callers omit the optional selector.
+    const version = await tx.goalVersion.findFirst?.({ where: { goalId: input.goalId, organizationId: input.organizationId, workspaceId: input.workspaceId, status: "ACTIVE" }, orderBy: { version: "desc" } });
+    if (version) {
+      closureGoalVersionId = version.id;
+      try { obligations = obligationsFromContract(parseGoalContractPayloadByVersion(version.contractPayload, version.contractSchemaVersion)); } catch { throw domain("GOAL_VERSION_CONTRACT_INVALID", "GoalVersion contract is invalid", 409); }
+    }
   }
-  const graph = await readGoalClaimGraph(tx, input);
+  const graph = await readGoalClaimGraph(tx, { ...input, goalVersionId: closureGoalVersionId });
   let resourceBalances: readonly ResourceBalance[] = [];
   if (tx.resourceLedgerEntry?.findMany) {
     const rows = await tx.resourceLedgerEntry.findMany({ where: { organizationId: input.organizationId, workspaceId: input.workspaceId, goalId: input.goalId }, orderBy: { occurredAt: "asc" } });
@@ -729,7 +986,9 @@ async function persistGoalClosureInTransaction(tx: any, input: GoalClosurePersis
       ?? graph.claims.find((claim) => claim.claimKey === obligation.claimId)?.id
       ?? obligation.claimId,
   }));
-  const result = evaluateGoalClosure({ ...graph, ...input, proofObligations: obligations, resourceBalances });
+  const result = evaluateGoalClosure({ ...input, ...graph, claimEvidenceEdges: graph.edges,
+    verifications: qualifyCandidateIntegrityVerifications(graph.verifications, graph.evidenceItems, graph.evidenceDependencyApplicability),
+    proofObligations: obligations, resourceBalances });
   const closureAdmission = evaluateGoalClosureAdmission({ goalState: goal.status, closureAuthorityValid: true }, result.accepted);
   if (result.accepted && closureAdmission.decision !== "EXECUTABLE") {
     throw domain("GOAL_CLOSURE_ADMISSION_NOT_EXECUTABLE", `closure admission resolved to ${closureAdmission.decision}`, 409);

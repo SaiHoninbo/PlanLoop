@@ -115,17 +115,18 @@ test("a terminal notification racing the turn/start response is buffered and sti
   assert.equal(executionHost.currentState, "TERMINAL");
 });
 
-test("terminal proof carries bounded test/build outcomes from completed command items on the same turn", async () => {
+test("terminal proof carries aggregate summaries plus bounded non-authoritative command observations", async () => {
   const { host: executionHost, transport } = host();
   await executionHost.start();
   await executionHost.startTurn([{ type: "text", text: "verify" }]);
-  transport.emit({ method: "item/completed", params: { threadId: "thread-1", turnId: "turn-1", item: { type: "commandExecution", command: ["pnpm", "test"], status: "completed", exitCode: 0, aggregatedOutput: "do not retain this output" } } });
-  transport.emit({ method: "item/completed", params: { threadId: "thread-1", turnId: "turn-1", item: { type: "commandExecution", command: ["pnpm", "run", "build"], status: "completed", exitCode: 2 } } });
-  transport.emit({ method: "item/completed", params: { threadId: "thread-1", turnId: "other-turn", item: { type: "commandExecution", command: ["pnpm", "test"], status: "completed", exitCode: 0 } } });
+  transport.emit({ method: "item/completed", params: { threadId: "thread-1", turnId: "turn-1", item: { id: "item-test", type: "commandExecution", command: ["pnpm", "test"], status: "completed", exitCode: 0, aggregatedOutput: "do not retain this output" } } });
+  transport.emit({ method: "item/completed", params: { threadId: "thread-1", turnId: "turn-1", item: { id: "item-build", type: "commandExecution", command: ["pnpm", "run", "build"], status: "completed", exitCode: 2 } } });
+  transport.emit({ method: "item/completed", params: { threadId: "thread-1", turnId: "other-turn", item: { id: "item-wrong-turn", type: "commandExecution", command: ["pnpm", "test"], status: "completed", exitCode: 0 } } });
   transport.emit({ method: "turn/completed", params: { threadId: "thread-1", turn: { id: "turn-1", status: "completed" } } });
 
   const proof = await executionHost.waitForTerminal(1000);
-  assert.deepEqual(proof, {
+  const { commandObservations, ...legacyProof } = proof;
+  assert.deepEqual(legacyProof, {
     threadId: "thread-1",
     turnId: "turn-1",
     status: "completed",
@@ -133,6 +134,26 @@ test("terminal proof carries bounded test/build outcomes from completed command 
     buildSummary: "Observed 1 build command completion(s): 0 exit 0, 1 non-zero or failed, 0 without an exit code.",
   });
   assert.equal(JSON.stringify(proof).includes("do not retain this output"), false);
+  assert.equal(commandObservations?.testEvidenceDisposition, "NOT_PROVEN");
+  assert.deepEqual(commandObservations?.observations.map(item => item.itemId), ["item-build", "item-test"]);
+  assert.equal(commandObservations?.observations.length, 2);
+  assert.equal(commandObservations?.observations.some(item => item.itemId === "item-wrong-turn"), false);
+});
+
+test("conflicting replay is discarded and cannot resurrect a command observation", async () => {
+  const now = () => Date.parse("2026-09-24T01:02:03.000Z");
+  const transport = new FakeTransport();
+  const executionHost = new CodexExecutionHost({ binding, repository, lease, transport, admission: new FailClosedAdmission(), repositoryPath: "/private/tmp/disposable", commandObservationNow: now });
+  await executionHost.start();
+  await executionHost.startTurn([{ type: "text", text: "verify" }]);
+  transport.emit({ method: "item/completed", params: { threadId: "thread-1", turnId: "turn-1", item: { id: "item-1", type: "commandExecution", command: ["pnpm", "test"], status: "completed", exitCode: 0 } } });
+  transport.emit({ method: "item/completed", params: { threadId: "thread-1", turnId: "turn-1", item: { id: "item-1", type: "commandExecution", command: ["pnpm", "test"], status: "failed", exitCode: 1 } } });
+  transport.emit({ method: "item/completed", params: { threadId: "thread-1", turnId: "turn-1", item: { id: "item-1", type: "commandExecution", command: ["pnpm", "test"], status: "completed", exitCode: 0 } } });
+  transport.emit({ method: "turn/completed", params: { threadId: "thread-1", turn: { id: "turn-1", status: "completed" } } });
+  const proof = await executionHost.waitForTerminal(1000);
+  assert.equal(proof.commandObservations?.observations.length, 0);
+  assert.equal(proof.commandObservations?.discardedCount, 1);
+  assert.equal(proof.commandObservations?.testEvidenceDisposition, "NOT_PROVEN");
 });
 
 test("process death during a nonterminal turn is NOT_PROVEN and blocks replacement", async () => {

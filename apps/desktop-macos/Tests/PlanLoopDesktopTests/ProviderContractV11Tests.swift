@@ -155,6 +155,7 @@ struct ProviderContractV11Tests {
             terminalProofDigest: value.terminalProofDigest,
             custodyRevision: value.custodyRevision,
             baselineCommit: value.baselineCommit,
+            expectedCommitTreeOid: value.expectedCommitTreeOid,
             escrowDigest: value.escrowDigest,
             diffSha256: value.diffSha256,
             changedPathsDigest: value.changedPathsDigest,
@@ -341,6 +342,7 @@ private struct GoalGitCustodyObservationFixture: Decodable {
         let terminalProofDigest: String
         let custodyRevision: Int
         let baselineCommit: String
+        let expectedCommitTreeOid: String
         let escrowDigest: String
         let diffSha256: String
         let changedPathsDigest: String

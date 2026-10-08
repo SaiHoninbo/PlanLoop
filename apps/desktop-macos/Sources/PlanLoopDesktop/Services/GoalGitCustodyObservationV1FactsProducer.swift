@@ -17,6 +17,24 @@ enum GoalGitCustodyObservationV1FactsProducerError: Error {
     case invalidFacts
 }
 
+/// A bounded readback supplied by a local Git adapter after an exact commit.
+/// This value is evidence input only; constructing it never invokes Git.
+struct GoalGitCustodyPostCommitReadbackV1: Codable, Equatable, Sendable {
+    let currentHead: String
+    let canonicalHead: String
+    let committedSha: String
+    let commitTree: String
+    let expectedParent: String
+    let canonicalAncestors: [String]
+    let uniqueCommits: [String]
+    let indexState: String
+    let worktreeState: String
+    let worktreeStatusDigest: String
+    let changedPaths: [String]
+    let changedPathsDigest: String
+    let candidateContentDigest: String
+}
+
 /// Composes a bounded, unsigned Cloud custody projection from the exact
 /// admission observation, isolated workspace terminal observation, PM V2
 /// decision, local E1 bytes readback, and Cloud accepted-escrow readback.
@@ -27,6 +45,7 @@ enum GoalGitCustodyObservationV1FactsProducer {
         pmAcceptance: EngineeringExecutionPmAcceptanceReadback,
         localCandidate: AcceptedCandidateEscrowLocalCandidateV1,
         acceptedAuthority: AcceptedCandidateEscrowAuthorityReadback,
+        expectedCommitTreeOid: String,
         requestId: String = UUID().uuidString.lowercased(),
         nonce: String = UUID().uuidString.lowercased(),
         now: Date = Date(),
@@ -41,6 +60,7 @@ enum GoalGitCustodyObservationV1FactsProducer {
               let branchRef = workspace.branchRef,
               workspace.worktreeState == "DIRTY",
               workspace.indexState != "UNKNOWN",
+              expectedCommitTreeOid.range(of: "^(?:[a-f0-9]{40}|[a-f0-9]{64})$", options: .regularExpression) != nil,
               workspace.currentHead.caseInsensitiveCompare(terminalContext.canonicalHead) == .orderedSame,
               workspace.currentHead.caseInsensitiveCompare(terminalContext.expectedHead) == .orderedSame,
               workspaceIdentity.pathDigest.caseInsensitiveCompare(repository.worktreeIdentity.pathDigest) != .orderedSame,
@@ -174,6 +194,7 @@ enum GoalGitCustodyObservationV1FactsProducer {
             terminalProofDigest: terminalContext.terminalProofDigest.lowercased(),
             custodyRevision: acceptedAuthority.custodyRevision,
             baselineCommit: terminalContext.expectedHead.lowercased(),
+            expectedCommitTreeOid: expectedCommitTreeOid.lowercased(),
             escrowDigest: acceptedAuthority.acceptedEscrowDigest.lowercased(),
             diffSha256: localCandidate.acceptedDiffSha256.lowercased(),
             changedPathsDigest: terminalContext.changedPathsDigest.lowercased(),
@@ -185,6 +206,178 @@ enum GoalGitCustodyObservationV1FactsProducer {
             throw GoalGitCustodyObservationV1FactsProducerError.invalidFacts
         }
         return ValidatedUnsignedGoalGitCustodyObservationV1(facts: facts)
+    }
+
+    /// Produces a second, unsigned custody observation from a fresh local Git
+    /// readback and a short-lived exact COMMIT_ELIGIBLE admission. Cloud still
+    /// derives all proof booleans. No signing, HTTP, or Git mutation occurs here.
+    static func producePostCommit(
+        from original: GoalGitCustodyObservationV1Facts,
+        admission: GoalGitCustodyCommitActionAdmissionV1,
+        readback: GoalGitCustodyPostCommitReadbackV1,
+        requestId: String = UUID().uuidString.lowercased(),
+        nonce: String = UUID().uuidString.lowercased(),
+        now: Date = Date(),
+    ) throws -> ValidatedUnsignedGoalGitCustodyObservationV1 {
+        let digestPattern = "^[a-f0-9]{64}$"
+        let terminalContextKey = "\(original.engineeringExecutionJobId.lowercased()):\(original.executionRunId.lowercased())"
+        guard CloudDeviceClient.isValidGoalGitCustodyObservation(original),
+              admission.isFresh(at: now),
+              admission.terminalContextKey == terminalContextKey,
+              admission.stateMatchesCommitEligible,
+              admission.jobId == original.engineeringExecutionJobId,
+              admission.executionRunId == original.executionRunId,
+              admission.writerLeaseId == original.writerLeaseId,
+              admission.writerEpoch > 0,
+              admission.writerFencingToken > 0,
+              admission.expectedCommitTreeOid.caseInsensitiveCompare(original.expectedCommitTreeOid) == .orderedSame,
+              // The current Cloud custody revision belongs to the action
+              // receipt; `original.custodyRevision` belongs to the accepted
+              // candidate authority. They are distinct revision domains.
+              admission.baselineCommit.caseInsensitiveCompare(original.baselineCommit) == .orderedSame,
+              admission.candidateContentDigest.caseInsensitiveCompare(original.observation.currentCandidateBytesDigest) == .orderedSame,
+              admission.changedPathsDigest.caseInsensitiveCompare(original.changedPathsDigest) == .orderedSame,
+              admission.requestDigest.range(of: digestPattern, options: .regularExpression) != nil,
+              admission.observationBindingDigest.range(of: digestPattern, options: .regularExpression) != nil else {
+            throw GoalGitCustodyObservationV1FactsProducerError.identityMismatch
+        }
+
+        let facts = try makePostCommitFacts(
+            from: original,
+            readback: readback,
+            requestId: requestId,
+            nonce: nonce,
+            now: now,
+        )
+        return ValidatedUnsignedGoalGitCustodyObservationV1(facts: facts)
+    }
+
+    /// Revalidates a persisted signed request against the exact post-commit
+    /// readback without minting a new commit admission. This is used only for
+    /// idempotent retry after an ambiguous POST; Cloud still verifies the
+    /// original device signature.
+    static func postCommitFactsMatch(
+        _ facts: GoalGitCustodyObservationV1Facts,
+        from original: GoalGitCustodyObservationV1Facts,
+        readback: GoalGitCustodyPostCommitReadbackV1,
+    ) -> Bool {
+        let formatter = postCommitTimestampFormatter()
+        guard let issuedAt = formatter.date(from: facts.issuedAt),
+              formatter.string(from: issuedAt) == facts.issuedAt,
+              let expected = try? makePostCommitFacts(
+                from: original,
+                readback: readback,
+                requestId: facts.requestId,
+                nonce: facts.nonce,
+                now: issuedAt,
+              ) else { return false }
+        return expected == facts
+    }
+
+    private static func makePostCommitFacts(
+        from original: GoalGitCustodyObservationV1Facts,
+        readback: GoalGitCustodyPostCommitReadbackV1,
+        requestId: String,
+        nonce: String,
+        now: Date,
+    ) throws -> GoalGitCustodyObservationV1Facts {
+        let previous = original.observation
+        let commitPattern = "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
+        let digestPattern = "^[a-f0-9]{64}$"
+        let shaValues = [readback.currentHead, readback.canonicalHead, readback.committedSha,
+                         readback.commitTree, readback.expectedParent, readback.candidateContentDigest]
+        guard CloudDeviceClient.isValidGoalGitCustodyObservation(original),
+              shaValues.allSatisfy({ $0.range(of: commitPattern, options: .regularExpression) != nil }),
+              readback.expectedParent.caseInsensitiveCompare(original.baselineCommit) == .orderedSame,
+              readback.commitTree.caseInsensitiveCompare(original.expectedCommitTreeOid) == .orderedSame,
+              readback.committedSha.caseInsensitiveCompare(readback.canonicalHead) == .orderedSame,
+              readback.currentHead.caseInsensitiveCompare(readback.canonicalHead) == .orderedSame,
+              readback.canonicalAncestors.count <= 256,
+              Set(readback.canonicalAncestors.map { $0.lowercased() }).count == readback.canonicalAncestors.count,
+              readback.canonicalAncestors.allSatisfy({ $0.range(of: commitPattern, options: .regularExpression) != nil }),
+              readback.canonicalAncestors.contains(where: { $0.caseInsensitiveCompare(original.baselineCommit) == .orderedSame }),
+              readback.uniqueCommits == [readback.committedSha.lowercased()],
+              readback.indexState == "EMPTY",
+              ["CLEAN", "DIRTY"].contains(readback.worktreeState),
+              readback.worktreeStatusDigest.range(of: digestPattern, options: .regularExpression) != nil,
+              readback.changedPaths == previous.changedPaths,
+              readback.changedPathsDigest.caseInsensitiveCompare(original.changedPathsDigest) == .orderedSame,
+              readback.candidateContentDigest.caseInsensitiveCompare(previous.currentCandidateBytesDigest) == .orderedSame,
+              UUID(uuidString: requestId) != nil,
+              UUID(uuidString: nonce) != nil else {
+            throw GoalGitCustodyObservationV1FactsProducerError.identityMismatch
+        }
+
+        let issuedAtFormatter = ISO8601DateFormatter()
+        issuedAtFormatter.timeZone = TimeZone(secondsFromGMT: 0)
+        issuedAtFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let observation = GoalGitCustodyObservationV1Observation(
+            branchRef: previous.branchRef,
+            worktreeStatusDigest: readback.worktreeStatusDigest.lowercased(),
+            worktreeState: readback.worktreeState,
+            indexState: readback.indexState,
+            currentHead: readback.currentHead.lowercased(),
+            canonicalHead: readback.canonicalHead.lowercased(),
+            remoteHead: nil,
+            committedSha: readback.committedSha.lowercased(),
+            commitTree: readback.commitTree.lowercased(),
+            expectedParent: readback.expectedParent.lowercased(),
+            canonicalAncestors: readback.canonicalAncestors.map { $0.lowercased() },
+            remoteAncestors: [],
+            uniqueCommits: readback.uniqueCommits.map { $0.lowercased() },
+            changedPaths: readback.changedPaths,
+            changedPathsDigest: readback.changedPathsDigest.lowercased(),
+            currentCandidateBytesDigest: previous.currentCandidateBytesDigest.lowercased(),
+            escrowBytesDigest: previous.escrowBytesDigest.lowercased(),
+            escrowStorageClass: previous.escrowStorageClass,
+            escrowManifestDigest: previous.escrowManifestDigest,
+            remoteObservedAt: nil,
+            integrationContainment: "UNKNOWN",
+            remoteContainment: "UNKNOWN",
+            retirementObservedAt: nil,
+            retirementReferenceDigest: nil,
+        )
+        let facts = GoalGitCustodyObservationV1Facts(
+            organizationId: original.organizationId,
+            workspaceId: original.workspaceId,
+            sessionId: original.sessionId,
+            deviceId: original.deviceId,
+            intentId: original.intentId,
+            repositoryId: original.repositoryId,
+            goalId: original.goalId,
+            goalVersionId: original.goalVersionId,
+            repositoryBindingId: original.repositoryBindingId,
+            branch: original.branch,
+            head: original.head,
+            statusDigest: original.statusDigest,
+            worktreeIdentity: original.worktreeIdentity,
+            requestId: requestId.lowercased(),
+            nonce: nonce.lowercased(),
+            issuedAt: issuedAtFormatter.string(from: now),
+            engineeringExecutionJobId: original.engineeringExecutionJobId,
+            executionRunId: original.executionRunId,
+            writerLeaseId: original.writerLeaseId,
+            terminalProofDigest: original.terminalProofDigest,
+            custodyRevision: original.custodyRevision,
+            baselineCommit: original.baselineCommit,
+            expectedCommitTreeOid: original.expectedCommitTreeOid,
+            escrowDigest: original.escrowDigest,
+            diffSha256: original.diffSha256,
+            changedPathsDigest: original.changedPathsDigest,
+            observation: observation,
+        )
+        guard CloudDeviceClient.isValidGoalGitCustodyObservation(facts),
+              facts.observation.currentCandidateBytesDigest == facts.observation.escrowBytesDigest else {
+            throw GoalGitCustodyObservationV1FactsProducerError.invalidFacts
+        }
+        return facts
+    }
+
+    private static func postCommitTimestampFormatter() -> ISO8601DateFormatter {
+        let formatter = ISO8601DateFormatter()
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
     }
 
     static func addingExternalDurableAdmission(
@@ -251,6 +444,7 @@ enum GoalGitCustodyObservationV1FactsProducer {
             terminalProofDigest: current.terminalProofDigest,
             custodyRevision: current.custodyRevision,
             baselineCommit: current.baselineCommit,
+            expectedCommitTreeOid: current.expectedCommitTreeOid,
             escrowDigest: current.escrowDigest,
             diffSha256: current.diffSha256,
             changedPathsDigest: current.changedPathsDigest,

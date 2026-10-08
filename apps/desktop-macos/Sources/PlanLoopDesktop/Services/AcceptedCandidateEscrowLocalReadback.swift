@@ -21,6 +21,16 @@ enum AcceptedCandidateEscrowLocalReadbackError: Error {
 /// Rehydrates only one exact E1 object and returns a metadata-only projection.
 /// Candidate bytes remain local and are never encoded into the Cloud request.
 struct AcceptedCandidateEscrowLocalReadbackV1 {
+    private struct VerifiedBytes {
+        let metadata: AcceptedCandidateEscrowLocalCandidateV1
+        var patch: Data
+        var files: [(path: String, bytes: Data)]
+
+        mutating func clear() {
+            patch.resetBytes(in: 0..<patch.count)
+            for index in files.indices { files[index].bytes.resetBytes(in: 0..<files[index].bytes.count) }
+        }
+    }
     private struct Manifest: Decodable {
         struct File: Decodable {
             let path: String
@@ -52,6 +62,32 @@ struct AcceptedCandidateEscrowLocalReadbackV1 {
         expectedCandidateContentDigest: String,
         expectedChangedPathsDigest: String,
     ) throws -> AcceptedCandidateEscrowLocalCandidateV1 {
+        var bytes = try readBytes(rootURL: rootURL, terminalContext: terminalContext, expectedCandidateContentDigest: expectedCandidateContentDigest, expectedChangedPathsDigest: expectedChangedPathsDigest)
+        defer { bytes.clear() }
+        return bytes.metadata
+    }
+
+    /// Local verifier-only callback. Reuses every E1 admission/readback check;
+    /// raw candidate material is not added to a context, DTO, or persistence.
+    @MainActor
+    static func withVerifiedBytes<T>(
+        rootURL: URL,
+        terminalContext: DesktopVerifiedTerminalExecutionContext,
+        expectedCandidateContentDigest: String,
+        expectedChangedPathsDigest: String,
+        consume: (AcceptedCandidateEscrowLocalCandidateV1, Data, [(path: String, bytes: Data)]) async throws -> T,
+    ) async throws -> T {
+        var bytes = try readBytes(rootURL: rootURL, terminalContext: terminalContext, expectedCandidateContentDigest: expectedCandidateContentDigest, expectedChangedPathsDigest: expectedChangedPathsDigest)
+        defer { bytes.clear() }
+        return try await consume(bytes.metadata, bytes.patch, bytes.files)
+    }
+
+    private static func readBytes(
+        rootURL: URL,
+        terminalContext: DesktopVerifiedTerminalExecutionContext,
+        expectedCandidateContentDigest: String,
+        expectedChangedPathsDigest: String,
+    ) throws -> VerifiedBytes {
         guard terminalContext.isValid,
               let terminalCandidateDigest = terminalContext.candidateContentDigest,
               terminalCandidateDigest.caseInsensitiveCompare(expectedCandidateContentDigest) == .orderedSame,
@@ -162,13 +198,14 @@ struct AcceptedCandidateEscrowLocalReadbackV1 {
             throw AcceptedCandidateEscrowLocalReadbackError.identityMismatch
         }
         let patchDigest = SHA256.hash(data: binaryPatch).map { String(format: "%02x", $0) }.joined()
-        return AcceptedCandidateEscrowLocalCandidateV1(
+        let metadata = AcceptedCandidateEscrowLocalCandidateV1(
             candidateContentDigest: actualCandidateDigest,
             acceptedDiffSha256: patchDigest,
             changedPathsDigest: expectedChangedPathsDigest.lowercased(),
             changedPaths: changedPaths,
             files: identities,
         )
+        return VerifiedBytes(metadata: metadata, patch: binaryPatch, files: fileBytes)
     }
 
     private static func bindingDirectoryName(for context: DesktopVerifiedTerminalExecutionContext) throws -> String {

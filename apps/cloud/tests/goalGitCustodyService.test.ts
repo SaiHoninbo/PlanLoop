@@ -1,13 +1,15 @@
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { Prisma } from "@prisma/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { computeWriterLeaseDigest } from "@planloop/shared-contracts";
+import { computeWriterLeaseDigest, parseGoalGitCustodyObservationV1 } from "@planloop/shared-contracts";
 import {
   assertAuthoritativeCloseoutCustody,
   assertAuthoritativePredecessorCustody,
   readGoalGitCustody,
   recordGoalGitCustodyRevision,
 } from "../src/goalGitCustodyService.js";
+import { issueGoalGitCustodyPushAuthorityV1 } from "../src/goalGitCustodyPushAuthorityService.js";
 
 const ids = {
   organizationId: "11111111-1111-4111-8111-111111111111",
@@ -42,6 +44,17 @@ const LEASE = {
   fencingToken: 7,
 } as const;
 const LEASE_DIGEST = computeWriterLeaseDigest(LEASE);
+
+function stableSerialize(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableSerialize).join(",")}]`;
+  if (value && typeof value === "object") {
+    return `{${Object.entries(value as Record<string, unknown>)
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([key, item]) => `${JSON.stringify(key)}:${stableSerialize(item)}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
 
 function sourceEvaluation(overrides: Record<string, any> = {}): any {
   const acceptedIdentity = {
@@ -115,6 +128,7 @@ function sourceEvaluation(overrides: Record<string, any> = {}): any {
     currentWriterAuthority: { ...currentWriterAuthority, ...(overrides.currentWriterAuthority ?? {}) },
     observation: { ...observation, ...(overrides.observation ?? {}) },
     proofs: { ...proofs, ...(overrides.proofs ?? {}) },
+    ...(overrides.deviceAttestation ? { deviceAttestation: overrides.deviceAttestation } : {}),
   };
 }
 
@@ -126,6 +140,49 @@ function noSourceEvaluation(): any {
     goalVersionId: ids.goalVersionId,
     explicitTerminalProof: true,
   };
+}
+
+function signedObservation(
+  requestId: string,
+  overrides: { issuedAt?: string; observation?: Record<string, unknown> } = {},
+) {
+  const fixture = JSON.parse(readFileSync(new URL("../../../packages/shared-contracts/fixtures/goalGitCustodyObservationV1.json", import.meta.url), "utf8")) as { payload: Record<string, any> };
+  const payload = fixture.payload;
+  return parseGoalGitCustodyObservationV1({
+    requestVersion: 1,
+    purpose: "GOAL_GIT_CUSTODY_OBSERVATION",
+    signature: "A".repeat(86),
+    facts: {
+      ...payload,
+      organizationId: ids.organizationId,
+      workspaceId: ids.workspaceId,
+      repositoryId: ids.repositoryId,
+      goalId: ids.goalId,
+      goalVersionId: ids.goalVersionId,
+      repositoryBindingId: ids.repositoryBindingId,
+      requestId,
+      engineeringExecutionJobId: "99999999-9999-4999-8999-999999999999",
+      executionRunId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      writerLeaseId: LEASE.leaseId,
+      terminalProofDigest: HASH,
+      custodyRevision: 3,
+      baselineCommit: BASELINE,
+      escrowDigest: HASH_B,
+      diffSha256: HASH,
+      changedPathsDigest: HASH_B,
+      observation: {
+        ...payload.observation,
+        branchRef: "refs/heads/main",
+        canonicalHead: BASELINE,
+        expectedParent: BASELINE,
+        changedPathsDigest: HASH_B,
+        currentCandidateBytesDigest: HASH,
+        escrowBytesDigest: HASH_B,
+        ...(overrides.observation ?? {}),
+      },
+      ...(overrides.issuedAt ? { issuedAt: overrides.issuedAt } : {}),
+    },
+  });
 }
 
 function makePrisma() {
@@ -275,6 +332,157 @@ describe("Phase B durable custody reconciled with Phase A", () => {
     const row = [...prisma._state.revisions][0];
     expect(row.evaluationDigest).toMatch(/^[a-f0-9]{64}$/);
     expect(row.decisionDigest).toMatch(/^[a-f0-9]{64}$/);
+  });
+
+  it("returns the exact immutable signed observation binding and rejects stale or tampered ledger readback", async () => {
+    const prisma: any = makePrisma();
+    addWriterAudit(prisma);
+    const envelope = signedObservation("custody-binding");
+    const result = await recordGoalGitCustodyRevision(prisma, {
+      organizationId: ids.organizationId,
+      workspaceId: ids.workspaceId,
+      idempotencyKey: envelope.facts.requestId,
+      writerLeaseAuditEventId: ids.writerAuditId,
+      evaluation: sourceEvaluation({ deviceAttestation: envelope }),
+    });
+    const revision = prisma._state.revisions[0];
+    const binding = result.signedObservationBinding;
+
+    expect(binding).toMatchObject({
+      schemaVersion: 1,
+      purpose: "GOAL_GIT_CUSTODY_OBSERVATION_BINDING",
+      signedObservation: envelope,
+      writerLease: { leaseId: LEASE.leaseId, epoch: LEASE.epoch, fencingToken: LEASE.fencingToken },
+      custody: { custodyId: result.custodyId, revisionId: result.revisionId, revision: result.revision },
+      integrity: {
+        requestDigest: revision.requestDigest,
+        evaluationDigest: revision.evaluationDigest,
+        decisionDigest: revision.decisionDigest,
+        auditEventId: revision.auditEventId,
+        writerLeaseAuditEventId: ids.writerAuditId,
+      },
+    });
+    const { bindingDigest, ...bindingPayload } = binding!;
+    expect(bindingDigest).toBe(createHash("sha256").update(stableSerialize({
+      domain: "PLANLOOP_GOAL_GIT_CUSTODY_OBSERVATION_BINDING_V1",
+      ...bindingPayload,
+    })).digest("hex"));
+
+    const read = await readGoalGitCustody(prisma, {
+      organizationId: ids.organizationId,
+      workspaceId: ids.workspaceId,
+      goalId: ids.goalId,
+      custodyId: result.custodyId,
+      revision: result.revision,
+    });
+    expect(read.signedObservationBinding).toEqual(binding);
+    await expect(readGoalGitCustody(prisma, {
+      organizationId: ids.organizationId,
+      workspaceId: ids.workspaceId,
+      goalId: ids.goalId,
+      custodyId: result.custodyId,
+      revision: result.revision + 1,
+    })).rejects.toMatchObject({ code: "GOAL_GIT_CUSTODY_REVISION_STALE" });
+
+    revision.requestDigest = HASH_B;
+    await expect(readGoalGitCustody(prisma, {
+      organizationId: ids.organizationId,
+      workspaceId: ids.workspaceId,
+      goalId: ids.goalId,
+      custodyId: result.custodyId,
+    })).rejects.toMatchObject({ code: "GOAL_GIT_CUSTODY_LEDGER_INTEGRITY_FAILURE" });
+  });
+
+  it("does not issue push authority without independently proven expected commit tree", () => {
+    const committedSha = "d".repeat(40);
+    const commitTree = "e".repeat(40);
+    const issuedAt = "2026-09-05T23:59:01.000Z";
+    const remoteObservedAt = "2026-09-05T23:59:00.000Z";
+    const envelope = signedObservation("custody-push-authority", {
+      issuedAt,
+      observation: {
+        currentHead: committedSha,
+        canonicalHead: committedSha,
+        remoteHead: BASELINE,
+        committedSha,
+        commitTree,
+        expectedParent: BASELINE,
+        canonicalAncestors: [committedSha, BASELINE],
+        remoteAncestors: [BASELINE],
+        uniqueCommits: [committedSha],
+        remoteObservedAt,
+      },
+    });
+    const evaluation = sourceEvaluation({
+      deviceAttestation: envelope,
+      observation: {
+        ...sourceEvaluation().observation,
+        currentHead: committedSha,
+        canonicalHead: committedSha,
+        remoteHead: BASELINE,
+        committedSha,
+      },
+      proofs: {
+        matchingCommitObserved: true,
+        commitTreeMatchesAcceptedRevision: false,
+        expectedParentMatches: true,
+        freshRemoteReadback: true,
+        remoteContainsMatchingCommit: false,
+        integrationContainmentProven: false,
+      },
+    });
+    const custodyId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const revisionId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    const readback: any = {
+      organizationId: ids.organizationId,
+      workspaceId: ids.workspaceId,
+      goalId: ids.goalId,
+      goalVersionId: ids.goalVersionId,
+      repositoryId: ids.repositoryId,
+      repositoryBindingId: ids.repositoryBindingId,
+      custodyId,
+      revisionId,
+      revision: 4,
+      currentRevision: 4,
+      currentState: "COMMITTED",
+      currentDecisionDigest: HASH,
+      mode: "SOURCE_CHANGE",
+      decision: { state: "COMMITTED" },
+      evaluation,
+      signedObservationBinding: {
+        bindingDigest: HASH_B,
+        signedObservation: envelope,
+        custody: { custodyId, revisionId, revision: 4 },
+      },
+    };
+
+    expect(() => issueGoalGitCustodyPushAuthorityV1({
+      readback,
+      registeredRemoteIdentity: "https://github.com/example/planloop.git",
+      registeredDefaultBranch: "main",
+      now: Date.parse("2026-09-06T00:00:00.000Z"),
+    })).toThrowError(expect.objectContaining({ code: "GOAL_GIT_CUSTODY_PUSH_AUTHORITY_NOT_READY" }));
+  });
+
+  it("fails closed when the persisted custody audit metadata diverges from its revision", async () => {
+    const prisma: any = makePrisma();
+    addWriterAudit(prisma);
+    const result = await recordGoalGitCustodyRevision(prisma, {
+      organizationId: ids.organizationId,
+      workspaceId: ids.workspaceId,
+      idempotencyKey: "custody-audit-binding",
+      writerLeaseAuditEventId: ids.writerAuditId,
+      evaluation: sourceEvaluation(),
+    });
+    const revision = prisma._state.revisions[0];
+    const audit = prisma._state.audits.get(revision.auditEventId);
+    audit.metadata.requestDigest = HASH_B;
+    await expect(readGoalGitCustody(prisma, {
+      organizationId: ids.organizationId,
+      workspaceId: ids.workspaceId,
+      goalId: ids.goalId,
+      custodyId: result.custodyId,
+    })).rejects.toMatchObject({ code: "GOAL_GIT_CUSTODY_LEDGER_INTEGRITY_FAILURE" });
   });
 
   it("persists NO_SOURCE_CHANGE without fabricating a candidate identity", async () => {

@@ -13,6 +13,8 @@ function releaseRequest(candidateDigest?: string, includeWorkspaceObservation = 
     terminalProofDigest: "b".repeat(64),
     canonicalHead: "c".repeat(40),
     changedPathsDigest: "d".repeat(64),
+    testSummary: null,
+    buildSummary: null,
     ...(candidateDigest !== undefined ? { candidateContentDigest: candidateDigest } : {}),
     ...(includeWorkspaceObservation ? {
       workspaceObservation: {
@@ -60,6 +62,12 @@ describe("Execution Owner Protocol V2 candidate identity handoff", () => {
     expect(request.operation).toBe("execution.authority.release");
     if (request.operation !== "execution.authority.release") throw new Error("unexpected operation");
     expect(request.terminalProof.candidateContentDigest).toBe(candidateContentDigest);
+  });
+
+  it("rejects a Companion-supplied integration custody revision on release", () => {
+    const request = releaseRequest(candidateContentDigest);
+    Object.assign(request.terminalProof, { integrationCustodyRevision: 9 });
+    expect(() => parseExecutionOwnerV2Request(request, now)).toThrow("EXECUTION_OWNER_V2_INVALID_REQUEST");
   });
 
   it("rejects a malformed candidate digest", () => {

@@ -80,7 +80,7 @@ export type ExecutionOwnerV2Request =
     })
   | (ExecutionOwnerV2RequestBase & {
       readonly operation: "execution.authority.release";
-      readonly terminalProof: ExecutionOwnerV2TerminalProof & { readonly integrationCustodyRevision: number };
+      readonly terminalProof: ExecutionOwnerV2TerminalProof;
     });
 
 export interface ExecutionOwnerV2TerminalProof {
@@ -112,10 +112,6 @@ const TERMINAL_KEYS = new Set(["threadId", "turnId", "status", "expectedLeaseDig
 const TERMINAL_KEYS_WITH_CANDIDATE = new Set([...TERMINAL_KEYS, "candidateContentDigest"]);
 const TERMINAL_KEYS_WITH_WORKSPACE = new Set([...TERMINAL_KEYS, "workspaceObservation"]);
 const TERMINAL_KEYS_WITH_CANDIDATE_AND_WORKSPACE = new Set([...TERMINAL_KEYS, "candidateContentDigest", "workspaceObservation"]);
-const RELEASE_TERMINAL_KEYS = new Set([...TERMINAL_KEYS, "integrationCustodyRevision"]);
-const RELEASE_TERMINAL_KEYS_WITH_CANDIDATE = new Set([...TERMINAL_KEYS_WITH_CANDIDATE, "integrationCustodyRevision"]);
-const RELEASE_TERMINAL_KEYS_WITH_WORKSPACE = new Set([...TERMINAL_KEYS_WITH_WORKSPACE, "integrationCustodyRevision"]);
-const RELEASE_TERMINAL_KEYS_WITH_CANDIDATE_AND_WORKSPACE = new Set([...TERMINAL_KEYS_WITH_CANDIDATE_AND_WORKSPACE, "integrationCustodyRevision"]);
 
 function record(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
@@ -218,9 +214,7 @@ export function parseExecutionOwnerV2Request(input: unknown, now = Date.now()): 
   if (!(proof.status === "completed" || proof.status === "interrupted" || proof.status === "failed" || proof.status === "cancelled")) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
   const terminalStatus = proof.status as ExecutionOwnerV2TerminalProof["status"];
   const isRelease = value.operation === "execution.authority.release";
-  const proofKeySets = isRelease
-    ? [RELEASE_TERMINAL_KEYS, RELEASE_TERMINAL_KEYS_WITH_CANDIDATE, RELEASE_TERMINAL_KEYS_WITH_WORKSPACE, RELEASE_TERMINAL_KEYS_WITH_CANDIDATE_AND_WORKSPACE]
-    : [TERMINAL_KEYS, TERMINAL_KEYS_WITH_CANDIDATE, TERMINAL_KEYS_WITH_WORKSPACE, TERMINAL_KEYS_WITH_CANDIDATE_AND_WORKSPACE];
+  const proofKeySets = [TERMINAL_KEYS, TERMINAL_KEYS_WITH_CANDIDATE, TERMINAL_KEYS_WITH_WORKSPACE, TERMINAL_KEYS_WITH_CANDIDATE_AND_WORKSPACE];
   const proofKeys = proofKeySets.find(keys => Object.keys(proof).length === keys.size && Object.keys(proof).every(key => keys.has(key)));
   if (!proofKeys) {
     throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
@@ -253,7 +247,7 @@ export function parseExecutionOwnerV2Request(input: unknown, now = Date.now()): 
   if (isRelease) {
     return {
       protocolVersion: 2, requestId, operation: "execution.authority.release", requestedAt, requestExpiresAt, identity,
-      terminalProof: { ...terminalProofBase, integrationCustodyRevision: positive(proof.integrationCustodyRevision) },
+      terminalProof: terminalProofBase,
     };
   }
   return {

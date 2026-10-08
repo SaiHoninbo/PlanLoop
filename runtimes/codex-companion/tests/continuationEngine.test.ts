@@ -5,6 +5,12 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  ACCELERATION_CAPSULE_SOURCE_KEYS_V1,
+  compileMinimumSufficientExecutionCapsuleV1,
+  type AccelerationCapsuleSourceVersionV1,
+  type MinimumSufficientExecutionCapsuleV1Input,
+} from "@planloop/shared-contracts";
+import {
   FileAuthoritySatisfactionStore,
   FileContinuationCheckpointStore,
   ContinuationCoordinator,
@@ -27,7 +33,9 @@ import {
   validateAuthorityEnvelope,
   type AuthoritySatisfactionRecord,
   type ContinuationLane,
+  type ContinuationCoordinatorInput,
   type ContinuationCapability,
+  type ExecutionResilienceState,
 } from "../src/continuationEngine.js";
 
 const CAPABILITIES: readonly ContinuationCapability[] = ["LOCAL_REPO_READONLY", "TEST_BUILD", "INDEPENDENT_VERIFIER", "AUTO_REPAIR"];
@@ -83,6 +91,100 @@ function lane(overrides: Partial<ContinuationLane> = {}): ContinuationLane {
 }
 
 const DIGEST = (value: string): string => createHash("sha256").update(value).digest("hex");
+
+function accelerationSourceVersions(): AccelerationCapsuleSourceVersionV1[] {
+  return ACCELERATION_CAPSULE_SOURCE_KEYS_V1.map((sourceKey, index) => ({ sourceKey, revision: 1, digest: DIGEST(`acc-source-${index + 1}`) }));
+}
+
+function accelerationCapsuleInput(readyLaneSet: readonly string[] = ["lane-1"]): MinimumSufficientExecutionCapsuleV1Input {
+  return {
+    identity: { goalId: "goal-1", goalVersionId: "goal-version-1", repositoryId: "repo-1", repositoryBindingId: "binding-1" },
+    repository: { branch: "main", head: "a".repeat(40), worktreeState: "CLEAN" },
+    authority: {
+      disposition: "AUTHORIZED",
+      dispositionReasonCode: "AUTHORITY_VALID",
+      authorityRevision: 3,
+      scopeApprovalId: "approval-1",
+      writerLeaseId: "lease-1",
+      writerEpoch: 1,
+      writerFencingToken: 1,
+      writerStatus: "ACTIVE",
+    },
+    evidence: { reusable: ["evidence-1"], stale: [], inapplicable: [], notProven: [] },
+    continuation: { readyLaneSet, blockedLaneSet: [] },
+    verification: { requiredObligations: ["verify-tests"] },
+    materialOperations: { dispositions: [{ operation: "TEST", disposition: "NON_MATERIAL" }] },
+    runtimeKnowledge: { status: "READY", runtimeId: "runtime-1" },
+    sourceVersions: accelerationSourceVersions(),
+  };
+}
+
+function accelerationResilience(): ExecutionResilienceState {
+  const at = "2026-09-18T12:00:00.000Z";
+  return {
+    contractVersion: 1,
+    goalId: "goal-1",
+    repositoryId: "repo-1",
+    executionRunId: "run-acc-1",
+    executorId: "executor-1",
+    authorityRevision: 3,
+    status: "RUNNING",
+    reason: "NONE",
+    retryAfterMs: null,
+    resetAt: null,
+    lastMeaningfulProgressAt: at,
+    lastEventAt: at,
+    heartbeatTimeoutMs: 30_000,
+    recoveryAttempts: 0,
+    maxRecoveryAttempts: 2,
+    updatedAt: at,
+  };
+}
+
+function normalAccelerationSemantics(input = accelerationCapsuleInput()) {
+  const evidence = [
+    ...input.evidence.reusable.map(evidenceId => ({ evidenceId, applicability: "REUSABLE" as const })),
+    ...input.evidence.stale.map(evidenceId => ({ evidenceId, applicability: "STALE" as const })),
+    ...input.evidence.inapplicable.map(evidenceId => ({ evidenceId, applicability: "INAPPLICABLE" as const })),
+    ...input.evidence.notProven.map(evidenceId => ({ evidenceId, applicability: "NOT_PROVEN" as const })),
+  ];
+  return {
+    AUTHORITY_DISPOSITION: {
+      disposition: input.authority.disposition === "AUTHORIZED" ? "AUTHORIZED" as const : "BLOCKED" as const,
+      reasonCode: input.authority.dispositionReasonCode,
+      authorityRevision: input.authority.authorityRevision,
+      scopeApprovalId: input.authority.scopeApprovalId,
+    },
+    EVIDENCE_APPLICABILITY: evidence,
+    READY_LANE_SET: [...input.continuation.readyLaneSet],
+    WRITER_ELIGIBILITY: {
+      disposition: input.authority.writerStatus === "ACTIVE" ? "ELIGIBLE" as const : "INELIGIBLE" as const,
+      writerLeaseId: input.authority.writerLeaseId,
+      writerEpoch: input.authority.writerEpoch,
+      writerFencingToken: input.authority.writerFencingToken,
+    },
+    REQUIRED_VERIFICATION_OBLIGATIONS: [...input.verification.requiredObligations],
+    MATERIAL_OPERATION_DISPOSITION: input.materialOperations.dispositions.map(row => ({ ...row })),
+  };
+}
+
+function accelerationShadowInput(
+  currentCapsuleInput: MinimumSufficientExecutionCapsuleV1Input,
+  normalSemanticOutputs = normalAccelerationSemantics(currentCapsuleInput),
+  capsuleInput: MinimumSufficientExecutionCapsuleV1Input = currentCapsuleInput,
+) {
+  const compiled = compileMinimumSufficientExecutionCapsuleV1(capsuleInput);
+  if (compiled.state !== "COMPILED") throw new Error("test capsule input must compile");
+  return {
+    mode: "SHADOW" as const,
+    capsule: compiled.capsule,
+    readCurrentProjection: () => ({
+      currentCapsuleInput,
+      normalSourceVersions: currentCapsuleInput.sourceVersions,
+      normalSemanticOutputs,
+    }),
+  };
+}
 
 function materialGrant(overrides: Partial<Parameters<typeof createMaterialAuthorizationGrant>[0]> = {}) {
   return createMaterialAuthorizationGrant({
@@ -464,6 +566,243 @@ test("ContinuationCoordinator executes one authorized READY turn and writes its 
   }
 });
 
+test("ACC-0 emits exact normal-path lane observations without changing or checkpointing governance", async () => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-acc0-observation-"));
+  try {
+    const checkpointStore = new FileContinuationCheckpointStore(path.join(tempDir, "checkpoint.json"));
+    let sinkCalls = 0;
+    const result = await new ContinuationCoordinator(checkpointStore).advance({
+      authority: authority(),
+      request: request(),
+      lanes: [lane()],
+      criteria: [{ criterionId: "c1", status: "PENDING", required: true }],
+      operation: "TEST",
+      executionResilience: accelerationResilience(),
+      accelerationV1: { onTraceEvent: async () => { sinkCalls += 1; throw new Error("observation sink unavailable"); } },
+    }, async current => ({ laneId: current.laneId, status: "PASS" }));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(result.before.outcome, "CONTINUE_READY_LANES");
+    assert.equal(result.after.outcome, "WAIT_FOR_DEPENDENCY");
+    assert.equal(result.accelerationV1?.traceEvents.length, 1);
+    assert.equal(result.accelerationV1?.traceEvents[0]?.executionRunId, "run-acc-1");
+    assert.equal(result.accelerationV1?.traceEvents[0]?.eventClass, "USEFUL_EXECUTION");
+    assert.equal(result.accelerationV1?.latencyBreakdown.avoidableLatencyMs, null);
+    assert.equal(sinkCalls, 1);
+    const checkpoint = await checkpointStore.read();
+    assert.equal(checkpoint?.lastOutcome, "WAIT_FOR_DEPENDENCY");
+    assert.equal(Object.hasOwn(checkpoint ?? {}, "accelerationV1"), false);
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("ACC-0 runUntilStop returns measured normal and verifier observations", async () => {
+  const result = await new ContinuationCoordinator().runUntilStop({
+    authority: authority(),
+    request: request(),
+    lanes: [
+      lane({ laneId: "read", mode: "READONLY" }),
+      lane({ laneId: "verify", mode: "VERIFIER" }),
+    ],
+    criteria: [{ criterionId: "c1", status: "PENDING", required: true }],
+    operation: "TEST",
+    executionResilience: accelerationResilience(),
+  }, async current => ({ laneId: current.laneId, status: "PASS" }));
+  assert.equal(result.turns, 1);
+  assert.equal(result.accelerationV1?.traceEvents.length, 2);
+  assert.deepEqual(result.accelerationV1?.traceEvents.map(event => event.eventClass).sort(), ["USEFUL_EXECUTION", "VERIFICATION_EXECUTION"]);
+  assert.equal(result.accelerationV1?.latencyBreakdown.byEventClass.VERIFICATION_EXECUTION.eventCount, 1);
+});
+
+test("ACC-1 Shadow divergence and missing inputs remain sidecar-only", async () => {
+  const capsule = accelerationCapsuleInput();
+  const normal = normalAccelerationSemantics(capsule);
+  const divergentNormal = {
+    ...normal,
+    EVIDENCE_APPLICABILITY: [{ evidenceId: "evidence-1", applicability: "STALE" as const }],
+  };
+  let invoked = false;
+  const coordinator = new ContinuationCoordinator();
+  const divergent = await coordinator.advance({
+    authority: authority(), request: request(), lanes: [lane()], operation: "TEST",
+    accelerationV1: { shadow: accelerationShadowInput(capsule, divergentNormal) },
+  }, async current => { invoked = true; return { laneId: current.laneId, status: "PASS" }; });
+  assert.equal(invoked, true);
+  assert.equal(divergent.accelerationV1?.shadowEvaluation?.comparison?.state, "DIVERGED");
+  assert.deepEqual(divergent.accelerationV1?.shadowEvaluation?.comparison?.divergedOutputs, ["EVIDENCE_APPLICABILITY"]);
+  assert.equal(divergent.accelerationV1?.shadowEvaluation?.normalPathDisposition, "CONTINUE_NORMAL_GOVERNED_PATH");
+  assert.equal(divergent.before.outcome, "CONTINUE_READY_LANES");
+  assert.equal(divergent.after.outcome, "WAIT_FOR_DEPENDENCY");
+
+  const unknownCapsule = { ...capsule, repository: { ...capsule.repository, worktreeState: "UNKNOWN" as const } };
+  const unproven = await coordinator.advance({
+    authority: authority(), request: request(), lanes: [lane()], operation: "TEST",
+    accelerationV1: { shadow: accelerationShadowInput(unknownCapsule, normal, capsule) },
+  }, async current => ({ laneId: current.laneId, status: "PASS" }));
+  assert.equal(unproven.accelerationV1?.shadowEvaluation?.eligibility.disposition, "NORMAL_GOVERNED_PATH");
+  assert.equal(unproven.accelerationV1?.shadowEvaluation?.comparison?.state, "NOT_COMPARABLE");
+  assert.equal(unproven.before.outcome, "CONTINUE_READY_LANES");
+  assert.equal(unproven.after.outcome, "WAIT_FOR_DEPENDENCY");
+});
+
+test("ACC-1 malformed shadow configuration remains observation-only", async () => {
+  const accelerationV1 = Object.defineProperty({}, "shadow", {
+    get() { throw new Error("shadow projection unavailable"); },
+  }) as NonNullable<ContinuationCoordinatorInput["accelerationV1"]>;
+  let runnerInvoked = false;
+  const result = await new ContinuationCoordinator().advance({
+    authority: authority(), request: request(), lanes: [lane()], operation: "TEST", accelerationV1,
+  }, async current => {
+    runnerInvoked = true;
+    return { laneId: current.laneId, status: "PASS" };
+  });
+
+  assert.equal(runnerInvoked, true);
+  assert.equal(result.before.outcome, "CONTINUE_READY_LANES");
+  assert.equal(result.after.outcome, "WAIT_FOR_DEPENDENCY");
+  assert.equal(result.results[0]?.status, "PASS");
+  assert.equal(result.accelerationV1?.shadowEvaluation?.comparison?.state, "NOT_COMPARABLE");
+  assert.deepEqual(result.accelerationV1?.shadowEvaluation?.comparison?.reasonCodes, ["SHADOW_COMPILER_ERROR"]);
+  assert.equal(result.accelerationV1?.shadowEvaluation?.executionControl, "NONE");
+});
+
+test("ACC-1 current projection read failure is recorded after normal work and does not change it", async () => {
+  const current = accelerationCapsuleInput();
+  const compiled = compileMinimumSufficientExecutionCapsuleV1(current);
+  assert.equal(compiled.state, "COMPILED");
+  if (compiled.state !== "COMPILED") return;
+  let runnerInvoked = false;
+  const result = await new ContinuationCoordinator().advance({
+    authority: authority(), request: request(), lanes: [lane()], operation: "TEST",
+    accelerationV1: { shadow: {
+      mode: "SHADOW",
+      capsule: compiled.capsule,
+      readCurrentProjection: async () => { throw new Error("authoritative source temporarily unavailable"); },
+    } },
+  }, async currentLane => {
+    runnerInvoked = true;
+    return { laneId: currentLane.laneId, status: "PASS" };
+  });
+
+  assert.equal(runnerInvoked, true);
+  assert.equal(result.after.outcome, "WAIT_FOR_DEPENDENCY");
+  assert.equal(result.results[0]?.status, "PASS");
+  assert.equal(result.accelerationV1?.shadowEvaluation?.comparison?.state, "NOT_COMPARABLE");
+  assert.deepEqual(result.accelerationV1?.shadowEvaluation?.comparison?.reasonCodes, ["SHADOW_COMPILER_ERROR"]);
+});
+
+test("ACC-1 never-settling current projection is bounded and cannot hold the Normal result", async () => {
+  const current = accelerationCapsuleInput();
+  const compiled = compileMinimumSufficientExecutionCapsuleV1(current);
+  assert.equal(compiled.state, "COMPILED");
+  if (compiled.state !== "COMPILED") return;
+  let runnerInvoked = false;
+  const result = await new ContinuationCoordinator().advance({
+    authority: authority(), request: request(), lanes: [lane()], operation: "TEST",
+    accelerationV1: { shadow: {
+      mode: "SHADOW",
+      capsule: compiled.capsule,
+      readCurrentProjection: () => new Promise<never>(() => undefined),
+    } },
+  }, async currentLane => {
+    runnerInvoked = true;
+    return { laneId: currentLane.laneId, status: "PASS" };
+  });
+
+  assert.equal(runnerInvoked, true);
+  assert.equal(result.before.outcome, "CONTINUE_READY_LANES");
+  assert.equal(result.after.outcome, "WAIT_FOR_DEPENDENCY");
+  assert.equal(result.results[0]?.status, "PASS");
+  assert.equal(result.accelerationV1?.shadowEvaluation?.comparison?.state, "NOT_COMPARABLE");
+  assert.deepEqual(result.accelerationV1?.shadowEvaluation?.comparison?.reasonCodes, ["SHADOW_PROJECTION_READ_TIMEOUT"]);
+  assert.equal(result.accelerationV1?.shadowEvaluation?.executionControl, "NONE");
+});
+
+test("ACC-1 top-level option getter failure cannot block normal evaluation", async () => {
+  const input = {
+    authority: authority(), request: request(), lanes: [lane()], operation: "TEST" as const,
+  } as ContinuationCoordinatorInput;
+  Object.defineProperty(input, "accelerationV1", {
+    enumerable: true,
+    get() { throw new Error("optional ACC config unavailable"); },
+  });
+  let runnerInvoked = false;
+  const result = await new ContinuationCoordinator().advance(input, async current => {
+    runnerInvoked = true;
+    return { laneId: current.laneId, status: "PASS" };
+  });
+
+  assert.equal(runnerInvoked, true);
+  assert.equal(result.before.outcome, "CONTINUE_READY_LANES");
+  assert.equal(result.after.outcome, "WAIT_FOR_DEPENDENCY");
+  assert.equal(result.results[0]?.status, "PASS");
+  assert.equal(result.accelerationV1?.shadowEvaluation?.comparison?.state, "NOT_COMPARABLE");
+  assert.deepEqual(result.accelerationV1?.shadowEvaluation?.comparison?.reasonCodes, ["SHADOW_COMPILER_ERROR"]);
+});
+
+test("ACC-1 top-level option getter failure cannot block runUntilStop", async () => {
+  const input = {
+    authority: authority(), request: request(), lanes: [lane()], operation: "TEST" as const,
+  } as ContinuationCoordinatorInput;
+  Object.defineProperty(input, "accelerationV1", {
+    enumerable: true,
+    get() { throw new Error("optional ACC config unavailable"); },
+  });
+  let runnerInvoked = false;
+  const result = await new ContinuationCoordinator().runUntilStop(input, async currentLane => {
+    runnerInvoked = true;
+    return { laneId: currentLane.laneId, status: "PASS" };
+  });
+
+  assert.equal(runnerInvoked, true);
+  assert.equal(result.turns, 1);
+  assert.equal(result.results[0]?.status, "PASS");
+  assert.equal(result.after.outcome, "WAIT_FOR_DEPENDENCY");
+  assert.equal(result.accelerationV1?.shadowEvaluation?.comparison?.state, "NOT_COMPARABLE");
+});
+
+test("ACC-1 refuses capsule identity drift without preventing Normal Governed execution", async () => {
+  const capsule = accelerationCapsuleInput();
+  const mismatchedCurrent = { ...capsule, identity: { ...capsule.identity, goalId: "other-goal" } };
+  const result = await new ContinuationCoordinator().advance({
+    authority: authority(), request: request(), lanes: [lane()], operation: "TEST",
+    accelerationV1: { shadow: accelerationShadowInput(mismatchedCurrent, normalAccelerationSemantics(capsule), capsule) },
+  }, async current => ({ laneId: current.laneId, status: "PASS" }));
+  assert.equal(result.accelerationV1?.shadowEvaluation?.eligibility.disposition, "NORMAL_GOVERNED_PATH");
+  assert.equal(result.accelerationV1?.shadowEvaluation?.comparison?.state, "NOT_COMPARABLE");
+  assert.equal(result.before.outcome, "CONTINUE_READY_LANES");
+  assert.equal(result.results[0]?.status, "PASS");
+});
+
+test("ACC-1 rejects stale capsule revisions and material-gated turns stay not-comparable", async () => {
+  const oldProjection = accelerationCapsuleInput();
+  const currentProjection = {
+    ...oldProjection,
+    authority: { ...oldProjection.authority, writerEpoch: 2, writerFencingToken: 2 },
+    sourceVersions: accelerationSourceVersions().map(row => row.sourceKey === "WRITER_LEASE"
+      ? { ...row, revision: 2, digest: DIGEST("new-writer-lease") }
+      : row),
+  };
+  const stale = await new ContinuationCoordinator().advance({
+    authority: authority(), request: request(), lanes: [lane()], operation: "TEST",
+    accelerationV1: { shadow: accelerationShadowInput(currentProjection, normalAccelerationSemantics(oldProjection), oldProjection) },
+  }, async current => ({ laneId: current.laneId, status: "PASS" }));
+  assert.equal(stale.accelerationV1?.shadowEvaluation?.comparison?.state, "NOT_COMPARABLE");
+  assert.deepEqual(stale.accelerationV1?.shadowEvaluation?.comparison?.reasonCodes, ["CAPSULE_STALE_OR_TAMPERED"]);
+  assert.equal(stale.after.outcome, "WAIT_FOR_DEPENDENCY");
+  assert.equal(stale.results[0]?.status, "PASS");
+
+  let runnerInvoked = false;
+  const gated = await new ContinuationCoordinator().advance({
+    authority: authority(), request: request(), lanes: [lane()], operation: "DEPLOY",
+    accelerationV1: { shadow: accelerationShadowInput(oldProjection) },
+  }, async current => { runnerInvoked = true; return { laneId: current.laneId, status: "PASS" }; });
+  assert.equal(runnerInvoked, false);
+  assert.equal(gated.before.outcome, "HUMAN_MATERIAL_GATE");
+  assert.equal(gated.accelerationV1?.shadowEvaluation?.comparison?.state, "NOT_COMPARABLE");
+  assert.deepEqual(gated.accelerationV1?.shadowEvaluation?.comparison?.reasonCodes, ["NORMAL_PATH_NOT_EXECUTABLE"]);
+});
+
 test("ContinuationCoordinator never invokes the runner at a Material Gate", async () => {
   let invoked = false;
   const result = await new ContinuationCoordinator().advance({ authority: authority(), request: request(), lanes: [lane()], operation: "DEPLOY" }, async current => {
@@ -502,6 +841,96 @@ test("runUntilStop completes dependency-ready work in one event-driven turn", as
   assert.equal(result.results.length, 2);
   assert.equal(result.results.at(-1)?.laneId, "second");
   assert.equal(result.after.outcome, "WAIT_FOR_DEPENDENCY");
+});
+
+test("ACC-1 runUntilStop defers projection read until the Normal loop has finished", async () => {
+  const projectionInput = accelerationCapsuleInput([]);
+  const shadow = accelerationShadowInput(projectionInput);
+  let normalWorkFinished = false;
+  let projectionReadAfterNormal = false;
+  let projectionReadCount = 0;
+  let traceSinkCalled = false;
+  let traceSinkCalledAfterNormal = false;
+  const result = await new ContinuationCoordinator().runUntilStop({
+    authority: authority(), request: request(), lanes: [lane()], operation: "TEST", executionResilience: accelerationResilience(),
+    accelerationV1: {
+      onTraceEvent: () => {
+        traceSinkCalled = true;
+        traceSinkCalledAfterNormal = normalWorkFinished;
+      },
+      shadow: {
+        ...shadow,
+        readCurrentProjection: () => {
+          projectionReadCount += 1;
+          projectionReadAfterNormal = normalWorkFinished;
+          return shadow.readCurrentProjection();
+        },
+      },
+    },
+  }, async currentLane => {
+    const run = { laneId: currentLane.laneId, status: "PASS" as const };
+    normalWorkFinished = true;
+    return run;
+  });
+
+  assert.equal(result.turns, 1);
+  assert.equal(result.results[0]?.status, "PASS");
+  assert.equal(result.after.outcome, "WAIT_FOR_DEPENDENCY");
+  assert.equal(result.accelerationV1?.traceEvents.length, 1);
+  assert.equal(projectionReadCount, 1);
+  assert.equal(projectionReadAfterNormal, true);
+  assert.equal(result.accelerationV1?.shadowEvaluation?.comparison?.state, "EQUIVALENT");
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(traceSinkCalled, true);
+  assert.equal(traceSinkCalledAfterNormal, true);
+});
+
+test("ACC-1 runUntilStop waits until all scheduler evaluations finish before projection and trace dispatch", async () => {
+  const shadow = accelerationShadowInput(accelerationCapsuleInput([]));
+  const allowedCapabilities: readonly ContinuationCapability[] = [...CAPABILITIES, "LOCAL_SOURCE_WRITE"];
+  let checkpointWrites = 0;
+  const runnerLaneIds: string[] = [];
+  const projectionReadCheckpointWrites: number[] = [];
+  const traceSinkCheckpointWrites: number[] = [];
+  const checkpointStore = {
+    async write() { checkpointWrites += 1; },
+  } as unknown as FileContinuationCheckpointStore;
+  const result = await new ContinuationCoordinator(checkpointStore).runUntilStop({
+    authority: authority({ allowedCapabilities }),
+    request: request({ allowedCapabilities }),
+    lanes: [
+      lane({ laneId: "writer", mode: "WRITER", repairable: true }),
+      lane({ laneId: "repair-one", mode: "REPAIR" }),
+      lane({ laneId: "repair-two", mode: "REPAIR", dependencies: ["repair-one"] }),
+    ],
+    operation: "TEST",
+    executionResilience: accelerationResilience(),
+    accelerationV1: {
+      onTraceEvent: () => { traceSinkCheckpointWrites.push(checkpointWrites); },
+      shadow: {
+        ...shadow,
+        readCurrentProjection: () => {
+          projectionReadCheckpointWrites.push(checkpointWrites);
+          return shadow.readCurrentProjection();
+        },
+      },
+    },
+  }, async currentLane => {
+    runnerLaneIds.push(currentLane.laneId);
+    return {
+      laneId: currentLane.laneId,
+      status: currentLane.laneId === "repair-two" ? "PASS" : "FAIL",
+    };
+  });
+
+  assert.equal(result.turns, 2);
+  assert.deepEqual(runnerLaneIds, ["writer", "repair-one"]);
+  assert.equal(checkpointWrites, 2);
+  assert.equal(result.after.outcome, "AUTO_REPAIR");
+  assert.deepEqual(projectionReadCheckpointWrites, [2]);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.ok(traceSinkCheckpointWrites.length > 0);
+  assert.ok(traceSinkCheckpointWrites.every(writes => writes === 2));
 });
 
 test("resumeFromCheckpoint rebinds exact Goal/repository/authority and rechecks expiry", async () => {

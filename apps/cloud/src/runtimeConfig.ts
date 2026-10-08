@@ -8,10 +8,13 @@ import type { CloudflareEmailVerificationDeliveryConfig } from "./cloudflareEmai
 import { canonicalProviderReconciliationMetadata, CANONICAL_PROVIDER_ORGANIZATION_SLUG } from "./providerBindingReconciliationService.js";
 import { isManagedTransportBootstrapHostname, MANAGED_TRANSPORT_BOOTSTRAP_DEFAULT_TTL_SECONDS, MANAGED_TRANSPORT_BOOTSTRAP_MAX_TTL_SECONDS } from "./managedTransportBootstrapService.js";
 import { canonicalAudience, normalizeIssuer } from "@planloop/shared-contracts";
+import { parseCandidateIntegrityApprovedRuntimeV1, type CandidateIntegrityApprovedRuntimeV1 } from "@planloop/shared-contracts";
 
 const PLATFORM_BOOTSTRAP_ALLOWED_ALGORITHMS = new Set(["RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA"]);
 
 export interface CloudRuntimeConfig {
+  /** Non-secret, server-owned artifact allowlist; never populated by request data. */
+  candidateIntegrityApprovedRuntime?: CandidateIntegrityApprovedRuntimeV1 | null;
   nodeEnv: string;
   databaseUrl: string | null;
   subjectHashSecret: string | null;
@@ -414,7 +417,10 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): CloudRu
     throw new Error("PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_ID must match the native human auth organization");
   }
   const passwordAuth = loadPasswordAuthConfig(env);
+  const candidateRuntime = env.PLANLOOP_CANDIDATE_INTEGRITY_APPROVED_RUNTIME_V1;
+  if (candidateRuntime && Buffer.byteLength(candidateRuntime, "utf8") > 4096) throw new Error("candidate integrity approved runtime exceeds its bound");
   return {
+    candidateIntegrityApprovedRuntime: candidateRuntime ? parseCandidateIntegrityApprovedRuntimeV1(JSON.parse(candidateRuntime)) : null,
     nodeEnv,
     databaseUrl,
     subjectHashSecret,
