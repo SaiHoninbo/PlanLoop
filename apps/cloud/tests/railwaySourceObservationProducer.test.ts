@@ -247,15 +247,16 @@ describe("Railway source observation producer", () => {
     expect((caught as Error).message).not.toContain(token);
   });
 
-  it("keeps the access token out of runtime config and requires an explicit binding selector", () => {
+  it("keeps the access token out of runtime config and accepts an opaque bounded binding selector", () => {
+    const configuredBindingId = "railway-stg-3625-binding";
     const config = loadRuntimeConfig({
       NODE_ENV: "test",
-      PLANLOOP_SOURCES_RAILWAY_BINDING_ID: bindingId,
+      PLANLOOP_SOURCES_RAILWAY_BINDING_ID: configuredBindingId,
       PLANLOOP_RAILWAY_PROJECT_VIEWER_ACCESS_TOKEN: "test-only-access-token",
     });
-    expect(config.railwaySourceObservation).toEqual({ bindingId });
+    expect(config.railwaySourceObservation).toEqual({ bindingId: configuredBindingId });
     expect(JSON.stringify(config)).not.toContain("test-only-access-token");
-    expect(() => loadRuntimeConfig({ NODE_ENV: "test", PLANLOOP_SOURCES_RAILWAY_BINDING_ID: bindingId }))
+    expect(() => loadRuntimeConfig({ NODE_ENV: "test", PLANLOOP_SOURCES_RAILWAY_BINDING_ID: configuredBindingId }))
       .toThrow("PLANLOOP_RAILWAY_PROJECT_VIEWER_ACCESS_TOKEN is required");
   });
 });

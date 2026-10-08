@@ -100,7 +100,7 @@ function loadRailwaySourceObservationConfig(env: NodeJS.ProcessEnv): RailwaySour
   if (!bindingId) throw new Error("PLANLOOP_SOURCES_RAILWAY_BINDING_ID is required when Railway Sources observation is configured");
   if (!accessToken) throw new Error("PLANLOOP_RAILWAY_PROJECT_VIEWER_ACCESS_TOKEN is required when Railway Sources observation is configured");
   return {
-    bindingId: assertUuid(bindingId, "PLANLOOP_SOURCES_RAILWAY_BINDING_ID"),
+    bindingId: boundedConfigText(bindingId, "PLANLOOP_SOURCES_RAILWAY_BINDING_ID", 128),
   };
 }
 
