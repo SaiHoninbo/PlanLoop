@@ -408,6 +408,16 @@ export class PrismaSourcesRuntimeV1 implements CloudSourcesRuntimeV1, SourceObse
     return readAcceptanceContext(this.prisma, input);
   }
 
+  /** Resolve the workspace from the canonical binding before loading producer context. */
+  async loadProducerContext(bindingId: string): Promise<SourceObservationAcceptanceContextV1 | null> {
+    const binding = await this.prisma.realitySourceBinding.findUnique({
+      where: { id: bindingId },
+      select: { workspaceId: true },
+    });
+    if (!binding) return null;
+    return readAcceptanceContext(this.prisma, { workspaceId: binding.workspaceId, bindingId });
+  }
+
   async appendObservation(input: AcceptedSourceObservationWriteV1): Promise<{ acceptedAt: string; duplicate: boolean }> {
     const identity = {
       organizationId: input.organizationId,
