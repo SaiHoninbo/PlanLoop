@@ -153,7 +153,6 @@ export type QuickActionCommandResult =
         | "CLIPBOARD_LARGE_TEXT"
         | "ATTACHMENT_UNAVAILABLE"
         | "ATTACHMENT_NOT_READY"
-        | "LONG_TEXT_SEND_NOT_READY"
         | "CLIPBOARD_PERMISSION_RETRY"
         | "CLIPBOARD_PERMISSION_DENIED"
         | "USER_GESTURE_REQUIRED";
@@ -759,10 +758,13 @@ function observeNativeClipboardPaste(
     let candidate: ClipboardHostMutation | null = null;
     const Observer = view.MutationObserver;
     const startedAt = Date.now();
-    let deadline = startedAt + Math.max(1, timeoutMs, NATIVE_PASTE_CLASSIFICATION_TIMEOUT_MS);
+    const classificationDeadline = startedAt + Math.max(1, timeoutMs, NATIVE_PASTE_CLASSIFICATION_TIMEOUT_MS);
     const lateCommitDeadline = lateCommitTimeoutMs === undefined
-      ? deadline
+      ? classificationDeadline
       : startedAt + Math.max(1, lateCommitTimeoutMs);
+    let deadline = lateCommitTimeoutMs === undefined
+      ? classificationDeadline
+      : Math.min(classificationDeadline, lateCommitDeadline);
     let lateCommitWaitStarted = false;
     let observer: MutationObserver | null = null;
 
@@ -824,13 +826,12 @@ function observeNativeClipboardPaste(
         return;
       }
       if (Date.now() >= deadline) {
-        // A generic host shell proves that ChatGPT started materializing a
-        // paste, but it does not yet tell us whether the attachment is text or
-        // an image. For send commands, keep this same observation alive until
-        // the click's shared deadline so a later React pass can classify it.
-        // No shell means no extended wait; accepted-but-empty pastes still
-        // fail closed on the normal short classification fence.
-        if (candidate
+        // A generic host shell or paste-event receipt proves that ChatGPT may
+        // still be committing this gesture even if its attachment tile has
+        // not rendered yet. Keep the same observer alive through the click's
+        // shared send deadline, but do not treat execCommand's boolean as host
+        // evidence: it can return true without accepting a paste.
+        if ((candidate || eventReceipt)
           && lateCommitTimeoutMs !== undefined
           && !lateCommitWaitStarted
           && Date.now() < lateCommitDeadline) {
@@ -869,7 +870,7 @@ function observeNativeClipboardPaste(
     };
     if (typeof Observer === "function") observer = new Observer(check);
     observer?.observe(document, { subtree: true, childList: true, characterData: true, attributes: true });
-    timeout = view.setTimeout(check, Math.max(1, timeoutMs, NATIVE_PASTE_CLASSIFICATION_TIMEOUT_MS));
+    timeout = view.setTimeout(check, Math.max(1, deadline - Date.now()));
     check();
   });
 }
@@ -2369,7 +2370,63 @@ export function submitComposer(document: Document, expectedComposer?: ExpectedCo
 }
 
 function modeLabel(mode: QuickActionClickMode): string {
-  return mode === "send" ? "插入後送出" : "插入游標";
+  return mode === "send" ? "填入並送出" : "只填入，不送出";
+}
+
+function bindQuickActionCommandButton(
+  button: HTMLButtonElement,
+  action: QuickAction,
+  mode: QuickActionClickMode,
+  streaming: boolean,
+  getAction: (actionId: string) => QuickAction | undefined,
+  onBeforeInteraction: () => void,
+  onCommand: (action: QuickAction, mode: QuickActionClickMode, selection: ComposerSelection | null, expectedComposer?: ExpectedComposer) => QuickActionCommandOutcome,
+  consumeSelection: () => ComposerSelection | null,
+  onCommandFeedback?: (result: QuickActionCommandResult) => void,
+  expectedComposer?: ExpectedComposer,
+): void {
+  button.dataset.quickActionMode = mode;
+  if (mode === "send" && streaming) {
+    button.disabled = true;
+    button.setAttribute("aria-label", `${action.label}：等待目前回答完成`);
+    button.title = "等待目前回答完成";
+    button.dataset.disabledReason = "streaming";
+  }
+  let sendInFlight = false;
+  let sendBlockedUntil = 0;
+  button.addEventListener("pointerdown", onBeforeInteraction);
+  button.addEventListener("click", event => {
+    event.stopPropagation();
+    if (button.disabled || (mode === "send" && (sendInFlight || Date.now() < sendBlockedUntil))) return;
+    onBeforeInteraction();
+    const command = () => onCommand(getAction(action.id) ?? action, mode, consumeSelection(), expectedComposer);
+    if (mode !== "send") {
+      deliverCommandFeedback(command(), onCommandFeedback);
+      return;
+    }
+    sendInFlight = true;
+    sendBlockedUntil = Date.now() + SEND_DEDUPE_WINDOW_MS;
+    button.disabled = true;
+    button.setAttribute("aria-busy", "true");
+    void Promise.resolve(command())
+      .then(result => onCommandFeedback?.(result))
+      .catch(() => onCommandFeedback?.({ status: "BLOCKED", reason: "SEND_UNAVAILABLE" }))
+      .finally(() => {
+        const release = (): void => {
+          sendInFlight = false;
+          button.removeAttribute("aria-busy");
+          if (button.dataset.disabledReason !== "streaming") button.disabled = false;
+        };
+        const remaining = sendBlockedUntil - Date.now();
+        if (remaining > 0) {
+          const view = button.ownerDocument.defaultView;
+          if (view) view.setTimeout(release, remaining);
+          else setTimeout(release, remaining);
+        } else {
+          release();
+        }
+      });
+  });
 }
 
 function createModeButton(
@@ -2389,47 +2446,22 @@ function createModeButton(
   button.className = "planloop-quick-action-mode";
   button.dataset.quickActionId = action.id;
   button.dataset.quickActionMode = mode;
-  button.textContent = mode === "send" ? "↵" : "➤";
+  button.textContent = mode === "send" ? "↵" : "↓";
   const onceLabel = `一次${modeLabel(mode)}`;
   button.setAttribute("aria-label", `${action.label}：${onceLabel}`);
   button.title = onceLabel;
-  if (mode === "send" && streaming) {
-    button.disabled = true;
-    button.setAttribute("aria-label", `${action.label}：等待目前回答完成`);
-    button.title = "等待目前回答完成";
-    button.dataset.disabledReason = "streaming";
-  }
-  let sendInFlight = false;
-  let sendBlockedUntil = 0;
-  button.addEventListener("pointerdown", onBeforeInteraction);
-  button.addEventListener("click", () => {
-    if (button.disabled || (mode === "send" && (sendInFlight || Date.now() < sendBlockedUntil))) return;
-    const command = () => onCommand(getAction(action.id) ?? action, mode, consumeSelection(), expectedComposer);
-    if (mode !== "send") {
-      deliverCommandFeedback(command(), onCommandFeedback);
-      return;
-    }
-    sendInFlight = true;
-    sendBlockedUntil = Date.now() + SEND_DEDUPE_WINDOW_MS;
-    button.disabled = true;
-    void Promise.resolve(command())
-      .then(result => onCommandFeedback?.(result))
-      .catch(() => onCommandFeedback?.({ status: "BLOCKED", reason: "SEND_UNAVAILABLE" }))
-      .finally(() => {
-        const release = (): void => {
-          sendInFlight = false;
-          if (button.dataset.disabledReason !== "streaming") button.disabled = false;
-        };
-        const remaining = sendBlockedUntil - Date.now();
-        if (remaining > 0) {
-          const view = button.ownerDocument.defaultView;
-          if (view) view.setTimeout(release, remaining);
-          else setTimeout(release, remaining);
-        } else {
-          release();
-        }
-      });
-  });
+  bindQuickActionCommandButton(
+    button,
+    action,
+    mode,
+    streaming,
+    getAction,
+    onBeforeInteraction,
+    onCommand,
+    consumeSelection,
+    onCommandFeedback,
+    expectedComposer,
+  );
   return button;
 }
 
@@ -2438,8 +2470,8 @@ function updateActionLabelElement(element: HTMLElement, action: QuickAction): vo
   element.textContent = displayLabel;
   element.dataset.quickActionDisplayLabel = displayLabel;
   element.dataset.quickActionPrompt = action.prompt;
-  element.title = action.label;
-  element.setAttribute("aria-label", `${displayLabel}；${action.label}（插入到游標；沒有游標時加到內容最後）`);
+  element.title = `${action.label}（填入並送出）`;
+  element.setAttribute("aria-label", `${displayLabel}；${action.label}（填入並送出）`);
 }
 
 function reportQuickActionResult(
@@ -2503,20 +2535,23 @@ function createQuickActionCommandGroup(
   label.dataset.quickActionMain = "true";
   label.dataset.quickActionLabel = "true";
   updateActionLabelElement(label, action);
-  label.addEventListener("pointerdown", callbacks.onBeforeInteraction);
-  label.addEventListener("click", event => {
-    event.stopPropagation();
-    callbacks.onBeforeInteraction();
-    const currentAction = callbacks.getAction(action.id) ?? action;
-    const result = callbacks.onCommand(currentAction, "fill", callbacks.consumeSelection(), expectedComposer);
-    deliverCommandFeedback(result, value => reportQuickActionResult(action.id, value, callbacks));
-  });
-
   const report = (result: QuickActionCommandResult): void => reportQuickActionResult(action.id, result, callbacks);
-  const sendButton = createModeButton(
-    document,
+  bindQuickActionCommandButton(
+    label,
     action,
     "send",
+    streaming,
+    callbacks.getAction,
+    callbacks.onBeforeInteraction,
+    callbacks.onCommand,
+    callbacks.consumeSelection,
+    report,
+    expectedComposer,
+  );
+  const fillButton = createModeButton(
+    document,
+    action,
+    "fill",
     streaming,
     callbacks.getAction,
     callbacks.onBeforeInteraction,
@@ -2533,7 +2568,7 @@ function createQuickActionCommandGroup(
     inlinePin,
     onPinToggle,
   );
-  group.append(label, sendButton, pinButton);
+  group.append(label, fillButton, pinButton);
   return group;
 }
 
@@ -2579,82 +2614,77 @@ function createClipboardGroup(
   label.className = "planloop-quick-action-main";
   label.dataset.quickActionId = CLIPBOARD_ACTION_ID;
   label.dataset.quickActionMain = "true";
+  label.dataset.quickActionMode = "send";
   label.dataset.planloopClipboardMain = "true";
+  label.dataset.planloopClipboardMode = "send";
   label.textContent = "貼上剪貼簿";
-  label.title = "將剪貼簿文字或圖片貼入；文字保留換行格式";
-  label.setAttribute("aria-label", "貼上剪貼簿文字或圖片（文字保留換行格式）");
-  label.addEventListener("pointerdown", callbacks.onBeforeInteraction);
-  label.addEventListener("click", event => {
-    const activation: ClipboardActivation = {
-      eventTrusted: event.isTrusted === true,
-      userActivationActive: document.defaultView?.navigator.userActivation?.isActive === true,
-    };
-    event.stopPropagation();
-    callbacks.onBeforeInteraction();
-    void Promise.resolve(callbacks.onClipboardCommand?.("fill", callbacks.consumeSelection(), activation, expectedComposer) ?? unavailable)
-      .then(result => callbacks.onCommandFeedback?.(result))
-      .catch(() => callbacks.onCommandFeedback?.({ status: "BLOCKED", reason: "CLIPBOARD_UNAVAILABLE" }));
-  });
+  label.title = "將剪貼簿文字或圖片貼入並送出；文字保留換行格式";
+  label.setAttribute("aria-label", "貼上剪貼簿文字或圖片後送出（文字保留換行格式）");
 
-  const send = document.createElement("button");
-  send.type = "button";
-  send.className = "planloop-quick-action-mode";
-  send.dataset.quickActionId = CLIPBOARD_ACTION_ID;
-  send.dataset.quickActionMode = "send";
-  send.dataset.planloopClipboardMode = "send";
-  send.textContent = "↵";
-  send.title = "一次貼上剪貼簿並送出";
-  send.setAttribute("aria-label", "一次貼上剪貼簿並送出");
+  const fill = document.createElement("button");
+  fill.type = "button";
+  fill.className = "planloop-quick-action-mode";
+  fill.dataset.quickActionId = CLIPBOARD_ACTION_ID;
+  fill.dataset.quickActionMode = "fill";
+  fill.dataset.planloopClipboardMode = "fill";
+  fill.textContent = "↓";
+  fill.title = "只貼上剪貼簿，不送出";
+  fill.setAttribute("aria-label", "只貼上剪貼簿文字或圖片，不送出");
+
   if (streaming) {
-    send.disabled = true;
-    send.title = "回答串流中，暫時不能送出";
-    send.setAttribute("aria-label", "一次貼上剪貼簿並送出：等待目前回答完成");
-    send.dataset.disabledReason = "streaming";
+    label.disabled = true;
+    label.title = "回答串流中，暫時不能送出";
+    label.setAttribute("aria-label", "貼上剪貼簿後送出：等待目前回答完成");
+    label.dataset.disabledReason = "streaming";
   }
-  let sendInFlight = false;
-  let sendBlockedUntil = 0;
-  send.addEventListener("pointerdown", callbacks.onBeforeInteraction);
-  send.addEventListener("click", event => {
-    if (send.disabled || sendInFlight || Date.now() < sendBlockedUntil) return;
-    const activation: ClipboardActivation = {
-      eventTrusted: event.isTrusted === true,
-      userActivationActive: document.defaultView?.navigator.userActivation?.isActive === true,
-    };
-    callbacks.onBeforeInteraction();
-    sendInFlight = true;
-    sendBlockedUntil = Date.now() + SEND_DEDUPE_WINDOW_MS;
-    send.disabled = true;
-    send.setAttribute("aria-busy", "true");
-    void Promise.resolve(callbacks.onClipboardCommand?.("send", callbacks.consumeSelection(), activation, expectedComposer) ?? unavailable)
-      .then(result => {
-        // Permission authorization is intentionally request-only. If the
-        // prompt completed quickly, allow the mandated fresh second click
-        // immediately instead of letting the ordinary send dedupe window hide
-        // it.
-        if (result.status === "BLOCKED" && result.reason === "CLIPBOARD_PERMISSION_RETRY") {
-          sendBlockedUntil = 0;
-        }
-        callbacks.onCommandFeedback?.(result);
-      })
-      .catch(() => callbacks.onCommandFeedback?.({ status: "BLOCKED", reason: "CLIPBOARD_UNAVAILABLE" }))
-      .finally(() => {
-        const release = (): void => {
-          sendInFlight = false;
-          send.removeAttribute("aria-busy");
-          if (send.dataset.disabledReason !== "streaming") send.disabled = false;
-        };
-        const remaining = sendBlockedUntil - Date.now();
-        if (remaining > 0) {
-          const view = send.ownerDocument.defaultView;
-          if (view) view.setTimeout(release, remaining);
-          else setTimeout(release, remaining);
-        } else {
-          release();
-        }
-      });
-  });
 
-  group.append(label, send);
+  const bindClipboardCommand = (button: HTMLButtonElement, mode: QuickActionClickMode): void => {
+    let inFlight = false;
+    let blockedUntil = 0;
+    button.addEventListener("pointerdown", callbacks.onBeforeInteraction);
+    button.addEventListener("click", event => {
+      if (button.disabled || inFlight || (mode === "send" && Date.now() < blockedUntil)) return;
+      const activation: ClipboardActivation = {
+        eventTrusted: event.isTrusted === true,
+        userActivationActive: document.defaultView?.navigator.userActivation?.isActive === true,
+      };
+      event.stopPropagation();
+      callbacks.onBeforeInteraction();
+      inFlight = true;
+      if (mode === "send") blockedUntil = Date.now() + SEND_DEDUPE_WINDOW_MS;
+      button.disabled = true;
+      button.setAttribute("aria-busy", "true");
+      void Promise.resolve(callbacks.onClipboardCommand?.(mode, callbacks.consumeSelection(), activation, expectedComposer) ?? unavailable)
+        .then(result => {
+          // Permission authorization is request-only. When it finishes, the
+          // next trusted click starts a fresh paste transaction.
+          if (mode === "send" && result.status === "BLOCKED" && result.reason === "CLIPBOARD_PERMISSION_RETRY") {
+            blockedUntil = 0;
+          }
+          callbacks.onCommandFeedback?.(result);
+        })
+        .catch(() => callbacks.onCommandFeedback?.({ status: "BLOCKED", reason: "CLIPBOARD_UNAVAILABLE" }))
+        .finally(() => {
+          const release = (): void => {
+            inFlight = false;
+            button.removeAttribute("aria-busy");
+            if (button.dataset.disabledReason !== "streaming") button.disabled = false;
+          };
+          const remaining = blockedUntil - Date.now();
+          if (remaining > 0) {
+            const view = button.ownerDocument.defaultView;
+            if (view) view.setTimeout(release, remaining);
+            else setTimeout(release, remaining);
+          } else {
+            release();
+          }
+        });
+    });
+  };
+
+  bindClipboardCommand(label, "send");
+  bindClipboardCommand(fill, "fill");
+  group.append(label, fill);
   return group;
 }
 

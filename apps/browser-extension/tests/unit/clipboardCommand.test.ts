@@ -310,7 +310,7 @@ describe("one-click clipboard image command", () => {
     });
     await vi.advanceTimersByTimeAsync(8_000);
 
-    await expect(pending).resolves.toEqual({ status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
+    await expect(pending).resolves.toEqual({ status: "BLOCKED", reason: "ATTACHMENT_NOT_READY" });
     expect(read).not.toHaveBeenCalled();
     expect(pasteCalls).toBe(1);
   });
@@ -337,10 +337,11 @@ describe("one-click clipboard image command", () => {
 
     const pending = executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read }, {
       sendTimeoutMs: 100,
+      nativePastedTextSendTimeoutMs: 100,
     });
-    await vi.advanceTimersByTimeAsync(2_100);
+    await vi.advanceTimersByTimeAsync(200);
 
-    await expect(pending).resolves.toEqual({ status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
+    await expect(pending).resolves.toEqual({ status: "BLOCKED", reason: "ATTACHMENT_NOT_READY" });
     expect(read).not.toHaveBeenCalled();
     expect(pasteCalls).toBe(1);
   });
@@ -410,7 +411,7 @@ describe("one-click clipboard image command", () => {
     expect(JSON.stringify(events)).not.toContain("bound fallback");
   });
 
-  it("does not treat a generic host shell as an image or create a send receipt", async () => {
+  it("does not treat a generic host shell as a sendable image attachment", async () => {
     vi.useFakeTimers();
     const fixture = commandFixture();
     const read = vi.fn(async () => [textItem(fixture.dom, "fallback must not run")]);
@@ -757,7 +758,7 @@ describe("one-click clipboard image command", () => {
     expect(submitCount).toBe(1);
   });
 
-  it("retries sending an accepted native text card without pasting it again", async () => {
+  it("does not resume a timed-out text send as a send-only second-click retry", async () => {
     const fixture = commandFixture();
     const read = vi.fn(async () => [textItem(fixture.dom, "fallback must not run")]);
     let pasteCalls = 0;
@@ -782,13 +783,13 @@ describe("one-click clipboard image command", () => {
 
     await expect(executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read }, {
       sendTimeoutMs: 100,
-    })).resolves.toEqual({ status: "SENT" });
+    })).resolves.toEqual({ status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
     expect(pasteCalls).toBe(1);
     expect(read).not.toHaveBeenCalled();
-    expect(submitCount).toBe(1);
+    expect(submitCount).toBe(0);
   });
 
-  it("clears the pending native receipt when command state is reset", async () => {
+  it("starts a fresh clipboard transaction after command state reset", async () => {
     vi.useFakeTimers();
     const fixture = commandFixture();
     const read = vi.fn(async () => [textItem(fixture.dom, "fallback must not run")]);
@@ -823,7 +824,7 @@ describe("one-click clipboard image command", () => {
     expect(read).not.toHaveBeenCalled();
   });
 
-  it("does not let a non-send transaction consume a stale send-only receipt", async () => {
+  it("keeps fill and send as independent clipboard transactions", async () => {
     vi.useFakeTimers();
     const fixture = commandFixture();
     const read = vi.fn(async () => [textItem(fixture.dom, "fallback must not run")]);
@@ -1060,6 +1061,7 @@ describe("one-click clipboard image command", () => {
         fixture.dom.window.setTimeout(() => {
           const replacement = card.cloneNode(true) as HTMLDivElement;
           card.replaceWith(replacement);
+          fixture.dom.window.setTimeout(() => { replacement.removeAttribute("aria-busy"); }, 40);
         }, 20);
         fixture.dom.window.setTimeout(() => { portalSend.disabled = false; }, 80);
         return true;
@@ -1069,7 +1071,7 @@ describe("one-click clipboard image command", () => {
     const pending = executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read }, {
       nativePastedTextSendTimeoutMs: 250,
     });
-    await vi.advanceTimersByTimeAsync(180);
+    await vi.advanceTimersByTimeAsync(220);
 
     await expect(pending).resolves.toEqual({ status: "SENT" });
     expect(pasteCalls).toBe(1);
@@ -1079,7 +1081,7 @@ describe("one-click clipboard image command", () => {
     expect(portalSend.disabled).toBe(false);
   });
 
-  it("retries a processing pasted-text card without replaying paste", async () => {
+  it("waits for a processing pasted-text card and sends within the original click", async () => {
     vi.useFakeTimers();
     const fixture = commandFixture();
     const read = vi.fn(async () => [textItem(fixture.dom, "fallback must not run")]);
@@ -1091,40 +1093,35 @@ describe("one-click clipboard image command", () => {
       value: vi.fn((command: string) => {
         if (command !== "paste") return false;
         pasteCalls += 1;
+        const card = fixture.dom.window.document.createElement("div");
+        card.dataset.testid = "pasted-text-card";
+        card.setAttribute("aria-busy", "true");
+        card.textContent = "slow report.md";
+        fixture.input.closest("form")!.append(card);
         fixture.dom.window.setTimeout(() => {
-          const card = fixture.dom.window.document.createElement("div");
-          card.dataset.testid = "pasted-text-card";
-          card.setAttribute("aria-busy", "true");
-          card.textContent = "retry document";
-          fixture.input.closest("form")!.append(card);
+          const replacement = card.cloneNode(true) as HTMLDivElement;
+          card.replaceWith(replacement);
           fixture.dom.window.setTimeout(() => {
-            card.removeAttribute("aria-busy");
+            replacement.removeAttribute("aria-busy");
             fixture.send.disabled = false;
-          }, 120);
-        }, 1);
+          }, 80);
+        }, 40);
         return true;
       }),
     });
 
-    const first = executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read }, {
-      nativePastedTextSendTimeoutMs: 100,
+    const pending = executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read }, {
+      nativePastedTextSendTimeoutMs: 500,
     });
-    await vi.advanceTimersByTimeAsync(100);
-    await expect(first).resolves.toEqual({ status: "BLOCKED", reason: "LONG_TEXT_SEND_NOT_READY" });
-    expect(fixture.dom.window.document.querySelector("[data-testid='pasted-text-card']")?.getAttribute("aria-busy")).toBe("true");
-
-    await vi.advanceTimersByTimeAsync(20);
-    const retry = executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read }, {
-      nativePastedTextSendTimeoutMs: 100,
-    });
-    await vi.advanceTimersByTimeAsync(500);
-    await expect(retry).resolves.toEqual({ status: "SENT" });
+    await vi.advanceTimersByTimeAsync(250);
+    await expect(pending).resolves.toEqual({ status: "SENT" });
+    expect(fixture.dom.window.document.querySelector("[data-testid='pasted-text-card']")?.getAttribute("aria-busy")).toBeNull();
     expect(pasteCalls).toBe(1);
     expect(read).not.toHaveBeenCalled();
     expect(sendClick).toHaveBeenCalledTimes(1);
   });
 
-  it("shares the long-text deadline with native send readiness", async () => {
+  it("preserves a still-processing text card on timeout without asking for another click", async () => {
     vi.useFakeTimers();
     const fixture = commandFixture();
     const read = vi.fn(async () => [textItem(fixture.dom, "fallback must not run")]);
@@ -1133,39 +1130,31 @@ describe("one-click clipboard image command", () => {
     fixture.send.addEventListener("click", sendClick);
     const card = fixture.dom.window.document.createElement("div");
     card.dataset.testid = "pasted-text-card";
-    card.textContent = "ready Markdown document";
+    card.setAttribute("aria-busy", "true");
+    card.textContent = "pending report.md";
     Object.defineProperty(fixture.dom.window.document, "execCommand", {
       configurable: true,
       value: vi.fn((command: string) => {
         if (command !== "paste") return false;
         pasteCalls += 1;
         fixture.input.closest("form")!.append(card);
-        fixture.dom.window.setTimeout(() => { fixture.send.disabled = false; }, 180);
         return true;
       }),
     });
 
-    const first = executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read }, {
-      nativePastedTextSendTimeoutMs: 120,
+    const pending = executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read }, {
+      nativePastedTextSendTimeoutMs: 250,
     });
-    await vi.advanceTimersByTimeAsync(130);
-    await expect(first).resolves.toEqual({ status: "BLOCKED", reason: "LONG_TEXT_SEND_NOT_READY" });
+    await vi.advanceTimersByTimeAsync(300);
+    await expect(pending).resolves.toEqual({ status: "BLOCKED", reason: "ATTACHMENT_NOT_READY" });
     expect(fixture.dom.window.document.querySelector("[data-testid='pasted-text-card']")).toBe(card);
-    expect(sendClick).not.toHaveBeenCalled();
-
-    await vi.advanceTimersByTimeAsync(50);
-    const retry = executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read }, {
-      nativePastedTextSendTimeoutMs: 120,
-    });
-    await vi.advanceTimersByTimeAsync(100);
-
-    await expect(retry).resolves.toEqual({ status: "SENT" });
+    expect(card.getAttribute("aria-busy")).toBe("true");
     expect(pasteCalls).toBe(1);
     expect(read).not.toHaveBeenCalled();
-    expect(sendClick).toHaveBeenCalledTimes(1);
+    expect(sendClick).not.toHaveBeenCalled();
   });
 
-  it("retries the same pasted-text attachment after its DOM node is replaced", async () => {
+  it("allows same-attachment React replacement during the single-click readiness wait", async () => {
     vi.useFakeTimers();
     const fixture = commandFixture();
     const read = vi.fn(async () => [textItem(fixture.dom, "fallback must not run")]);
@@ -1182,31 +1171,30 @@ describe("one-click clipboard image command", () => {
         if (command !== "paste") return false;
         pasteCalls += 1;
         fixture.input.closest("form")!.append(card);
+        fixture.dom.window.setTimeout(() => {
+          const replacement = card.cloneNode(true) as HTMLDivElement;
+          card.replaceWith(replacement);
+          fixture.dom.window.setTimeout(() => {
+            replacement.removeAttribute("aria-busy");
+            fixture.send.disabled = false;
+          }, 70);
+        }, 25);
         return true;
       }),
     });
 
-    const first = executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read }, {
-      nativePastedTextSendTimeoutMs: 100,
+    const pending = executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read }, {
+      nativePastedTextSendTimeoutMs: 400,
     });
-    await vi.advanceTimersByTimeAsync(100);
-    await expect(first).resolves.toEqual({ status: "BLOCKED", reason: "LONG_TEXT_SEND_NOT_READY" });
-
-    const replacement = card.cloneNode(true) as HTMLDivElement;
-    card.replaceWith(replacement);
-    replacement.removeAttribute("aria-busy");
-    fixture.send.disabled = false;
-    const retry = executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read });
-    await vi.advanceTimersByTimeAsync(100);
-
-    await expect(retry).resolves.toEqual({ status: "SENT" });
+    await vi.advanceTimersByTimeAsync(180);
+    await expect(pending).resolves.toEqual({ status: "SENT" });
     expect(pasteCalls).toBe(1);
     expect(read).not.toHaveBeenCalled();
     expect(sendClick).toHaveBeenCalledTimes(1);
   });
 
   it.each(["conversation", "composer", "attachment"] as const)(
-    "does not retry a Markdown card after the %s changes",
+    "stops the active one-click transaction if the %s changes",
     async change => {
       vi.useFakeTimers();
       const fixture = commandFixture();
@@ -1229,10 +1217,9 @@ describe("one-click clipboard image command", () => {
       });
 
       const first = executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read }, {
-        nativePastedTextSendTimeoutMs: 100,
+        nativePastedTextSendTimeoutMs: 300,
       });
-      await vi.advanceTimersByTimeAsync(100);
-      await expect(first).resolves.toEqual({ status: "BLOCKED", reason: "LONG_TEXT_SEND_NOT_READY" });
+      await vi.advanceTimersByTimeAsync(40);
 
       if (change === "conversation") {
         fixture.dom.window.history.pushState({}, "", "/c/B");
@@ -1244,24 +1231,25 @@ describe("one-click clipboard image command", () => {
         card.remove();
         const replacement = fixture.dom.window.document.createElement("div");
         replacement.dataset.testid = "pasted-text-card";
-        replacement.textContent = "replacement Markdown document";
+        replacement.textContent = "different replacement.md";
         fixture.input.closest("form")!.append(replacement);
       }
 
-      const retry = executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read });
-      await vi.advanceTimersByTimeAsync(100);
-
-      await expect(retry).resolves.toEqual({ status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
+      await vi.advanceTimersByTimeAsync(350);
+      const result = await first;
+      expect(result).toMatchObject({ status: "BLOCKED" });
       expect(pasteCalls).toBe(1);
       expect(read).not.toHaveBeenCalled();
       expect(sendClick).not.toHaveBeenCalled();
     },
   );
 
-  it("retries a custom image handoff without reattaching", async () => {
+  it("does not resume a timed-out custom image send as a second-click retry", async () => {
     vi.useFakeTimers();
     const fixture = commandFixture();
     let attachChanges = 0;
+    const sendClick = vi.fn();
+    fixture.send.addEventListener("click", sendClick);
     fixture.input.addEventListener("change", () => {
       attachChanges += 1;
       const preview = fixture.dom.window.document.createElement("div");
@@ -1280,14 +1268,15 @@ describe("one-click clipboard image command", () => {
     expect(attachChanges).toBe(1);
     fixture.send.disabled = false;
 
-    const retry = executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read }, {
+    const secondClick = executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read }, {
       attachmentTimeoutMs: 100,
       sendTimeoutMs: 100,
     });
     await vi.advanceTimersByTimeAsync(300);
-    await expect(retry).resolves.toEqual({ status: "SENT" });
+    await expect(secondClick).resolves.toEqual({ status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
     expect(attachChanges).toBe(1);
     expect(read).toHaveBeenCalledTimes(1);
+    expect(sendClick).not.toHaveBeenCalled();
   });
 
   it("preserves mixed plain text and sends the same image transaction once", async () => {

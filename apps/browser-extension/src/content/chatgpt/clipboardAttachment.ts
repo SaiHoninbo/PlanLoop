@@ -604,7 +604,7 @@ function nativePastedTextCardCandidates(
 ): Element[] {
   const candidates = new Set<Element>(nativePastedTextCardTiles(document, observation));
   for (const node of document.querySelectorAll<Element>(
-    "[data-testid*='pasted-text' i], [data-testid*='text-attachment' i], [data-testid*='text-file' i], [data-mime-type='text/plain' i], [data-content-type='text/plain' i], [data-file-type='text/plain' i], [aria-label*='pasted text' i], [aria-label*='貼上文字']",
+    "[data-testid*='pasted-text' i], [data-testid*='text-attachment' i], [data-testid*='text-file' i], [data-mime-type='text/plain' i], [data-content-type='text/plain' i], [data-file-type='text/plain' i], [aria-label*='pasted text' i], [aria-label*='貼上文字'], [aria-label*='貼上的文字'], [title*='貼上的文字']",
   )) {
     if (!hostOwned(node) || observation.baselineIndicators.has(node) || node.querySelector("img")) continue;
     const root = node.closest(ATTACHMENT_ROOT_SELECTOR) ?? node;
