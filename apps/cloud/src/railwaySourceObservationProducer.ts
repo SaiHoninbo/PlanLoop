@@ -90,7 +90,13 @@ function readString(value: unknown, code: string): string {
   return value;
 }
 
-function parseRailwayIdentity(externalIdentity: string): { projectId: string; environmentId: string } {
+function parseRailwayIdentity(externalIdentity: string): { projectId: string; environmentId: string; serviceId?: string } {
+  const scopedMatch = /^railway:\/\/project\/([A-Za-z0-9][A-Za-z0-9_-]{0,127})\/environment\/([A-Za-z0-9][A-Za-z0-9_-]{0,127})\/service\/([A-Za-z0-9][A-Za-z0-9_-]{0,127})$/u.exec(externalIdentity);
+  if (scopedMatch) {
+    return { projectId: scopedMatch[1]!, environmentId: scopedMatch[2]!, serviceId: scopedMatch[3]! };
+  }
+
+  // Keep compatibility with the earlier project/environment-only identity.
   const match = /^railway:\/\/([A-Za-z0-9][A-Za-z0-9_-]{0,127})\/([A-Za-z0-9][A-Za-z0-9_-]{0,127})$/u.exec(externalIdentity);
   if (!match) fail("RAILWAY_SOURCE_IDENTITY_INVALID");
   return { projectId: match[1]!, environmentId: match[2]! };
@@ -262,6 +268,7 @@ export function createRailwaySourceObservationProducer(options: RailwaySourceObs
       const identity = parseRailwayIdentity(context.connection.externalIdentity);
       const serviceId = context.resource.externalResourceId;
       if (!RAILWAY_ID.test(serviceId)) fail("RAILWAY_SERVICE_ID_INVALID");
+      if (identity.serviceId !== undefined && identity.serviceId !== serviceId) fail("RAILWAY_SERVICE_IDENTITY_MISMATCH");
 
       const snapshot = await fetchRailwaySnapshot(options.accessToken, identity, serviceId, fetchImpl);
       const capabilities = [...context.factCapabilities].sort((a, b) => a.sourceFactCapabilityId.localeCompare(b.sourceFactCapabilityId));

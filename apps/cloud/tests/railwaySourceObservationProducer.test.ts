@@ -30,7 +30,7 @@ function context(overrides: Partial<SourceObservationAcceptanceContextV1> = {}):
       connectionId: "77777777-7777-4777-8777-777777777777",
       workspaceId,
       provider: "RAILWAY",
-      externalIdentity: "railway://project-staging/environment-staging",
+      externalIdentity: "railway://project/project-staging/environment/environment-staging/service/service-cloud-staging",
     },
     resource: {
       version: 1,
@@ -196,6 +196,32 @@ describe("Railway source observation producer", () => {
     });
 
     await expect(producer.runOnce()).rejects.toMatchObject({ code: "RAILWAY_PROJECT_IDENTITY_MISMATCH" });
+    expect(acceptObservation).not.toHaveBeenCalled();
+  });
+
+  it("rejects a resource whose service differs from the bound Railway identity", async () => {
+    const base = context();
+    const fetchImpl = makeFetch(railwayPayload());
+    const acceptObservation = vi.fn(async (_input: SourceObservationAcceptanceRequestV1) => acceptanceResult());
+    const producer = createRailwaySourceObservationProducer({
+      accessToken: "test-only-project-viewer-access-token",
+      bindingId,
+      runtime: {
+        loadProducerContext: async () => ({
+          ...base,
+          connection: {
+            ...base.connection,
+            externalIdentity: "railway://project/project-staging/environment/environment-staging/service/other-service",
+          },
+        }),
+        acceptObservation,
+      },
+      fetchImpl,
+      now: () => Date.parse(observedAt),
+    });
+
+    await expect(producer.runOnce()).rejects.toMatchObject({ code: "RAILWAY_SERVICE_IDENTITY_MISMATCH" });
+    expect(fetchImpl).not.toHaveBeenCalled();
     expect(acceptObservation).not.toHaveBeenCalled();
   });
 
