@@ -1,4 +1,9 @@
 import { readGoalExecutableVerifierBindingsV1 } from "./goalExecutableVerifierBindingV1.js";
+import {
+  assertUiSourceSemanticBindingReferences,
+  parseUiSourceSemanticBindingV1,
+  type UiSourceSemanticBindingV1,
+} from "./uiSourceSemanticBindingV1.js";
 
 function compareUtf8Bytes(left: string, right: string): number {
   const a = new TextEncoder().encode(left);
@@ -125,13 +130,14 @@ export interface GoalContractPayloadV2 {
   uncertainties?: readonly string[];
   semanticDeclarations?: readonly GoalSemanticDeclarationV2[];
   uiSemanticIdentities?: readonly GoalUiSemanticIdentityV2[];
+  uiSourceSemanticBinding?: UiSourceSemanticBindingV1;
 }
 export type GoalContractV2 = GoalContractPayloadV2;
 
 const V2_KEYS = [
   "objective", "acceptanceClaims", "proofObligations", "constraints", "nonGoals", "stopConditions", "verificationPolicy",
   "invariants", "forbiddenEffects", "realityRequirements", "capabilityRequirements", "authorityRequirements", "assumptions", "uncertainties",
-  "semanticDeclarations", "uiSemanticIdentities",
+  "semanticDeclarations", "uiSemanticIdentities", "uiSourceSemanticBinding",
 ] as const;
 const CLAIM_KEYS = ["claimId", "proposition", "scope", "required", "criticality", "applicability"] as const;
 const OBLIGATION_KEYS = ["obligationId", "claimId", "acceptableEvidenceClasses", "freshnessRequirement", "independenceRequirement", "completenessRequirement", "requiredContradictionSearches"] as const;
@@ -401,7 +407,11 @@ export function parseGoalContractV2Payload(input: unknown): GoalContractPayloadV
   canonicalJson(verificationPolicy);
   const declarations = root.semanticDeclarations === undefined ? undefined : semanticDeclarations(root.semanticDeclarations);
   const uiIdentities = root.uiSemanticIdentities === undefined ? undefined : parseGoalUiSemanticIdentitiesV2(root.uiSemanticIdentities);
+  const uiSourceSemanticBinding = root.uiSourceSemanticBinding === undefined
+    ? undefined
+    : parseUiSourceSemanticBindingV1(root.uiSourceSemanticBinding);
   assertUiSemanticIdentityReferences(uiIdentities, declarations);
+  assertUiSourceSemanticBindingReferences(uiSourceSemanticBinding, uiIdentities);
   assertSemanticClosureConsistency(declarations, claims, proofObligations);
   // Validate only the explicitly named extension. Semantic-only V2 remains
   // valid and makes no executable-verifier claim.
@@ -417,6 +427,7 @@ export function parseGoalContractV2Payload(input: unknown): GoalContractPayloadV
     ...optionalLists(root),
     ...(declarations === undefined ? {} : { semanticDeclarations: declarations }),
     ...(uiIdentities === undefined ? {} : { uiSemanticIdentities: uiIdentities }),
+    ...(uiSourceSemanticBinding === undefined ? {} : { uiSourceSemanticBinding }),
   };
 }
 

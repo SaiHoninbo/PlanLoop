@@ -8,6 +8,11 @@ import {
   type GoalSemanticClassV2,
   type GoalUiSemanticIdentityV2,
 } from "./goalContractV2.js";
+import {
+  assertUiSourceSemanticBindingReferences,
+  parseUiSourceSemanticBindingV1,
+  type UiSourceSemanticBindingV1,
+} from "./uiSourceSemanticBindingV1.js";
 
 /**
  * The PM/Codex boundary is deliberately a data contract, not an execution
@@ -187,6 +192,7 @@ export interface EngineeringIntentV2 extends Omit<EngineeringIntent, "version"> 
   readonly version: typeof ENGINEERING_INTENT_VERSION_V2;
   readonly semanticRequirements: readonly EngineeringIntentSemanticRequirementV2[];
   readonly uiSemanticIdentities?: readonly EngineeringIntentUiSemanticIdentityV2[];
+  readonly uiSourceSemanticBinding?: UiSourceSemanticBindingV1;
 }
 
 export type EngineeringIntentPayload = EngineeringIntent | EngineeringIntentV2;
@@ -212,6 +218,7 @@ export interface PmEngineeringIntentProjection {
   readonly engineeringQuestions: readonly EngineeringIntentQuestion[];
   readonly semanticRequirements?: readonly EngineeringIntentSemanticRequirementV2[];
   readonly uiSemanticIdentities?: readonly EngineeringIntentUiSemanticIdentityV2[];
+  readonly uiSourceSemanticBinding?: UiSourceSemanticBindingV1;
   readonly operatingContract: PmOperatingContract;
   readonly nextAction: "CONTINUE_DRAFT" | "REQUEST_ENGINEERING_READBACK" | "REQUEST_HUMAN_DECISION" | "ADMIT_GOAL";
 }
@@ -234,6 +241,7 @@ export interface CodexEngineeringIntentProjection {
   readonly unresolvedMaterialDecisions: readonly EngineeringIntentMaterialDecision[];
   readonly semanticRequirements?: readonly EngineeringIntentSemanticRequirementV2[];
   readonly uiSemanticIdentities?: readonly EngineeringIntentUiSemanticIdentityV2[];
+  readonly uiSourceSemanticBinding?: UiSourceSemanticBindingV1;
   /** Whether Codex must remain in the readonly engineering-fact consult path. */
   readonly readonlyConsultRequired: boolean;
   /** Intent readiness permits Goal admission, but does not authorize execution. */
@@ -285,7 +293,7 @@ const INTENT_KEYS = [
 ] as const;
 const INTENT_OPTIONAL_KEYS = ["requestedPaths"] as const;
 const INTENT_V2_KEYS = [...INTENT_KEYS, "semanticRequirements"] as const;
-const INTENT_V2_OPTIONAL_KEYS = [...INTENT_OPTIONAL_KEYS, "uiSemanticIdentities"] as const;
+const INTENT_V2_OPTIONAL_KEYS = [...INTENT_OPTIONAL_KEYS, "uiSemanticIdentities", "uiSourceSemanticBinding"] as const;
 const SEMANTIC_REQUIREMENT_V2_KEYS = ["semanticId", "statement", "semanticClass", "closureBlocking"] as const;
 const REVISION_KEYS = ["revisionId", "revisionNumber", "reason"] as const;
 const DECISION_KEYS = ["decisionId", "question", "impact"] as const;
@@ -474,24 +482,30 @@ export function parseEngineeringIntentV2(input: unknown): EngineeringIntentV2 {
   const uiSemanticIdentities = Object.prototype.hasOwnProperty.call(root, "uiSemanticIdentities")
     ? parseGoalUiSemanticIdentitiesV2(root.uiSemanticIdentities)
     : undefined;
+  const uiSourceSemanticBinding = Object.prototype.hasOwnProperty.call(root, "uiSourceSemanticBinding")
+    ? parseUiSourceSemanticBindingV1(root.uiSourceSemanticBinding)
+    : undefined;
   if (uiSemanticIdentities) {
     const semanticIds = new Set(semanticRequirements.map(item => item.semanticId));
     for (const identity of uiSemanticIdentities) {
       if (!semanticIds.has(identity.semanticId)) throw new Error(`uiSemanticIdentities references unknown semanticId ${identity.semanticId}`);
     }
   }
+  assertUiSourceSemanticBindingReferences(uiSourceSemanticBinding, uiSemanticIdentities);
 
   // Reuse the exact V1 common-field validation while leaving its public parser
   // and accepted V1 key set untouched.
   const common: Record<string, unknown> = { ...root, version: ENGINEERING_INTENT_VERSION };
   delete common.semanticRequirements;
   delete common.uiSemanticIdentities;
+  delete common.uiSourceSemanticBinding;
   const base = parseEngineeringIntent(common);
   return {
     ...base,
     version: ENGINEERING_INTENT_VERSION_V2,
     semanticRequirements: semanticRequirements.sort((left, right) => left.semanticId < right.semanticId ? -1 : left.semanticId > right.semanticId ? 1 : 0),
     ...(uiSemanticIdentities === undefined ? {} : { uiSemanticIdentities }),
+    ...(uiSourceSemanticBinding === undefined ? {} : { uiSourceSemanticBinding }),
   };
 }
 
@@ -614,6 +628,7 @@ export function projectEngineeringIntentForPm(intent: EngineeringIntentPayload):
     engineeringQuestions: intent.engineeringQuestions,
     ...("semanticRequirements" in intent ? { semanticRequirements: intent.semanticRequirements } : {}),
     ...("uiSemanticIdentities" in intent ? { uiSemanticIdentities: intent.uiSemanticIdentities } : {}),
+    ...("uiSourceSemanticBinding" in intent ? { uiSourceSemanticBinding: intent.uiSourceSemanticBinding } : {}),
     operatingContract: PM_OPERATING_CONTRACT,
     nextAction: nextAction(intent.state),
   };
@@ -640,6 +655,7 @@ export function projectEngineeringIntentForCodex(intent: EngineeringIntentPayloa
     unresolvedMaterialDecisions: intent.unresolvedMaterialDecisions,
     ...("semanticRequirements" in intent ? { semanticRequirements: intent.semanticRequirements } : {}),
     ...("uiSemanticIdentities" in intent ? { uiSemanticIdentities: intent.uiSemanticIdentities } : {}),
+    ...("uiSourceSemanticBinding" in intent ? { uiSourceSemanticBinding: intent.uiSourceSemanticBinding } : {}),
     readonlyConsultRequired: needsEngineeringReadback,
     goalAdmissionEligible,
     executionAuthority: "NOT_PROVEN",
@@ -751,6 +767,7 @@ export function engineeringIntentToGoalContractPayloadV2(intent: EngineeringInte
     uncertainties: [...(base.uncertainties ?? []), ...semanticsByClass("UNCERTAINTY")],
     semanticDeclarations: semanticRequirements.map((item) => ({ ...item })),
     ...(intent.uiSemanticIdentities === undefined ? {} : { uiSemanticIdentities: intent.uiSemanticIdentities }),
+    ...(intent.uiSourceSemanticBinding === undefined ? {} : { uiSourceSemanticBinding: intent.uiSourceSemanticBinding }),
   });
 }
 
