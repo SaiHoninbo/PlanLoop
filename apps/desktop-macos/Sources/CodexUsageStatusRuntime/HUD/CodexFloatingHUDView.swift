@@ -456,8 +456,26 @@ struct CodexFloatingHUDView: View {
             includesAccountInfoRow: presentation.showsAccountInfoRow,
             includesChatTrackingSection: !presentation.chatExecutions.isEmpty
         )
+        let panel = hudPanelContent(
+            presentation: presentation,
+            metrics: metrics,
+            panelSize: panelSize,
+            cornerRadius: cornerRadius
+        )
+        let withAppearance = observingHUDAppearanceAndProfile(panel, presentation: presentation)
+        let withUsage = observingHUDUsage(withAppearance, presentation: presentation)
+        let withIdentity = observingHUDIdentity(withUsage)
+        observingHUDConnection(withIdentity)
+    }
+
+    private func hudPanelContent(
+        presentation: HUDPresentation,
+        metrics: HUDMetrics,
+        panelSize: CGSize,
+        cornerRadius: CGFloat
+    ) -> some View {
         let displayedCredits = presentation.quota?.credits
-        VStack(alignment: .leading, spacing: 0) {
+        return VStack(alignment: .leading, spacing: 0) {
             if !presentation.chatExecutions.isEmpty {
                 chatExecutionTrackingSection(
                     presentation: presentation,
@@ -465,50 +483,11 @@ struct CodexFloatingHUDView: View {
                 )
                 Color.clear.frame(height: metrics.chatTrackingGap)
             }
-            VStack(alignment: .leading, spacing: 0) {
-                HUDTokenActivitySummaryView(
-                    summaryMetrics: presentation.tokenMetrics,
-                    feedback: presentation.tokenActivityFeedback,
-                    width: metrics.contentWidth,
-                    height: metrics.tokenSummaryHeight,
-                    scaleFactor: metrics.factor,
-                    isStale: presentation.tokenActivityIsStale,
-                    reduceMotion: presentation.reduceMotion
-                )
-                // The Token Hero consumes the theme palette from the environment.
-                // Do not put an Equatable gate in front of it: palette-only theme
-                // changes must repaint the secondary metric labels and values even
-                // when the usage payload itself is unchanged.
-                Color.clear.frame(height: metrics.tokenSummaryGap)
-                hudHeader(presentation: presentation, metrics: metrics)
-                Color.clear.frame(height: metrics.headerGap)
-                quotaStack(presentation: presentation, width: metrics.contentWidth, height: metrics.quotaRowHeight, gap: metrics.quotaGap)
-                Color.clear.frame(height: metrics.sectionGap)
-                if presentation.showsAccountInfoRow {
-                    HUDAccountInfoRow(
-                        credits: displayedCredits,
-                        resetCreditCount: presentation.resetCreditCount,
-                        resetCreditCountdownText: presentation.resetCreditCountdownText,
-                        resetCreditExactExpiryText: presentation.resetCreditExactExpiryText,
-                        width: metrics.contentWidth,
-                        sectionHeight: metrics.accountInfoSectionHeight,
-                        rowHeight: metrics.accountInfoRowHeight,
-                        scaleFactor: metrics.factor
-                    )
-                }
-                Color.clear.frame(height: metrics.sectionGap)
-                actionCardsRow(presentation: presentation, metrics: metrics)
-                Color.clear.frame(height: metrics.workflowActionGap)
-                workflowShortcutsRow(presentation: presentation, metrics: metrics)
-            }
-            .background {
-                GeometryReader { proxy in
-                    Color.clear.preference(
-                        key: HUDBaseContentFramePreference.self,
-                        value: proxy.frame(in: .named("CodexUsageStatusHUDPanel"))
-                    )
-                }
-            }
+            hudBaseContent(
+                presentation: presentation,
+                metrics: metrics,
+                displayedCredits: displayedCredits
+            )
         }
         .padding(metrics.outerPadding)
         .frame(width: panelSize.width, height: panelSize.height, alignment: .topLeading)
@@ -517,7 +496,7 @@ struct CodexFloatingHUDView: View {
             guard frame.width > 0, frame.height > 0 else { return }
             baseHUDFrameChanged(frame)
         }
-        // Keep theme surfaces behind the content.  They are panel chrome, not
+        // Keep theme surfaces behind the content. They are panel chrome, not
         // a foreground scrim: placing them in an overlay washes out text,
         // controls, and the Token Reel when a theme uses an opaque surface.
         .background {
@@ -541,102 +520,179 @@ struct CodexFloatingHUDView: View {
         .accessibilityElement(children: .combine)
         .accessibilityLabel("PlanLoop Desktop 用量")
         .accessibilityValue(hudAccessibilityValue(presentation: presentation))
-        .onAppear {
-            trackedProfileID = model.currentProfileID
-            displayedAccountEmail = AccountProfileDisplay.fullEmail(model.currentAccountEmail)
-            suppressedAccountEmail = nil
-            displayedPlan = normalizedPlanLabel(model.accountHealth?.identity.planType ?? model.snapshot?.planType)
-            cacheCurrentPresentation()
-            syncLiveBaseline()
-            quotaRowCountChanged(max(1, livePresentation?.rowCount ?? 1))
-            accountInfoRowVisibilityChanged(presentation.showsAccountInfoRow)
-            if presentation.chatExecutions.isEmpty { chatTrackingContentHeightChanged(0) }
-        }
-        .onChange(of: model.currentProfileID) { _, newProfileID in
-            // Never carry quota from one account identity into another. The
-            // panel remains mounted, but the new profile renders —/updating
-            // until it receives its own valid snapshot.
-            suppressedAccountEmail = displayedAccountEmail
-            displayedAccountEmail = nil
-            displayedPlan = nil
-            presentationCache = nil
-            quotaRowCountChanged(1)
-            accountInfoRowVisibilityChanged(false)
-            trackedProfileID = newProfileID
-            resetTracking(for: newProfileID)
-            // UsageViewModel clears the old snapshot and lastUpdated before
-            // publishing a profile switch. If the new profile already has a
-            // valid managed snapshot, recache it now even when its values are
-            // equal to the previous profile and SwiftUI coalesces onChange.
-            if newProfileID == model.currentProfileID,
-               model.lastUpdated != nil,
-               livePresentation != nil {
-                cacheCurrentPresentation()
+    }
+
+    private func hudBaseContent(
+        presentation: HUDPresentation,
+        metrics: HUDMetrics,
+        displayedCredits: CreditsBalance?
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HUDTokenActivitySummaryView(
+                summaryMetrics: presentation.tokenMetrics,
+                feedback: presentation.tokenActivityFeedback,
+                width: metrics.contentWidth,
+                height: metrics.tokenSummaryHeight,
+                scaleFactor: metrics.factor,
+                isStale: presentation.tokenActivityIsStale,
+                reduceMotion: presentation.reduceMotion
+            )
+            // The Token Hero consumes the theme palette from the environment.
+            // Do not put an Equatable gate in front of it: palette-only theme
+            // changes must repaint the secondary metric labels and values even
+            // when the usage payload itself is unchanged.
+            Color.clear.frame(height: metrics.tokenSummaryGap)
+            hudHeader(presentation: presentation, metrics: metrics)
+            Color.clear.frame(height: metrics.headerGap)
+            quotaStack(
+                presentation: presentation,
+                width: metrics.contentWidth,
+                height: metrics.quotaRowHeight,
+                gap: metrics.quotaGap
+            )
+            Color.clear.frame(height: metrics.sectionGap)
+            if presentation.showsAccountInfoRow {
+                HUDAccountInfoRow(
+                    credits: displayedCredits,
+                    resetCreditCount: presentation.resetCreditCount,
+                    resetCreditCountdownText: presentation.resetCreditCountdownText,
+                    resetCreditExactExpiryText: presentation.resetCreditExactExpiryText,
+                    width: metrics.contentWidth,
+                    sectionHeight: metrics.accountInfoSectionHeight,
+                    rowHeight: metrics.accountInfoRowHeight,
+                    scaleFactor: metrics.factor
+                )
             }
+            Color.clear.frame(height: metrics.sectionGap)
+            actionCardsRow(presentation: presentation, metrics: metrics)
+            Color.clear.frame(height: metrics.workflowActionGap)
+            workflowShortcutsRow(presentation: presentation, metrics: metrics)
         }
-        .onChange(of: model.snapshot) { _, _ in
-            cacheCurrentPresentation()
-            observePercentChange()
-            accountInfoRowVisibilityChanged(hudPresentation.showsAccountInfoRow)
-            if trackedProfileID == model.currentProfileID,
-               let plan = normalizedPlanLabel(model.snapshot?.planType) {
-                displayedPlan = plan
+        .background {
+            GeometryReader { proxy in
+                Color.clear.preference(
+                    key: HUDBaseContentFramePreference.self,
+                    value: proxy.frame(in: .named("CodexUsageStatusHUDPanel"))
+                )
             }
-        }
-        .onChange(of: presentationCache) { _, _ in
-            quotaRowCountChanged(max(1, displayedPresentation?.rowCount ?? 1))
-            accountInfoRowVisibilityChanged(hudPresentation.showsAccountInfoRow)
-        }
-        .onChange(of: model.trackedChatExecutions) { _, executions in
-            if executions.isEmpty {
-                chatTrackingContentHeightChanged(0)
-            }
-        }
-        .onChange(of: model.resetCredits) { _, _ in
-            accountInfoRowVisibilityChanged(hudPresentation.showsAccountInfoRow)
-        }
-        .onChange(of: model.lastUpdated) { _, newValue in
-            // A managed profile can restore a cached snapshot with the same
-            // percentage and reset timestamp as the previous account. The
-            // update marker changes independently, so use it to recache only
-            // after the new profile has delivered its own snapshot.
-            guard newValue != nil else { return }
-            cacheCurrentPresentation()
-        }
-        .onChange(of: model.accountHealth) { _, newHealth in
-            // Account health is the authoritative publication for a profile's
-            // identity. A new health snapshot clears any stale suppression
-            // and is the only point at which a replacement account email is
-            // accepted after a profile transition.
-            guard trackedProfileID == model.currentProfileID,
-                  let newHealth else { return }
-            displayedAccountEmail = AccountProfileDisplay.fullEmail(newHealth.identity.email)
-            suppressedAccountEmail = nil
-            if let plan = normalizedPlanLabel(newHealth.identity.planType) {
-                displayedPlan = plan
-            }
-        }
-        .onChange(of: model.currentAccountEmail) { _, newValue in
-            let normalized = AccountProfileDisplay.fullEmail(newValue)
-            guard normalized != suppressedAccountEmail else { return }
-            displayedAccountEmail = normalized
-            suppressedAccountEmail = nil
-        }
-        .onChange(of: model.connectionState) { _, _ in
-            syncLiveBaseline()
-        }
-        .onChange(of: model.isStale) { _, _ in
-            syncLiveBaseline()
-        }
-        .task(id: decreaseAnimationID) {
-            guard decreaseAmount != nil else { return }
-            try? await Task.sleep(nanoseconds: 1_300_000_000)
-            guard !Task.isCancelled else { return }
-            decreaseAmount = nil
         }
     }
 
-    @ViewBuilder
+    private func observingHUDAppearanceAndProfile<Content: View>(
+        _ content: Content,
+        presentation: HUDPresentation
+    ) -> some View {
+        content
+            .onAppear {
+                trackedProfileID = model.currentProfileID
+                displayedAccountEmail = AccountProfileDisplay.fullEmail(model.currentAccountEmail)
+                suppressedAccountEmail = nil
+                displayedPlan = normalizedPlanLabel(model.accountHealth?.identity.planType ?? model.snapshot?.planType)
+                cacheCurrentPresentation()
+                syncLiveBaseline()
+                quotaRowCountChanged(max(1, livePresentation?.rowCount ?? 1))
+                accountInfoRowVisibilityChanged(presentation.showsAccountInfoRow)
+                if presentation.chatExecutions.isEmpty { chatTrackingContentHeightChanged(0) }
+            }
+            .onChange(of: model.currentProfileID) { _, newProfileID in
+                // Never carry quota from one account identity into another. The
+                // panel remains mounted, but the new profile renders —/updating
+                // until it receives its own valid snapshot.
+                suppressedAccountEmail = displayedAccountEmail
+                displayedAccountEmail = nil
+                displayedPlan = nil
+                presentationCache = nil
+                quotaRowCountChanged(1)
+                accountInfoRowVisibilityChanged(false)
+                trackedProfileID = newProfileID
+                resetTracking(for: newProfileID)
+                // UsageViewModel clears the old snapshot and lastUpdated before
+                // publishing a profile switch. If the new profile already has a
+                // valid managed snapshot, recache it now even when its values are
+                // equal to the previous profile and SwiftUI coalesces onChange.
+                if newProfileID == model.currentProfileID,
+                   model.lastUpdated != nil,
+                   livePresentation != nil {
+                    cacheCurrentPresentation()
+                }
+            }
+    }
+
+    private func observingHUDUsage<Content: View>(
+        _ content: Content,
+        presentation: HUDPresentation
+    ) -> some View {
+        content
+            .onChange(of: model.snapshot) { _, _ in
+                cacheCurrentPresentation()
+                observePercentChange()
+                accountInfoRowVisibilityChanged(hudPresentation.showsAccountInfoRow)
+                if trackedProfileID == model.currentProfileID,
+                   let plan = normalizedPlanLabel(model.snapshot?.planType) {
+                    displayedPlan = plan
+                }
+            }
+            .onChange(of: presentationCache) { _, _ in
+                quotaRowCountChanged(max(1, displayedPresentation?.rowCount ?? 1))
+                accountInfoRowVisibilityChanged(hudPresentation.showsAccountInfoRow)
+            }
+            .onChange(of: model.trackedChatExecutions) { _, executions in
+                if executions.isEmpty {
+                    chatTrackingContentHeightChanged(0)
+                }
+            }
+            .onChange(of: model.resetCredits) { _, _ in
+                accountInfoRowVisibilityChanged(hudPresentation.showsAccountInfoRow)
+            }
+            .onChange(of: model.lastUpdated) { _, newValue in
+                // A managed profile can restore a cached snapshot with the same
+                // percentage and reset timestamp as the previous account. The
+                // update marker changes independently, so use it to recache only
+                // after the new profile has delivered its own snapshot.
+                guard newValue != nil else { return }
+                cacheCurrentPresentation()
+            }
+    }
+
+    private func observingHUDIdentity<Content: View>(_ content: Content) -> some View {
+        content
+            .onChange(of: model.accountHealth) { _, newHealth in
+                // Account health is the authoritative publication for a profile's
+                // identity. A new health snapshot clears any stale suppression
+                // and is the only point at which a replacement account email is
+                // accepted after a profile transition.
+                guard trackedProfileID == model.currentProfileID,
+                      let newHealth else { return }
+                displayedAccountEmail = AccountProfileDisplay.fullEmail(newHealth.identity.email)
+                suppressedAccountEmail = nil
+                if let plan = normalizedPlanLabel(newHealth.identity.planType) {
+                    displayedPlan = plan
+                }
+            }
+            .onChange(of: model.currentAccountEmail) { _, newValue in
+                let normalized = AccountProfileDisplay.fullEmail(newValue)
+                guard normalized != suppressedAccountEmail else { return }
+                displayedAccountEmail = normalized
+                suppressedAccountEmail = nil
+            }
+    }
+
+    private func observingHUDConnection<Content: View>(_ content: Content) -> some View {
+        content
+            .onChange(of: model.connectionState) { _, _ in
+                syncLiveBaseline()
+            }
+            .onChange(of: model.isStale) { _, _ in
+                syncLiveBaseline()
+            }
+            .task(id: decreaseAnimationID) {
+                guard decreaseAmount != nil else { return }
+                try? await Task.sleep(nanoseconds: 1_300_000_000)
+                guard !Task.isCancelled else { return }
+                decreaseAmount = nil
+            }
+    }
+
     private func chatExecutionTrackingSection(
         presentation: HUDPresentation,
         metrics: HUDMetrics
