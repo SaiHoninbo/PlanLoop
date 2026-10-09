@@ -143,7 +143,7 @@ guard expectedCommit.range(of: "^[a-f0-9]{40}$", options: .regularExpression) !=
 }
 
 let infoURL = appURL.appendingPathComponent("Contents/Info.plist")
-let manifestURL = appURL.appendingPathComponent("Contents/Resources/runtime-manifest.json")
+let manifestURL = appURL.appendingPathComponent("Contents/Resources/Runtime/runtime-manifest.json")
 guard FileManager.default.fileExists(atPath: appURL.path),
       let infoData = try? Data(contentsOf: infoURL),
       let info = (try? PropertyListSerialization.propertyList(from: infoData, format: nil)) as? [String: Any],

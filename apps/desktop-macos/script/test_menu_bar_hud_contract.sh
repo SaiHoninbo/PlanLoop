@@ -29,6 +29,7 @@ rg -q 'resolveTrustedExecutionIntentForActiveCompanion' "$ACTION_SOURCE"
 rg -q 'executeTrustedDirectiveForActiveCompanion' "$ACTION_SOURCE"
 rg -q 'LSUIElement bool true' "$PLIST_BUILDER"
 rg -q 'expected-source-commit.*expected-source-tree' "$NATIVE_VERIFIER"
+rg -q 'Contents/Resources/Runtime/runtime-manifest.json' "$NATIVE_VERIFIER"
 rg -q 'legacyMainWorkspacePresent' "$NATIVE_VERIFIER"
 ! rg -q 'native main window disappeared|a normal native window was not observed' "$NATIVE_VERIFIER"
 
