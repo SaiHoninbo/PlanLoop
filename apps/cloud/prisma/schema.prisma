@@ -75,6 +75,18 @@ enum RepositoryAliasKind {
   SYNONYM
 }
 
+enum SourceProviderV1 {
+  GITHUB
+  RAILWAY
+  OPENAPI
+}
+
+enum SourceInformationClassV1 {
+  PUBLIC
+  WORKSPACE
+  RESTRICTED
+}
+
 model User {
   id          String       @id @default(uuid()) @db.Uuid
   subjectHash String       @unique
@@ -187,6 +199,13 @@ model Organization {
   verifications Verification[]
   claimEvidenceEdges ClaimEvidenceEdge[]
   resourceLedgerEntries ResourceLedgerEntry[]
+  sourceConnections GenericProviderConnection[]
+  sourceResources ExternalResourceRef[]
+  realitySources RealitySource[]
+  sourcePolicies SourcePolicy[]
+  sourceInformationPolicies SourceInformationPolicy[]
+  sourceBindings RealitySourceBinding[]
+  realityObservations RealityObservation[]
 }
 
 /// Provider-backed identity compatibility remains durable, but is not the
@@ -319,6 +338,13 @@ model Workspace {
   verifications Verification[]
   claimEvidenceEdges ClaimEvidenceEdge[]
   resourceLedgerEntries ResourceLedgerEntry[]
+  sourceConnections GenericProviderConnection[]
+  sourceResources ExternalResourceRef[]
+  realitySources RealitySource[]
+  sourcePolicies SourcePolicy[]
+  sourceInformationPolicies SourceInformationPolicy[]
+  sourceBindings RealitySourceBinding[]
+  realityObservations RealityObservation[]
   @@unique([organizationId, slug])
   @@unique([id, organizationId])
   @@index([organizationId, active])
@@ -386,10 +412,184 @@ model Membership {
   goalLifecycleCloseouts GoalLifecycleCloseout[]
   genesisBootstraps GenesisBootstrap[] @relation("GenesisBootstrapMembership")
   platformBootstrapAudits PlatformBootstrapAuditEvent[]
+  realitySourceBindings RealitySourceBinding[]
   @@unique([userId, workspaceId])
   @@unique([id, workspaceId])
   @@unique([id, workspaceId, userId], map: "Membership_attestation_identity_key")
   @@index([workspaceId, status])
+}
+
+/// Provider account identity only; credentials are held by the deployment
+/// runtime and are never persisted in Cloud Sources rows.
+model GenericProviderConnection {
+  id               String           @id
+  organizationId   String           @db.Uuid
+  workspaceId      String           @db.Uuid
+  provider         SourceProviderV1
+  externalIdentity String
+  createdAt        DateTime         @default(now())
+  organization     Organization     @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  workspace        Workspace        @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  resources        ExternalResourceRef[]
+  realitySources   RealitySource[]
+  @@unique([id, organizationId, workspaceId], map: "GenericProviderConnection_scope_key")
+  @@unique([workspaceId, provider, externalIdentity], map: "GenericProviderConnection_identity_key")
+  @@index([organizationId, workspaceId, provider])
+}
+
+/// Non-secret provider resource identity used by the shared Sources model.
+model ExternalResourceRef {
+  id                 String                    @id
+  organizationId     String                    @db.Uuid
+  workspaceId        String                    @db.Uuid
+  connectionId       String
+  externalResourceId String
+  resourceKind       String
+  displayName        String
+  informationClass   SourceInformationClassV1
+  createdAt          DateTime                  @default(now())
+  organization       Organization              @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  workspace          Workspace                 @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  connection         GenericProviderConnection @relation(fields: [connectionId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
+  realitySources     RealitySource[]
+  @@unique([id, organizationId, workspaceId], map: "ExternalResourceRef_scope_key")
+  @@unique([connectionId, externalResourceId], map: "ExternalResourceRef_external_identity_key")
+  @@index([organizationId, workspaceId, informationClass])
+}
+
+/// Workspace-owned source identity. This is independent of Goal and Evidence
+/// lifecycle; accepted observations are stored separately and append-only.
+model RealitySource {
+  id                 String                    @id
+  organizationId     String                    @db.Uuid
+  workspaceId        String                    @db.Uuid
+  connectionId       String
+  resourceId         String
+  authorityReference String
+  createdAt          DateTime                  @default(now())
+  organization       Organization              @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  workspace          Workspace                 @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  connection         GenericProviderConnection @relation(fields: [connectionId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
+  resource           ExternalResourceRef       @relation(fields: [resourceId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
+  factCapabilities   SourceFactCapabilityV1[]
+  bindings           RealitySourceBinding[]
+  observations       RealityObservation[]
+  @@unique([id, organizationId, workspaceId], map: "RealitySource_scope_key")
+  @@index([organizationId, workspaceId, connectionId])
+}
+
+model SourceFactCapabilityV1 {
+  id                String                    @id
+  organizationId    String                    @db.Uuid
+  workspaceId       String                    @db.Uuid
+  realitySourceId   String
+  factType          String
+  informationClass  SourceInformationClassV1
+  allowedPurposes   String[]
+  evidenceClass     String
+  derivationAllowed Boolean                   @default(false)
+  realitySource     RealitySource             @relation(fields: [realitySourceId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
+  @@unique([id, realitySourceId, workspaceId], map: "SourceFactCapabilityV1_source_key")
+  @@unique([realitySourceId, factType], map: "SourceFactCapabilityV1_fact_type_key")
+  @@index([organizationId, workspaceId, realitySourceId])
+}
+
+/// Policies are immutable revision records. A policy change creates a new row;
+/// bindings and accepted observations retain the revision they used.
+model SourcePolicy {
+  id                  String             @id
+  organizationId      String             @db.Uuid
+  workspaceId         String             @db.Uuid
+  revision            Int
+  allowedProviders    SourceProviderV1[]
+  allowedPurposes     String[]
+  maxObservationAgeMs Int
+  expiresAt           DateTime
+  contentDigest       String
+  createdAt           DateTime           @default(now())
+  organization        Organization       @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  workspace           Workspace          @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  bindings            RealitySourceBinding[]
+  @@unique([id, revision, organizationId, workspaceId], map: "SourcePolicy_revision_scope_key")
+  @@index([organizationId, workspaceId, expiresAt])
+}
+
+model SourceInformationPolicy {
+  id                String                    @id
+  organizationId    String                    @db.Uuid
+  workspaceId       String                    @db.Uuid
+  revision          Int
+  allowedClasses    SourceInformationClassV1[]
+  allowedPurposes   String[]
+  derivationAllowed Boolean
+  expiresAt         DateTime
+  contentDigest     String
+  createdAt         DateTime                  @default(now())
+  organization      Organization              @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  workspace         Workspace                 @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  bindings          RealitySourceBinding[]
+  @@unique([id, revision, organizationId, workspaceId], map: "SourceInformationPolicy_revision_scope_key")
+  @@index([organizationId, workspaceId, expiresAt])
+}
+
+/// Membership-bound source authority. Revocation is explicit; prior
+/// observations keep their immutable binding reference for provenance.
+model RealitySourceBinding {
+  id                        String                   @id
+  organizationId            String                   @db.Uuid
+  workspaceId               String                   @db.Uuid
+  realitySourceId           String
+  membershipId              String                   @db.Uuid
+  producerIdentity          String
+  authorityReference        String
+  authorityRevision         Int
+  sourcePolicyId            String
+  sourcePolicyRevision      Int
+  informationPolicyId       String
+  informationPolicyRevision Int
+  revokedAt                 DateTime?
+  createdAt                 DateTime                 @default(now())
+  organization              Organization             @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  workspace                 Workspace                @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  membership                Membership               @relation(fields: [membershipId, workspaceId], references: [id, workspaceId], onDelete: Restrict)
+  realitySource             RealitySource            @relation(fields: [realitySourceId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
+  sourcePolicy              SourcePolicy              @relation(fields: [sourcePolicyId, sourcePolicyRevision, organizationId, workspaceId], references: [id, revision, organizationId, workspaceId], onDelete: Restrict)
+  informationPolicy         SourceInformationPolicy   @relation(fields: [informationPolicyId, informationPolicyRevision, organizationId, workspaceId], references: [id, revision, organizationId, workspaceId], onDelete: Restrict)
+  observations              RealityObservation[]
+  @@unique([id, organizationId, workspaceId], map: "RealitySourceBinding_scope_key")
+  @@unique([organizationId, workspaceId, realitySourceId, membershipId, producerIdentity, authorityRevision], map: "RealitySourceBinding_producer_scope_key")
+  @@index([workspaceId, membershipId, revokedAt])
+  @@index([organizationId, workspaceId, realitySourceId])
+}
+
+/// Accepted provider observations are project-level canonical history. There
+/// is deliberately no Goal/EvidenceItem foreign key or mutable current row.
+model RealityObservation {
+  id                        String               @id @default(uuid()) @db.Uuid
+  organizationId            String               @db.Uuid
+  workspaceId               String               @db.Uuid
+  realitySourceId           String
+  bindingId                 String
+  producerIdentity          String
+  observationId             String
+  sourceRevision            String
+  contentDigest             String
+  policyRevision            Int
+  informationPolicyRevision Int
+  observedAt                DateTime
+  acceptedAt                DateTime             @default(now())
+  evidenceId                String
+  evidenceDigest            String
+  evidenceSourceRef         String
+  facts                     Json
+  organization              Organization         @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  workspace                 Workspace            @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  realitySource             RealitySource        @relation(fields: [realitySourceId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
+  binding                   RealitySourceBinding @relation(fields: [bindingId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
+  @@unique([organizationId, workspaceId, bindingId, producerIdentity, observationId], map: "RealityObservation_identity_key")
+  @@index([organizationId, workspaceId, realitySourceId, acceptedAt])
+  @@index([organizationId, workspaceId, bindingId, acceptedAt])
+  @@index([contentDigest])
 }
 
 model Project {

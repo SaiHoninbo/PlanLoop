@@ -7,6 +7,8 @@ import { PrismaDeviceStore } from "./stores/prismaDeviceStore.js";
 import { PrismaMembershipStore } from "./stores/prismaMembershipStore.js";
 import { PrismaProviderCandidateStore } from "./stores/prismaProviderCandidateStore.js";
 import { PrismaControlPlaneStore } from "./stores/prismaControlPlaneStore.js";
+import { PrismaSourcesRuntimeV1 } from "./prismaSourcesRuntime.js";
+import { createRailwaySourceObservationProducer, RailwaySourceObservationProducerError } from "./railwaySourceObservationProducer.js";
 import { PrismaAuthoritySnapshotStore } from "./stores/prismaAuthoritySnapshotStore.js";
 import { PrismaDesktopConcurrencyStore } from "./stores/prismaDesktopConcurrencyStore.js";
 import { loadRuntimeConfig } from "./runtimeConfig.js";
@@ -162,6 +164,15 @@ export async function createProductionServer(
     maxResponseBytes: config.jwksMaxResponseBytes,
   });
   const providerStore = new PrismaProviderCandidateStore(prisma, jwks);
+  const controlPlaneStore = new PrismaControlPlaneStore(prisma);
+  const sourcesRuntime = new PrismaSourcesRuntimeV1(prisma, controlPlaneStore);
+  const railwaySourceObservationProducer = config.railwaySourceObservation
+    ? createRailwaySourceObservationProducer({
+      accessToken: env.PLANLOOP_RAILWAY_PROJECT_VIEWER_ACCESS_TOKEN!.trim(),
+      bindingId: config.railwaySourceObservation.bindingId,
+      runtime: sourcesRuntime,
+    })
+    : undefined;
   // Previous-secret compatibility remains read-only unless an explicit runtime
   // gate is enabled. The production wiring only rehydrates authority from the
   // append-only AuditEvent ledger; external authority remains responsible for
@@ -268,7 +279,8 @@ export async function createProductionServer(
     candidateIntegrityApprovedRuntime: options.candidateIntegrityApprovedRuntime ?? config.candidateIntegrityApprovedRuntime,
     providerStore,
     deviceStore: new PrismaDeviceStore(prisma),
-    controlPlaneStore: new PrismaControlPlaneStore(prisma),
+    controlPlaneStore,
+    sourcesRuntime,
     goalBindingPrisma: prisma,
     engineeringIntentPrisma: prisma,
     materialAuthorizationPrisma: prisma,
@@ -313,11 +325,24 @@ export async function createProductionServer(
     providerBindingReconciliationOperator,
     deploymentCustody,
     approvedDeploymentIdentity,
+    runRailwaySourceObservation: railwaySourceObservationProducer?.runOnce,
   };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
-  const { app } = await createProductionServer();
+  const server = await createProductionServer();
   const port = resolveCloudListenPort(process.env);
-  await app.listen({ host: "0.0.0.0", port });
+  await server.app.listen({ host: "0.0.0.0", port });
+  if (server.runRailwaySourceObservation) {
+    void server.runRailwaySourceObservation()
+      .then(result => {
+        console.info(`event=sources.railwayObservationAccepted duplicate=${result.duplicate}`);
+      })
+      .catch(error => {
+        const code = error instanceof RailwaySourceObservationProducerError
+          ? error.code
+          : "SOURCE_ACCEPTANCE_FAILED";
+        console.warn(`event=sources.railwayObservationFailed code=${code}`);
+      });
+  }
 }

@@ -36,6 +36,12 @@ export interface CloudRuntimeConfig {
   humanAuthMode: "NATIVE_ONLY";
   bootstrapOauth: BootstrapOauthConfig | null;
   managedTransportBootstrap: ManagedTransportBootstrapConfig | null;
+  /** Non-secret source binding selector; the Railway project:viewer token stays in deployment env. */
+  railwaySourceObservation: RailwaySourceObservationConfig | null;
+}
+
+export interface RailwaySourceObservationConfig {
+  bindingId: string;
 }
 
 export interface ManagedTransportBootstrapConfig {
@@ -88,6 +94,17 @@ function assertUuid(value: string, name: string): string {
     throw new Error(`${name} must be a UUID`);
   }
   return value;
+}
+
+function loadRailwaySourceObservationConfig(env: NodeJS.ProcessEnv): RailwaySourceObservationConfig | null {
+  const bindingId = env.PLANLOOP_SOURCES_RAILWAY_BINDING_ID?.trim() ?? "";
+  const accessToken = env.PLANLOOP_RAILWAY_PROJECT_VIEWER_ACCESS_TOKEN?.trim() ?? "";
+  if (!bindingId && !accessToken) return null;
+  if (!bindingId) throw new Error("PLANLOOP_SOURCES_RAILWAY_BINDING_ID is required when Railway Sources observation is configured");
+  if (!accessToken) throw new Error("PLANLOOP_RAILWAY_PROJECT_VIEWER_ACCESS_TOKEN is required when Railway Sources observation is configured");
+  return {
+    bindingId: boundedConfigText(bindingId, "PLANLOOP_SOURCES_RAILWAY_BINDING_ID", 128),
+  };
 }
 
 function boundedConfigText(value: string, name: string, maxBytes: number): string {
@@ -439,5 +456,6 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): CloudRu
     humanAuthMode,
     bootstrapOauth: loadBootstrapOauthConfig(env, platformBootstrap),
     managedTransportBootstrap: loadManagedTransportBootstrapConfig(env),
+    railwaySourceObservation: loadRailwaySourceObservationConfig(env),
   };
 }

@@ -65,3 +65,4 @@ export * from "./agentAccelerationAcc3DeltaVerificationShadowV1.js";
 export * from "./agentAccelerationAcc35EquivalenceReviewV1.js";
 export * from "./engineeringEvidenceDependencyAttestationV1.js";
 export * from "./executionCommandObservationV1.js";
+export * from "./sourcesV1.js";

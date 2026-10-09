@@ -65,7 +65,7 @@ function asIso(value: unknown): string | null {
   return value instanceof Date && Number.isFinite(value.getTime()) ? value.toISOString() : null;
 }
 
-function assertAdminActor(actor: CloudAdministrationActor): void {
+export function assertAdminActor(actor: CloudAdministrationActor): void {
   if (!actor.organizationId || !actor.userId || !actor.membershipId || !ADMIN_ROLES.has(actor.role)) {
     throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
   }

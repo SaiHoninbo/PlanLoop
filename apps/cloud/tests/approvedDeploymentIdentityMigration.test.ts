@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
-const migrationUrl = new URL("../prisma/migrations/0034_approved_deployment_identity_authority/migration.sql", import.meta.url);
+const migrationUrl = new URL("../prisma/migrations/0035_approved_deployment_identity_authority/migration.sql", import.meta.url);
 
 describe("approved deployment identity migration contract", () => {
   it("pins canonical scope, preserves relational ownership, and enforces append-only storage", async () => {

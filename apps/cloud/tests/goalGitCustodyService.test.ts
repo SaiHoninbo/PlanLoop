@@ -463,7 +463,6 @@ describe("Phase B durable custody reconciled with Phase A", () => {
       now: Date.parse("2026-09-06T00:00:00.000Z"),
     })).toThrowError(expect.objectContaining({ code: "GOAL_GIT_CUSTODY_PUSH_AUTHORITY_NOT_READY" }));
   });
-
   it("fails closed when the persisted custody audit metadata diverges from its revision", async () => {
     const prisma: any = makePrisma();
     addWriterAudit(prisma);
