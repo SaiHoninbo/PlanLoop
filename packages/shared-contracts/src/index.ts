@@ -43,6 +43,7 @@ export * from "./planloopGovernanceBinding.js";
 export * from "./deploymentCustody.js";
 export * from "./goalContractV2.js";
 export * from "./uiSourceSemanticBindingV1.js";
+export * from "./uiSemanticImpactVerifierProjectionV1.js";
 export * from "./claimEvidence.js";
 export * from "./contradictionSearchProof.js";
 export * from "./goalGovernanceConvergence.js";
