@@ -2470,8 +2470,8 @@ function updateActionLabelElement(element: HTMLElement, action: QuickAction): vo
   element.textContent = displayLabel;
   element.dataset.quickActionDisplayLabel = displayLabel;
   element.dataset.quickActionPrompt = action.prompt;
-  element.title = `${action.label}（填入並送出）`;
-  element.setAttribute("aria-label", `${displayLabel}；${action.label}（填入並送出）`);
+  element.title = `${action.label}（只填入，不送出）`;
+  element.setAttribute("aria-label", `${displayLabel}；${action.label}（只填入，不送出）`);
 }
 
 function reportQuickActionResult(
@@ -2539,7 +2539,7 @@ function createQuickActionCommandGroup(
   bindQuickActionCommandButton(
     label,
     action,
-    "send",
+    "fill",
     streaming,
     callbacks.getAction,
     callbacks.onBeforeInteraction,
@@ -2548,10 +2548,10 @@ function createQuickActionCommandGroup(
     report,
     expectedComposer,
   );
-  const fillButton = createModeButton(
+  const sendButton = createModeButton(
     document,
     action,
-    "fill",
+    "send",
     streaming,
     callbacks.getAction,
     callbacks.onBeforeInteraction,
@@ -2568,7 +2568,7 @@ function createQuickActionCommandGroup(
     inlinePin,
     onPinToggle,
   );
-  group.append(label, fillButton, pinButton);
+  group.append(label, sendButton, pinButton);
   return group;
 }
 
@@ -2614,28 +2614,28 @@ function createClipboardGroup(
   label.className = "planloop-quick-action-main";
   label.dataset.quickActionId = CLIPBOARD_ACTION_ID;
   label.dataset.quickActionMain = "true";
-  label.dataset.quickActionMode = "send";
+  label.dataset.quickActionMode = "fill";
   label.dataset.planloopClipboardMain = "true";
-  label.dataset.planloopClipboardMode = "send";
+  label.dataset.planloopClipboardMode = "fill";
   label.textContent = "貼上剪貼簿";
-  label.title = "將剪貼簿文字或圖片貼入並送出；文字保留換行格式";
-  label.setAttribute("aria-label", "貼上剪貼簿文字或圖片後送出（文字保留換行格式）");
+  label.title = "只貼上剪貼簿文字或圖片，不送出（文字保留換行格式）";
+  label.setAttribute("aria-label", "只貼上剪貼簿文字或圖片，不送出（文字保留換行格式）");
 
-  const fill = document.createElement("button");
-  fill.type = "button";
-  fill.className = "planloop-quick-action-mode";
-  fill.dataset.quickActionId = CLIPBOARD_ACTION_ID;
-  fill.dataset.quickActionMode = "fill";
-  fill.dataset.planloopClipboardMode = "fill";
-  fill.textContent = "↓";
-  fill.title = "只貼上剪貼簿，不送出";
-  fill.setAttribute("aria-label", "只貼上剪貼簿文字或圖片，不送出");
+  const sendButton = document.createElement("button");
+  sendButton.type = "button";
+  sendButton.className = "planloop-quick-action-mode";
+  sendButton.dataset.quickActionId = CLIPBOARD_ACTION_ID;
+  sendButton.dataset.quickActionMode = "send";
+  sendButton.dataset.planloopClipboardMode = "send";
+  sendButton.textContent = "↵";
+  sendButton.title = "貼上剪貼簿後送出";
+  sendButton.setAttribute("aria-label", "貼上剪貼簿文字或圖片後送出");
 
   if (streaming) {
-    label.disabled = true;
-    label.title = "回答串流中，暫時不能送出";
-    label.setAttribute("aria-label", "貼上剪貼簿後送出：等待目前回答完成");
-    label.dataset.disabledReason = "streaming";
+    sendButton.disabled = true;
+    sendButton.title = "回答串流中，暫時不能送出";
+    sendButton.setAttribute("aria-label", "貼上剪貼簿後送出：等待目前回答完成");
+    sendButton.dataset.disabledReason = "streaming";
   }
 
   const bindClipboardCommand = (button: HTMLButtonElement, mode: QuickActionClickMode): void => {
@@ -2682,9 +2682,9 @@ function createClipboardGroup(
     });
   };
 
-  bindClipboardCommand(label, "send");
-  bindClipboardCommand(fill, "fill");
-  group.append(label, fill);
+  bindClipboardCommand(label, "fill");
+  bindClipboardCommand(sendButton, "send");
+  group.append(label, sendButton);
   return group;
 }
 
