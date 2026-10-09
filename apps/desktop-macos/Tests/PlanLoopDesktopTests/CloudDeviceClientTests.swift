@@ -2704,11 +2704,41 @@ struct CloudDeviceClientTests {
 
     @Test
     func productionRuntimeBuildIdentityReadbackUsesExactBearerAndRoute() async throws {
+        let workspaceId = "00000000-0000-4000-8000-000000000002"
+        let identity: [String: Any] = [
+            "providerId": "RAILWAY",
+            "projectId": "project-1",
+            "projectName": "PlanLoop-Cloud",
+            "environmentId": "environment-1",
+            "environmentName": "production",
+            "serviceId": "service-1",
+            "serviceName": "planloop-cloud",
+            "deploymentId": "deployment-1",
+            "commitSha": "e90ca3d320ba25e851a30f370f54d99f7cb803b3",
+            "branch": "main",
+        ]
+        let digest = String(repeating: "a", count: 64)
         let payload = try JSONSerialization.data(withJSONObject: [
             "service": "planloop-cloud",
-            "commitSha": "89fe69ca5db0fb6d03cebfbe1546f51ca9cbb4b0",
+            "commitSha": "e90ca3d320ba25e851a30f370f54d99f7cb803b3",
             "branch": "main",
             "buildIdentityStatus": "PROVEN",
+            "identityMatchStatus": "MATCH",
+            "actualIdentity": ["schema": "planloop.runtime-deployment-identity", "version": 1, "status": "PROVEN", "identity": identity, "identityDigest": digest],
+            "approvedDeploymentIdentity": [
+                "schema": "planloop.approved-deployment-identity",
+                "version": 1,
+                "status": "APPROVED",
+                "approvalId": "00000000-0000-4000-8000-000000000010",
+                "organizationId": "00000000-0000-4000-8000-000000000001",
+                "workspaceId": workspaceId,
+                "approvedByUserId": "00000000-0000-4000-8000-000000000003",
+                "approvedAt": "2026-10-09T00:00:00.000Z",
+                "identity": identity,
+                "identityDigest": digest,
+                "sourceCustodyRecordDigest": String(repeating: "b", count: 64),
+                "recordDigest": String(repeating: "c", count: 64),
+            ],
         ], options: [.sortedKeys])
         ProductionRuntimeBuildIdentityURLProtocol.reset(statusCode: 200, payload: payload)
         let configuration = URLSessionConfiguration.ephemeral
@@ -2719,16 +2749,19 @@ struct CloudDeviceClientTests {
             identity: AsyncCloudIdentity(),
         )
 
-        let readback = try await client.fetchProductionRuntimeBuildIdentity(accessToken: "access-token")
+        let readback = try await client.fetchProductionRuntimeBuildIdentity(accessToken: "access-token", workspaceId: workspaceId)
 
         #expect(readback.service == "planloop-cloud")
-        #expect(readback.commitSha == "89fe69ca5db0fb6d03cebfbe1546f51ca9cbb4b0")
+        #expect(readback.commitSha == "e90ca3d320ba25e851a30f370f54d99f7cb803b3")
         #expect(readback.branch == "main")
         #expect(readback.buildIdentityStatus == "PROVEN")
+        #expect(readback.identityMatchStatus == "MATCH")
+        #expect(readback.approvedDeploymentIdentity?.workspaceId == workspaceId)
         let request = ProductionRuntimeBuildIdentityURLProtocol.lastRequest
         #expect(ProductionRuntimeBuildIdentityURLProtocol.requestCount == 1)
         #expect(request?.httpMethod == "GET")
         #expect(request?.url?.path == "/v1/admin/runtime/readback")
+        #expect(request?.url?.query == "workspaceId=\(workspaceId)")
         #expect(request?.value(forHTTPHeaderField: "Authorization") == "Bearer access-token")
         #expect(request?.httpBody == nil)
     }

@@ -679,8 +679,10 @@ compile_with_swiftc_fallback() {
 
 build_desktop_binary() {
   mkdir -p "$APP_MACOS"
-  if swift build -c debug --package-path "$ROOT_DIR"; then
-    cp "$(swift build --show-bin-path --configuration debug --package-path "$ROOT_DIR")/$APP_NAME" "$APP_BINARY"
+  if (cd "$ROOT_DIR" && swift build -c debug); then
+    local bin_path
+    bin_path="$(cd "$ROOT_DIR" && swift build --show-bin-path --configuration debug)"
+    cp "$bin_path/$APP_NAME" "$APP_BINARY"
   else
     echo "SwiftPM unavailable; using direct swiftc fallback with the installed macOS SDK." >&2
     compile_with_swiftc_fallback
@@ -1283,6 +1285,7 @@ write_info_plist() {
   /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string 0.1.0" "$INFO_PLIST"
   /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string 0.1.0" "$INFO_PLIST"
   /usr/libexec/PlistBuddy -c "Add :CFBundlePackageType string APPL" "$INFO_PLIST"
+  /usr/libexec/PlistBuddy -c "Add :LSUIElement bool true" "$INFO_PLIST"
   local declared_minimum="$MIN_SYSTEM_VERSION"
   if [[ -n "${VERIFIER_RUNTIME_MINIMUM_SYSTEM_VERSION:-}" ]]; then
     declared_minimum="$(python3 -c 'import sys; print(max(sys.argv[1:], key=lambda v: tuple(map(int,v.split(".")))))' "$MIN_SYSTEM_VERSION" "$VERIFIER_RUNTIME_MINIMUM_SYSTEM_VERSION")"

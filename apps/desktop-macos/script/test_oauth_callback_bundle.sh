@@ -13,6 +13,7 @@ mkdir -p "$APP_CONTENTS"
 write_info_plist
 
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$INFO_PLIST")" == "com.planloop.desktop" ]]
+[[ "$(/usr/libexec/PlistBuddy -c 'Print :LSUIElement' "$INFO_PLIST")" == "true" ]]
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleURLTypes:0:CFBundleTypeRole' "$INFO_PLIST")" == "Editor" ]]
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleURLTypes:0:CFBundleURLName' "$INFO_PLIST")" == "com.planloop.desktop.oauth" ]]
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleURLTypes:0:CFBundleURLSchemes:0' "$INFO_PLIST")" == "com.planloop.desktop" ]]
@@ -23,6 +24,7 @@ write_info_plist
 ! /usr/libexec/PlistBuddy -c 'Print :CFBundleURLTypes' "$INFO_PLIST" | grep -Eq '(^|[^[:alnum:].-]])(https?|\*)($|[^[:alnum:].-]])'
 PLIST_JSON="$(plutil -convert json -o - "$INFO_PLIST")"
 [[ "$(jq -r '.CFBundleIdentifier' <<<"$PLIST_JSON")" == "com.planloop.desktop" ]]
+[[ "$(jq -r '.LSUIElement' <<<"$PLIST_JSON")" == "true" ]]
 [[ "$(jq -r '.CFBundleURLTypes | length' <<<"$PLIST_JSON")" == "2" ]]
 [[ "$(jq -r '.CFBundleURLTypes[0].CFBundleTypeRole' <<<"$PLIST_JSON")" == "Editor" ]]
 [[ "$(jq -r '.CFBundleURLTypes[0].CFBundleURLName' <<<"$PLIST_JSON")" == "com.planloop.desktop.oauth" ]]

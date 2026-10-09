@@ -1,19 +1,9 @@
+import AppKit
 import SwiftUI
 
 struct SettingsView: View {
     @ObservedObject var store: DesktopStore
-    let openProjects: () -> Void
-    let openAdvancedDiagnostics: () -> Void
-
-    init(
-        store: DesktopStore,
-        openProjects: @escaping () -> Void = {},
-        openAdvancedDiagnostics: @escaping () -> Void = {},
-    ) {
-        self.store = store
-        self.openProjects = openProjects
-        self.openAdvancedDiagnostics = openAdvancedDiagnostics
-    }
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         Form {
@@ -69,13 +59,38 @@ struct SettingsView: View {
                     value: store.productReadiness.repositorySummary,
                     tint: .secondary,
                 )
-                Button("管理專案", action: openProjects)
+                ForEach(store.configuration.roots) { root in
+                    HStack(alignment: .top) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(root.alias).font(.headline)
+                            Text(root.path)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                                .textSelection(.enabled)
+                        }
+                        Spacer()
+                        Button("移除", role: .destructive) {
+                            store.selectedRootID = root.id
+                            store.removeSelectedRoot()
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                }
+                Button {
+                    store.addFolders()
+                } label: {
+                    Label("加入本機專案…", systemImage: "folder.badge.plus")
+                }
             }
 
             Section("進階診斷") {
                 Text("低階連線與安全資訊集中在這裡，不影響日常操作。")
                     .foregroundStyle(.secondary)
-                Button("開啟進階診斷", action: openAdvancedDiagnostics)
+                Button("開啟進階診斷") {
+                    NSApp.activate(ignoringOtherApps: true)
+                    openWindow(id: "diagnostics")
+                }
             }
         }
         .formStyle(.grouped)

@@ -165,6 +165,7 @@ protocol DesktopRepoDiscoveryCloudAPI: Sendable {
 /// declaration authority merely by implementing the baseline Cloud API.
 protocol DesktopRepositoryDeclarationCloudAPI: Sendable {
     func fetchProductionRuntimeBuildIdentity(accessToken: String) async throws -> CloudRuntimeBuildIdentityReadback
+    func fetchProductionRuntimeBuildIdentity(accessToken: String, workspaceId: String) async throws -> CloudRuntimeBuildIdentityReadback
     func declareRepository(
         accessToken: String,
         organizationId: String,
@@ -182,6 +183,12 @@ protocol DesktopRepositoryDeclarationCloudAPI: Sendable {
         expectedRegistryRevision: Int?,
         expectedLocationRevision: Int?,
     ) async throws -> DeviceRepositoryDeclarationResponse
+}
+
+extension DesktopRepositoryDeclarationCloudAPI {
+    func fetchProductionRuntimeBuildIdentity(accessToken: String, workspaceId: String) async throws -> CloudRuntimeBuildIdentityReadback {
+        throw DesktopIdentityLifecycleError.productionRuntimeIdentityUnverified
+    }
 }
 
 @MainActor protocol DesktopOAuthAPI: Sendable {
@@ -3062,14 +3069,41 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                 throw DesktopIdentityLifecycleError.repositoryDeclarationUnavailable
             }
             do {
-                let identity = try await mutationCloud.fetchProductionRuntimeBuildIdentity(accessToken: accessToken)
+                let identity = try await mutationCloud.fetchProductionRuntimeBuildIdentity(
+                    accessToken: accessToken,
+                    workspaceId: configuration.workspaceId,
+                )
                 guard identity.service == "planloop-cloud",
-                      identity.commitSha == "89fe69ca5db0fb6d03cebfbe1546f51ca9cbb4b0",
-                      identity.branch == "main",
-                      identity.buildIdentityStatus == "PROVEN" else {
+                      identity.buildIdentityStatus == "PROVEN",
+                      identity.identityMatchStatus == "MATCH",
+                      let actualProjection = identity.actualIdentity,
+                      actualProjection.schema == "planloop.runtime-deployment-identity",
+                      actualProjection.version == 1,
+                      actualProjection.status == "PROVEN",
+                      let actual = actualProjection.identity,
+                      let actualDigest = actualProjection.identityDigest,
+                      let approved = identity.approvedDeploymentIdentity,
+                      approved.schema == "planloop.approved-deployment-identity",
+                      approved.version == 1,
+                      approved.status == "APPROVED",
+                      approved.organizationId == configuration.organizationId,
+                      approved.workspaceId == configuration.workspaceId,
+                      !approved.approvedByUserId.isEmpty,
+                      approved.identity == actual,
+                      approved.identityDigest == actualDigest,
+                      actual.providerId == "RAILWAY",
+                      actual.projectName == "PlanLoop-Cloud",
+                      actual.environmentName == "production",
+                      actual.serviceName == "planloop-cloud",
+                      actual.branch == "main",
+                      identity.commitSha == actual.commitSha,
+                      identity.branch == actual.branch,
+                      Self.isSHA256(actualDigest),
+                      Self.isSHA256(approved.sourceCustodyRecordDigest),
+                      Self.isSHA256(approved.recordDigest) else {
                     throw DesktopIdentityLifecycleError.productionRuntimeIdentityUnverified
                 }
-                trace("repositoryAuthority.productionIdentity.proven", detail: "branch=main; commitMatch=true")
+                trace("repositoryAuthority.productionIdentity.proven", detail: "provider=railway; approvedMatch=true")
             } catch {
                 trace(
                     "repositoryAuthority.productionIdentity.unverified",
@@ -3278,6 +3312,11 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             detail: "repositoryCount=\(bindings.count); operation=\(operationDetail)",
         )
         return bindings
+    }
+
+    private static func isSHA256(_ value: String) -> Bool {
+        let bytes = Array(value.utf8)
+        return bytes.count == 64 && bytes.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
 
     private func establishActiveAuthorityWithStageTrace(

@@ -3,6 +3,61 @@ import Foundation
 import Testing
 @testable import PlanLoopDesktop
 
+private func lifecycleRuntimeIdentityReadback(
+    actualStatus: String = "PROVEN",
+    actualIdentityOverrides: [String: Any] = [:],
+    approvedIdentityOverrides: [String: Any] = [:],
+    approvedOrganizationId: String = "00000000-0000-0000-0000-000000000001",
+    approvedWorkspaceId: String = "00000000-0000-0000-0000-000000000002",
+    matchStatus: String = "MATCH",
+    includeActual: Bool = true,
+    includeApproved: Bool = true,
+) -> CloudRuntimeBuildIdentityReadback {
+    let canonicalIdentity: [String: Any] = [
+        "providerId": "RAILWAY",
+        "projectId": "railway-project-1",
+        "projectName": "PlanLoop-Cloud",
+        "environmentId": "railway-production-1",
+        "environmentName": "production",
+        "serviceId": "railway-service-1",
+        "serviceName": "planloop-cloud",
+        "deploymentId": "railway-deployment-1",
+        "commitSha": "e90ca3d320ba25e851a30f370f54d99f7cb803b3",
+        "branch": "main",
+    ]
+    let identity = canonicalIdentity.merging(actualIdentityOverrides) { _, new in new }
+    let approvedIdentity = canonicalIdentity.merging(approvedIdentityOverrides) { _, new in new }
+    let digest = String(repeating: "a", count: 64)
+    let actual: [String: Any] = actualStatus == "PROVEN"
+        ? ["schema": "planloop.runtime-deployment-identity", "version": 1, "status": "PROVEN", "identity": identity, "identityDigest": digest]
+        : ["schema": "planloop.runtime-deployment-identity", "version": 1, "status": "UNPROVEN", "identity": NSNull(), "identityDigest": NSNull()]
+    let approved: [String: Any] = [
+        "schema": "planloop.approved-deployment-identity",
+        "version": 1,
+        "status": "APPROVED",
+        "approvalId": "00000000-0000-4000-8000-000000000010",
+        "organizationId": approvedOrganizationId,
+        "workspaceId": approvedWorkspaceId,
+        "approvedByUserId": "00000000-0000-4000-8000-000000000003",
+        "approvedAt": "2026-10-09T00:00:00.000Z",
+        "identity": approvedIdentity,
+        "identityDigest": digest,
+        "sourceCustodyRecordDigest": String(repeating: "b", count: 64),
+        "recordDigest": String(repeating: "c", count: 64),
+    ]
+    var payload: [String: Any] = [
+        "service": "planloop-cloud",
+        "commitSha": identity["commitSha"]!,
+        "branch": identity["branch"]!,
+        "buildIdentityStatus": "PROVEN",
+        "identityMatchStatus": matchStatus,
+    ]
+    if includeActual { payload["actualIdentity"] = actual }
+    if includeApproved { payload["approvedDeploymentIdentity"] = approved }
+    let data = try! JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+    return try! JSONDecoder().decode(CloudRuntimeBuildIdentityReadback.self, from: data)
+}
+
 @MainActor
 @Suite
 struct DesktopIdentityLifecycleServiceTests {
@@ -1374,9 +1429,10 @@ struct DesktopIdentityLifecycleServiceTests {
     @Test
     func readonlyCapabilityRenewalRetainsCurrentGrantWhileReplacementIsPending() async throws {
         let cloud = MockLifecycleCloud()
+        let replacementGate = LifecycleAsyncGate()
         cloud.readonlyCapabilityExpiryOffsets = [30, 300]
         cloud.readonlyCapabilityTokenOverrides = ["initial-capability-token", "replacement-capability-token"]
-        cloud.readonlyCapabilityIssueDelaysNanoseconds = [2: 250_000_000]
+        cloud.readonlyCapabilityIssueGate = replacementGate
         let service = DesktopIdentityLifecycleService(
             identity: FixedLifecycleIdentity(),
             tokenStore: try Self.boundTokenStore(),
@@ -1385,6 +1441,7 @@ struct DesktopIdentityLifecycleServiceTests {
             heartbeatIntervalNanoseconds: 10_000_000,
         )
         defer { service.stop() }
+        defer { Task { await replacementGate.release() } }
 
         service.start(configuration: Self.configuration())
         try await waitUntil {
@@ -1394,10 +1451,7 @@ struct DesktopIdentityLifecycleServiceTests {
         }
         let initialGrant = try #require(service.currentReadonlyCapabilityGrant())
 
-        try await waitUntil {
-            cloud.readonlyCapabilityIssueCount >= 2
-                && cloud.readonlyCapabilityIssueCompletedCount == 1
-        }
+        await replacementGate.waitUntilEntered()
 
         let retainedWhilePending = try #require(service.currentReadonlyCapabilityGrant())
         #expect(retainedWhilePending.capabilityId == initialGrant.capabilityId)
@@ -1405,6 +1459,7 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(retainedWhilePending.expiresAt == initialGrant.expiresAt)
         #expect(retainedWhilePending.expiresAt > Date())
 
+        await replacementGate.release()
         try await waitUntil {
             cloud.readonlyCapabilityIssueCompletedCount >= 2
                 && service.currentReadonlyCapabilityGrant()?.token == "replacement-capability-token"
@@ -2680,6 +2735,7 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(cloud.declarationCalls[0].expectedRegistryRevision == 7)
         #expect(cloud.declarationCalls[0].expectedLocationRevision == 4)
         #expect(cloud.productionRuntimeBuildIdentityRequestCount == 1)
+        #expect(cloud.productionRuntimeBuildIdentityWorkspaceId == Self.configuration().workspaceId)
         #expect(cloud.productionRuntimeBuildIdentityAccessToken == "access-token")
         #expect(cloud.discoveryCount == 2)
         #expect(cloud.declarationCallCountAtSessionCreation == 1)
@@ -2730,30 +2786,13 @@ struct DesktopIdentityLifecycleServiceTests {
     @Test
     func explicitRepositoryRebindRejectsUnapprovedProductionBuildIdentity() async throws {
         let invalidIdentities = [
-            CloudRuntimeBuildIdentityReadback(
-                service: "planloop-cloud",
-                commitSha: String(repeating: "0", count: 40),
-                branch: "main",
-                buildIdentityStatus: "PROVEN",
-            ),
-            CloudRuntimeBuildIdentityReadback(
-                service: "planloop-cloud",
-                commitSha: "89fe69ca5db0fb6d03cebfbe1546f51ca9cbb4b0",
-                branch: "release",
-                buildIdentityStatus: "PROVEN",
-            ),
-            CloudRuntimeBuildIdentityReadback(
-                service: "planloop-cloud",
-                commitSha: "89fe69ca5db0fb6d03cebfbe1546f51ca9cbb4b0",
-                branch: "main",
-                buildIdentityStatus: "UNPROVEN",
-            ),
-            CloudRuntimeBuildIdentityReadback(
-                service: "unexpected-cloud",
-                commitSha: "89fe69ca5db0fb6d03cebfbe1546f51ca9cbb4b0",
-                branch: "main",
-                buildIdentityStatus: "PROVEN",
-            ),
+            lifecycleRuntimeIdentityReadback(actualIdentityOverrides: ["deploymentId": "actual-deployment"] , matchStatus: "MISMATCH"),
+            lifecycleRuntimeIdentityReadback(actualStatus: "UNPROVEN", matchStatus: "ACTUAL_UNPROVEN"),
+            lifecycleRuntimeIdentityReadback(includeActual: false),
+            lifecycleRuntimeIdentityReadback(matchStatus: "NOT_APPROVED", includeApproved: false),
+            lifecycleRuntimeIdentityReadback(approvedWorkspaceId: "00000000-0000-4000-8000-000000000099"),
+            lifecycleRuntimeIdentityReadback(approvedOrganizationId: "00000000-0000-4000-8000-000000000099"),
+            lifecycleRuntimeIdentityReadback(actualIdentityOverrides: ["providerId": "OTHER"] , matchStatus: "MISMATCH"),
         ]
 
         for identityReadback in invalidIdentities {
@@ -2783,7 +2822,7 @@ struct DesktopIdentityLifecycleServiceTests {
             #expect(cloud.discoveryCount == 0)
             #expect(cloud.declarationCalls.isEmpty)
             #expect(cloud.createdSessionCount == 0)
-            #expect(service.snapshot.message.contains("build identity"))
+            #expect(service.snapshot.message.contains("production build identity"))
             try await waitUntil { cloud.leaseReleaseCount == 1 }
             service.stop()
         }
@@ -2815,6 +2854,7 @@ struct DesktopIdentityLifecycleServiceTests {
 
         try await waitUntil { service.snapshot.state == .failed }
         #expect(cloud.productionRuntimeBuildIdentityRequestCount == 1)
+        #expect(cloud.productionRuntimeBuildIdentityWorkspaceId == Self.configuration().workspaceId)
         #expect(cloud.discoveryCount == 0)
         #expect(cloud.declarationCalls.isEmpty)
         #expect(cloud.createdSessionCount == 0)
@@ -4453,6 +4493,39 @@ private final class UnusedOwnerCapabilityAuthorityFetcher: AuthoritySnapshotFetc
     }
 }
 
+private actor LifecycleAsyncGate {
+    private var hasEntered = false
+    private var isReleased = false
+    private var entryWaiters: [CheckedContinuation<Void, Never>] = []
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func suspendUntilReleased() async {
+        hasEntered = true
+        let waitingForEntry = entryWaiters
+        entryWaiters.removeAll()
+        waitingForEntry.forEach { $0.resume() }
+
+        guard !isReleased else { return }
+        await withCheckedContinuation { continuation in
+            releaseWaiters.append(continuation)
+        }
+    }
+
+    func waitUntilEntered() async {
+        guard !hasEntered else { return }
+        await withCheckedContinuation { continuation in
+            entryWaiters.append(continuation)
+        }
+    }
+
+    func release() {
+        isReleased = true
+        let waitingForRelease = releaseWaiters
+        releaseWaiters.removeAll()
+        waitingForRelease.forEach { $0.resume() }
+    }
+}
+
 private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI, DesktopRepoDiscoveryCloudAPI, DesktopRepositoryDeclarationCloudAPI, DesktopRepositoryBindingCloudAPI, DesktopGenesisAdmissionCloudAPI, DesktopFreshSessionWorkContextDiscoveryCloudAPI, DesktopReadonlyCapabilityIssuanceCloudAPI, DesktopMaterialAuthorizationCloudAPI, DesktopAuthoritativeEngineeringWorkStatusCloudAPI, DesktopWriterLeaseAuthorityCloudAPI, CloudDeviceClientTraceConfigurable, @unchecked Sendable {
     struct DeclarationCall: Equatable {
         let repositoryId: String?
@@ -4503,14 +4576,10 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
     var leaseReleaseDelayNanoseconds: UInt64 = 0
     var leaseError: Error?
     var productionRuntimeBuildIdentityRequestCount = 0
+    var productionRuntimeBuildIdentityWorkspaceId: String?
     var productionRuntimeBuildIdentityAccessToken: String?
     var productionRuntimeBuildIdentityError: Error?
-    var productionRuntimeBuildIdentity: CloudRuntimeBuildIdentityReadback? = CloudRuntimeBuildIdentityReadback(
-        service: "planloop-cloud",
-        commitSha: "89fe69ca5db0fb6d03cebfbe1546f51ca9cbb4b0",
-        branch: "main",
-        buildIdentityStatus: "PROVEN",
-    )
+    var productionRuntimeBuildIdentity: CloudRuntimeBuildIdentityReadback? = lifecycleRuntimeIdentityReadback()
     var discoveryCount = 0
     var bindingCount = 0
     var declarationCalls: [DeclarationCall] = []
@@ -4532,6 +4601,7 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
     var readonlyCapabilityTokenOverrides: [String] = []
     var readonlyCapabilityIssueFailures: Set<Int> = []
     var readonlyCapabilityIssueDelaysNanoseconds: [Int: UInt64] = [:]
+    var readonlyCapabilityIssueGate: LifecycleAsyncGate?
     var readonlyCapabilityIssueCompletedCount = 0
     var engineeringWorkStatusReadback: EngineeringWorkStatusCloudReadback?
     var requireCompleteEngineeringWorkStatusObservation = false
@@ -4596,6 +4666,9 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
         readonlyCapabilityIssueCount += 1
         if readonlyCapabilityIssueFailures.contains(readonlyCapabilityIssueCount) {
             throw CloudDeviceClientError.invalidResponse
+        }
+        if readonlyCapabilityIssueCount == 2, let readonlyCapabilityIssueGate {
+            await readonlyCapabilityIssueGate.suspendUntilReleased()
         }
         if let delay = readonlyCapabilityIssueDelaysNanoseconds[readonlyCapabilityIssueCount] {
             try await Task.sleep(nanoseconds: delay)
@@ -4822,6 +4895,11 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
             throw CloudDeviceClientError.invalidResponse
         }
         return productionRuntimeBuildIdentity
+    }
+
+    func fetchProductionRuntimeBuildIdentity(accessToken: String, workspaceId: String) async throws -> CloudRuntimeBuildIdentityReadback {
+        productionRuntimeBuildIdentityWorkspaceId = workspaceId
+        return try await fetchProductionRuntimeBuildIdentity(accessToken: accessToken)
     }
 
     func declareRepository(
