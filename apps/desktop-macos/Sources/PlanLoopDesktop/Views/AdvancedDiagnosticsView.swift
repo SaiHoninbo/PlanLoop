@@ -299,11 +299,3 @@ struct StatusLine: View {
         }
     }
 }
-
-struct MenuBarView: View {
-    @ObservedObject var store: DesktopStore
-
-    var body: some View {
-        PlanLoopControlPopoverView(store: store)
-    }
-}

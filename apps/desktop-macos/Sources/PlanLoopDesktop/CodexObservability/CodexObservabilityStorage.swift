@@ -9,7 +9,7 @@ struct CodexObservabilityStorage: Equatable, Sendable {
 
     init(applicationSupportDirectory: URL) {
         root = applicationSupportDirectory
-            .appendingPathComponent("PlanLoop Desktop", isDirectory: true)
+            .appendingPathComponent("PlanLoop", isDirectory: true)
             .appendingPathComponent("codex-observability", isDirectory: true)
     }
 

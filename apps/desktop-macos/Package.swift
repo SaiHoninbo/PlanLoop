@@ -13,8 +13,16 @@ let package = Package(
         ),
     ],
     targets: [
+        .target(
+            name: "CodexUsageStatusRuntime",
+            path: "Sources/CodexUsageStatusRuntime",
+            swiftSettings: [
+                .swiftLanguageMode(.v5),
+            ],
+        ),
         .executableTarget(
             name: "PlanLoopDesktop",
+            dependencies: ["CodexUsageStatusRuntime"],
             path: "Sources/PlanLoopDesktop",
         ),
         .testTarget(
