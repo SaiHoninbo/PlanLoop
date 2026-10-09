@@ -15,6 +15,7 @@ public final class PlanLoopCodexUsageRuntimeController: NSObject, NSPopoverDeleg
     private var popover: NSPopover?
     private var model: UsageViewModel?
     private var floatingHUD: FloatingHUDPanelController?
+    private var hudRuntimeVerificationBridge: HUDRuntimeVerificationBridge?
     private var statusItemObservation: AnyCancellable?
     private var outsideClickMonitor: Any?
     private var localClickMonitor: Any?
@@ -114,6 +115,8 @@ public final class PlanLoopCodexUsageRuntimeController: NSObject, NSPopoverDeleg
         removeLocalClickMonitor()
         statusItemObservation?.cancel()
         statusItemObservation = nil
+        hudRuntimeVerificationBridge?.stop()
+        hudRuntimeVerificationBridge = nil
         popover?.performClose(nil)
         floatingHUD?.stop()
         floatingHUD = nil
@@ -160,6 +163,12 @@ public final class PlanLoopCodexUsageRuntimeController: NSObject, NSPopoverDeleg
         floatingHUD.onQuit = { NSApp.terminate(nil) }
         self.floatingHUD = floatingHUD
         floatingHUD.start()
+
+        if isHUDVerificationLaunch {
+            let bridge = HUDRuntimeVerificationBridge()
+            hudRuntimeVerificationBridge = bridge
+            bridge.start(model: model)
+        }
 
         statusItemObservation = model.$statusItemPresentation
             .removeDuplicates()
