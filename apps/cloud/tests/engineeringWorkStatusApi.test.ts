@@ -15,7 +15,7 @@ import { createEngineeringIntent, linkEngineeringIntentGoal } from "../src/engin
 import { admitExecutionAndIssueWriterLease } from "../src/executionAdmissionService.js";
 import { canonicalizeExecutionPlanPayload, executionPlanDigest, executionScopeDigest } from "../src/executionScopeApprovalService.js";
 import { claimPendingEngineeringExecutionJob, persistEngineeringExecutionTerminalResult } from "../src/engineeringExecutionJobService.js";
-import { PrismaWriterLeaseCustodyStore, releaseWriterLease } from "../src/writerLeaseRecoveryService.js";
+import { PrismaWriterLeaseCustodyStore, readWriterLeaseCustody, recordWriterLeaseTerminal } from "../src/writerLeaseRecoveryService.js";
 import {
   InMemoryControlPlaneStore,
   bindRepository,
@@ -559,7 +559,8 @@ describe("Engineering Work Status read-only API", () => {
       buildSummary,
     })).digest("hex");
     const terminalAt = new Date(issuedAtMs + 1_000).toISOString();
-    const released = await releaseWriterLease(writerLeaseCustody, {
+    const candidateContentDigest = createHash("sha256").update("controlled completed candidate bytes").digest("hex");
+    const terminal = await recordWriterLeaseTerminal(writerLeaseCustody, {
       organizationId,
       workspaceId,
       repositoryBindingId,
@@ -568,6 +569,7 @@ describe("Engineering Work Status read-only API", () => {
       expectedFencingToken: admission.writerLease.fencingToken,
       expectedLeaseDigest: computeWriterLeaseDigest(admission.writerLease),
       terminalProofDigest,
+      candidateContentDigest,
       canonicalHead: repositoryHead,
       changedPathsDigest,
       terminalAt,
@@ -577,7 +579,7 @@ describe("Engineering Work Status read-only API", () => {
       buildSummary,
       now: Date.parse(terminalAt),
     });
-    expect(released).toMatchObject({ writerAuthority: "RELEASED", lease: { leaseId: admission.writerLease.leaseId, executionRunId: admission.executionRunId } });
+    expect(terminal).toMatchObject({ writerAuthority: "ACTIVE", resolutionStatus: "ACTIVE", lease: { leaseId: admission.writerLease.leaseId, executionRunId: admission.executionRunId } });
     const persistedResult = await persistEngineeringExecutionTerminalResult({
       prisma: persistenceStore,
       writerLeaseCustody,
@@ -595,12 +597,22 @@ describe("Engineering Work Status read-only API", () => {
         changedPaths,
         changedPathsDigest,
         terminalProofDigest,
+        candidateContentDigest,
         testSummary,
         buildSummary,
         failureReason: null,
       },
     });
-    expect(persistedResult).toMatchObject({ id: pendingJob.id, executionRunId: admission.executionRunId, status: "COMPLETED" });
+    expect(persistedResult).toMatchObject({
+      id: pendingJob.id,
+      executionRunId: admission.executionRunId,
+      status: "COMPLETED",
+      terminalResult: { candidateContentDigest },
+    });
+    // This API fixture stops at the completed terminal result. The separate
+    // WriterLease custody tests cover exact INTEGRATION_PROVEN readback and release.
+    await expect(readWriterLeaseCustody(writerLeaseCustody, { organizationId, workspaceId, repositoryBindingId }, Date.parse(terminalAt)))
+      .resolves.toMatchObject({ writerAuthority: "ACTIVE", resolutionStatus: "ACTIVE", lease: { leaseId: admission.writerLease.leaseId } });
 
     const repoLocalAuthorityPrisma = {
       $transaction: async (callback: (tx: any) => unknown) => callback({
@@ -739,10 +751,12 @@ describe("Engineering Work Status read-only API", () => {
           buildSummary,
           failureReason: null,
           terminalProofDigest,
-          evidenceReference: `writer-lease-release:${admission.writerLease.leaseId}:${terminalProofDigest}`,
+          evidenceReference: `writer-lease-terminal:${admission.writerLease.leaseId}:${terminalProofDigest}`,
           terminalAt,
         },
       });
+      expect(readback?.data.executionJob.terminalResult).not.toHaveProperty("candidateContentDigest");
+      expect(persistedResult.terminalResult).toMatchObject({ candidateContentDigest });
 
       const requiredCloudRequests = [
         "POST /v1/control-access/exchange",

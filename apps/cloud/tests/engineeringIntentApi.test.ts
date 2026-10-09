@@ -2,11 +2,12 @@ import { createNativeApiTestRuntime, issueNativeApiTestBearer } from "./helpers/
 import { createHash, createSecretKey } from "node:crypto";
 import { SignJWT } from "jose";
 import { describe, expect, it } from "vitest";
-import { canonicalGoalVersionBytes, engineeringIntentDigest, engineeringIntentToGoalContractPayloadV2, GOAL_CONTRACT_SCHEMA_VERSION_V2 } from "@planloop/shared-contracts";
+import { canonicalGoalVersionBytes, createProvenDonorProfileV1, engineeringIntentDigest, engineeringIntentToGoalContractPayloadV2, GOAL_CONTRACT_SCHEMA_VERSION_V2, parseGoalContractPayloadByVersion, projectProvenDonorTargetSemanticCandidateIdentitiesV1 } from "@planloop/shared-contracts";
 import { buildCloudApp } from "../src/app.js";
 import { InMemoryDeviceStore } from "../src/deviceService.js";
 import { InMemoryProviderCandidateStore, type ProviderCandidate } from "../src/providerBinding.js";
 import { createEngineeringIntent } from "../src/engineeringIntentService.js";
+import { CODEX_USAGE_STATUS_DONOR_CORE_V1 } from "../../../packages/shared-contracts/tests/fixtures/codexUsageStatusProvenDonorProfileV1.js";
 
 const organizationId = "11111111-1111-4111-8111-111111111111";
 const workspaceId = "22222222-2222-4222-8222-222222222222";
@@ -53,13 +54,37 @@ function persistence() {
     goalVersions: new Map<string, any>(), controlSessions: [] as any[], goalRepoBindings: new Map<string, any>(), devices: new Map<string, any>(), executionJobs: new Map<string, any>(),
   };
   const tx: any = {
+    $queryRaw: async () => [],
     organization: { findUnique: async () => ({ id: organizationId, active: true }) },
     workspace: { findUnique: async () => ({ id: workspaceId, organizationId, active: true }) },
+    membership: { findFirst: async ({ where }: any) => ({ id: actorMembershipId, userId: where.userId ?? actorUserId, workspaceId: where.workspaceId ?? workspaceId, role: "workspace_owner", status: "ACTIVE" }) },
     engineeringIntent: { findUnique: async ({ where }: any) => state.heads.get(where.id) ?? null, create: async ({ data }: any) => { state.heads.set(data.id, { ...data }); return data; }, update: async ({ where, data }: any) => Object.assign(state.heads.get(where.id), data) },
     engineeringIntentRevision: { findUnique: async ({ where }: any) => state.revisions.get(`${where.intentId_revisionNumber.intentId}:${where.intentId_revisionNumber.revisionNumber}`) ?? null, create: async ({ data }: any) => { state.revisions.set(`${data.intentId}:${data.revisionNumber}`, { ...data }); return data; } },
     engineeringProposalDecision: { findFirst: async ({ where }: any) => [...state.decisions.values()].find((row: any) => row.intentId === where.intentId && row.intentRevision === where.intentRevision) ?? null, create: async ({ data }: any) => { state.decisions.set(data.id, { ...data }); return data; } },
-    goal: { findUnique: async ({ where }: any) => state.goals.get(where.id) ?? null },
-    goalVersion: { findFirst: async ({ where }: any) => [...state.goalVersions.values()].find((row: any) => row.goalId === where.goalId && row.organizationId === where.organizationId && row.workspaceId === where.workspaceId && row.status === where.status) ?? null },
+    goal: {
+      findUnique: async ({ where }: any) => state.goals.get(where.id) ?? null,
+      updateMany: async ({ where, data }: any) => {
+        const row = state.goals.get(where.id);
+        if (!row || row.organizationId !== where.organizationId || row.workspaceId !== where.workspaceId || row.status !== where.status || row.semanticRevision !== where.semanticRevision) return { count: 0 };
+        if (data.semanticRevision?.increment) row.semanticRevision += data.semanticRevision.increment;
+        if (data.updatedAt) row.updatedAt = data.updatedAt;
+        return { count: 1 };
+      },
+    },
+    goalVersion: {
+      findFirst: async ({ where, orderBy }: any) => {
+        const matches = [...state.goalVersions.values()].filter((row: any) => Object.entries(where ?? {}).every(([key, value]: [string, any]) => {
+          if (value && typeof value === "object" && "not" in value) return row[key] !== value.not;
+          if (value && typeof value === "object") return true;
+          return row[key] === value;
+        }));
+        if (orderBy?.version === "desc") matches.sort((a: any, b: any) => b.version - a.version);
+        return matches[0] ?? null;
+      },
+      findUnique: async ({ where }: any) => state.goalVersions.get(where.id) ?? null,
+      create: async ({ data }: any) => { const row = { ...data }; state.goalVersions.set(row.id, row); return row; },
+      update: async ({ where, data }: any) => Object.assign(state.goalVersions.get(where.id), data),
+    },
     controlSession: { findMany: async ({ where }: any) => state.controlSessions.filter((row: any) => row.organizationId === where.organizationId && row.workspaceId === where.workspaceId && row.membershipId === where.membershipId && row.projectRef === where.projectRef && row.status === where.status && row.currentGoalRepoBindingId !== null) },
     device: { findUnique: async ({ where }: any) => state.devices.get(where.id) ?? null },
     goalRepoBinding: { findUnique: async ({ where }: any) => state.goalRepoBindings.get(where.id) ?? null },
@@ -231,6 +256,195 @@ describe("Engineering Intent Cloud API", () => {
     });
     expect(linked.statusCode).toBe(200);
     expect(persistenceStore.state.executionJobs.get(readyIntent.intentId)).toMatchObject({ targetDeviceId: actorDeviceId, repositoryBindingId: actorBindingId });
+    await app.close();
+  });
+
+  it("accepts explicit donor decisions through the existing revision API and persists only target semantics", async () => {
+    const persistenceStore = persistence();
+    const goalId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    persistenceStore.state.goals.set(goalId, { id: goalId, organizationId, workspaceId, status: "ACTIVE", semanticRevision: 0 });
+    const app = buildCloudApp({
+      nativeHumanAuth: createNativeApiTestRuntime(provider.organizationId),
+      providerStore: new InMemoryProviderCandidateStore([provider]),
+      deviceStore: new InMemoryDeviceStore(),
+      engineeringIntentPrisma: persistenceStore,
+      goalBindingPrisma: persistenceStore,
+      resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner", membershipId: actorMembershipId, userId: actorUserId }),
+    });
+    const authorization = `Bearer ${await token()}`;
+    const firstPayload = draftPayload();
+    const created = await app.inject({
+      method: "POST",
+      url: "/v1/engineering-intents",
+      headers: { authorization },
+      payload: { organizationId, workspaceId, payload: firstPayload, payloadDigest: engineeringIntentDigest(firstPayload as any) },
+    });
+    expect(created.statusCode).toBe(201);
+
+    const profile = createProvenDonorProfileV1(CODEX_USAGE_STATUS_DONOR_CORE_V1);
+    const [acceptedCandidateId, rejectedCandidateId] = projectProvenDonorTargetSemanticCandidateIdentitiesV1(profile).candidateIds;
+    expect(acceptedCandidateId).toBeDefined();
+    expect(rejectedCandidateId).toBeDefined();
+    const revisionDraft = {
+      ...draftPayload(),
+      version: 2,
+      state: "INTENT_READY",
+      revisionIdentity: { revisionId: "revision-api-v2-admission", revisionNumber: 2, reason: "PM_INTENT_RESOLUTION_ERROR" },
+      acceptance: [{
+        criterionId: "criterion-api-v2-admission",
+        description: "Explicitly accepted target semantics reach GoalContractV2.",
+        required: true,
+        verification: {
+          verifierId: "planloop.verifier",
+          verifierVersion: "1",
+          verifierPolicyVersion: "1",
+          typedParameters: { mode: "bounded" },
+          expectedResult: { outcome: "PASS" },
+          freeFormCommand: false,
+        },
+      }],
+      semanticRequirements: [{ semanticId: "api.v2-existing", statement: "Existing target semantics remain in force.", semanticClass: "ASSUMPTION", closureBlocking: false }],
+    };
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/engineering-intents/intent-api-1/revisions",
+      headers: { authorization },
+      payload: {
+        organizationId,
+        workspaceId,
+        expectedCurrentRevision: 1,
+        payload: revisionDraft,
+        payloadDigest: engineeringIntentDigest(revisionDraft as any),
+        provenDonorAdmission: {
+          profile,
+          decisions: [
+            {
+              candidateId: acceptedCandidateId,
+              profileDigest: profile.profileDigest,
+              decision: "ACCEPT",
+              targetSemanticId: "api.v2-accepted",
+              finalStatement: "The target PM explicitly accepts this semantic.",
+              semanticClass: "INVARIANT",
+              closureBlocking: true,
+            },
+            { candidateId: rejectedCandidateId, profileDigest: profile.profileDigest, decision: "REJECT" },
+          ],
+        },
+      },
+    });
+    expect(response.statusCode).toBe(201);
+    const persistedPayload = response.json().intent.payload;
+    expect(persistedPayload.semanticRequirements).toContainEqual({
+      semanticId: "api.v2-accepted",
+      statement: "The target PM explicitly accepts this semantic.",
+      semanticClass: "INVARIANT",
+      closureBlocking: true,
+    });
+    expect(persistedPayload.semanticRequirements).not.toContainEqual(expect.objectContaining({ semanticId: "api.v2-rejected" }));
+    expect(persistedPayload.provenDonorAdmissions.map((item: any) => item.decision)).toEqual(["ACCEPT", "REJECT"]);
+    expect(persistenceStore.state.revisions.get("intent-api-1:2")).toMatchObject({ recordedByUserId: actorUserId });
+    expect(JSON.stringify(persistedPayload)).not.toContain(profile.semanticProvenance[0]?.statement);
+    expect(JSON.stringify(engineeringIntentToGoalContractPayloadV2(persistedPayload))).not.toContain("provenDonorAdmissions");
+
+    const createPath = `/v1/engineering-intents/${encodeURIComponent(persistedPayload.intentId)}/goal-versions`;
+    const goalVersion = await app.inject({
+      method: "POST",
+      url: createPath,
+      headers: { authorization },
+      payload: { organizationId, workspaceId, expectedCurrentRevision: 2, goalId },
+    });
+    expect(goalVersion.statusCode).toBe(201);
+    expect(goalVersion.json()).toMatchObject({
+      authority: "CLOUD_AUTHORITATIVE",
+      intentId: persistedPayload.intentId,
+      intentRevision: 2,
+      organizationId,
+      workspaceId,
+      goalId,
+      version: 1,
+      status: "DRAFT",
+      contractSchemaVersion: GOAL_CONTRACT_SCHEMA_VERSION_V2,
+      created: true,
+    });
+    const storedGoalVersion = [...persistenceStore.state.goalVersions.values()][0];
+    const canonicalContract = engineeringIntentToGoalContractPayloadV2(persistedPayload as any);
+    expect(storedGoalVersion.contractPayload).toEqual(canonicalContract);
+    expect(storedGoalVersion.contractDigest).toBe(createHash("sha256").update(canonicalGoalVersionBytes(canonicalContract, GOAL_CONTRACT_SCHEMA_VERSION_V2)).digest("hex"));
+    const reparsedContract = parseGoalContractPayloadByVersion(storedGoalVersion.contractPayload, storedGoalVersion.contractSchemaVersion);
+    expect(createHash("sha256").update(canonicalGoalVersionBytes(reparsedContract, storedGoalVersion.contractSchemaVersion)).digest("hex")).toBe(storedGoalVersion.contractDigest);
+    expect(canonicalGoalVersionBytes(reparsedContract, storedGoalVersion.contractSchemaVersion)).toEqual(canonicalGoalVersionBytes(engineeringIntentToGoalContractPayloadV2(persistedPayload as any), GOAL_CONTRACT_SCHEMA_VERSION_V2));
+    expect(storedGoalVersion.contractPayload.semanticDeclarations).toContainEqual(expect.objectContaining({ semanticId: "api.v2-accepted" }));
+    expect(storedGoalVersion.contractPayload.semanticDeclarations).not.toContainEqual(expect.objectContaining({ semanticId: "api.v2-rejected" }));
+    expect(storedGoalVersion.contractPayload.semanticDeclarations.filter((item: any) => item.semanticId === "api.v2-accepted")).toHaveLength(1);
+    expect(storedGoalVersion.contractPayload.acceptanceClaims.filter((item: any) => item.claimId === "semantic:api.v2-accepted")).toHaveLength(1);
+    expect(storedGoalVersion.contractPayload.proofObligations.filter((item: any) => item.obligationId === "semantic:api.v2-accepted:proof")).toHaveLength(1);
+    expect(storedGoalVersion.contractPayload.acceptanceClaims).not.toContainEqual(expect.objectContaining({ claimId: "semantic:api.v2-rejected" }));
+    expect(storedGoalVersion.contractPayload.proofObligations).not.toContainEqual(expect.objectContaining({ obligationId: "semantic:api.v2-rejected:proof" }));
+    expect(JSON.stringify(storedGoalVersion.contractPayload)).not.toContain("provenDonorAdmissions");
+    expect(JSON.stringify(storedGoalVersion.contractPayload)).not.toContain(profile.semanticProvenance[0]?.statement);
+
+    const stale = await app.inject({ method: "POST", url: createPath, headers: { authorization }, payload: { organizationId, workspaceId, expectedCurrentRevision: 1, goalId } });
+    expect(stale.statusCode).toBe(409);
+    expect(stale.json()).toEqual({ error: "INTENT_REVISION_CONFLICT" });
+    const retried = await app.inject({ method: "POST", url: createPath, headers: { authorization }, payload: { organizationId, workspaceId, expectedCurrentRevision: 2, goalId } });
+    expect(retried.statusCode, JSON.stringify(retried.json())).toBe(200);
+    expect(retried.json()).toMatchObject({ goalVersionId: goalVersion.json().goalVersionId, contractDigest: goalVersion.json().contractDigest, created: false });
+    expect(persistenceStore.state.goalVersions.size).toBe(1);
+
+    const activationPayload = {
+      workspaceId,
+      toStatus: "ACTIVE",
+      changeReason: "The authorized PM accepted this exact GoalVersion.",
+      diffDigest: createHash("sha256").update(canonicalGoalVersionBytes(canonicalContract, GOAL_CONTRACT_SCHEMA_VERSION_V2)).digest("hex"),
+      evidenceValidityImpact: "No prior GoalVersion evidence is carried forward.",
+      planInvalidationAssessment: "Activation follows the existing GoalVersion lifecycle; execution remains separately controlled.",
+    };
+    const activated = await app.inject({
+      method: "POST",
+      url: `/v1/goal-versions/${goalVersion.json().goalVersionId}/transition`,
+      headers: { authorization },
+      payload: activationPayload,
+    });
+    expect(activated.statusCode).toBe(200);
+    expect(activated.json()).toMatchObject({ status: "ACTIVE" });
+    const repeatedActivation = await app.inject({
+      method: "POST",
+      url: `/v1/goal-versions/${goalVersion.json().goalVersionId}/transition`,
+      headers: { authorization },
+      payload: activationPayload,
+    });
+    expect(repeatedActivation.statusCode).toBe(409);
+    expect(persistenceStore.state.goalVersions.size).toBe(1);
+    expect([...persistenceStore.state.goalVersions.values()].filter((version: any) => version.status === "ACTIVE")).toHaveLength(1);
+    const admissionPath = `/v1/engineering-intents/${encodeURIComponent(persistedPayload.intentId)}/goal-admission`;
+    const staleAdmission = await app.inject({ method: "POST", url: admissionPath, headers: { authorization }, payload: { organizationId, workspaceId, expectedCurrentRevision: 1, goalId } });
+    expect(staleAdmission.statusCode).toBe(409);
+    expect(staleAdmission.json()).toEqual({ error: "INTENT_REVISION_CONFLICT" });
+    const matchingContractPayload = storedGoalVersion.contractPayload;
+    const matchingContractDigest = storedGoalVersion.contractDigest;
+    const mismatchedIntent = structuredClone(persistedPayload);
+    mismatchedIntent.semanticRequirements.find((item: any) => item.semanticId === "api.v2-accepted").statement = "A different target semantic must not be admitted.";
+    const mismatchedContract = engineeringIntentToGoalContractPayloadV2(mismatchedIntent);
+    storedGoalVersion.contractPayload = mismatchedContract;
+    storedGoalVersion.contractDigest = createHash("sha256").update(canonicalGoalVersionBytes(mismatchedContract, GOAL_CONTRACT_SCHEMA_VERSION_V2)).digest("hex");
+    const mismatchedAdmission = await app.inject({ method: "POST", url: admissionPath, headers: { authorization }, payload: { organizationId, workspaceId, expectedCurrentRevision: 2, goalId } });
+    expect(mismatchedAdmission.statusCode).toBe(409);
+    expect(mismatchedAdmission.json()).toEqual({ error: "INTENT_GOAL_CONTRACT_MISMATCH" });
+    expect(persistenceStore.state.heads.get(persistedPayload.intentId).goalId).toBeNull();
+    storedGoalVersion.contractPayload = matchingContractPayload;
+    storedGoalVersion.contractDigest = matchingContractDigest;
+    const admitted = await app.inject({
+      method: "POST",
+      url: admissionPath,
+      headers: { authorization },
+      payload: { organizationId, workspaceId, expectedCurrentRevision: 2, goalId },
+    });
+    expect(admitted.statusCode).toBe(200);
+    expect(admitted.json()).toMatchObject({ authority: "CLOUD_AUTHORITATIVE", intent: { id: persistedPayload.intentId, revision: 2 }, goal: { linkedGoalId: goalId, relationship: "LINKED_FROM_INTENT_REVISION", authority: "CLOUD_AUTHORITATIVE" } });
+    const bootstrap = await app.inject({ method: "GET", url: `/v1/pm/bootstrap?intentId=${encodeURIComponent(persistedPayload.intentId)}&workspaceId=${workspaceId}`, headers: { authorization } });
+    expect(bootstrap.statusCode).toBe(200);
+    expect(bootstrap.json()).toMatchObject({ intent: { id: persistedPayload.intentId, revision: 2 }, goal: { id: goalId, relationship: "LINKED_FROM_INTENT_REVISION", authority: "CLOUD_AUTHORITATIVE" }, authority: { executionAuthorized: false } });
+    expect(persistenceStore.state.executionJobs.size).toBe(0);
     await app.close();
   });
 });

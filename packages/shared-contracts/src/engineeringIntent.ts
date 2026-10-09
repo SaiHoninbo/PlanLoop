@@ -184,6 +184,28 @@ export interface EngineeringIntentSemanticRequirementV2 {
   readonly closureBlocking: boolean;
 }
 
+/**
+ * Explicit PM disposition for one candidate from a pinned donor profile.
+ * Donor text and evidence stay in the donor profile; this record keeps only
+ * the candidate/profile binding and the target decision needed for revision
+ * provenance.
+ */
+export type EngineeringIntentProvenDonorAdmissionV1 =
+  | {
+      readonly candidateId: string;
+      readonly profileDigest: string;
+      readonly decision: "ACCEPT";
+      readonly targetSemanticId: string;
+      readonly finalStatement: string;
+      readonly semanticClass: EngineeringIntentSemanticClassV2;
+      readonly closureBlocking: boolean;
+    }
+  | {
+      readonly candidateId: string;
+      readonly profileDigest: string;
+      readonly decision: "REJECT";
+    };
+
 /** UI identity is only a reference to an existing V2 semantic requirement. */
 export type EngineeringIntentUiSemanticIdentityV2 = GoalUiSemanticIdentityV2;
 
@@ -193,6 +215,7 @@ export interface EngineeringIntentV2 extends Omit<EngineeringIntent, "version"> 
   readonly semanticRequirements: readonly EngineeringIntentSemanticRequirementV2[];
   readonly uiSemanticIdentities?: readonly EngineeringIntentUiSemanticIdentityV2[];
   readonly uiSourceSemanticBinding?: UiSourceSemanticBindingV1;
+  readonly provenDonorAdmissions?: readonly EngineeringIntentProvenDonorAdmissionV1[];
 }
 
 export type EngineeringIntentPayload = EngineeringIntent | EngineeringIntentV2;
@@ -219,6 +242,7 @@ export interface PmEngineeringIntentProjection {
   readonly semanticRequirements?: readonly EngineeringIntentSemanticRequirementV2[];
   readonly uiSemanticIdentities?: readonly EngineeringIntentUiSemanticIdentityV2[];
   readonly uiSourceSemanticBinding?: UiSourceSemanticBindingV1;
+  readonly provenDonorAdmissions?: readonly EngineeringIntentProvenDonorAdmissionV1[];
   readonly operatingContract: PmOperatingContract;
   readonly nextAction: "CONTINUE_DRAFT" | "REQUEST_ENGINEERING_READBACK" | "REQUEST_HUMAN_DECISION" | "ADMIT_GOAL";
 }
@@ -242,6 +266,7 @@ export interface CodexEngineeringIntentProjection {
   readonly semanticRequirements?: readonly EngineeringIntentSemanticRequirementV2[];
   readonly uiSemanticIdentities?: readonly EngineeringIntentUiSemanticIdentityV2[];
   readonly uiSourceSemanticBinding?: UiSourceSemanticBindingV1;
+  readonly provenDonorAdmissions?: readonly EngineeringIntentProvenDonorAdmissionV1[];
   /** Whether Codex must remain in the readonly engineering-fact consult path. */
   readonly readonlyConsultRequired: boolean;
   /** Intent readiness permits Goal admission, but does not authorize execution. */
@@ -293,8 +318,10 @@ const INTENT_KEYS = [
 ] as const;
 const INTENT_OPTIONAL_KEYS = ["requestedPaths"] as const;
 const INTENT_V2_KEYS = [...INTENT_KEYS, "semanticRequirements"] as const;
-const INTENT_V2_OPTIONAL_KEYS = [...INTENT_OPTIONAL_KEYS, "uiSemanticIdentities", "uiSourceSemanticBinding"] as const;
+const INTENT_V2_OPTIONAL_KEYS = [...INTENT_OPTIONAL_KEYS, "uiSemanticIdentities", "uiSourceSemanticBinding", "provenDonorAdmissions"] as const;
 const SEMANTIC_REQUIREMENT_V2_KEYS = ["semanticId", "statement", "semanticClass", "closureBlocking"] as const;
+const DONOR_ADMISSION_REJECT_KEYS = ["candidateId", "profileDigest", "decision"] as const;
+const DONOR_ADMISSION_ACCEPT_KEYS = ["candidateId", "profileDigest", "decision", "targetSemanticId", "finalStatement", "semanticClass", "closureBlocking"] as const;
 const REVISION_KEYS = ["revisionId", "revisionNumber", "reason"] as const;
 const DECISION_KEYS = ["decisionId", "question", "impact"] as const;
 const QUESTION_KEYS = ["questionId", "question"] as const;
@@ -306,6 +333,8 @@ const CONSULT_REQUEST_KEYS = ["kind", "version", "requestId", "intentId", "inten
 const CONSULT_READBACK_KEYS = ["kind", "version", "requestId", "intentId", "intentRevisionId", "state", "source", "authority", "observedAt", "answers", "limitations"] as const;
 const ANSWER_KEYS = ["questionId", "answer", "evidenceReference"] as const;
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u;
+const DONOR_CANDIDATE_ID_PATTERN = /^donor:[A-Za-z][A-Za-z0-9_.:-]{0,127}@[a-f0-9]{40}:[A-Za-z][A-Za-z0-9_.:-]{0,127}$/u;
+const SHA256_PATTERN = /^[a-f0-9]{64}$/u;
 const REPOSITORY_ALIAS_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/u;
 const OFFSET_TIMESTAMP_PATTERN = /(?:Z|[+-][0-9]{2}:[0-9]{2})$/u;
 
@@ -471,6 +500,37 @@ function parseEngineeringIntentSemanticRequirementV2(value: unknown, index: numb
   };
 }
 
+function parseEngineeringIntentProvenDonorAdmissionV1(value: unknown, index: number): EngineeringIntentProvenDonorAdmissionV1 {
+  const root = record(value, `provenDonorAdmissions[${index}]`);
+  if (root.decision === "REJECT") {
+    exact(root, DONOR_ADMISSION_REJECT_KEYS, `provenDonorAdmissions[${index}]`);
+    const candidateId = text(root.candidateId, `provenDonorAdmissions[${index}].candidateId`, 512);
+    if (!DONOR_CANDIDATE_ID_PATTERN.test(candidateId)) throw new Error(`provenDonorAdmissions[${index}].candidateId is invalid`);
+    const profileDigest = text(root.profileDigest, `provenDonorAdmissions[${index}].profileDigest`, 64);
+    if (!SHA256_PATTERN.test(profileDigest)) throw new Error(`provenDonorAdmissions[${index}].profileDigest is invalid`);
+    return { candidateId, profileDigest, decision: "REJECT" };
+  }
+  if (root.decision !== "ACCEPT") throw new Error(`provenDonorAdmissions[${index}].decision is invalid`);
+  exact(root, DONOR_ADMISSION_ACCEPT_KEYS, `provenDonorAdmissions[${index}]`);
+  const candidateId = text(root.candidateId, `provenDonorAdmissions[${index}].candidateId`, 512);
+  if (!DONOR_CANDIDATE_ID_PATTERN.test(candidateId)) throw new Error(`provenDonorAdmissions[${index}].candidateId is invalid`);
+  const profileDigest = text(root.profileDigest, `provenDonorAdmissions[${index}].profileDigest`, 64);
+  if (!SHA256_PATTERN.test(profileDigest)) throw new Error(`provenDonorAdmissions[${index}].profileDigest is invalid`);
+  if (typeof root.semanticClass !== "string" || !(ENGINEERING_INTENT_SEMANTIC_CLASSES_V2 as readonly string[]).includes(root.semanticClass)) {
+    throw new Error(`provenDonorAdmissions[${index}].semanticClass is invalid`);
+  }
+  if (typeof root.closureBlocking !== "boolean") throw new Error(`provenDonorAdmissions[${index}].closureBlocking must be boolean`);
+  return {
+    candidateId,
+    profileDigest,
+    decision: "ACCEPT",
+    targetSemanticId: id(root.targetSemanticId, `provenDonorAdmissions[${index}].targetSemanticId`),
+    finalStatement: text(root.finalStatement, `provenDonorAdmissions[${index}].finalStatement`),
+    semanticClass: root.semanticClass as EngineeringIntentSemanticClassV2,
+    closureBlocking: root.closureBlocking,
+  };
+}
+
 export function parseEngineeringIntentV2(input: unknown): EngineeringIntentV2 {
   const root = record(input, "EngineeringIntentV2");
   exactWithOptional(root, INTENT_V2_KEYS, INTENT_V2_OPTIONAL_KEYS, "EngineeringIntentV2");
@@ -479,6 +539,24 @@ export function parseEngineeringIntentV2(input: unknown): EngineeringIntentV2 {
   if (rawRequirements.length === 0) throw new Error("semanticRequirements must not be empty for EngineeringIntent V2");
   const semanticRequirements = rawRequirements.map(parseEngineeringIntentSemanticRequirementV2);
   assertUnique(semanticRequirements.map(item => item.semanticId), "semanticRequirements.semanticId");
+  const provenDonorAdmissions = Object.prototype.hasOwnProperty.call(root, "provenDonorAdmissions")
+    ? list(root.provenDonorAdmissions, "provenDonorAdmissions", 256).map(parseEngineeringIntentProvenDonorAdmissionV1)
+    : undefined;
+  if (provenDonorAdmissions) {
+    assertUnique(provenDonorAdmissions.map(item => item.candidateId), "provenDonorAdmissions.candidateId");
+    assertUnique(provenDonorAdmissions.filter((item) => item.decision === "ACCEPT").map(item => item.targetSemanticId), "provenDonorAdmissions.targetSemanticId");
+    const semanticById = new Map(semanticRequirements.map((item) => [item.semanticId, item]));
+    for (const admission of provenDonorAdmissions) {
+      if (admission.decision !== "ACCEPT") continue;
+      const semantic = semanticById.get(admission.targetSemanticId);
+      if (!semantic
+        || semantic.statement !== admission.finalStatement
+        || semantic.semanticClass !== admission.semanticClass
+        || semantic.closureBlocking !== admission.closureBlocking) {
+        throw new Error(`provenDonorAdmissions references a missing or inconsistent semanticRequirement ${admission.targetSemanticId}`);
+      }
+    }
+  }
   const uiSemanticIdentities = Object.prototype.hasOwnProperty.call(root, "uiSemanticIdentities")
     ? parseGoalUiSemanticIdentitiesV2(root.uiSemanticIdentities)
     : undefined;
@@ -499,6 +577,7 @@ export function parseEngineeringIntentV2(input: unknown): EngineeringIntentV2 {
   delete common.semanticRequirements;
   delete common.uiSemanticIdentities;
   delete common.uiSourceSemanticBinding;
+  delete common.provenDonorAdmissions;
   const base = parseEngineeringIntent(common);
   return {
     ...base,
@@ -506,6 +585,13 @@ export function parseEngineeringIntentV2(input: unknown): EngineeringIntentV2 {
     semanticRequirements: semanticRequirements.sort((left, right) => left.semanticId < right.semanticId ? -1 : left.semanticId > right.semanticId ? 1 : 0),
     ...(uiSemanticIdentities === undefined ? {} : { uiSemanticIdentities }),
     ...(uiSourceSemanticBinding === undefined ? {} : { uiSourceSemanticBinding }),
+    ...(provenDonorAdmissions === undefined ? {} : {
+      provenDonorAdmissions: [...provenDonorAdmissions].sort((left, right) =>
+        left.profileDigest < right.profileDigest ? -1
+          : left.profileDigest > right.profileDigest ? 1
+            : left.candidateId < right.candidateId ? -1
+              : left.candidateId > right.candidateId ? 1 : 0),
+    }),
   };
 }
 
@@ -592,6 +678,15 @@ export function validateEngineeringIntentRevision(previous: EngineeringIntentPay
   if (previous.version === ENGINEERING_INTENT_VERSION_V2 && next.version === ENGINEERING_INTENT_VERSION) {
     throw new Error("EngineeringIntent revisions cannot downgrade from V2 to V1");
   }
+  const previousAdmissions = previous.version === ENGINEERING_INTENT_VERSION_V2 ? previous.provenDonorAdmissions ?? [] : [];
+  const nextAdmissions = next.version === ENGINEERING_INTENT_VERSION_V2 ? next.provenDonorAdmissions ?? [] : [];
+  const nextAdmissionsByCandidate = new Map(nextAdmissions.map((admission) => [admission.candidateId, admission]));
+  for (const admission of previousAdmissions) {
+    const retained = nextAdmissionsByCandidate.get(admission.candidateId);
+    if (!retained || canonicalJson(retained) !== canonicalJson(admission)) {
+      throw new Error("EngineeringIntent revisions must retain prior proven-donor admission decisions unchanged");
+    }
+  }
   if (next.revisionIdentity.revisionNumber !== previous.revisionIdentity.revisionNumber + 1) throw new Error("EngineeringIntent revisionNumber must increment by one");
   const originalChanged = previous.originalHumanIntentReference !== next.originalHumanIntentReference;
   if (originalChanged && next.revisionIdentity.reason !== "HUMAN_REQUIREMENT_CHANGED") throw new Error("changed human intent requires HUMAN_REQUIREMENT_CHANGED");
@@ -629,6 +724,7 @@ export function projectEngineeringIntentForPm(intent: EngineeringIntentPayload):
     ...("semanticRequirements" in intent ? { semanticRequirements: intent.semanticRequirements } : {}),
     ...("uiSemanticIdentities" in intent ? { uiSemanticIdentities: intent.uiSemanticIdentities } : {}),
     ...("uiSourceSemanticBinding" in intent ? { uiSourceSemanticBinding: intent.uiSourceSemanticBinding } : {}),
+    ...("provenDonorAdmissions" in intent ? { provenDonorAdmissions: intent.provenDonorAdmissions } : {}),
     operatingContract: PM_OPERATING_CONTRACT,
     nextAction: nextAction(intent.state),
   };
@@ -656,6 +752,7 @@ export function projectEngineeringIntentForCodex(intent: EngineeringIntentPayloa
     ...("semanticRequirements" in intent ? { semanticRequirements: intent.semanticRequirements } : {}),
     ...("uiSemanticIdentities" in intent ? { uiSemanticIdentities: intent.uiSemanticIdentities } : {}),
     ...("uiSourceSemanticBinding" in intent ? { uiSourceSemanticBinding: intent.uiSourceSemanticBinding } : {}),
+    ...("provenDonorAdmissions" in intent ? { provenDonorAdmissions: intent.provenDonorAdmissions } : {}),
     readonlyConsultRequired: needsEngineeringReadback,
     goalAdmissionEligible,
     executionAuthority: "NOT_PROVEN",

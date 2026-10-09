@@ -6,6 +6,7 @@ import {
   buildEngineeringReadonlyConsultRequest,
   engineeringIntentDigest,
   engineeringIntentToGoalContractPayload,
+  engineeringIntentToGoalContractPayloadV2,
   getPmOperatingContract,
   isEngineeringIntentReady,
   parseEngineeringIntent,
@@ -155,6 +156,74 @@ describe("PM operating contract and Engineering Intent", () => {
     expect(projectEngineeringIntentForPm(parsed).semanticRequirements).toEqual(parsed.semanticRequirements);
     expect(projectEngineeringIntentForCodex(parsed).semanticRequirements).toEqual(parsed.semanticRequirements);
     expect(projectEngineeringIntentForPm(base)).not.toHaveProperty("semanticRequirements");
+  });
+
+  it("binds explicit donor ACCEPT/REJECT decisions to the pinned profile without promoting donor evidence", () => {
+    const base = intent();
+    const profileDigest = "a".repeat(64);
+    const accept = {
+      candidateId: "donor:CodexUsageStatus@74ec461e69769da1d235b5d4e94cede7d74f8050:DONOR_HUD_FOCUS_VISIBILITY",
+      profileDigest,
+      decision: "ACCEPT" as const,
+      targetSemanticId: "target.hud.focus-visibility",
+      finalStatement: "PlanLoop's PM explicitly accepted this target-side focus visibility rule.",
+      semanticClass: "INVARIANT" as const,
+      closureBlocking: true,
+    };
+    const reject = {
+      candidateId: "donor:CodexUsageStatus@74ec461e69769da1d235b5d4e94cede7d74f8050:DONOR_MENU_BAR_APP_OWNERSHIP",
+      profileDigest,
+      decision: "REJECT" as const,
+    };
+    const semanticRequirements = [
+      { semanticId: accept.targetSemanticId, statement: accept.finalStatement, semanticClass: accept.semanticClass, closureBlocking: accept.closureBlocking },
+      { semanticId: "intent.existing-note", statement: "An unrelated target note remains independent.", semanticClass: "ASSUMPTION" as const, closureBlocking: false },
+    ];
+    const parsed = parseEngineeringIntentV2({ ...base, version: 2, semanticRequirements, provenDonorAdmissions: [accept, reject] });
+    const reordered = parseEngineeringIntentV2({ ...base, version: 2, semanticRequirements: [...semanticRequirements].reverse(), provenDonorAdmissions: [reject, accept] });
+
+    expect(engineeringIntentDigest(parsed)).toBe(engineeringIntentDigest(reordered));
+    expect(parsed.provenDonorAdmissions).toEqual([accept, reject]);
+    expect(projectEngineeringIntentForPm(parsed).provenDonorAdmissions).toEqual(parsed.provenDonorAdmissions);
+    expect(projectEngineeringIntentForCodex(parsed).provenDonorAdmissions).toEqual(parsed.provenDonorAdmissions);
+    expect(() => parseEngineeringIntent({ ...base, provenDonorAdmissions: [reject] })).toThrow(/unknown field/i);
+    expect(() => parseEngineeringIntentV2({ ...base, version: 2, semanticRequirements, provenDonorAdmissions: [{ ...reject, donorEvidence: [{ path: "private" }] }] })).toThrow(/unknown field/i);
+    expect(() => parseEngineeringIntentV2({ ...base, version: 2, semanticRequirements, provenDonorAdmissions: [accept, accept] })).toThrow(/duplicate/i);
+    expect(() => parseEngineeringIntentV2({ ...base, version: 2, semanticRequirements, provenDonorAdmissions: [{ ...accept, closureBlocking: false }] })).toThrow(/inconsistent/i);
+    expect(() => parseEngineeringIntentV2({ ...base, version: 2, semanticRequirements, provenDonorAdmissions: [{ ...reject, decision: "ACCEPT" }] })).toThrow();
+
+    const contract = engineeringIntentToGoalContractPayloadV2(parsed);
+    expect(contract.acceptanceClaims).toContainEqual(expect.objectContaining({
+      claimId: `semantic:${accept.targetSemanticId}`,
+      proposition: accept.finalStatement,
+      required: true,
+    }));
+    expect(contract.acceptanceClaims.some((claim) => claim.proposition.includes("DONOR_MENU_BAR_APP_OWNERSHIP"))).toBe(false);
+    expect(JSON.stringify(contract)).not.toContain("provenDonorAdmissions");
+    expect(JSON.stringify(contract)).not.toContain(profileDigest);
+  });
+
+  it("preserves accepted and rejected donor decisions across later EngineeringIntent revisions", () => {
+    const profileDigest = "b".repeat(64);
+    const accept = {
+      candidateId: "donor:CodexUsageStatus@74ec461e69769da1d235b5d4e94cede7d74f8050:DONOR_HUD_GEOMETRY_RETENTION",
+      profileDigest,
+      decision: "ACCEPT" as const,
+      targetSemanticId: "target.hud.geometry",
+      finalStatement: "Target geometry retains its own accepted invariant.",
+      semanticClass: "INVARIANT" as const,
+      closureBlocking: true,
+    };
+    const reject = {
+      candidateId: "donor:CodexUsageStatus@74ec461e69769da1d235b5d4e94cede7d74f8050:DONOR_HUD_NOTE",
+      profileDigest,
+      decision: "REJECT" as const,
+    };
+    const previous = parseEngineeringIntentV2({ ...intent(), version: 2, semanticRequirements: [{ semanticId: accept.targetSemanticId, statement: accept.finalStatement, semanticClass: accept.semanticClass, closureBlocking: accept.closureBlocking }], provenDonorAdmissions: [accept, reject] });
+    const next = parseEngineeringIntentV2({ ...previous, revisionIdentity: { revisionId: "revision-2-donor-preserved", revisionNumber: 2, reason: "PM_INTENT_RESOLUTION_ERROR" } });
+    expect(() => validateEngineeringIntentRevision(previous, next)).not.toThrow();
+    expect(() => validateEngineeringIntentRevision(previous, parseEngineeringIntentV2({ ...next, provenDonorAdmissions: [accept] }))).toThrow(/retain prior proven-donor admission/i);
+    expect(() => validateEngineeringIntentRevision(previous, parseEngineeringIntentV2({ ...next, provenDonorAdmissions: [{ ...reject, profileDigest: "c".repeat(64) }, accept] }))).toThrow(/retain prior proven-donor admission/i);
   });
 
   it("parses UI semantic identities as references with deterministic identity and transition validation", () => {

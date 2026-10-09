@@ -39,6 +39,8 @@ import { PrismaDeploymentCustodyStore } from "./deploymentCustodyService.js";
 import { PrismaNativeIdentityStateReader, type NativeIdentityStateReader } from "./nativeIdentityStateService.js";
 import { createFirstUserEligibilityReader, type FirstUserEligibilityReader } from "./firstUserEligibilityService.js";
 import { readRuntimeBuildIdentityArtifact } from "./runtimeBuildIdentity.js";
+import { runtimeDeploymentIdentityFromEnvironment } from "./runtimeDeploymentIdentity.js";
+import { PrismaApprovedDeploymentIdentityStore } from "./approvedDeploymentIdentityService.js";
 
 /**
  * Resolve the port supplied by the deployment runtime.
@@ -152,6 +154,8 @@ export async function createProductionServer(
   // append-only AuditEvent adapter; the HTTP app receives it only for redacted
   // readback and never exposes a custody write route.
   const deploymentCustody = new PrismaDeploymentCustodyStore(prisma);
+  const approvedDeploymentIdentity = new PrismaApprovedDeploymentIdentityStore(prisma);
+  const runtimeBuildIdentity = await readRuntimeBuildIdentityArtifact(new URL("./runtime-build-identity.json", import.meta.url));
   const jwks = new JwksResolver({
     cacheTtlMs: config.jwksCacheTtlSeconds * 1_000,
     timeoutMs: config.jwksTimeoutMs,
@@ -271,7 +275,9 @@ export async function createProductionServer(
     projectsPrisma: prisma,
     cloudAdministrationPrisma: prisma,
     deploymentCustody,
-    runtimeBuildIdentity: await readRuntimeBuildIdentityArtifact(new URL("./runtime-build-identity.json", import.meta.url)),
+    approvedDeploymentIdentity,
+    runtimeBuildIdentity,
+    runtimeDeploymentIdentity: runtimeDeploymentIdentityFromEnvironment(runtimeBuildIdentity, env),
     nativeIdentityState,
     firstUserEligibility,
     repoLocalAuthorityPrisma: prisma,
@@ -306,6 +312,7 @@ export async function createProductionServer(
     providerBindingReconciliation,
     providerBindingReconciliationOperator,
     deploymentCustody,
+    approvedDeploymentIdentity,
   };
 }
 

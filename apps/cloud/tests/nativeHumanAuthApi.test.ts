@@ -15,6 +15,7 @@ const email = "operator@example.test";
 const subjectHashSecret = "native-api-subject-hash-secret-with-at-least-256-bits";
 const userId = "00000000-0000-4000-8000-000000000301";
 const membershipId = "00000000-0000-4000-8000-000000000302";
+const workspaceId = "00000000-0000-4000-8000-000000000401";
 
 function runtime(nowRef: { value: number } = { value: 1_700_000_000_000 }): NativeHumanAuthRuntime {
   return {
@@ -109,7 +110,7 @@ describe("native human auth HTTP seam", () => {
       runtimeBuildIdentity,
       resolveFreshSessionWorkspaces: async () => ({
         userId, identityResolution: "NEW_ONLY", truncated: false,
-        workspaces: [{ organizationId: "org-native-api-1", workspaceId: "00000000-0000-4000-8000-000000000401", membershipId, displayName: "Main", role: workspaceRole, status: "ACTIVE" }],
+        workspaces: [{ organizationId: "org-native-api-1", workspaceId, membershipId, displayName: "Main", role: workspaceRole, status: "ACTIVE" }],
       }),
       resolveMembership: async () => ({ membershipActive: true, role: workspaceRole, membershipId, userId }),
     } as any);
@@ -159,7 +160,7 @@ describe("native human auth HTTP seam", () => {
       expect(workspaces.statusCode).toBe(200);
       expect(workspaces.json()).toMatchObject({ account: { userId, email }, workspaces: [{ role: "workspace_owner", status: "ACTIVE" }] });
 
-      const readback = await app.inject({ method: "GET", url: "/v1/admin/runtime/readback", headers: { authorization: `Bearer ${token.json().access_token}` } });
+      const readback = await app.inject({ method: "GET", url: `/v1/admin/runtime/readback?workspaceId=${workspaceId}`, headers: { authorization: `Bearer ${token.json().access_token}` } });
       expect(readback.statusCode).toBe(200);
       expect(readback.headers["cache-control"]).toBe("no-store");
       expect(readback.json()).toEqual({
@@ -167,26 +168,49 @@ describe("native human auth HTTP seam", () => {
         commitSha: "e90ca3d320ba25e851a30f370f54d99f7cb803b3",
         branch: "main",
         buildIdentityStatus: "PROVEN",
+        actualIdentity: {
+          schema: "planloop.runtime-deployment-identity",
+          version: 1,
+          status: "UNPROVEN",
+          identity: null,
+          identityDigest: null,
+        },
+        approvedDeploymentIdentity: null,
+        identityMatchStatus: "ACTUAL_UNPROVEN",
       });
 
       const publicHealth = await app.inject({ method: "GET", url: "/healthz" });
       expect(publicHealth.json()).toEqual({ status: "ok", service: "planloop-cloud", contractVersion: "1.1" });
       expect(JSON.stringify(publicHealth.json())).not.toContain("e90ca3d320ba25e851a30f370f54d99f7cb803b3");
 
-      const unauthenticatedReadback = await app.inject({ method: "GET", url: "/v1/admin/runtime/readback" });
+      const unauthenticatedReadback = await app.inject({ method: "GET", url: `/v1/admin/runtime/readback?workspaceId=${workspaceId}` });
       expect(unauthenticatedReadback.statusCode).toBe(401);
 
-      const unboundedReadback = await app.inject({ method: "GET", url: "/v1/admin/runtime/readback?extra=ignored", headers: { authorization: `Bearer ${token.json().access_token}` } });
+      const unboundedReadback = await app.inject({ method: "GET", url: `/v1/admin/runtime/readback?workspaceId=${workspaceId}&extra=ignored`, headers: { authorization: `Bearer ${token.json().access_token}` } });
       expect(unboundedReadback.statusCode).toBe(400);
 
       runtimeBuildIdentity.schema = "wrong";
       runtimeBuildIdentity.commitSha = "forged";
-      const malformedIdentityReadback = await app.inject({ method: "GET", url: "/v1/admin/runtime/readback", headers: { authorization: `Bearer ${token.json().access_token}` } });
+      const malformedIdentityReadback = await app.inject({ method: "GET", url: `/v1/admin/runtime/readback?workspaceId=${workspaceId}`, headers: { authorization: `Bearer ${token.json().access_token}` } });
       expect(malformedIdentityReadback.statusCode).toBe(200);
-      expect(malformedIdentityReadback.json()).toEqual({ service: "planloop-cloud", commitSha: null, branch: null, buildIdentityStatus: "UNPROVEN" });
+      expect(malformedIdentityReadback.json()).toEqual({
+        service: "planloop-cloud",
+        commitSha: null,
+        branch: null,
+        buildIdentityStatus: "UNPROVEN",
+        actualIdentity: {
+          schema: "planloop.runtime-deployment-identity",
+          version: 1,
+          status: "UNPROVEN",
+          identity: null,
+          identityDigest: null,
+        },
+        approvedDeploymentIdentity: null,
+        identityMatchStatus: "ACTUAL_UNPROVEN",
+      });
 
       workspaceRole = "workspace_member";
-      const nonAdminReadback = await app.inject({ method: "GET", url: "/v1/admin/runtime/readback", headers: { authorization: `Bearer ${token.json().access_token}` } });
+      const nonAdminReadback = await app.inject({ method: "GET", url: `/v1/admin/runtime/readback?workspaceId=${workspaceId}`, headers: { authorization: `Bearer ${token.json().access_token}` } });
       expect(nonAdminReadback.statusCode).toBe(403);
     } finally {
       await app.close();
