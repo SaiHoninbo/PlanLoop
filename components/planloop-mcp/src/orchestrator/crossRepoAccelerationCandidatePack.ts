@@ -1,5 +1,9 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import {
+  projectProvenDonorAccelerationV1,
+  type ProvenDonorAccelerationProjectionV1,
+} from "./provenDonorAccelerationProjectionV1.js";
 
 export interface CreateCrossRepoAccelerationCandidatePackInput {
   requestPath: string;
@@ -10,12 +14,15 @@ export interface CreateCrossRepoAccelerationCandidatePackInput {
   candidateScope?: string[];
   negativeScope?: string[];
   evidenceDefaults?: string[];
+  /** Optional, strictly validated donor provenance. It is not target evidence or authority. */
+  provenDonorProfile?: unknown;
 }
 
 export interface CreateCrossRepoAccelerationCandidatePackResult {
   requestPath: string;
   outputPath: string;
   preferredTargetRepo: string | null;
+  provenDonorProfileDigest?: string;
 }
 
 async function readRequiredMarkdown(filePath: string): Promise<string> {
@@ -59,6 +66,7 @@ function buildCrossRepoAccelerationCandidatePackMarkdown(input: {
   candidateScope: string[];
   negativeScope: string[];
   evidenceDefaults: string[];
+  provenDonorProjection: ProvenDonorAccelerationProjectionV1 | null;
 }): string {
   const preferredTargetRepo =
     input.preferredTargetRepo ??
@@ -83,6 +91,9 @@ function buildCrossRepoAccelerationCandidatePackMarkdown(input: {
     input.evidenceDefaults,
     "unit or integration tests",
   );
+  const donorLines = input.provenDonorProjection
+    ? buildProvenDonorProvenanceLines(input.provenDonorProjection)
+    : [];
 
   return [
     "# Cross-Repo Acceleration Candidate Pack",
@@ -138,6 +149,8 @@ function buildCrossRepoAccelerationCandidatePackMarkdown(input: {
     "## Known Repo Baseline",
     ...baselineLines,
     "",
+    ...donorLines,
+    ...(donorLines.length > 0 ? [""] : []),
     "## Evidence Ladder",
     "Default evidence priority:",
     ...evidenceLines,
@@ -214,6 +227,38 @@ function buildCrossRepoAccelerationCandidatePackMarkdown(input: {
   ].join("\n");
 }
 
+function buildProvenDonorProvenanceLines(projection: ProvenDonorAccelerationProjectionV1): string[] {
+  const source = projection.donorSourceIdentity;
+  const capabilities = projection.capabilities.map(capability => {
+    const mapping = `${capability.donorOwnerId} -> ${capability.targetOwnerId ?? "NO TARGET OWNER"}`;
+    const delta = capability.adaptationSummary ? `; adaptation: ${capability.adaptationSummary}` : "";
+    const refs = capability.evidenceRefs
+      .map(reference => `${reference.path}#${reference.symbol}`)
+      .join(", ");
+    return `- ${capability.capabilityId} [${capability.disposition}] ${mapping}${delta}; donor refs: ${refs}`;
+  });
+  const candidates = projection.targetSemanticCandidates.length > 0
+    ? projection.targetSemanticCandidates.map(candidate =>
+      `- ${candidate.candidateId}: ${candidate.statement} [${candidate.semanticKind}; ${candidate.capabilityId} -> ${candidate.targetCapabilityId}; owner ${candidate.targetOwnerId}]\n  - Admission: ${candidate.admission}\n  - Provenance: ${candidate.provenanceRole}; targetClosureEvidence=${candidate.targetClosureEvidence}\n  - Donor refs: ${candidate.evidenceRefs.map(reference => `${reference.path}#${reference.symbol}`).join(", ")}`,
+    )
+    : ["- No target semantic candidates survived REJECT filtering."];
+
+  return [
+    "## Verified Donor Capability Provenance",
+    `- Donor: ${source.displayName} (${source.repositoryId}) at ${source.revision}; tree ${source.tree}`,
+    `- Profile digest: ${projection.profileDigest}`,
+    "- Evidence role: capability provenance only; donor evidence is not target closure evidence, evidence applicability, or acceptance.",
+    "- Donor semantics are provenance only and create candidates, never canonical target semantics or authority.",
+    "",
+    "### Capability Ownership and Adaptation",
+    ...capabilities,
+    "",
+    "### Target Semantic Candidates",
+    ...candidates,
+    "- Handoff requires explicit EngineeringIntent V2 admission; this pack does not perform admission.",
+  ];
+}
+
 export async function createCrossRepoAccelerationCandidatePack(
   input: CreateCrossRepoAccelerationCandidatePackInput,
 ): Promise<CreateCrossRepoAccelerationCandidatePackResult> {
@@ -223,6 +268,10 @@ export async function createCrossRepoAccelerationCandidatePack(
     input.outputPath ??
       path.join(path.dirname(requestPath), "cross-repo-acceleration-candidate-pack.md"),
   );
+
+  const provenDonorProjection = input.provenDonorProfile === undefined
+    ? null
+    : projectProvenDonorAccelerationV1(input.provenDonorProfile);
 
   await ensureOutputDoesNotExist(outputPath);
   await fs.mkdir(path.dirname(outputPath), { recursive: true });
@@ -237,6 +286,7 @@ export async function createCrossRepoAccelerationCandidatePack(
       candidateScope: input.candidateScope ?? [],
       negativeScope: input.negativeScope ?? [],
       evidenceDefaults: input.evidenceDefaults ?? [],
+      provenDonorProjection,
     }),
     "utf8",
   );
@@ -245,5 +295,6 @@ export async function createCrossRepoAccelerationCandidatePack(
     requestPath,
     outputPath,
     preferredTargetRepo: input.preferredTargetRepo ?? null,
+    ...(provenDonorProjection ? { provenDonorProfileDigest: provenDonorProjection.profileDigest } : {}),
   };
 }

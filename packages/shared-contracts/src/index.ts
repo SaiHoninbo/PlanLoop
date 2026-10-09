@@ -24,6 +24,7 @@ export * from "./goalGitCustody.js";
 export * from "./goalGitCustodyObservation.js";
 export * from "./goalGitCustodyPushAuthorityV1.js";
 export * from "./verifiedCapabilityLeadTime.js";
+export * from "./provenDonorProfileV1.js";
 export * from "./engineeringIntent.js";
 export * from "./engineeringIntentBootstrap.js";
 export * from "./engineeringContextMatrix.js";

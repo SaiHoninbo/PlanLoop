@@ -1,4 +1,5 @@
 import path from "node:path";
+import fs from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { createCrossRepoAccelerationCandidatePack } from "./crossRepoAccelerationCandidatePack.js";
 
@@ -66,6 +67,32 @@ export async function runCrossRepoAccelerationCandidatePackCli(
   const preferredTargetRepo = readSingleFlag(argv, "--preferred-target-repo") ?? undefined;
 
   try {
+    let provenDonorProfile: unknown;
+    const donorProfileFlagIndexes = argv
+      .map((argument, index) => argument === "--proven-donor-profile" ? index : -1)
+      .filter(index => index !== -1);
+    if (donorProfileFlagIndexes.length > 1) throw new Error("--proven-donor-profile may be supplied only once.");
+    const donorProfileFlagIndex = donorProfileFlagIndexes[0] ?? -1;
+    if (donorProfileFlagIndex !== -1) {
+      const donorProfilePath = argv[donorProfileFlagIndex + 1];
+      if (!donorProfilePath || donorProfilePath.startsWith("--")) {
+        throw new Error("Missing required value for --proven-donor-profile.");
+      }
+      let donorProfileJson: string;
+      try {
+        donorProfileJson = await fs.readFile(path.resolve(donorProfilePath), "utf8");
+      } catch (error) {
+        const errno = error as NodeJS.ErrnoException;
+        if (errno.code === "ENOENT") throw new Error(`Proven donor profile does not exist: ${donorProfilePath}`);
+        throw error;
+      }
+      try {
+        provenDonorProfile = JSON.parse(donorProfileJson) as unknown;
+      } catch {
+        throw new Error(`Proven donor profile is not valid JSON: ${donorProfilePath}`);
+      }
+    }
+
     const result = await createCrossRepoAccelerationCandidatePack({
       requestPath,
       outputPath,
@@ -75,6 +102,7 @@ export async function runCrossRepoAccelerationCandidatePackCli(
       candidateScope: readRepeatedFlag(argv, "--candidate-scope"),
       negativeScope: readRepeatedFlag(argv, "--negative-scope"),
       evidenceDefaults: readRepeatedFlag(argv, "--evidence-default"),
+      ...(donorProfileFlagIndex !== -1 ? { provenDonorProfile } : {}),
     });
 
     io.stdout(
@@ -84,6 +112,7 @@ export async function runCrossRepoAccelerationCandidatePackCli(
           request: toRepoRelativePath(result.requestPath),
           output: toRepoRelativePath(result.outputPath),
           preferred_target_repo: result.preferredTargetRepo,
+          ...(result.provenDonorProfileDigest ? { proven_donor_profile_digest: result.provenDonorProfileDigest } : {}),
         },
         null,
         2,
