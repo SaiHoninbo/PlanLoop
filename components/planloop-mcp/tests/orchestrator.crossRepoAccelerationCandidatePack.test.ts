@@ -4,7 +4,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { runCrossRepoAccelerationCandidatePackCli } from "../src/orchestrator/crossRepoAccelerationCandidatePackCli.js";
-import { CODEX_USAGE_STATUS_PROVEN_DONOR_PROFILE_V1 } from "../../../packages/shared-contracts/tests/fixtures/codexUsageStatusProvenDonorProfileV1.js";
+import { CODEX_USAGE_STATUS_PROVEN_DONOR_PROFILE_V1 } from "./fixtures/codexUsageStatusProvenDonorProfileV1.js";
 
 async function withTempDir<T>(run: (tempDir: string) => Promise<T>): Promise<T> {
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-cross-repo-pack-"));
