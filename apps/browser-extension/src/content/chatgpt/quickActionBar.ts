@@ -1727,7 +1727,11 @@ export async function fillQuickActionComposerWithResult(
   const originalAnchor = originalComposer ? composerMountAnchor(originalComposer) : null;
   const routeIdentity = documentRouteIdentity(document);
   const baselineText = originalComposer ? composerTextSnapshot(originalComposer) : "";
-  const result = fillComposerWithResult(document, prompt, savedSelection, expectedComposer);
+  const result = runQuickActionFillOnlyEdit(
+    document,
+    originalComposer ?? undefined,
+    () => fillComposerWithResult(document, prompt, savedSelection, expectedComposer),
+  );
   if (result.status === "BLOCKED") return result;
   if (!originalComposer || !originalAnchor) {
     return { status: "BLOCKED", reason: "COMPOSER_REPLACED" };
@@ -1760,12 +1764,16 @@ export async function fillQuickActionComposerWithResult(
       && !composerNodeFailureReason(document, retryComposer)
     ) {
       const retrySelection = retryComposer === originalComposer ? savedSelection : null;
-      const retryResult = fillComposerWithResultUsingMode(
+      const retryResult = runQuickActionFillOnlyEdit(
         document,
-        prompt,
-        retrySelection,
         retryComposer,
-        "DETERMINISTIC_FALLBACK",
+        () => fillComposerWithResultUsingMode(
+          document,
+          prompt,
+          retrySelection,
+          retryComposer,
+          "DETERMINISTIC_FALLBACK",
+        ),
       );
       if (retryResult.status === "BLOCKED") return retryResult;
       const retryExpectedText = composerTextSnapshot(retryComposer);
@@ -1898,7 +1906,9 @@ function scheduleQuickActionCaretLineBreak(
       ) return;
     }
 
-    insertComposerLineBreakBestEffort(document, currentComposer);
+    runQuickActionFillOnlyEdit(document, currentComposer, () => {
+      insertComposerLineBreakBestEffort(document, currentComposer);
+    });
   };
 
   const view = document.defaultView;
@@ -2373,6 +2383,66 @@ function modeLabel(mode: QuickActionClickMode): string {
   return mode === "send" ? "填入並送出" : "只填入，不送出";
 }
 
+function installQuickActionFillOnlySubmitGuard(
+  document: Document,
+  expectedComposer?: ExpectedComposer,
+): () => void {
+  const composer = expectedComposer ?? activeComposer(document);
+  if (!composer || !composer.isConnected || composer.ownerDocument !== document) return () => undefined;
+
+  const routeIdentity = documentRouteIdentity(document);
+  const composerAnchor = composerMountAnchor(composer);
+  let active = true;
+  const bindingIsCurrent = (): boolean => active
+    && composer.isConnected
+    && documentRouteIdentity(document) === routeIdentity
+    && composerMountAnchor(composer) === composerAnchor;
+  const preventImplicitSubmit = (event: Event): void => {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  };
+  const onNativeSendClick = (event: MouseEvent): void => {
+    if (!bindingIsCurrent() || event.isTrusted || !(event.target instanceof Element)) return;
+    const clickedButton = event.target.closest("button");
+    if (!clickedButton) return;
+    const target = resolveComposerSubmitTarget(document, {
+      allowFormFallback: false,
+      allowUnscopedNativeFallback: true,
+      expectedComposer: composer,
+    });
+    if (target?.kind === "button" && target.button === clickedButton) preventImplicitSubmit(event);
+  };
+  const form = composer.closest("form")
+    ?? ((composer as unknown as HTMLInputElement | HTMLTextAreaElement).form ?? null);
+  const onNativeFormSubmit = (event: SubmitEvent): void => {
+    if (bindingIsCurrent() && !event.isTrusted && form && event.target === form) {
+      preventImplicitSubmit(event);
+    }
+  };
+
+  document.addEventListener("click", onNativeSendClick, true);
+  document.addEventListener("submit", onNativeFormSubmit, true);
+  return () => {
+    if (!active) return;
+    active = false;
+    document.removeEventListener("click", onNativeSendClick, true);
+    document.removeEventListener("submit", onNativeFormSubmit, true);
+  };
+}
+
+function runQuickActionFillOnlyEdit<T>(
+  document: Document,
+  composer: ExpectedComposer | undefined,
+  edit: () => T,
+): T {
+  const releaseSubmitGuard = installQuickActionFillOnlySubmitGuard(document, composer);
+  try {
+    return edit();
+  } finally {
+    queueMicrotask(releaseSubmitGuard);
+  }
+}
+
 function bindQuickActionCommandButton(
   button: HTMLButtonElement,
   action: QuickAction,
@@ -2385,8 +2455,14 @@ function bindQuickActionCommandButton(
   onCommandFeedback?: (result: QuickActionCommandResult) => void,
   expectedComposer?: ExpectedComposer,
 ): void {
-  button.dataset.quickActionMode = mode;
-  if (mode === "send" && streaming) {
+  // The primary quick-action label is a fill-only control by contract. Keep
+  // that invariant at the event boundary too, so a caller cannot accidentally
+  // wire the main label to the send path.
+  const commandMode: QuickActionClickMode = button.dataset.quickActionMain === "true"
+    ? "fill"
+    : mode;
+  button.dataset.quickActionMode = commandMode;
+  if (commandMode === "send" && streaming) {
     button.disabled = true;
     button.setAttribute("aria-label", `${action.label}：等待目前回答完成`);
     button.title = "等待目前回答完成";
@@ -2396,11 +2472,12 @@ function bindQuickActionCommandButton(
   let sendBlockedUntil = 0;
   button.addEventListener("pointerdown", onBeforeInteraction);
   button.addEventListener("click", event => {
+    if (commandMode === "fill") event.preventDefault();
     event.stopPropagation();
-    if (button.disabled || (mode === "send" && (sendInFlight || Date.now() < sendBlockedUntil))) return;
+    if (button.disabled || (commandMode === "send" && (sendInFlight || Date.now() < sendBlockedUntil))) return;
     onBeforeInteraction();
-    const command = () => onCommand(getAction(action.id) ?? action, mode, consumeSelection(), expectedComposer);
-    if (mode !== "send") {
+    const command = () => onCommand(getAction(action.id) ?? action, commandMode, consumeSelection(), expectedComposer);
+    if (commandMode !== "send") {
       deliverCommandFeedback(command(), onCommandFeedback);
       return;
     }
