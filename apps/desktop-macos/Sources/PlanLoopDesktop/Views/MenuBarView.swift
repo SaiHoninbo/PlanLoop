@@ -8,11 +8,19 @@ struct MenuBarView: View {
     @ObservedObject var store: DesktopStore
     @ObservedObject private var identityLifecycleService: DesktopIdentityLifecycleService
     let openHUD: () -> Void
-    @Environment(\.openWindow) private var openWindow
+    let openSettings: () -> Void
+    let openDiagnostics: () -> Void
 
-    init(store: DesktopStore, openHUD: @escaping () -> Void) {
+    init(
+        store: DesktopStore,
+        openHUD: @escaping () -> Void,
+        openSettings: @escaping () -> Void,
+        openDiagnostics: @escaping () -> Void,
+    ) {
         self.store = store
         self.openHUD = openHUD
+        self.openSettings = openSettings
+        self.openDiagnostics = openDiagnostics
         _identityLifecycleService = ObservedObject(wrappedValue: store.identityLifecycleService)
     }
 
@@ -103,8 +111,8 @@ struct MenuBarView: View {
 
                 HStack(spacing: 12) {
                     Button("加入專案") { store.addFolders() }
-                    Button("設定") { openUtilityWindow("settings") }
-                    Button("進階診斷") { openUtilityWindow("diagnostics") }
+                    Button("設定", action: openSettings)
+                    Button("進階診斷", action: openDiagnostics)
                 }
                 .buttonStyle(.plain)
                 .font(.caption)
@@ -232,11 +240,6 @@ struct MenuBarView: View {
         case .degraded: return .red
         default: return .secondary
         }
-    }
-
-    private func openUtilityWindow(_ id: String) {
-        NSApp.activate(ignoringOtherApps: true)
-        openWindow(id: id)
     }
 }
 

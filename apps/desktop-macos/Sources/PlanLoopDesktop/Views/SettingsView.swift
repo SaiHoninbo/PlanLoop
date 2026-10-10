@@ -3,7 +3,7 @@ import SwiftUI
 
 struct SettingsView: View {
     @ObservedObject var store: DesktopStore
-    @Environment(\.openWindow) private var openWindow
+    let openDiagnostics: () -> Void
 
     var body: some View {
         Form {
@@ -87,10 +87,7 @@ struct SettingsView: View {
             Section("進階診斷") {
                 Text("低階連線與安全資訊集中在這裡，不影響日常操作。")
                     .foregroundStyle(.secondary)
-                Button("開啟進階診斷") {
-                    NSApp.activate(ignoringOtherApps: true)
-                    openWindow(id: "diagnostics")
-                }
+                Button("開啟進階診斷", action: openDiagnostics)
             }
         }
         .formStyle(.grouped)

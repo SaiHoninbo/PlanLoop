@@ -26,42 +26,45 @@ struct PlanLoopDesktopApp: App {
     @StateObject private var store: DesktopStore
     @StateObject private var hudController: HUDWindowController
     @StateObject private var hudAttentionCoordinator: HUDAttentionCoordinator
+    @StateObject private var menuBarSurfaceController: MenuBarSurfaceController
+    @StateObject private var utilityWindowController: DesktopUtilityWindowController
 
     init() {
         let store = DesktopStore()
         let hudController = HUDWindowController()
+        let menuBarSurfaceController = MenuBarSurfaceController()
+        let utilityWindowController = DesktopUtilityWindowController()
         _store = StateObject(wrappedValue: store)
         _hudController = StateObject(wrappedValue: hudController)
+        _menuBarSurfaceController = StateObject(wrappedValue: menuBarSurfaceController)
+        _utilityWindowController = StateObject(wrappedValue: utilityWindowController)
         _hudAttentionCoordinator = StateObject(wrappedValue: HUDAttentionCoordinator(
             store: store,
             hudController: hudController,
         ))
-        appDelegate.onDidFinishLaunching = { store.autoStartIfConfigured() }
-        appDelegate.onWillTerminate = { store.stopEverything() }
+        appDelegate.onDidFinishLaunching = {
+            menuBarSurfaceController.install(
+                store: store,
+                openHUD: { hudController.present(store: store) },
+                openSettings: { utilityWindowController.showSettings(store: store) },
+                openDiagnostics: { utilityWindowController.showDiagnostics(store: store) },
+            )
+            store.autoStartIfConfigured()
+        }
+        appDelegate.onWillTerminate = {
+            menuBarSurfaceController.uninstall()
+            store.stopEverything()
+        }
         appDelegate.onOpenURL = { url in store.receiveGenesisDeepLink(url) }
     }
 
     var body: some Scene {
-        MenuBarExtra("PlanLoop", systemImage: store.productReadiness.systemImage) {
-            MenuBarView(store: store) {
-                hudController.present(store: store)
-            }
+        // The app-owned AppKit status item supplies the only primary surface.
+        // This empty Settings scene keeps SwiftUI's application lifecycle from
+        // creating a workspace window at launch.
+        Settings {
+            EmptyView()
         }
-        .menuBarExtraStyle(.window)
-
-        Window("設定", id: "settings") {
-            SettingsView(store: store)
-                .frame(width: 560, height: 640)
-        }
-        .defaultSize(width: 560, height: 640)
-        .windowResizability(.contentSize)
-
-        Window("進階診斷", id: "diagnostics") {
-            AdvancedDiagnosticsView(store: store)
-                .frame(width: 760, height: 720)
-        }
-        .defaultSize(width: 760, height: 720)
-        .windowResizability(.contentSize)
     }
 }
 
