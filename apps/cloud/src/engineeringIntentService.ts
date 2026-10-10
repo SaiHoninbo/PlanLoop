@@ -128,6 +128,14 @@ export interface EngineeringIntentReadback {
   };
   goal: {
     linkedGoalId: string | null;
+    codexGoalId: string | null;
+    activeGoalVersion: {
+      goalVersionId: string;
+      version: number;
+      status: "ACTIVE";
+      contractSchemaVersion: number;
+      contractDigest: string;
+    } | null;
     relationship: "NONE" | "LINKED_FROM_INTENT_REVISION";
     authority: "CLOUD_AUTHORITATIVE" | "NOT_PROVEN";
   };
@@ -332,7 +340,7 @@ async function assertLinkedGoalVersion(
   goal: any,
   expectedContractV2: GoalContractPayloadV2,
   allowExistingLegacyV1: boolean,
-): Promise<void> {
+): Promise<NonNullable<EngineeringIntentReadback["goal"]["activeGoalVersion"]>> {
   const currentVersion = await tx.goalVersion?.findFirst?.({
     where: { goalId: goal.id, organizationId: head.organizationId, workspaceId: head.workspaceId, status: "ACTIVE" },
     orderBy: { version: "desc" },
@@ -350,6 +358,13 @@ async function assertLinkedGoalVersion(
   }
   const policy = storedGoalContract.verificationPolicy;
   if (policy.source !== ENGINEERING_INTENT_KIND || policy.intentId !== head.id || policy.intentRevisionId !== revision.id) domain("INTENT_GOAL_PROVENANCE_INVALID", "linked GoalVersion provenance does not reference the current Intent revision", 503);
+  return {
+    goalVersionId: currentVersion.id,
+    version: currentVersion.version,
+    status: "ACTIVE",
+    contractSchemaVersion: currentVersion.contractSchemaVersion,
+    contractDigest: currentVersion.contractDigest.toLowerCase(),
+  };
 }
 
 async function lockHead(tx: Tx, intentId: string): Promise<any> {
@@ -368,12 +383,13 @@ async function readbackInTransaction(tx: Tx, intentId: string, scope?: { organiz
   const parsed = parsedPayload(revision.payload, revision.payloadDigest).payload;
   if (parsed.intentId !== head.id || parsed.state !== head.currentState || engineeringIntentDigest(parsed) !== revision.payloadDigest) domain("INTENT_READBACK_CORRUPT", "authoritative Engineering Intent payload integrity could not be verified", 503);
   let goal: any = null;
+  let activeGoalVersion: EngineeringIntentReadback["goal"]["activeGoalVersion"] = null;
   if (head.goalId !== null) {
     goal = await tx.goal.findUnique({ where: { id: head.goalId } });
     if (!goal || goal.organizationId !== head.organizationId || goal.workspaceId !== head.workspaceId) domain("INTENT_GOAL_LINK_CORRUPT", "linked Goal does not match the authoritative Intent scope", 503);
     let expectedContractV2: GoalContractPayloadV2;
     try { expectedContractV2 = engineeringIntentToGoalContractPayloadV2(parsed); } catch { domain("INTENT_GOAL_PROVENANCE_INVALID", "linked Intent cannot be converted to its Goal contract", 503); }
-    await assertLinkedGoalVersion(tx, head, revision, goal, expectedContractV2, true);
+    activeGoalVersion = await assertLinkedGoalVersion(tx, head, revision, goal, expectedContractV2, true);
   }
   let proposalDecision: EngineeringProposalDecisionReadback | null = null;
   if (tx.engineeringProposalDecision?.findFirst) {
@@ -400,6 +416,8 @@ async function readbackInTransaction(tx: Tx, intentId: string, scope?: { organiz
     },
     goal: {
       linkedGoalId: goal?.id ?? null,
+      codexGoalId: goal?.codexGoalId ?? null,
+      activeGoalVersion,
       relationship: goal ? "LINKED_FROM_INTENT_REVISION" : "NONE",
       authority: goal ? "CLOUD_AUTHORITATIVE" : "NOT_PROVEN",
     },

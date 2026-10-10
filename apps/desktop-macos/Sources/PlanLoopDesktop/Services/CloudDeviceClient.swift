@@ -1050,6 +1050,68 @@ struct ControlSessionResponse: Decodable {
     }
 }
 
+struct DesktopActiveGoalVersionReadback: Decodable, Equatable, Sendable {
+    let goalVersionId: String
+    let version: Int
+    let status: String
+    let contractSchemaVersion: Int
+    let contractDigest: String
+}
+
+struct DesktopEngineeringIntentGoalReadback: Decodable, Equatable, Sendable {
+    struct Intent: Decodable, Equatable, Sendable {
+        let id: String
+        let organizationId: String
+        let workspaceId: String
+        let revision: Int
+        let state: String
+    }
+
+    struct Goal: Decodable, Equatable, Sendable {
+        let linkedGoalId: String?
+        let codexGoalId: String?
+        let activeGoalVersion: DesktopActiveGoalVersionReadback?
+        let relationship: String
+        let authority: String
+    }
+
+    let authority: String
+    let source: String
+    let intent: Intent
+    let goal: Goal
+}
+
+struct DesktopGoalRepoBindingReadback: Decodable, Equatable, Sendable {
+    let bindingId: String
+    let workspaceId: String
+    let sessionId: String
+    let goalId: String
+    let goalVersionId: String
+    let goalVersion: Int
+    let legacyActiveGoalRef: String
+    let repositoryId: String
+    let canonicalRemoteIdentity: String
+    let branch: String
+    let inheritedHead: String
+    let inheritedStatusDigest: String
+    let authorityRevision: Int
+    let boundAt: String
+    let boundByUserId: String
+}
+
+struct DesktopGoalRepoBindingBody: Encodable, Equatable, Sendable {
+    let workspaceId: String
+    let sessionId: String
+    let goalId: String
+    let goalVersionId: String
+    let expectedAuthorityRevision: Int
+    let repositoryId: String
+    let canonicalRemoteIdentity: String
+    let branch: String
+    let inheritedHead: String
+    let inheritedStatusDigest: String
+}
+
 private struct ManagedTransportBootstrapRequestBody: Encodable {
     let sessionId: String
     let endpointIdentity: String
@@ -1767,6 +1829,9 @@ private enum CloudRequestOperation {
     case genesisAdmission
     case engineeringWorkStatus
     case freshSessionWorkContextDiscovery
+    case engineeringIntentReadback
+    case goalRepoBindingReadback
+    case goalRepoBindingCreate
 
     var name: String {
         switch self {
@@ -1806,6 +1871,9 @@ private enum CloudRequestOperation {
         case .genesisAdmission: return "genesisAdmission"
         case .engineeringWorkStatus: return "engineeringWorkStatus"
         case .freshSessionWorkContextDiscovery: return "freshSessionWorkContextDiscovery"
+        case .engineeringIntentReadback: return "engineeringIntentReadback"
+        case .goalRepoBindingReadback: return "goalRepoBindingReadback"
+        case .goalRepoBindingCreate: return "goalRepoBindingCreate"
         }
     }
 
@@ -1847,6 +1915,9 @@ private enum CloudRequestOperation {
         case .genesisAdmission: return "/v1/genesis"
         case .engineeringWorkStatus: return "/v1/engineering-work-status"
         case .freshSessionWorkContextDiscovery: return "/v1/fresh-session-work-context"
+        case .engineeringIntentReadback: return "/v1/engineering-intents/:intentId"
+        case .goalRepoBindingReadback: return "/v1/goal-repo-bindings/current/:sessionId"
+        case .goalRepoBindingCreate: return "/v1/goal-repo-bindings"
         }
     }
 }
@@ -2066,6 +2137,113 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
             projectRef: projectRef,
         ))
         return try await execute(request, operation: .controlSession)
+    }
+
+    func fetchEngineeringIntentReadback(
+        accessToken: String,
+        intentId: String,
+        workspaceId: String,
+    ) async throws -> DesktopEngineeringIntentGoalReadback {
+        guard !intentId.isEmpty,
+              intentId.count <= 128,
+              intentId.rangeOfCharacter(from: .controlCharacters) == nil,
+              UUID(uuidString: workspaceId) != nil else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        let intentURL = baseURL
+            .appendingPathComponent("v1")
+            .appendingPathComponent("engineering-intents")
+            .appendingPathComponent(intentId)
+        guard var components = URLComponents(url: intentURL, resolvingAgainstBaseURL: false) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        components.queryItems = [URLQueryItem(name: "workspaceId", value: workspaceId)]
+        guard let url = components.url else { throw CloudDeviceClientError.invalidResponse }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        let readback: DesktopEngineeringIntentGoalReadback = try await execute(request, operation: .engineeringIntentReadback)
+        guard readback.authority == "CLOUD_AUTHORITATIVE",
+              readback.source == "CLOUD_CONTROL_PLANE",
+              readback.intent.id == intentId,
+              readback.intent.workspaceId == workspaceId,
+              readback.intent.revision > 0,
+              readback.intent.state == "INTENT_READY" else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        return readback
+    }
+
+    func getCurrentGoalRepoBinding(
+        accessToken: String,
+        sessionId: String,
+    ) async throws -> DesktopGoalRepoBindingReadback? {
+        guard UUID(uuidString: sessionId) != nil else { throw CloudDeviceClientError.invalidResponse }
+        let request = bearerRequest(path: "v1/goal-repo-bindings/current/\(sessionId)", accessToken: accessToken)
+        do {
+            let readback: DesktopGoalRepoBindingReadback = try await execute(request, operation: .goalRepoBindingReadback)
+            guard UUID(uuidString: readback.bindingId) != nil,
+                  UUID(uuidString: readback.workspaceId) != nil,
+                  readback.sessionId == sessionId,
+                  UUID(uuidString: readback.goalId) != nil,
+                  UUID(uuidString: readback.goalVersionId) != nil,
+                  readback.goalVersion > 0,
+                  UUID(uuidString: readback.repositoryId) != nil,
+                  readback.authorityRevision > 0,
+                  !readback.legacyActiveGoalRef.isEmpty,
+                  !readback.canonicalRemoteIdentity.isEmpty,
+                  !readback.branch.isEmpty,
+                  readback.inheritedHead.range(of: "^[a-f0-9]{40}$", options: .regularExpression) != nil,
+                  readback.inheritedStatusDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+                  parseGenesisTimestamp(readback.boundAt) != nil,
+                  UUID(uuidString: readback.boundByUserId) != nil else {
+                throw CloudDeviceClientError.invalidResponse
+            }
+            return readback
+        } catch let error as CloudDeviceClientError where error.statusCode == 404 && error.cloudErrorCode == "GOAL_REPO_BINDING_NOT_FOUND" {
+            return nil
+        }
+    }
+
+    func bindGoalRepository(
+        accessToken: String,
+        input: DesktopGoalRepoBindingBody,
+    ) async throws -> DesktopGoalRepoBindingReadback {
+        guard UUID(uuidString: input.workspaceId) != nil,
+              UUID(uuidString: input.sessionId) != nil,
+              UUID(uuidString: input.goalId) != nil,
+              UUID(uuidString: input.goalVersionId) != nil,
+              UUID(uuidString: input.repositoryId) != nil,
+              input.expectedAuthorityRevision > 0,
+              !input.canonicalRemoteIdentity.isEmpty,
+              !input.branch.isEmpty,
+              input.inheritedHead.range(of: "^[a-f0-9]{40}$", options: .regularExpression) != nil,
+              input.inheritedStatusDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        var request = bearerRequest(path: "v1/goal-repo-bindings", accessToken: accessToken)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(input)
+        let readback: DesktopGoalRepoBindingReadback = try await execute(request, operation: .goalRepoBindingCreate)
+        guard readback.workspaceId == input.workspaceId,
+              readback.sessionId == input.sessionId,
+              readback.goalId == input.goalId,
+              readback.goalVersionId == input.goalVersionId,
+              readback.repositoryId == input.repositoryId,
+              readback.canonicalRemoteIdentity == input.canonicalRemoteIdentity,
+              readback.branch == input.branch,
+              readback.inheritedHead == input.inheritedHead,
+              readback.inheritedStatusDigest == input.inheritedStatusDigest,
+              readback.authorityRevision == input.expectedAuthorityRevision + 1,
+              UUID(uuidString: readback.bindingId) != nil,
+              readback.goalVersion > 0,
+              !readback.legacyActiveGoalRef.isEmpty,
+              parseGenesisTimestamp(readback.boundAt) != nil,
+              UUID(uuidString: readback.boundByUserId) != nil else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        return readback
     }
 
     /// Issues the existing Cloud-owned readonly capability for one validated

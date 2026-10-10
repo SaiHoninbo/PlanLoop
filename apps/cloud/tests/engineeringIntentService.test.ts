@@ -167,7 +167,16 @@ describe("Engineering Intent Cloud persistence", () => {
     expect(linked.intent.payload).toEqual(readyV2);
     const readback = await readEngineeringIntent(prisma, readyV2.intentId, organizationId, workspaceId);
     expect(projectPmBootstrap(readback).intent.payload).toEqual(readyV2);
-    expect(readback.goal.linkedGoalId).toBe(goalId);
+    expect(readback.goal).toMatchObject({
+      linkedGoalId: goalId,
+      activeGoalVersion: {
+        goalVersionId: "goal-version-v2-intent",
+        version: 1,
+        status: "ACTIVE",
+        contractSchemaVersion: GOAL_CONTRACT_SCHEMA_VERSION_V2,
+      },
+    });
+    expect(readback.goal.activeGoalVersion?.contractDigest).toBe(prisma.state.goalVersions.get("goal-version-v2-intent").contractDigest);
   });
 
   it("appends an additive V1-to-V2 Intent revision through the same JSON ledger", async () => {

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EngineeringIntentCloudClient, EngineeringIntentCloudError } from "../src/pm/engineeringIntentCloudClient.js";
-import { ENGINEERING_INTENT_KIND, ENGINEERING_INTENT_VERSION, PM_OPERATING_CONTRACT, engineeringIntentDigest, parseEngineeringIntent, pmOperatingContractDigest } from "@planloop/shared-contracts";
+import { ENGINEERING_INTENT_KIND, ENGINEERING_INTENT_VERSION, PM_OPERATING_CONTRACT, engineeringIntentDigest, parseEngineeringIntent, parseEngineeringIntentV2, pmBootstrapBatonForState, pmBootstrapNextActionForState, pmOperatingContractDigest } from "@planloop/shared-contracts";
 
 const organizationId = "00000000-0000-4000-8000-000000000001";
 const workspaceId = "00000000-0000-4000-8000-000000000002";
@@ -21,6 +21,24 @@ const bootstrap = {
   provenance: { intent: "CLOUD_AUTHORITATIVE" as const, goal: "NOT_PROVEN" as const },
   authority: { executionAuthorized: false as const },
 };
+
+function readyIntentAndBootstrap(revision = 2) {
+  const readyIntent = parseEngineeringIntentV2({
+    ...intent,
+    version: 2,
+    state: "INTENT_READY",
+    revisionIdentity: { revisionId: `revision-cloud-client-ready-${revision}`, revisionNumber: revision, reason: "HUMAN_REQUIREMENT_CHANGED" },
+    semanticRequirements: [{ semanticId: "target.accepted", statement: "Only the canonical target Intent enters this Goal.", semanticClass: "INVARIANT", closureBlocking: true }],
+  });
+  const readyBootstrap = {
+    ...bootstrap,
+    intent: { id: readyIntent.intentId, revision, revisionId: readyIntent.revisionIdentity.revisionId, state: readyIntent.state, payloadDigest: engineeringIntentDigest(readyIntent), payload: readyIntent },
+    goal: { id: null, authority: "NOT_PROVEN" as const, relationship: "NONE" as const },
+    baton: { owner: pmBootstrapBatonForState(readyIntent.state), state: readyIntent.state },
+    nextAction: pmBootstrapNextActionForState(readyIntent.state, false),
+  };
+  return { readyIntent, readyBootstrap };
+}
 
 function jsonResponse(value: unknown, status = 200): Response { return new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } }); }
 
@@ -70,4 +88,100 @@ test("Engineering Intent Cloud client fails closed when the authoritative bootst
     () => client.readBootstrap("Bearer human-token", intent.intentId, workspaceId),
     (error: unknown) => error instanceof EngineeringIntentCloudError && error.code === "CLOUD_RESPONSE_INVALID",
   );
+});
+
+test("GoalVersion create delegates contract compilation to Cloud and confirms the exact DRAFT readback", async () => {
+  const goalId = "00000000-0000-4000-8000-000000000003";
+  const goalVersionId = "00000000-0000-4000-8000-000000000004";
+  const { readyIntent, readyBootstrap } = readyIntentAndBootstrap();
+  const calls: Array<{ url: string; method: string; body?: string }> = [];
+  const client = new EngineeringIntentCloudClient({ baseUrl: "https://cloud.example", fetchImpl: async (url, init) => {
+    calls.push({ url: String(url), method: String(init?.method), body: typeof init?.body === "string" ? init.body : undefined });
+    if (calls.length === 1) return jsonResponse({
+      authority: "CLOUD_AUTHORITATIVE", intentId: readyIntent.intentId, intentRevision: 2, organizationId, workspaceId,
+      goalId, goalVersionId, version: 1, status: "DRAFT", contractSchemaVersion: 2, contractDigest: "a".repeat(64), created: true,
+    }, 201);
+    return jsonResponse(readyBootstrap);
+  } });
+
+  const result = await client.createGoalVersionFromIntent("Bearer human-token", {
+    intentId: readyIntent.intentId, organizationId, workspaceId, expectedCurrentRevision: 2, goalId,
+  });
+  assert.equal(result.goalVersion.goalVersionId, goalVersionId);
+  assert.equal(result.goalVersion.status, "DRAFT");
+  assert.equal(result.pmContext.authority.executionAuthorized, false);
+  assert.equal(calls[0]?.url, `https://cloud.example/v1/engineering-intents/${encodeURIComponent(readyIntent.intentId)}/goal-versions`);
+  assert.deepEqual(JSON.parse(calls[0]?.body ?? "{}"), { organizationId, workspaceId, expectedCurrentRevision: 2, goalId });
+  assert.equal(calls[1]?.url, `https://cloud.example/v1/pm/bootstrap?intentId=${encodeURIComponent(readyIntent.intentId)}&workspaceId=${workspaceId}`);
+});
+
+test("GoalVersion activation is Cloud-owned and requires matching Intent readback around transition", async () => {
+  const goalId = "00000000-0000-4000-8000-000000000003";
+  const goalVersionId = "00000000-0000-4000-8000-000000000004";
+  const { readyIntent, readyBootstrap } = readyIntentAndBootstrap();
+  const calls: Array<{ url: string; method: string; body?: string }> = [];
+  const client = new EngineeringIntentCloudClient({ baseUrl: "https://cloud.example", fetchImpl: async (url, init) => {
+    calls.push({ url: String(url), method: String(init?.method), body: typeof init?.body === "string" ? init.body : undefined });
+    if (calls.length === 1 || calls.length === 3) return jsonResponse(readyBootstrap);
+    return jsonResponse({ goalVersionId, status: "ACTIVE" });
+  } });
+  const result = await client.activateGoalVersion("Bearer human-token", {
+    intentId: readyIntent.intentId, workspaceId, expectedCurrentRevision: 2, goalId, goalVersionId,
+    changeReason: "The PM accepted this exact draft.", diffDigest: "b".repeat(64),
+    evidenceValidityImpact: "No prior GoalVersion evidence is carried forward.",
+    planInvalidationAssessment: "Execution remains separately controlled.",
+  });
+  assert.deepEqual(result.transition, { goalVersionId, status: "ACTIVE" });
+  assert.equal(result.pmContext.authority.executionAuthorized, false);
+  assert.equal(calls[0]?.url, `https://cloud.example/v1/pm/bootstrap?intentId=${encodeURIComponent(readyIntent.intentId)}&workspaceId=${workspaceId}`);
+  assert.equal(calls[1]?.url, `https://cloud.example/v1/goal-versions/${goalVersionId}/transition`);
+  assert.deepEqual(JSON.parse(calls[1]?.body ?? "{}"), {
+    workspaceId, toStatus: "ACTIVE", changeReason: "The PM accepted this exact draft.", diffDigest: "b".repeat(64),
+    evidenceValidityImpact: "No prior GoalVersion evidence is carried forward.",
+    planInvalidationAssessment: "Execution remains separately controlled.",
+  });
+  assert.equal(calls[2]?.url, calls[0]?.url);
+});
+
+test("Intent–Goal link uses Cloud admission and verifies its exact PM bootstrap readback", async () => {
+  const goalId = "00000000-0000-4000-8000-000000000003";
+  const goalVersionId = "00000000-0000-4000-8000-000000000004";
+  const { readyIntent, readyBootstrap } = readyIntentAndBootstrap();
+  const linkedBootstrap = {
+    ...readyBootstrap,
+    goal: { id: goalId, authority: "CLOUD_AUTHORITATIVE" as const, relationship: "LINKED_FROM_INTENT_REVISION" as const },
+    nextAction: pmBootstrapNextActionForState(readyIntent.state, true),
+    provenance: { intent: "CLOUD_AUTHORITATIVE" as const, goal: "CLOUD_AUTHORITATIVE" as const },
+  };
+  const calls: Array<{ url: string; method: string; body?: string }> = [];
+  const client = new EngineeringIntentCloudClient({ baseUrl: "https://cloud.example", fetchImpl: async (url, init) => {
+    calls.push({ url: String(url), method: String(init?.method), body: typeof init?.body === "string" ? init.body : undefined });
+    if (calls.length === 1) return jsonResponse({
+      authority: "CLOUD_AUTHORITATIVE",
+      intent: { id: readyIntent.intentId, revision: 2 },
+      goal: {
+        linkedGoalId: goalId,
+        codexGoalId: "provider-goal-1",
+        activeGoalVersion: {
+          goalVersionId: goalVersionId,
+          version: 1,
+          status: "ACTIVE",
+          contractSchemaVersion: 2,
+          contractDigest: "a".repeat(64),
+        },
+        relationship: "LINKED_FROM_INTENT_REVISION",
+        authority: "CLOUD_AUTHORITATIVE",
+      },
+    });
+    return jsonResponse(linkedBootstrap);
+  } });
+
+  const result = await client.linkGoalFromIntent("Bearer human-token", {
+    intentId: readyIntent.intentId, organizationId, workspaceId, expectedCurrentRevision: 2, goalId,
+  });
+  assert.equal(result.goal.id, goalId);
+  assert.equal(result.authority.executionAuthorized, false);
+  assert.equal(calls[0]?.url, `https://cloud.example/v1/engineering-intents/${encodeURIComponent(readyIntent.intentId)}/goal-admission`);
+  assert.deepEqual(JSON.parse(calls[0]?.body ?? "{}"), { organizationId, workspaceId, expectedCurrentRevision: 2, goalId });
+  assert.equal(calls[1]?.url, `https://cloud.example/v1/pm/bootstrap?intentId=${encodeURIComponent(readyIntent.intentId)}&workspaceId=${workspaceId}`);
 });

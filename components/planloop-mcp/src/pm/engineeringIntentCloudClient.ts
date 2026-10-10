@@ -1,8 +1,8 @@
 import {
   engineeringIntentDigest,
-  parseEngineeringIntent,
+  parseEngineeringIntentByVersion,
   parseEngineeringIntentBootstrap,
-  type EngineeringIntent,
+  type EngineeringIntentPayload,
   type EngineeringIntentBootstrapContext,
 } from "@planloop/shared-contracts";
 
@@ -26,6 +26,43 @@ export interface EngineeringIntentRevisionAppendRequest {
   expectedCurrentRevision: number;
   payload: unknown;
   payloadDigest: string;
+}
+export interface EngineeringIntentGoalVersionCreateRequest {
+  intentId: string;
+  organizationId: string;
+  workspaceId: string;
+  expectedCurrentRevision: number;
+  goalId: string;
+}
+export interface EngineeringIntentGoalLinkRequest extends EngineeringIntentGoalVersionCreateRequest {}
+export interface EngineeringIntentGoalVersionActivateRequest {
+  intentId: string;
+  workspaceId: string;
+  expectedCurrentRevision: number;
+  goalId: string;
+  goalVersionId: string;
+  changeReason: string;
+  diffDigest: string;
+  evidenceValidityImpact: string;
+  planInvalidationAssessment: string;
+}
+export interface EngineeringIntentGoalVersionReadback {
+  authority: "CLOUD_AUTHORITATIVE";
+  intentId: string;
+  intentRevision: number;
+  organizationId: string;
+  workspaceId: string;
+  goalId: string;
+  goalVersionId: string;
+  version: number;
+  status: "DRAFT" | "ACTIVE" | "SUPERSEDED" | "ARCHIVED";
+  contractSchemaVersion: number;
+  contractDigest: string;
+  created: boolean;
+}
+export interface EngineeringIntentGoalVersionTransitionReadback {
+  goalVersionId: string;
+  status: "ACTIVE";
 }
 
 export type EngineeringIntentCloudErrorCode =
@@ -84,10 +121,10 @@ function validateDigest(value: string, field: string): void {
   }
 }
 
-function validatePayload(payload: unknown, expectedDigest: string): EngineeringIntent {
-  let parsed: EngineeringIntent;
+function validatePayload(payload: unknown, expectedDigest: string): EngineeringIntentPayload {
+  let parsed: EngineeringIntentPayload;
   try {
-    parsed = parseEngineeringIntent(payload);
+    parsed = parseEngineeringIntentByVersion(payload);
   } catch {
     throw new EngineeringIntentCloudError("INTENT_PAYLOAD_INVALID", "Engineering Intent payload is invalid.", 400);
   }
@@ -126,6 +163,40 @@ async function readBoundedJson(response: Response, maxBytes: number): Promise<un
 function assertObject(value: unknown): void {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new EngineeringIntentCloudError("CLOUD_RESPONSE_INVALID", "Cloud response is malformed.", 502);
+  }
+}
+
+function parseGoalVersionReadback(value: unknown, input: EngineeringIntentGoalVersionCreateRequest): EngineeringIntentGoalVersionReadback {
+  assertObject(value);
+  const item = value as Record<string, unknown>;
+  if (
+    item.authority !== "CLOUD_AUTHORITATIVE"
+    || item.intentId !== input.intentId
+    || item.intentRevision !== input.expectedCurrentRevision
+    || item.organizationId !== input.organizationId
+    || item.workspaceId !== input.workspaceId
+    || item.goalId !== input.goalId
+    || typeof item.goalVersionId !== "string" || !UUID.test(item.goalVersionId)
+    || !Number.isInteger(item.version) || (item.version as number) < 1
+    || item.status !== "DRAFT"
+    || item.contractSchemaVersion !== 2
+    || typeof item.contractDigest !== "string" || !DIGEST.test(item.contractDigest)
+    || typeof item.created !== "boolean"
+  ) {
+    throw new EngineeringIntentCloudError("CLOUD_RESPONSE_INVALID", "Cloud GoalVersion readback is malformed or does not match the requested Intent and Goal.", 502);
+  }
+  return item as unknown as EngineeringIntentGoalVersionReadback;
+}
+
+function assertReadyIntentContext(context: EngineeringIntentBootstrapContext, input: Pick<EngineeringIntentGoalVersionCreateRequest, "intentId" | "expectedCurrentRevision">): void {
+  if (context.intent.id !== input.intentId || context.intent.revision !== input.expectedCurrentRevision || context.intent.state !== "INTENT_READY") {
+    throw new EngineeringIntentCloudError("CONFLICT", "Cloud Intent readback does not match the requested ready revision.", 409);
+  }
+}
+
+function assertGoalVersionIntentScope(context: EngineeringIntentBootstrapContext, input: Pick<EngineeringIntentGoalVersionActivateRequest, "goalId">): void {
+  if (context.goal.id !== null && context.goal.id !== input.goalId) {
+    throw new EngineeringIntentCloudError("CONFLICT", "Cloud Intent is already linked to a different Goal.", 409);
   }
 }
 
@@ -222,5 +293,109 @@ export class EngineeringIntentCloudClient {
     });
     assertObject(response);
     return this.readBootstrap(bearer, input.intentId, input.workspaceId);
+  }
+
+  async createGoalVersionFromIntent(bearer: string, input: EngineeringIntentGoalVersionCreateRequest): Promise<{ goalVersion: EngineeringIntentGoalVersionReadback; pmContext: EngineeringIntentBootstrapContext }> {
+    validateUuid(input.organizationId, "organizationId");
+    validateUuid(input.workspaceId, "workspaceId");
+    validateUuid(input.goalId, "goalId");
+    validateIntentId(input.intentId);
+    if (!Number.isInteger(input.expectedCurrentRevision) || input.expectedCurrentRevision < 1) {
+      throw new EngineeringIntentCloudError("CLOUD_REQUEST_FAILED", "expectedCurrentRevision must be positive.", 400);
+    }
+    const response = await this.request(bearer, `/v1/engineering-intents/${encodeURIComponent(input.intentId)}/goal-versions`, {
+      method: "POST",
+      body: JSON.stringify({ organizationId: input.organizationId, workspaceId: input.workspaceId, expectedCurrentRevision: input.expectedCurrentRevision, goalId: input.goalId }),
+    });
+    const goalVersion = parseGoalVersionReadback(response, input);
+    const pmContext = await this.readBootstrap(bearer, input.intentId, input.workspaceId);
+    assertReadyIntentContext(pmContext, input);
+    return { goalVersion, pmContext };
+  }
+
+  async activateGoalVersion(bearer: string, input: EngineeringIntentGoalVersionActivateRequest): Promise<{ transition: EngineeringIntentGoalVersionTransitionReadback; pmContext: EngineeringIntentBootstrapContext }> {
+    validateUuid(input.workspaceId, "workspaceId");
+    validateUuid(input.goalId, "goalId");
+    validateUuid(input.goalVersionId, "goalVersionId");
+    validateIntentId(input.intentId);
+    if (!Number.isInteger(input.expectedCurrentRevision) || input.expectedCurrentRevision < 1) {
+      throw new EngineeringIntentCloudError("CLOUD_REQUEST_FAILED", "expectedCurrentRevision must be positive.", 400);
+    }
+    for (const [field, value] of [
+      ["changeReason", input.changeReason],
+      ["evidenceValidityImpact", input.evidenceValidityImpact],
+      ["planInvalidationAssessment", input.planInvalidationAssessment],
+    ] as const) {
+      if (typeof value !== "string" || value.trim().length === 0) {
+        throw new EngineeringIntentCloudError("CLOUD_REQUEST_FAILED", `${field} is required.`, 400);
+      }
+    }
+    validateDigest(input.diffDigest, "diffDigest");
+
+    const before = await this.readBootstrap(bearer, input.intentId, input.workspaceId);
+    assertReadyIntentContext(before, input);
+    assertGoalVersionIntentScope(before, input);
+
+    const response = await this.request(bearer, `/v1/goal-versions/${encodeURIComponent(input.goalVersionId)}/transition`, {
+      method: "POST",
+      body: JSON.stringify({
+        workspaceId: input.workspaceId,
+        toStatus: "ACTIVE",
+        changeReason: input.changeReason,
+        diffDigest: input.diffDigest,
+        evidenceValidityImpact: input.evidenceValidityImpact,
+        planInvalidationAssessment: input.planInvalidationAssessment,
+      }),
+    });
+    assertObject(response);
+    const transition = response as Record<string, unknown>;
+    if (transition.goalVersionId !== input.goalVersionId || transition.status !== "ACTIVE") {
+      throw new EngineeringIntentCloudError("CLOUD_RESPONSE_INVALID", "Cloud did not confirm activation of the requested GoalVersion.", 502);
+    }
+
+    const pmContext = await this.readBootstrap(bearer, input.intentId, input.workspaceId);
+    assertReadyIntentContext(pmContext, input);
+    assertGoalVersionIntentScope(pmContext, input);
+    return { transition: { goalVersionId: input.goalVersionId, status: "ACTIVE" }, pmContext };
+  }
+
+  async linkGoalFromIntent(bearer: string, input: EngineeringIntentGoalLinkRequest): Promise<EngineeringIntentBootstrapContext> {
+    validateUuid(input.organizationId, "organizationId");
+    validateUuid(input.workspaceId, "workspaceId");
+    validateUuid(input.goalId, "goalId");
+    validateIntentId(input.intentId);
+    if (!Number.isInteger(input.expectedCurrentRevision) || input.expectedCurrentRevision < 1) {
+      throw new EngineeringIntentCloudError("CLOUD_REQUEST_FAILED", "expectedCurrentRevision must be positive.", 400);
+    }
+    const response = await this.request(bearer, `/v1/engineering-intents/${encodeURIComponent(input.intentId)}/goal-admission`, {
+      method: "POST",
+      body: JSON.stringify({ organizationId: input.organizationId, workspaceId: input.workspaceId, expectedCurrentRevision: input.expectedCurrentRevision, goalId: input.goalId }),
+    });
+    assertObject(response);
+    const readback = response as Record<string, any>;
+    if (
+      readback.authority !== "CLOUD_AUTHORITATIVE"
+      || readback.intent?.id !== input.intentId
+      || readback.intent?.revision !== input.expectedCurrentRevision
+      || readback.goal?.linkedGoalId !== input.goalId
+      || readback.goal?.relationship !== "LINKED_FROM_INTENT_REVISION"
+      || readback.goal?.authority !== "CLOUD_AUTHORITATIVE"
+      || readback.goal?.activeGoalVersion?.status !== "ACTIVE"
+      || typeof readback.goal?.activeGoalVersion?.goalVersionId !== "string"
+      || !UUID.test(readback.goal.activeGoalVersion.goalVersionId)
+    ) {
+      throw new EngineeringIntentCloudError("CLOUD_RESPONSE_INVALID", "Cloud Goal admission readback does not confirm the requested authoritative linkage.", 502);
+    }
+    const pmContext = await this.readBootstrap(bearer, input.intentId, input.workspaceId);
+    if (
+      pmContext.intent.id !== input.intentId
+      || pmContext.intent.revision !== input.expectedCurrentRevision
+      || pmContext.goal.id !== input.goalId
+      || pmContext.goal.relationship !== "LINKED_FROM_INTENT_REVISION"
+      || pmContext.goal.authority !== "CLOUD_AUTHORITATIVE"
+    ) {
+      throw new EngineeringIntentCloudError("CLOUD_RESPONSE_INVALID", "Cloud PM bootstrap did not confirm the authoritative Goal linkage.", 502);
+    }
+    return pmContext;
   }
 }

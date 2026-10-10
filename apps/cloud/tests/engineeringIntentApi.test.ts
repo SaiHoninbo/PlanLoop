@@ -441,6 +441,16 @@ describe("Engineering Intent Cloud API", () => {
     });
     expect(admitted.statusCode).toBe(200);
     expect(admitted.json()).toMatchObject({ authority: "CLOUD_AUTHORITATIVE", intent: { id: persistedPayload.intentId, revision: 2 }, goal: { linkedGoalId: goalId, relationship: "LINKED_FROM_INTENT_REVISION", authority: "CLOUD_AUTHORITATIVE" } });
+    const intentReadback = await app.inject({ method: "GET", url: `/v1/engineering-intents/${encodeURIComponent(persistedPayload.intentId)}?workspaceId=${workspaceId}`, headers: { authorization } });
+    expect(intentReadback.statusCode).toBe(200);
+    expect(intentReadback.json()).toMatchObject({
+      authority: "CLOUD_AUTHORITATIVE",
+      intent: { id: persistedPayload.intentId, organizationId, workspaceId, revision: 2, state: "INTENT_READY" },
+      goal: {
+        linkedGoalId: goalId,
+        activeGoalVersion: { goalVersionId: goalVersion.json().goalVersionId, version: 1, status: "ACTIVE", contractSchemaVersion: 2, contractDigest: matchingContractDigest },
+      },
+    });
     const bootstrap = await app.inject({ method: "GET", url: `/v1/pm/bootstrap?intentId=${encodeURIComponent(persistedPayload.intentId)}&workspaceId=${workspaceId}`, headers: { authorization } });
     expect(bootstrap.statusCode).toBe(200);
     expect(bootstrap.json()).toMatchObject({ intent: { id: persistedPayload.intentId, revision: 2 }, goal: { id: goalId, relationship: "LINKED_FROM_INTENT_REVISION", authority: "CLOUD_AUTHORITATIVE" }, authority: { executionAuthorized: false } });

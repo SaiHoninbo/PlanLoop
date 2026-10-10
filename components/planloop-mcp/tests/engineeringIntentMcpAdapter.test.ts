@@ -87,6 +87,22 @@ const fakeClient = {
   },
   createIntent: async (_bearer: string, input: unknown) => { assert.ok(input); return bootstrap; },
   appendRevision: async (_bearer: string, input: unknown) => { assert.ok(input); return bootstrap; },
+  createGoalVersionFromIntent: async (_bearer: string, input: { intentId: string; goalId: string; expectedCurrentRevision: number }) => {
+    assert.deepEqual(input, { intentId: intent.intentId, organizationId, workspaceId, expectedCurrentRevision: 1, goalId: "00000000-0000-4000-8000-000000000003" });
+    return {
+      goalVersion: {
+        authority: "CLOUD_AUTHORITATIVE", intentId: intent.intentId, intentRevision: 1,
+        organizationId, workspaceId, goalId: input.goalId, goalVersionId: "00000000-0000-4000-8000-000000000004",
+        version: 1, status: "DRAFT", contractSchemaVersion: 2, contractDigest: "a".repeat(64), created: true,
+      },
+      pmContext: bootstrap,
+    };
+  },
+  activateGoalVersion: async (_bearer: string, input: { goalVersionId: string }) => ({
+    transition: { goalVersionId: input.goalVersionId, status: "ACTIVE" as const },
+    pmContext: bootstrap,
+  }),
+  linkGoalFromIntent: async (_bearer: string) => bootstrap,
 };
 
 test("PM Intent write lane is bearer-gated and remains separate from readonly /mcp", async () => {
@@ -101,7 +117,20 @@ test("PM Intent write lane is bearer-gated and remains separate from readonly /m
     assert.deepEqual(tools.map(tool => tool.name), ENGINEERING_INTENT_TOOL_NAMES);
     assert.ok(tools.every(tool => !(FROZEN_TOOL_NAMES as readonly string[]).includes(String(tool.name))));
     assert.deepEqual(tools[0]?.annotations, { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
-    for (const tool of tools.slice(1)) assert.deepEqual(tool.annotations, { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false });
+    const idempotentByTool: Record<string, boolean> = {
+      planloop_pm_context_get: true,
+      planloop_engineering_intent_create: false,
+      planloop_engineering_intent_revision_append: false,
+      planloop_engineering_intent_goal_version_create: true,
+      planloop_engineering_intent_goal_version_activate: false,
+      planloop_engineering_intent_goal_link: true,
+    };
+    for (const tool of tools) assert.deepEqual(tool.annotations, {
+      readOnlyHint: tool.name === "planloop_pm_context_get",
+      destructiveHint: false,
+      idempotentHint: idempotentByTool[String(tool.name)],
+      openWorldHint: false,
+    });
 
     const read = await post(baseUrl, PM_INTENT_MCP_PATH, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "planloop_pm_context_get", arguments: { intentId: intent.intentId, workspaceId } } });
     assert.equal(read.status, 200);
@@ -124,6 +153,27 @@ test("PM Intent write lane is bearer-gated and remains separate from readonly /m
     const appendResult = parseEvents(appended.body)[0]?.result as { structuredContent?: { pm_context?: typeof bootstrap }; isError?: boolean } | undefined;
     assert.equal(appendResult?.isError, undefined);
     assert.equal(appendResult?.structuredContent?.pm_context?.authority.executionAuthorized, false);
+
+    const goalId = "00000000-0000-4000-8000-000000000003";
+    const goalVersionId = "00000000-0000-4000-8000-000000000004";
+    const createdGoalVersion = await post(baseUrl, PM_INTENT_MCP_PATH, { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "planloop_engineering_intent_goal_version_create", arguments: { intentId: intent.intentId, organizationId, workspaceId, expectedCurrentRevision: 1, goalId } } });
+    assert.equal(createdGoalVersion.status, 200);
+    const goalVersionCreateResult = parseEvents(createdGoalVersion.body)[0]?.result as { structuredContent?: { goal_version?: { status?: string }; pm_context?: typeof bootstrap }; isError?: boolean } | undefined;
+    assert.equal(goalVersionCreateResult?.isError, undefined);
+    assert.equal(goalVersionCreateResult?.structuredContent?.goal_version?.status, "DRAFT");
+    assert.equal(goalVersionCreateResult?.structuredContent?.pm_context?.authority.executionAuthorized, false);
+
+    const activatedGoalVersion = await post(baseUrl, PM_INTENT_MCP_PATH, { jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "planloop_engineering_intent_goal_version_activate", arguments: { intentId: intent.intentId, workspaceId, expectedCurrentRevision: 1, goalId, goalVersionId, changeReason: "Initial activation", diffDigest: "b".repeat(64), evidenceValidityImpact: "No prior active version", planInvalidationAssessment: "No existing plan to invalidate" } } });
+    assert.equal(activatedGoalVersion.status, 200);
+    const activationResult = parseEvents(activatedGoalVersion.body)[0]?.result as { structuredContent?: { goal_version_transition?: { goalVersionId?: string; status?: string } }; isError?: boolean } | undefined;
+    assert.equal(activationResult?.isError, undefined);
+    assert.deepEqual(activationResult?.structuredContent?.goal_version_transition, { goalVersionId, status: "ACTIVE" });
+
+    const linkedGoal = await post(baseUrl, PM_INTENT_MCP_PATH, { jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "planloop_engineering_intent_goal_link", arguments: { intentId: intent.intentId, organizationId, workspaceId, expectedCurrentRevision: 1, goalId } } });
+    assert.equal(linkedGoal.status, 200);
+    const linkResult = parseEvents(linkedGoal.body)[0]?.result as { structuredContent?: { pm_context?: typeof bootstrap }; isError?: boolean } | undefined;
+    assert.equal(linkResult?.isError, undefined);
+    assert.equal(linkResult?.structuredContent?.pm_context?.authority.executionAuthorized, false);
 
     const engineering = await post(baseUrl, "/mcp", { jsonrpc: "2.0", id: 6, method: "tools/list", params: {} }, false);
     assert.equal(engineering.status, 200);

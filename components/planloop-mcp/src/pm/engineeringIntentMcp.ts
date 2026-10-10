@@ -4,6 +4,9 @@ import {
   EngineeringIntentCloudClient,
   EngineeringIntentCloudError,
   type EngineeringIntentCreateRequest,
+  type EngineeringIntentGoalVersionActivateRequest,
+  type EngineeringIntentGoalLinkRequest,
+  type EngineeringIntentGoalVersionCreateRequest,
   type EngineeringIntentRevisionAppendRequest,
 } from "./engineeringIntentCloudClient.js";
 import { buildPmIntentWwwAuthenticate } from "./engineeringIntentOAuth.js";
@@ -13,6 +16,9 @@ export const ENGINEERING_INTENT_TOOL_NAMES = [
   "planloop_pm_context_get",
   "planloop_engineering_intent_create",
   "planloop_engineering_intent_revision_append",
+  "planloop_engineering_intent_goal_version_create",
+  "planloop_engineering_intent_goal_version_activate",
+  "planloop_engineering_intent_goal_link",
 ] as const;
 export const ENGINEERING_INTENT_DEFAULT_OAUTH_SCOPES = ["openid", "profile"] as const;
 export function buildEngineeringIntentToolSecuritySchemes(scopes: readonly string[] = ENGINEERING_INTENT_DEFAULT_OAUTH_SCOPES): Array<{ type: "oauth2"; scopes: string[] }> {
@@ -73,6 +79,30 @@ const contextGetInput = z.object({ intentId, workspaceId: uuid }).strict();
 const createInput = z.object({ organizationId: uuid, workspaceId: uuid, payload: z.unknown(), payloadDigest: digest }).strict();
 const appendInput = z.object({ intentId, organizationId: uuid, workspaceId: uuid, expectedCurrentRevision: z.number().int().positive(), payload: z.unknown(), payloadDigest: digest }).strict();
 const output = z.object({ pm_context: z.unknown() }).strict();
+const goalVersionCreateInput = z.object({
+  intentId,
+  organizationId: uuid,
+  workspaceId: uuid,
+  expectedCurrentRevision: z.number().int().positive(),
+  goalId: uuid,
+}).strict();
+const goalVersionOutput = z.object({ goal_version: z.unknown(), pm_context: z.unknown() }).strict();
+const goalVersionActivateInput = z.object({
+  intentId,
+  workspaceId: uuid,
+  expectedCurrentRevision: z.number().int().positive(),
+  goalId: uuid,
+  goalVersionId: uuid,
+  changeReason: z.string().trim().min(1),
+  diffDigest: digest,
+  evidenceValidityImpact: z.string().trim().min(1),
+  planInvalidationAssessment: z.string().trim().min(1),
+}).strict();
+const goalVersionActivateOutput = z.object({
+  goal_version_transition: z.object({ goalVersionId: uuid, status: z.literal("ACTIVE") }).strict(),
+  pm_context: z.unknown(),
+}).strict();
+const goalLinkInput = goalVersionCreateInput;
 
 export type EngineeringIntentMcpContext = {
   cloudClient?: EngineeringIntentCloudClient;
@@ -163,6 +193,73 @@ export function registerEngineeringIntentTools(server: McpServer, context: Engin
       await requireCapability(context, "pm.planloop_engineering_intent_revision_append");
       const request: EngineeringIntentRevisionAppendRequest = { intentId, organizationId, workspaceId, expectedCurrentRevision, payload, payloadDigest };
       return { structuredContent: { pm_context: await requireClient(context).appendRevision(context.bearer, request) }, content: [{ type: "text", text: "Engineering Intent revision appended in Cloud." }] };
+    } catch (error) {
+      return safeErrorResponse(error, context);
+    }
+  });
+
+  server.registerTool("planloop_engineering_intent_goal_version_create", {
+    description: "Ask PlanLoop Cloud to compile the authoritative current EngineeringIntent V2 revision and create or reuse its exact GoalVersion as DRAFT. The MCP caller sends identifiers and expectedCurrentRevision only; it never constructs GoalContractV2. DRAFT creation does not activate the version or authorize execution.",
+    inputSchema: goalVersionCreateInput,
+    outputSchema: goalVersionOutput,
+    ...metadata(false, true, context.oauthScopes),
+  }, async ({ intentId, organizationId, workspaceId, expectedCurrentRevision, goalId }) => {
+    try {
+      await requireCapability(context, "pm.planloop_engineering_intent_goal_version_create");
+      const request: EngineeringIntentGoalVersionCreateRequest = { intentId, organizationId, workspaceId, expectedCurrentRevision, goalId };
+      const result = await requireClient(context).createGoalVersionFromIntent(context.bearer, request);
+      return {
+        structuredContent: { goal_version: result.goalVersion, pm_context: result.pmContext },
+        content: [{ type: "text", text: "Cloud-authoritative GoalVersion draft created or reused." }],
+      };
+    } catch (error) {
+      return safeErrorResponse(error, context);
+    }
+  });
+
+  server.registerTool("planloop_engineering_intent_goal_version_activate", {
+    description: "Activate the exact DRAFT GoalVersion through PlanLoop Cloud's existing transition route. Cloud remains authoritative for contract digest, predecessor, promotion authority, and the single-ACTIVE rule. This caller sends no GoalContract, does not create an execution job, and requires the requested current INTENT_READY revision to match Cloud readback before and after the transition.",
+    inputSchema: goalVersionActivateInput,
+    outputSchema: goalVersionActivateOutput,
+    ...metadata(false, false, context.oauthScopes),
+  }, async ({ intentId, workspaceId, expectedCurrentRevision, goalId, goalVersionId, changeReason, diffDigest, evidenceValidityImpact, planInvalidationAssessment }) => {
+    try {
+      await requireCapability(context, "pm.planloop_engineering_intent_goal_version_activate");
+      const request: EngineeringIntentGoalVersionActivateRequest = {
+        intentId,
+        workspaceId,
+        expectedCurrentRevision,
+        goalId,
+        goalVersionId,
+        changeReason,
+        diffDigest,
+        evidenceValidityImpact,
+        planInvalidationAssessment,
+      };
+      const result = await requireClient(context).activateGoalVersion(context.bearer, request);
+      return {
+        structuredContent: {
+          goal_version_transition: result.transition,
+          pm_context: result.pmContext as unknown as Record<string, unknown>,
+        },
+        content: [{ type: "text", text: "Cloud-authoritative GoalVersion activation was confirmed." }],
+      };
+    } catch (error) {
+      return safeErrorResponse(error, context);
+    }
+  });
+
+  server.registerTool("planloop_engineering_intent_goal_link", {
+    description: "Ask PlanLoop Cloud to admit and link the exact current EngineeringIntent revision to its matching ACTIVE GoalVersion, then verify the Cloud PM bootstrap readback. The caller sends identifiers and expectedCurrentRevision only; it does not compile the contract, activate a DRAFT, or require a Desktop execution target.",
+    inputSchema: goalLinkInput,
+    outputSchema: output,
+    ...metadata(false, true, context.oauthScopes),
+  }, async ({ intentId, organizationId, workspaceId, expectedCurrentRevision, goalId }) => {
+    try {
+      await requireCapability(context, "pm.planloop_engineering_intent_goal_link");
+      const request: EngineeringIntentGoalLinkRequest = { intentId, organizationId, workspaceId, expectedCurrentRevision, goalId };
+      const pmContext = await requireClient(context).linkGoalFromIntent(context.bearer, request);
+      return { structuredContent: { pm_context: pmContext as unknown as Record<string, unknown> }, content: [{ type: "text", text: "Cloud-authoritative Engineering Intent to Goal linkage was confirmed." }] };
     } catch (error) {
       return safeErrorResponse(error, context);
     }

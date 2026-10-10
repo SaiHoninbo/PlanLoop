@@ -141,7 +141,7 @@ test("PM MCP publishes path-specific protected-resource metadata with a fixed re
   });
 });
 
-test("PM MCP advertises exactly one authoritative read and two OAuth write tools with matching scopes", async () => {
+test("PM MCP advertises canonical per-tool metadata and OAuth scopes", async () => {
   await withApp(availableClient, async baseUrl => {
     const response = await post(baseUrl, { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }, "Bearer pm-oauth-test");
     assert.equal(response.status, 200);
@@ -149,12 +149,23 @@ test("PM MCP advertises exactly one authoritative read and two OAuth write tools
     assert.deepEqual(tools.map(tool => tool.name), ENGINEERING_INTENT_TOOL_NAMES);
     assert.deepEqual(tools[0]?.annotations, { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
     const expectedSchemes = buildEngineeringIntentToolSecuritySchemes(oauth.oauthScopes);
+    const idempotentByTool: Record<string, boolean> = {
+      planloop_pm_context_get: true,
+      planloop_engineering_intent_create: false,
+      planloop_engineering_intent_revision_append: false,
+      planloop_engineering_intent_goal_version_create: true,
+      planloop_engineering_intent_goal_version_activate: false,
+      planloop_engineering_intent_goal_link: true,
+    };
     for (const tool of tools) {
       assert.deepEqual(tool.securitySchemes, expectedSchemes);
       assert.deepEqual((tool._meta as Record<string, unknown> | undefined)?.securitySchemes, expectedSchemes);
-      if (tool.name !== "planloop_pm_context_get") {
-        assert.deepEqual(tool.annotations, { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false });
-      }
+      assert.deepEqual(tool.annotations, {
+        readOnlyHint: tool.name === "planloop_pm_context_get",
+        destructiveHint: false,
+        idempotentHint: idempotentByTool[String(tool.name)],
+        openWorldHint: false,
+      });
     }
   });
 });

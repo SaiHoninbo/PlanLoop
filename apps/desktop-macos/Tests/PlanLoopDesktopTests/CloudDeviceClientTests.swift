@@ -2920,6 +2920,145 @@ struct CloudDeviceClientTests {
         #expect(RepositoryBindingURLProtocol.requestCount == 1)
     }
 
+    @Test
+    func engineeringIntentGoalReadbackBindsTheRequestedIntentAndWorkspace() async throws {
+        let intentId = "intent-runtime-1"
+        let workspaceId = "00000000-0000-4000-8000-000000000003"
+        let goalId = "00000000-0000-4000-8000-000000000006"
+        let goalVersionId = "00000000-0000-4000-8000-000000000007"
+        let payload: [String: Any] = [
+            "authority": "CLOUD_AUTHORITATIVE",
+            "source": "CLOUD_CONTROL_PLANE",
+            "intent": [
+                "id": intentId,
+                "organizationId": "00000000-0000-4000-8000-000000000001",
+                "workspaceId": workspaceId,
+                "revision": 2,
+                "state": "INTENT_READY",
+            ],
+            "goal": [
+                "linkedGoalId": goalId,
+                "codexGoalId": "provider-goal-1",
+                "activeGoalVersion": [
+                    "goalVersionId": goalVersionId,
+                    "version": 1,
+                    "status": "ACTIVE",
+                    "contractSchemaVersion": 2,
+                    "contractDigest": String(repeating: "a", count: 64),
+                ],
+                "relationship": "LINKED_FROM_INTENT_REVISION",
+                "authority": "CLOUD_AUTHORITATIVE",
+            ],
+        ]
+        TraceURLProtocol.reset(statusCode: 200, payload: try JSONSerialization.data(withJSONObject: payload))
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [TraceURLProtocol.self]
+        let client = CloudDeviceClient(baseURL: URL(string: "https://cloud.example")!, session: URLSession(configuration: configuration), identity: AsyncCloudIdentity())
+
+        let result = try await client.fetchEngineeringIntentReadback(accessToken: "access-token", intentId: intentId, workspaceId: workspaceId)
+
+        #expect(result.intent.id == intentId)
+        #expect(result.goal.linkedGoalId == goalId)
+        #expect(result.goal.activeGoalVersion?.goalVersionId == goalVersionId)
+        #expect(TraceURLProtocol.lastRequest?.httpMethod == "GET")
+        #expect(TraceURLProtocol.lastRequest?.url?.path == "/v1/engineering-intents/\(intentId)")
+        #expect(TraceURLProtocol.lastRequest?.value(forHTTPHeaderField: "Authorization") == "Bearer access-token")
+        #expect(URLComponents(url: TraceURLProtocol.lastRequest!.url!, resolvingAgainstBaseURL: false)?.queryItems == [URLQueryItem(name: "workspaceId", value: workspaceId)])
+    }
+
+    @Test
+    func currentGoalRepoBindingOnlyTreatsTheExactNotFoundCodeAsAbsent() async throws {
+        let sessionId = "00000000-0000-4000-8000-000000000005"
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [TraceURLProtocol.self]
+        let client = CloudDeviceClient(baseURL: URL(string: "https://cloud.example")!, session: URLSession(configuration: configuration), identity: AsyncCloudIdentity())
+
+        TraceURLProtocol.reset(statusCode: 404, payload: Data("{\"error\":\"GOAL_REPO_BINDING_NOT_FOUND\"}".utf8))
+        let absent = try await client.getCurrentGoalRepoBinding(accessToken: "access-token", sessionId: sessionId)
+        #expect(absent == nil)
+        #expect(TraceURLProtocol.lastRequest?.url?.path == "/v1/goal-repo-bindings/current/\(sessionId)")
+        #expect(TraceURLProtocol.lastRequest?.httpMethod == "GET")
+
+        TraceURLProtocol.reset(statusCode: 404, payload: Data("{\"error\":\"SESSION_NOT_FOUND\"}".utf8))
+        do {
+            _ = try await client.getCurrentGoalRepoBinding(accessToken: "access-token", sessionId: sessionId)
+            Issue.record("unrelated 404 was treated as an absent GoalRepoBinding")
+        } catch let error as CloudDeviceClientError {
+            #expect(error.statusCode == 404)
+            #expect(error.cloudErrorCode == "SESSION_NOT_FOUND")
+        }
+    }
+
+    @Test
+    func goalRepoBindingCreateSendsExactLocalObservationAndRequiresNextAuthorityRevision() async throws {
+        let input = DesktopGoalRepoBindingBody(
+            workspaceId: "00000000-0000-4000-8000-000000000003",
+            sessionId: "00000000-0000-4000-8000-000000000005",
+            goalId: "00000000-0000-4000-8000-000000000006",
+            goalVersionId: "00000000-0000-4000-8000-000000000007",
+            expectedAuthorityRevision: 8,
+            repositoryId: "00000000-0000-4000-8000-000000000008",
+            canonicalRemoteIdentity: "https://github.com/example/planloop",
+            branch: "main",
+            inheritedHead: String(repeating: "b", count: 40),
+            inheritedStatusDigest: String(repeating: "c", count: 64),
+        )
+        let response: [String: Any] = [
+            "bindingId": "00000000-0000-4000-8000-000000000009",
+            "workspaceId": input.workspaceId,
+            "sessionId": input.sessionId,
+            "goalId": input.goalId,
+            "goalVersionId": input.goalVersionId,
+            "goalVersion": 2,
+            "legacyActiveGoalRef": "provider-goal-1",
+            "repositoryId": input.repositoryId,
+            "canonicalRemoteIdentity": input.canonicalRemoteIdentity,
+            "branch": input.branch,
+            "inheritedHead": input.inheritedHead,
+            "inheritedStatusDigest": input.inheritedStatusDigest,
+            "authorityRevision": 9,
+            "boundAt": "2026-10-10T00:00:00.000Z",
+            "boundByUserId": "00000000-0000-4000-8000-000000000010",
+        ]
+        TraceURLProtocol.reset(statusCode: 201, payload: try JSONSerialization.data(withJSONObject: response))
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [TraceURLProtocol.self]
+        let client = CloudDeviceClient(baseURL: URL(string: "https://cloud.example")!, session: URLSession(configuration: configuration), identity: AsyncCloudIdentity())
+
+        let readback = try await client.bindGoalRepository(accessToken: "access-token", input: input)
+
+        #expect(readback.authorityRevision == 9)
+        #expect(TraceURLProtocol.lastRequest?.httpMethod == "POST")
+        #expect(TraceURLProtocol.lastRequest?.url?.path == "/v1/goal-repo-bindings")
+        #expect(TraceURLProtocol.lastRequest?.value(forHTTPHeaderField: "Authorization") == "Bearer access-token")
+        let body = try #require(TraceURLProtocol.lastRequestBody)
+        let bodyObject = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        #expect(bodyObject["workspaceId"] as? String == input.workspaceId)
+        #expect(bodyObject["sessionId"] as? String == input.sessionId)
+        #expect(bodyObject["goalId"] as? String == input.goalId)
+        #expect(bodyObject["goalVersionId"] as? String == input.goalVersionId)
+        #expect(bodyObject["expectedAuthorityRevision"] as? Int == 8)
+        #expect(bodyObject["repositoryId"] as? String == input.repositoryId)
+        #expect(bodyObject["canonicalRemoteIdentity"] as? String == input.canonicalRemoteIdentity)
+        #expect(bodyObject["branch"] as? String == input.branch)
+        #expect(bodyObject["inheritedHead"] as? String == input.inheritedHead)
+        #expect(bodyObject["inheritedStatusDigest"] as? String == input.inheritedStatusDigest)
+        #expect(bodyObject.count == 10)
+
+        var staleResponse = response
+        staleResponse["authorityRevision"] = 10
+        TraceURLProtocol.reset(statusCode: 201, payload: try JSONSerialization.data(withJSONObject: staleResponse))
+        do {
+            _ = try await client.bindGoalRepository(accessToken: "access-token", input: input)
+            Issue.record("GoalRepoBinding accepted a non-consecutive authority revision")
+        } catch let error as CloudDeviceClientError {
+            guard case .invalidResponse = error else {
+                Issue.record("unexpected GoalRepoBinding error: \(error.localizedDescription)")
+                return
+            }
+        }
+    }
+
     private func traceField(_ detail: String, key: String) -> String? {
         detail.split(separator: " ").first(where: { $0.hasPrefix("\(key)=") }).map {
             String($0.dropFirst(key.count + 1))

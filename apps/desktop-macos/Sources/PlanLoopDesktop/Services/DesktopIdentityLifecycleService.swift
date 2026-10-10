@@ -104,6 +104,30 @@ protocol DesktopRepositoryBindingCloudAPI: Sendable {
     ) async throws -> DeviceRepositoryBindingResponse
 }
 
+/// Read-only Cloud projections required before an existing EngineeringIntent
+/// can be attached to the newly established Desktop ControlSession.
+protocol DesktopEngineeringIntentGoalReadbackCloudAPI: Sendable {
+    func fetchEngineeringIntentReadback(
+        accessToken: String,
+        intentId: String,
+        workspaceId: String,
+    ) async throws -> DesktopEngineeringIntentGoalReadback
+}
+
+/// Explicit mutation capability for binding an already active GoalVersion to
+/// the exact repository selected by Cloud during fresh-session discovery.
+/// Genesis remains on its separate atomic admission endpoint.
+protocol DesktopGoalRepoBindingCloudAPI: Sendable {
+    func getCurrentGoalRepoBinding(
+        accessToken: String,
+        sessionId: String,
+    ) async throws -> DesktopGoalRepoBindingReadback?
+    func bindGoalRepository(
+        accessToken: String,
+        input: DesktopGoalRepoBindingBody,
+    ) async throws -> DesktopGoalRepoBindingReadback
+}
+
 /// Execution admission is invoked only by an explicit Desktop execution
 /// request. OAuth credentials remain private to this lifecycle owner, while a
 /// prepared signed observation can be retained token-free for exact retry.
@@ -226,6 +250,8 @@ extension CloudDeviceClient: DesktopManagedTransportBootstrapCloudAPI {}
 extension CloudDeviceClient: DesktopProviderGoalAdoptionCloudAPI {}
 extension CloudDeviceClient: DesktopGenesisAdmissionCloudAPI {}
 extension CloudDeviceClient: DesktopRepositoryBindingCloudAPI {}
+extension CloudDeviceClient: DesktopEngineeringIntentGoalReadbackCloudAPI {}
+extension CloudDeviceClient: DesktopGoalRepoBindingCloudAPI {}
 extension CloudDeviceClient: DesktopLeaseCloudAPI {}
 extension CloudDeviceClient: DesktopRepoDiscoveryCloudAPI {}
 extension CloudDeviceClient: DesktopRepositoryDeclarationCloudAPI {}
@@ -245,8 +271,14 @@ struct DesktopIdentityLifecycleConfiguration {
     let workspaceId: String
     let membershipId: String
     let projectRef: String
+    let selectedIntentRevision: Int?
+    let selectedRepositoryId: String?
 
-    init(configuration: DesktopConfiguration) throws {
+    init(
+        configuration: DesktopConfiguration,
+        selectedIntentRevision: Int? = nil,
+        selectedRepositoryId: String? = nil,
+    ) throws {
         guard let cloudBaseURL = URL(string: configuration.cloudBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)),
               cloudBaseURL.scheme?.lowercased() == "https",
               cloudBaseURL.host != nil,
@@ -254,6 +286,8 @@ struct DesktopIdentityLifecycleConfiguration {
               UUID(uuidString: configuration.organizationId) != nil,
               UUID(uuidString: configuration.workspaceId) != nil,
               UUID(uuidString: configuration.membershipId) != nil,
+              selectedIntentRevision.map({ $0 > 0 }) ?? true,
+              selectedRepositoryId.map({ UUID(uuidString: $0) != nil }) ?? true,
               !configuration.projectRef.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw DesktopIdentityLifecycleError.invalidConfiguration
         }
@@ -264,6 +298,8 @@ struct DesktopIdentityLifecycleConfiguration {
         self.workspaceId = configuration.workspaceId.lowercased()
         self.membershipId = configuration.membershipId.lowercased()
         self.projectRef = configuration.projectRef.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.selectedIntentRevision = selectedIntentRevision
+        self.selectedRepositoryId = selectedRepositoryId?.lowercased()
     }
 }
 
@@ -2680,14 +2716,22 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         // If repositories were already configured locally, a clean-install
         // bootstrap may continue only when the Cloud projection selected one
         // unambiguously. Empty roots remain a valid first-use state.
+        var selectedRepositoryId: String?
         if !bootstrapConfiguration.configuration.roots.isEmpty {
             guard readback.repositoryResolution == "AUTO_BOUND_SINGLE_REPOSITORY",
                   readback.repositoryCandidates.count == 1,
-                  let selectedRepositoryId = readback.selectedRepositoryId,
-                  readback.repositoryId == selectedRepositoryId else {
+                  let cloudSelectedRepositoryId = readback.selectedRepositoryId,
+                  readback.repositoryId == cloudSelectedRepositoryId,
+                  let repository = readback.repositoryCandidates.first,
+                  repository.repositoryId == cloudSelectedRepositoryId,
+                  repository.organizationId.lowercased() == organizationId,
+                  repository.workspaceId.lowercased() == workspaceId,
+                  repository.status == "ACTIVE",
+                  UUID(uuidString: cloudSelectedRepositoryId) != nil else {
                 trace("freshSessionWorkContext.selection.failed")
                 throw DesktopIdentityLifecycleError.freshSessionWorkContextSelectionRequired
             }
+            selectedRepositoryId = cloudSelectedRepositoryId.lowercased()
         }
 
         var resolved = bootstrapConfiguration.configuration
@@ -2702,7 +2746,11 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         // explicit and prevent future code from treating an issuer as account
         // identity.
         _ = provider
-        return try DesktopIdentityLifecycleConfiguration(configuration: resolved)
+        return try DesktopIdentityLifecycleConfiguration(
+            configuration: resolved,
+            selectedIntentRevision: intent.revision,
+            selectedRepositoryId: selectedRepositoryId,
+        )
     }
 
     private func run(
@@ -3348,6 +3396,203 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         }
     }
 
+    private func reconcileExistingGoalRepositoryBinding(
+        cloud: any DesktopIdentityCloudAPI,
+        accessToken: String,
+        configuration: DesktopIdentityLifecycleConfiguration,
+        session: ControlSessionResponse,
+        repositoryBindings: [ManagedMCPRepositoryBinding],
+    ) async throws -> (session: ControlSessionResponse, goalId: String?, goalVersionId: String?, bindingId: String?) {
+        // A fresh-session Intent selection or an already active Goal is the
+        // only trigger. Genesis and unlinked Intents remain on their existing
+        // product paths and never call the standalone binding endpoint.
+        guard configuration.selectedIntentRevision != nil,
+              configuration.selectedRepositoryId != nil else {
+            return (session, nil, nil, nil)
+        }
+        guard session.projectRef == configuration.projectRef,
+              let intentCloud = cloud as? any DesktopEngineeringIntentGoalReadbackCloudAPI,
+              let bindingCloud = cloud as? any DesktopGoalRepoBindingCloudAPI else {
+            throw DesktopIdentityLifecycleError.repositoryBindingUnavailable
+        }
+
+        let intent: DesktopEngineeringIntentGoalReadback
+        do {
+            intent = try await intentCloud.fetchEngineeringIntentReadback(
+                accessToken: accessToken,
+                intentId: session.projectRef,
+                workspaceId: configuration.workspaceId,
+            )
+        } catch {
+            trace("goalRepoBinding.intentReadback.unavailable", detail: "errorType=\(String(reflecting: type(of: error)))")
+            throw DesktopIdentityLifecycleError.freshSessionDiscoveryUnavailable
+        }
+        guard intent.authority == "CLOUD_AUTHORITATIVE",
+              intent.source == "CLOUD_CONTROL_PLANE",
+              intent.intent.id == session.projectRef,
+              intent.intent.organizationId.lowercased() == configuration.organizationId,
+              intent.intent.workspaceId.lowercased() == configuration.workspaceId,
+              intent.intent.state == "INTENT_READY",
+              intent.intent.revision > 0,
+              configuration.selectedIntentRevision == nil || intent.intent.revision == configuration.selectedIntentRevision else {
+            throw DesktopIdentityLifecycleError.responseBindingMismatch
+        }
+
+        let existingBinding: DesktopGoalRepoBindingReadback?
+        do {
+            existingBinding = try await bindingCloud.getCurrentGoalRepoBinding(
+                accessToken: accessToken,
+                sessionId: session.sessionId,
+            )
+        } catch {
+            trace("goalRepoBinding.currentReadback.unavailable", detail: "errorType=\(String(reflecting: type(of: error)))")
+            throw DesktopIdentityLifecycleError.repositoryBindingUnavailable
+        }
+
+        guard let goalId = intent.goal.linkedGoalId else {
+            guard intent.goal.codexGoalId == nil,
+                  intent.goal.activeGoalVersion == nil,
+                  intent.goal.relationship == "NONE",
+                  intent.goal.authority == "NOT_PROVEN",
+                  existingBinding == nil,
+                  session.activeGoalRef == nil else {
+                throw DesktopIdentityLifecycleError.responseBindingMismatch
+            }
+            trace("goalRepoBinding.noLinkedGoal")
+            return (session, nil, nil, nil)
+        }
+
+        guard UUID(uuidString: goalId) != nil,
+              let providerGoalId = intent.goal.codexGoalId,
+              !providerGoalId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              intent.goal.relationship == "LINKED_FROM_INTENT_REVISION",
+              intent.goal.authority == "CLOUD_AUTHORITATIVE",
+              let activeVersion = intent.goal.activeGoalVersion,
+              activeVersion.status == "ACTIVE",
+              activeVersion.version > 0,
+              activeVersion.contractSchemaVersion == 2,
+              Self.isSHA256(activeVersion.contractDigest),
+              session.activeGoalRef == nil || session.activeGoalRef == providerGoalId else {
+            throw DesktopIdentityLifecycleError.responseBindingMismatch
+        }
+
+        if let existingBinding {
+            guard existingBinding.workspaceId == configuration.workspaceId,
+                  existingBinding.sessionId == session.sessionId,
+                  existingBinding.goalId == goalId,
+                  existingBinding.goalVersionId == activeVersion.goalVersionId,
+                  existingBinding.goalVersion == activeVersion.version,
+                  existingBinding.legacyActiveGoalRef == providerGoalId,
+                  existingBinding.authorityRevision == session.authorityRevision,
+                  existingBinding.repositoryId == session.repositoryId,
+                  session.activeGoalRef == providerGoalId,
+                  configuration.selectedRepositoryId == nil || configuration.selectedRepositoryId == existingBinding.repositoryId else {
+                throw DesktopIdentityLifecycleError.responseBindingMismatch
+            }
+            try validateBoundRepositoryIdentity(existingBinding, repositoryBindings: repositoryBindings)
+            trace("goalRepoBinding.reused", detail: "authorityRevision=\(existingBinding.authorityRevision)")
+            return (session, goalId, activeVersion.goalVersionId, existingBinding.bindingId)
+        }
+
+        guard let repositoryId = configuration.selectedRepositoryId,
+              session.repositoryId == nil || session.repositoryId == repositoryId,
+              session.activeGoalRef == nil || session.activeGoalRef == providerGoalId else {
+            throw DesktopIdentityLifecycleError.freshSessionWorkContextSelectionRequired
+        }
+        let localMatches = repositoryBindings.filter { $0.repositoryId == repositoryId }
+        guard localMatches.count == 1, let localBinding = localMatches.first else {
+            throw DesktopIdentityLifecycleError.responseBindingMismatch
+        }
+        let freshRoot = try DesktopStore.materializeRepositoryRoot(alias: localBinding.root.alias, path: localBinding.root.path)
+        guard freshRoot.normalizedRemoteIdentity == localBinding.root.normalizedRemoteIdentity,
+              freshRoot.defaultBranch == localBinding.root.defaultBranch,
+              localBinding.root.filesystemDeviceId == nil || freshRoot.filesystemDeviceId == localBinding.root.filesystemDeviceId,
+              localBinding.root.filesystemInode == nil || freshRoot.filesystemInode == localBinding.root.filesystemInode,
+              Self.repositoryPathDigest(path: freshRoot.path) == localBinding.canonicalRepoPathHash,
+              let branch = freshRoot.defaultBranch,
+              try DesktopStore.currentCheckoutBranch(for: freshRoot.path) != nil,
+              let remote = freshRoot.normalizedRemoteIdentity,
+              let head = freshRoot.observedHead,
+              let statusDigest = freshRoot.observedStatusDigest else {
+            throw DesktopIdentityLifecycleError.responseBindingMismatch
+        }
+
+        let request = DesktopGoalRepoBindingBody(
+            workspaceId: configuration.workspaceId,
+            sessionId: session.sessionId,
+            goalId: goalId,
+            goalVersionId: activeVersion.goalVersionId,
+            expectedAuthorityRevision: session.authorityRevision,
+            repositoryId: repositoryId,
+            canonicalRemoteIdentity: remote,
+            branch: branch,
+            inheritedHead: head,
+            inheritedStatusDigest: statusDigest,
+        )
+        let created: DesktopGoalRepoBindingReadback
+        do {
+            created = try await bindingCloud.bindGoalRepository(accessToken: accessToken, input: request)
+        } catch {
+            trace("goalRepoBinding.create.rejected", detail: "errorType=\(String(reflecting: type(of: error)))")
+            throw error
+        }
+        guard created.workspaceId == configuration.workspaceId,
+              created.sessionId == session.sessionId,
+              created.goalId == goalId,
+              created.goalVersionId == activeVersion.goalVersionId,
+              created.goalVersion == activeVersion.version,
+              created.legacyActiveGoalRef == providerGoalId,
+              created.repositoryId == repositoryId,
+              created.canonicalRemoteIdentity == remote,
+              created.branch == branch,
+              created.inheritedHead == head,
+              created.inheritedStatusDigest == statusDigest,
+              created.authorityRevision == session.authorityRevision + 1 else {
+            throw DesktopIdentityLifecycleError.responseBindingMismatch
+        }
+
+        // A mutation response is not sufficient. Re-read the current binding
+        // and use only that Cloud-authoritative result for Desktop state.
+        guard let confirmed = try await bindingCloud.getCurrentGoalRepoBinding(
+            accessToken: accessToken,
+            sessionId: session.sessionId,
+        ), confirmed == created else {
+            throw DesktopIdentityLifecycleError.responseBindingMismatch
+        }
+        let updatedSession = ControlSessionResponse(
+            sessionId: session.sessionId,
+            workspaceId: session.workspaceId,
+            deviceId: session.deviceId,
+            projectRef: session.projectRef,
+            repositoryId: confirmed.repositoryId,
+            activeGoalRef: confirmed.legacyActiveGoalRef,
+            authorityRevision: confirmed.authorityRevision,
+            status: session.status,
+            capabilityPolicyV2: session.capabilityPolicyV2,
+        )
+        trace("goalRepoBinding.createdAndReadBack", detail: "authorityRevision=\(confirmed.authorityRevision)")
+        return (updatedSession, goalId, activeVersion.goalVersionId, confirmed.bindingId)
+    }
+
+    private func validateBoundRepositoryIdentity(
+        _ binding: DesktopGoalRepoBindingReadback,
+        repositoryBindings: [ManagedMCPRepositoryBinding],
+    ) throws {
+        let matches = repositoryBindings.filter { $0.repositoryId == binding.repositoryId }
+        guard matches.count == 1, let localBinding = matches.first else {
+            throw DesktopIdentityLifecycleError.responseBindingMismatch
+        }
+        let freshRoot = try DesktopStore.materializeRepositoryRoot(alias: localBinding.root.alias, path: localBinding.root.path)
+        guard freshRoot.normalizedRemoteIdentity == binding.canonicalRemoteIdentity,
+              freshRoot.defaultBranch == binding.branch,
+              localBinding.root.filesystemDeviceId == nil || freshRoot.filesystemDeviceId == localBinding.root.filesystemDeviceId,
+              localBinding.root.filesystemInode == nil || freshRoot.filesystemInode == localBinding.root.filesystemInode,
+              Self.repositoryPathDigest(path: freshRoot.path) == localBinding.canonicalRepoPathHash,
+              try DesktopStore.currentCheckoutBranch(for: freshRoot.path) != nil else {
+            throw DesktopIdentityLifecycleError.responseBindingMismatch
+        }
+    }
+
     private func establishActiveAuthority(
         cloud: any DesktopIdentityCloudAPI,
         accessToken: String,
@@ -3369,7 +3614,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             operation: repositoryOperation,
         )
 
-        let session = try await cloud.createControlSession(
+        var session = try await cloud.createControlSession(
             accessToken: accessToken,
             deviceId: deviceId,
             workspaceId: configuration.workspaceId,
@@ -3377,9 +3622,19 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         )
         guard session.deviceId == deviceId,
               session.workspaceId == configuration.workspaceId,
+              session.projectRef == configuration.projectRef,
               session.status == "ACTIVE" else {
             throw DesktopIdentityLifecycleError.responseBindingMismatch
         }
+
+        let goalBinding = try await reconcileExistingGoalRepositoryBinding(
+            cloud: cloud,
+            accessToken: accessToken,
+            configuration: configuration,
+            session: session,
+            repositoryBindings: managedRepositoryBindings,
+        )
+        session = goalBinding.session
 
         let boundRepositoryId = session.repositoryId
         let boundAuthorityRevision = session.authorityRevision
@@ -3434,6 +3689,9 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             sessionStatus: session.status,
             repositoryId: boundRepositoryId,
             activeGoalRef: session.activeGoalRef,
+            goalId: goalBinding.goalId,
+            goalVersionId: goalBinding.goalVersionId,
+            goalRepoBindingId: goalBinding.bindingId,
             authorityRevision: boundAuthorityRevision,
             endpointIdentity: endpointIdentity,
             managedRuntime: managedRuntime,
