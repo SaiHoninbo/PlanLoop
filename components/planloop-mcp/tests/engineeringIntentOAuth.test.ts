@@ -7,6 +7,7 @@ import path from "node:path";
 import { createReadonlyApp } from "../src/index.js";
 import { parseConfig } from "../src/config.js";
 import { createPolicyContext } from "../src/policy.js";
+import type { RequestPolicyContext } from "../src/index.js";
 import {
   buildEngineeringIntentToolSecuritySchemes,
   ENGINEERING_INTENT_TOOL_NAMES,
@@ -50,6 +51,94 @@ async function withApp(client: unknown, run: (baseUrl: string) => Promise<void>,
     await createPolicyContext(parseConfig(["--root", root])),
     dependencies,
   );
+  const server = await new Promise<http.Server>((resolve, reject) => {
+    const candidate = app.listen(0, "127.0.0.1", () => resolve(candidate));
+    candidate.once("error", reject);
+  });
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  try {
+    await run(`http://127.0.0.1:${address.port}`);
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await fs.rm(root, { recursive: true, force: true });
+  }
+}
+
+const managedAuthority = {
+  snapshotVersion: 1 as const,
+  sessionId: "session-managed-pm",
+  workspaceId: "workspace-managed-pm",
+  deviceId: "device-managed-pm",
+  repositoryId: "repository-managed-pm",
+  canonicalAlias: "planloop",
+  canonicalRepoPathHash: "a".repeat(64),
+  locationRevision: 1,
+  registryRevision: 1,
+  activeGoalRef: "goal-managed-pm",
+  authorityRevision: 7,
+  scope: ["readonly_filesystem"] as const,
+  expiresAt: "2099-01-01T00:00:00.000Z",
+};
+
+function managedCapabilityPolicy(effect: "ALLOW" | "DENY" | "ABSENT") {
+  const capabilities = effect === "ABSENT" ? [] : [{
+    capabilityId: "CLOUD_SYNC" as const,
+    effect,
+    binding: {
+      workspaceId: managedAuthority.workspaceId,
+      sessionId: managedAuthority.sessionId,
+      deviceId: managedAuthority.deviceId,
+      repositoryId: managedAuthority.repositoryId,
+      goalRef: managedAuthority.activeGoalRef,
+    },
+    authorityRevision: managedAuthority.authorityRevision,
+    issuedAt: "2026-09-18T00:00:00.000Z",
+    expiresAt: "2099-01-01T00:00:00.000Z",
+  }];
+  return {
+    snapshotVersion: 2 as const,
+    sessionId: managedAuthority.sessionId,
+    workspaceId: managedAuthority.workspaceId,
+    deviceId: managedAuthority.deviceId,
+    repositoryId: managedAuthority.repositoryId,
+    canonicalAlias: managedAuthority.canonicalAlias,
+    canonicalRepoPathHash: managedAuthority.canonicalRepoPathHash,
+    locationRevision: managedAuthority.locationRevision,
+    registryRevision: managedAuthority.registryRevision,
+    activeGoalRef: managedAuthority.activeGoalRef,
+    authorityRevision: managedAuthority.authorityRevision,
+    defaultEffect: "DENY" as const,
+    capabilities,
+    issuedAt: "2026-09-18T00:00:00.000Z",
+    expiresAt: "2099-01-01T00:00:00.000Z",
+  };
+}
+
+async function withManagedApp(
+  client: unknown,
+  capabilityPolicyV2: ReturnType<typeof managedCapabilityPolicy> | null,
+  run: (baseUrl: string) => Promise<void>,
+): Promise<void> {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-managed-pm-oauth-"));
+  const config = parseConfig([
+    "--root", root,
+    "--port", "8888",
+    "--controlled",
+    "--control-plane-url", "https://cloud.example.test",
+    "--endpoint-identity", "endpoint_identity_managed_pm",
+  ]);
+  const baseContext = await createPolicyContext(config);
+  const policyContext = {
+    ...baseContext,
+    config: { ...config, pluginMcpOAuth: undefined },
+    authority: managedAuthority,
+    capabilityPolicyV2,
+  } as RequestPolicyContext;
+  const app = createReadonlyApp(policyContext, {
+    engineeringIntentCloudClient: client as never,
+    engineeringIntentMcpOAuth: oauth,
+  });
   const server = await new Promise<http.Server>((resolve, reject) => {
     const candidate = app.listen(0, "127.0.0.1", () => resolve(candidate));
     candidate.once("error", reject);
@@ -168,6 +257,83 @@ test("PM MCP advertises canonical per-tool metadata and OAuth scopes", async () 
       });
     }
   });
+});
+
+test("managed 8888 PM MCP exposes six tools and enforces CLOUD_SYNC for Goal lifecycle calls", async () => {
+  const operations = [
+    {
+      name: "planloop_engineering_intent_goal_version_create",
+      clientMethod: "createGoalVersionFromIntent",
+      arguments: {
+        intentId: "intent-managed-pm",
+        organizationId: "00000000-0000-4000-8000-000000000011",
+        workspaceId: "00000000-0000-4000-8000-000000000012",
+        expectedCurrentRevision: 1,
+        goalId: "00000000-0000-4000-8000-000000000013",
+      },
+    },
+    {
+      name: "planloop_engineering_intent_goal_version_activate",
+      clientMethod: "activateGoalVersion",
+      arguments: {
+        intentId: "intent-managed-pm",
+        workspaceId: "00000000-0000-4000-8000-000000000012",
+        expectedCurrentRevision: 1,
+        goalId: "00000000-0000-4000-8000-000000000013",
+        goalVersionId: "00000000-0000-4000-8000-000000000014",
+        changeReason: "managed policy test",
+        diffDigest: "b".repeat(64),
+        evidenceValidityImpact: "none",
+        planInvalidationAssessment: "none",
+      },
+    },
+    {
+      name: "planloop_engineering_intent_goal_link",
+      clientMethod: "linkGoalFromIntent",
+      arguments: {
+        intentId: "intent-managed-pm",
+        organizationId: "00000000-0000-4000-8000-000000000011",
+        workspaceId: "00000000-0000-4000-8000-000000000012",
+        expectedCurrentRevision: 1,
+        goalId: "00000000-0000-4000-8000-000000000013",
+      },
+    },
+  ] as const;
+  const bearer = "Bearer test-only-pm-policy-fixture";
+
+  for (const effect of ["ALLOW", "ABSENT", "DENY"] as const) {
+    const called: string[] = [];
+    const client = {
+      createGoalVersionFromIntent: async () => { called.push("createGoalVersionFromIntent"); throw new EngineeringIntentCloudError("CLOUD_UNAVAILABLE", "test fixture", 503); },
+      activateGoalVersion: async () => { called.push("activateGoalVersion"); throw new EngineeringIntentCloudError("CLOUD_UNAVAILABLE", "test fixture", 503); },
+      linkGoalFromIntent: async () => { called.push("linkGoalFromIntent"); throw new EngineeringIntentCloudError("CLOUD_UNAVAILABLE", "test fixture", 503); },
+    };
+
+    await withManagedApp(client, managedCapabilityPolicy(effect), async baseUrl => {
+      const listResponse = await post(baseUrl, { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }, bearer);
+      assert.equal(listResponse.status, 200);
+      const listed = parseEvents(await listResponse.text())[0]?.result as { tools?: Array<{ name: string }> } | undefined;
+      assert.deepEqual(listed?.tools?.map(tool => tool.name), ENGINEERING_INTENT_TOOL_NAMES);
+
+      for (const [index, operation] of operations.entries()) {
+        const response = await post(baseUrl, {
+          jsonrpc: "2.0",
+          id: index + 2,
+          method: "tools/call",
+          params: { name: operation.name, arguments: operation.arguments },
+        }, bearer);
+        assert.equal(response.status, 200);
+        const body = await response.text();
+        assert.equal(body.includes(bearer), false);
+        const result = parseEvents(body)[0]?.result as { isError?: boolean; content?: Array<{ text?: string }> } | undefined;
+        assert.equal(result?.isError, true);
+        const errorCode = JSON.parse(result?.content?.[0]?.text ?? "{}") as { error?: string };
+        assert.equal(errorCode.error, effect === "ALLOW" ? "CLOUD_UNAVAILABLE" : "FORBIDDEN");
+      }
+    });
+
+    assert.deepEqual(called, effect === "ALLOW" ? operations.map(operation => operation.clientMethod) : []);
+  }
 });
 
 test("PM MCP returns a resource_metadata challenge for missing bearer auth", async () => {

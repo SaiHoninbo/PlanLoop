@@ -18,6 +18,19 @@ describe("capability operation registry", () => {
     expect(requiredCapabilityForOperation("runtime.unmapped_operation")).toBeNull();
   });
 
+  it("maps PM Goal lifecycle operations to the existing Cloud sync capability", () => {
+    const operations = [
+      "pm.planloop_engineering_intent_goal_version_create",
+      "pm.planloop_engineering_intent_goal_version_activate",
+      "pm.planloop_engineering_intent_goal_link",
+    ];
+
+    for (const operation of operations) {
+      expect(requiredCapabilitiesForOperation(operation)).toEqual(["CLOUD_SYNC"]);
+      expect(requiredCapabilityForOperation(operation)).toBe("CLOUD_SYNC");
+    }
+  });
+
   it("keeps capability classes explicit", () => {
     expect(requiredCapabilityForOperation("runtime.source_mutation")).toBe("LOCAL_SOURCE_WRITE");
     expect(requiredCapabilityForOperation("runtime.test_build")).toBe("TEST_BUILD");
