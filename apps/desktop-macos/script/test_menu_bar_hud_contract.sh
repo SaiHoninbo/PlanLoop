@@ -15,9 +15,10 @@ NATIVE_VERIFIER="$ROOT_DIR/script/native_desktop_verifier.swift"
 [[ ! -e "$ROOT_DIR/Sources/PlanLoopDesktop/Views/ContentView.swift" ]]
 ! rg -n 'WindowGroup?\("PlanLoop Desktop"|id: "main"|openWindow\(id: "main"\)|完整工作區|HomeView|ProjectsView|NavigationSplitView' \
   "$APP_SOURCE" "$MENU_SOURCE" "$HUD_SOURCE" "$ACTION_SOURCE" >/dev/null
-! rg -q 'MenuBarExtra\(|WindowGroup?\(' "$APP_SOURCE"
+! rg -q 'MenuBarExtra\("PlanLoop"|WindowGroup?\(' "$APP_SOURCE"
 rg -q 'MenuBarSurfaceController' "$APP_SOURCE"
-rg -q 'Settings \{[[:space:]]*$' "$APP_SOURCE"
+rg -q 'MenuBarExtra\(isInserted: \.constant\(false\)\)' "$APP_SOURCE"
+! rg -q 'Settings \{' "$APP_SOURCE"
 rg -q 'NSStatusBar\.system\.statusItem' "$MENU_SURFACE"
 rg -q 'NSPopover\(' "$MENU_SURFACE"
 rg -q 'button\.action = #selector\(togglePopover' "$MENU_SURFACE"

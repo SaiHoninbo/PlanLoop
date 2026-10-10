@@ -59,10 +59,12 @@ struct PlanLoopDesktopApp: App {
     }
 
     var body: some Scene {
-        // The app-owned AppKit status item supplies the only primary surface.
-        // This empty Settings scene keeps SwiftUI's application lifecycle from
-        // creating a workspace window at launch.
-        Settings {
+        // Keep SwiftUI's app lifecycle alive without introducing an auto-open
+        // Settings window or a second visible menu-bar item. The app-owned
+        // AppKit status item supplies the only primary surface.
+        MenuBarExtra(isInserted: .constant(false)) {
+            EmptyView()
+        } label: {
             EmptyView()
         }
     }
