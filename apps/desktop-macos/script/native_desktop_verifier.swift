@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import CryptoKit
 import Foundation
 
 private struct VerificationEvidence: Encodable {
@@ -8,26 +9,27 @@ private struct VerificationEvidence: Encodable {
     let pid: Int32?
     let processArchitecture: String?
     let processLiveness: Bool
-    let windowOwnerPid: Int32?
-    let windowLayer: Int?
-    let windowBounds: [String: Double]?
-    let nativeWindowPresent: Bool
     let startupStable: Bool
     let crashLoop: Bool
     let launchStarted: Bool
+    let expectedSourceCommit: String
+    let expectedSourceTree: String
+    let runtimeManifestSourceCommit: String
+    let runtimeManifestSourceTree: String
+    let infoPlistSHA256: String
+    let executableSHA256: String
+    let lsUIElement: Bool
+    let nativeWindowPresent: Bool
+    let legacyMainWorkspacePresent: Bool
+    let windowOwnerPid: Int32?
+    let windowLayer: Int?
+    let windowBounds: [String: Double]?
     let durationSeconds: Double
     let error: String?
 }
 
-private struct VerificationFailure: Error, CustomStringConvertible {
-    let message: String
-
-    var description: String { message }
-}
-
 private let requiredPolls = 6
-private let pollIntervalNanos: UInt64 = 500_000_000
-private let launchTimeoutNanos: UInt64 = 8_000_000_000
+private let pollInterval: TimeInterval = 0.5
 
 private func fail(_ message: String) -> Never {
     fputs("NATIVE_DESKTOP_VERIFIER_FAILURE: \(message)\n", stderr)
@@ -36,6 +38,10 @@ private func fail(_ message: String) -> Never {
 
 private func normalizedPath(_ url: URL) -> String {
     url.standardizedFileURL.resolvingSymlinksInPath().path
+}
+
+private func sha256(_ data: Data) -> String {
+    SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
 }
 
 private func architectureName(_ architecture: Int) -> String {
@@ -49,35 +55,20 @@ private func architectureName(_ architecture: Int) -> String {
     }
 }
 
-private func makeBounds(_ value: Any?) -> [String: Double]? {
-    guard let dictionary = value as? NSDictionary,
-          let rect = CGRect(dictionaryRepresentation: dictionary) else { return nil }
-    guard !rect.isNull, !rect.isEmpty else { return nil }
-    return [
-        "x": Double(rect.origin.x),
-        "y": Double(rect.origin.y),
-        "width": Double(rect.size.width),
-        "height": Double(rect.size.height),
-    ]
-}
-
-private func nativeWindow(for pid: Int32) -> (layer: Int, bounds: [String: Double])? {
-    guard let raw = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] else {
+private func largeNormalWindow(for pid: Int32) -> (layer: Int, bounds: [String: Double])? {
+    guard let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] else {
         return nil
     }
-    for info in raw {
-        guard let ownerPid = info[kCGWindowOwnerPID as String] as? NSNumber,
-              ownerPid.int32Value == pid,
-              let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue,
+    for window in windows {
+        guard let owner = window[kCGWindowOwnerPID as String] as? NSNumber,
+              owner.int32Value == pid,
+              let layer = (window[kCGWindowLayer as String] as? NSNumber)?.intValue,
               layer == 0,
-              let bounds = makeBounds(info[kCGWindowBounds as String]),
-              (bounds["width"] ?? 0) > 0,
-              (bounds["height"] ?? 0) > 0,
-              (bounds["width"] ?? 0) >= 400,
-              (bounds["height"] ?? 0) >= 300 else {
-            continue
-        }
-        return (layer: layer, bounds: bounds)
+              let rectValue = window[kCGWindowBounds as String] as? NSDictionary,
+              let rect = CGRect(dictionaryRepresentation: rectValue),
+              !rect.isNull, !rect.isEmpty,
+              rect.width >= 400, rect.height >= 300 else { continue }
+        return (layer, ["x": rect.origin.x, "y": rect.origin.y, "width": rect.width, "height": rect.height])
     }
     return nil
 }
@@ -90,17 +81,45 @@ private func runningTarget(bundleId: String, appPath: String) -> NSRunningApplic
     }
 }
 
-private func waitForTarget(bundleId: String, appPath: String, deadline: UInt64) -> NSRunningApplication? {
-    while DispatchTime.now().uptimeNanoseconds < deadline {
-        if let application = runningTarget(bundleId: bundleId, appPath: appPath) {
-            return application
-        }
-        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.1))
-    }
-    return runningTarget(bundleId: bundleId, appPath: appPath)
-}
-
-private func encode(_ evidence: VerificationEvidence) {
+private func emit(
+    appPath: String,
+    bundleId: String,
+    target: NSRunningApplication,
+    expectedCommit: String,
+    expectedTree: String,
+    infoHash: String,
+    executableHash: String,
+    launchStarted: Bool,
+    stable: Bool,
+    crashLoop: Bool,
+    window: (layer: Int, bounds: [String: Double])?,
+    duration: TimeInterval,
+    error: String?,
+) {
+    let evidence = VerificationEvidence(
+        targetApp: appPath,
+        targetBundleId: bundleId,
+        pid: target.processIdentifier,
+        processArchitecture: architectureName(target.executableArchitecture),
+        processLiveness: !target.isTerminated,
+        startupStable: stable,
+        crashLoop: crashLoop,
+        launchStarted: launchStarted,
+        expectedSourceCommit: expectedCommit,
+        expectedSourceTree: expectedTree,
+        runtimeManifestSourceCommit: expectedCommit,
+        runtimeManifestSourceTree: expectedTree,
+        infoPlistSHA256: infoHash,
+        executableSHA256: executableHash,
+        lsUIElement: true,
+        nativeWindowPresent: window != nil,
+        legacyMainWorkspacePresent: window != nil,
+        windowOwnerPid: window == nil ? nil : target.processIdentifier,
+        windowLayer: window?.layer,
+        windowBounds: window?.bounds,
+        durationSeconds: duration,
+        error: error,
+    )
     do {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -111,189 +130,105 @@ private func encode(_ evidence: VerificationEvidence) {
 }
 
 let arguments = Array(CommandLine.arguments.dropFirst())
-guard arguments.count == 1 else {
-    fail("usage: native_desktop_verifier.swift <PlanLoop Desktop.app>")
+guard arguments.count == 3 else {
+    fail("usage: native_desktop_verifier.swift <PlanLoop Desktop.app> <expected-source-commit> <expected-source-tree>")
 }
-
 let appURL = URL(fileURLWithPath: arguments[0]).standardizedFileURL.resolvingSymlinksInPath()
 let appPath = normalizedPath(appURL)
+let expectedCommit = arguments[1]
+let expectedTree = arguments[2]
+guard expectedCommit.range(of: "^[a-f0-9]{40}$", options: .regularExpression) != nil,
+      expectedTree.range(of: "^[a-f0-9]{40}$", options: .regularExpression) != nil else {
+    fail("expected candidate commit and tree must be full Git object IDs")
+}
+
 let infoURL = appURL.appendingPathComponent("Contents/Info.plist")
+let manifestURL = appURL.appendingPathComponent("Contents/Resources/Runtime/runtime-manifest.json")
 guard FileManager.default.fileExists(atPath: appURL.path),
-      FileManager.default.fileExists(atPath: infoURL.path),
-      let info = NSDictionary(contentsOf: infoURL) as? [String: Any],
+      let infoData = try? Data(contentsOf: infoURL),
+      let info = (try? PropertyListSerialization.propertyList(from: infoData, format: nil)) as? [String: Any],
       let bundleId = info["CFBundleIdentifier"] as? String,
       let executable = info["CFBundleExecutable"] as? String,
-      !bundleId.isEmpty,
-      !executable.isEmpty else {
-    fail("candidate app bundle or Info.plist is invalid")
+      (info["LSUIElement"] as? Bool) == true,
+      bundleId == "com.planloop.desktop",
+      let manifestData = try? Data(contentsOf: manifestURL),
+      let manifest = (try? JSONSerialization.jsonObject(with: manifestData)) as? [String: Any],
+      let desktop = manifest["desktop"] as? [String: String],
+      desktop["source_commit"] == expectedCommit,
+      desktop["source_tree"] == expectedTree else {
+    fail("candidate package identity, LSUIElement, or runtime-manifest commit/tree does not match")
 }
+let executableURL = appURL.appendingPathComponent("Contents/MacOS/\(executable)")
+guard let executableData = try? Data(contentsOf: executableURL) else {
+    fail("candidate executable is missing or unreadable")
+}
+let infoHash = sha256(infoData)
+let executableHash = sha256(executableData)
 
-let start = Date()
-let launchDeadline = DispatchTime.now().uptimeNanoseconds + launchTimeoutNanos
-var application = runningTarget(bundleId: bundleId, appPath: appPath)
+let startedAt = Date()
+let bundleIdValue = bundleId
+var target = runningTarget(bundleId: bundleId, appPath: appPath)
 var launchStarted = false
-
-if application == nil {
+if target == nil {
     let configuration = NSWorkspace.OpenConfiguration()
-    configuration.activates = true
+    configuration.activates = false
     configuration.hides = false
-    // Keep this verifier independent from stale AppKit window-restoration
-    // state.  This is a native launch argument for the disposable candidate;
-    // it does not mutate the user's persisted preferences or product code.
-    configuration.arguments = ["-ApplePersistenceIgnoreState", "YES"]
     var launchError: Error?
-    var launchCallbackCompleted = false
+    var callbackFinished = false
     NSWorkspace.shared.openApplication(at: appURL, configuration: configuration) { launched, error in
-        application = launched
+        target = launched
         launchError = error
         launchStarted = true
-        launchCallbackCompleted = true
+        callbackFinished = true
     }
-    while !launchCallbackCompleted && DispatchTime.now().uptimeNanoseconds < launchDeadline {
+    let deadline = Date().addingTimeInterval(8)
+    while !callbackFinished && Date() < deadline {
         RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.1))
     }
-    if let launchError {
-        fail("native launch failed: \(launchError.localizedDescription)")
+    if let launchError { fail("native launch failed: \(launchError.localizedDescription)") }
+}
+if target == nil {
+    let deadline = Date().addingTimeInterval(8)
+    while target == nil && Date() < deadline {
+        target = runningTarget(bundleId: bundleIdValue, appPath: appPath)
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.1))
     }
-    if application == nil {
-        application = waitForTarget(bundleId: bundleId, appPath: appPath, deadline: launchDeadline)
-    }
-} else {
-    launchStarted = false
+}
+guard let candidate = target, candidate.processIdentifier > 0 else {
+    fail("exact candidate process did not appear")
 }
 
-guard let target = application ?? waitForTarget(bundleId: bundleId, appPath: appPath, deadline: launchDeadline) else {
-    fail("native target process did not appear for bundle \(bundleId)")
-}
-
-let pid = target.processIdentifier
-guard pid > 0 else { fail("target process identifier is invalid") }
-
-// Ask the already-launched native app to present all of its application
-// windows. This is AppKit activation, not a shell/browser fallback.
-_ = target.activate(options: [.activateAllWindows])
-
-var stableSamples = 0
-var firstWindow: (layer: Int, bounds: [String: Double])?
+let targetPID = candidate.processIdentifier
 var lastWindow: (layer: Int, bounds: [String: Double])?
-// Allow the app's native scene/window creation to complete before beginning
-// the consecutive stability window. A launch that is healthy but takes a few
-// seconds to construct SwiftUI state must not fail because of early samples
-// taken before any window exists.
-while stableSamples == 0 && DispatchTime.now().uptimeNanoseconds < launchDeadline {
-    guard !target.isTerminated,
+for sample in 0..<requiredPolls {
+    guard !candidate.isTerminated,
           let current = runningTarget(bundleId: bundleId, appPath: appPath),
-          current.processIdentifier == pid else {
-        let evidence = VerificationEvidence(
-            targetApp: appPath,
-            targetBundleId: bundleId,
-            pid: pid,
-            processArchitecture: architectureName(target.executableArchitecture),
-            processLiveness: false,
-            windowOwnerPid: nil,
-            windowLayer: nil,
-            windowBounds: nil,
-            nativeWindowPresent: false,
-            startupStable: false,
-            crashLoop: true,
-            launchStarted: launchStarted,
-            durationSeconds: Date().timeIntervalSince(start),
-            error: "target process terminated or was replaced during stability window",
-        )
-        encode(evidence)
+          current.processIdentifier == targetPID else {
+        emit(appPath: appPath, bundleId: bundleId, target: candidate,
+             expectedCommit: expectedCommit, expectedTree: expectedTree,
+             infoHash: infoHash, executableHash: executableHash,
+             launchStarted: launchStarted, stable: false, crashLoop: true,
+             window: lastWindow, duration: Date().timeIntervalSince(startedAt),
+             error: "candidate process terminated or was replaced during startup stability sampling")
         exit(1)
     }
-    if let window = nativeWindow(for: pid) {
-        firstWindow = firstWindow ?? window
-        lastWindow = window
-        stableSamples += 1
-    }
-    RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.5))
-}
-
-while stableSamples > 0 && stableSamples < requiredPolls {
-    guard !target.isTerminated,
-          let current = runningTarget(bundleId: bundleId, appPath: appPath),
-          current.processIdentifier == pid else {
-        let evidence = VerificationEvidence(
-            targetApp: appPath,
-            targetBundleId: bundleId,
-            pid: pid,
-            processArchitecture: architectureName(target.executableArchitecture),
-            processLiveness: false,
-            windowOwnerPid: nil,
-            windowLayer: nil,
-            windowBounds: nil,
-            nativeWindowPresent: false,
-            startupStable: false,
-            crashLoop: true,
-            launchStarted: launchStarted,
-            durationSeconds: Date().timeIntervalSince(start),
-            error: "target process terminated or was replaced during stability window",
-        )
-        encode(evidence)
+    lastWindow = largeNormalWindow(for: targetPID)
+    if lastWindow != nil {
+        emit(appPath: appPath, bundleId: bundleId, target: candidate,
+             expectedCommit: expectedCommit, expectedTree: expectedTree,
+             infoHash: infoHash, executableHash: executableHash,
+             launchStarted: launchStarted, stable: false, crashLoop: false,
+             window: lastWindow, duration: Date().timeIntervalSince(startedAt),
+             error: "legacy full-size main workspace appeared during menu-bar startup")
         exit(1)
     }
-    guard let window = nativeWindow(for: pid) else {
-        let evidence = VerificationEvidence(
-            targetApp: appPath,
-            targetBundleId: bundleId,
-            pid: pid,
-            processArchitecture: architectureName(target.executableArchitecture),
-            processLiveness: !target.isTerminated,
-            windowOwnerPid: lastWindow == nil ? nil : pid,
-            windowLayer: lastWindow?.layer,
-            windowBounds: lastWindow?.bounds,
-            nativeWindowPresent: lastWindow != nil,
-            startupStable: false,
-            crashLoop: target.isTerminated,
-            launchStarted: launchStarted,
-            durationSeconds: Date().timeIntervalSince(start),
-            error: "native main window disappeared during stability window",
-        )
-        encode(evidence)
-        exit(1)
+    if sample + 1 < requiredPolls {
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: pollInterval))
     }
-    lastWindow = window
-    stableSamples += 1
-    RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.5))
 }
 
-guard let window = lastWindow, stableSamples == requiredPolls else {
-    let evidence = VerificationEvidence(
-        targetApp: appPath,
-        targetBundleId: bundleId,
-        pid: pid,
-        processArchitecture: architectureName(target.executableArchitecture),
-        processLiveness: !target.isTerminated,
-        windowOwnerPid: lastWindow == nil ? nil : pid,
-        windowLayer: lastWindow?.layer,
-        windowBounds: lastWindow?.bounds,
-        nativeWindowPresent: lastWindow != nil,
-        startupStable: false,
-        crashLoop: target.isTerminated,
-        launchStarted: launchStarted,
-        durationSeconds: Date().timeIntervalSince(start),
-        error: "a normal native window was not observed for every stability sample",
-    )
-    encode(evidence)
-    exit(1)
-}
-
-private let evidence = VerificationEvidence(
-    targetApp: appPath,
-    targetBundleId: bundleId,
-    pid: pid,
-    processArchitecture: architectureName(target.executableArchitecture),
-    processLiveness: !target.isTerminated,
-    windowOwnerPid: pid,
-    windowLayer: window.layer,
-    windowBounds: window.bounds,
-    nativeWindowPresent: true,
-    startupStable: true,
-    crashLoop: false,
-    launchStarted: launchStarted,
-    durationSeconds: Date().timeIntervalSince(start),
-    error: nil,
-)
-encode(evidence)
+emit(appPath: appPath, bundleId: bundleId, target: candidate,
+     expectedCommit: expectedCommit, expectedTree: expectedTree,
+     infoHash: infoHash, executableHash: executableHash,
+     launchStarted: launchStarted, stable: true, crashLoop: false,
+     window: nil, duration: Date().timeIntervalSince(startedAt), error: nil)
