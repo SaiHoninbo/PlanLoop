@@ -15,7 +15,7 @@ import {
   type ManagedCompanionRuntime,
 } from "../src/index.js";
 import type { TrustedDirectiveExecutionV2OwnerContext } from "../src/trustedDirectiveExecutionV2.js";
-import type { ContinuationRunResult } from "../src/continuationEngine.js";
+import type { ContinuationEvaluation, ContinuationRunResult } from "../src/continuationEngine.js";
 import {
   candidateContentIdentityV1Digest,
   computePayloadDigest,
@@ -432,6 +432,135 @@ test("CONTINUE_CLOSEOUT invokes the owner-bound runUntilStop path without an int
   assert.equal(event.status, "PAUSED");
   assert.equal(event.safeError.code, "MATERIAL_GATE_REQUIRED");
   assert.match(event.summary, /2 turns/);
+});
+
+test("CONTINUE_CLOSEOUT without a WriterLease only evaluates state and leaves ready lanes paused", async () => {
+  const output = new PassThrough();
+  const chunks: Buffer[] = [];
+  output.on("data", chunk => chunks.push(Buffer.from(chunk)));
+  let evaluationCalls = 0;
+  let runCalls = 0;
+  const evaluation = { outcome: "CONTINUE_READY_LANES" } as unknown as ContinuationEvaluation;
+  const { value, errors } = session(output, {
+    runtime: runtime({
+      evaluateContinuationCloseout: () => { evaluationCalls += 1; return evaluation; },
+      continueUntilStop: async () => {
+        runCalls += 1;
+        throw new Error("read-only closeout must not run a lane");
+      },
+    }),
+  });
+  const closeout = {
+    ...directive,
+    directive: "CONTINUE_CLOSEOUT" as const,
+    operationClass: "CHECK" as const,
+    allowedRelativePaths: [],
+    parameters: {},
+  };
+
+  await value.handleLine(JSON.stringify(capabilities));
+  await value.handleLine(JSON.stringify(closeout));
+
+  assert.equal(value.writerLease(), null);
+  assert.equal(errors.length, 0);
+  assert.equal(evaluationCalls, 1);
+  assert.equal(runCalls, 0);
+  assert.equal(chunks.length, 1);
+  const event = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  assert.equal(event.eventType, "PROGRESS");
+  assert.equal(event.status, "PAUSED");
+  assert.equal(event.safeError.code, "EXTERNAL_DEPENDENCY");
+  assert.equal(event.leaseId, authority.leaseId);
+  assert.equal(event.fencingToken, authority.fencingToken);
+});
+
+test("CONTINUE_CLOSEOUT with an expired WriterLease evaluates state without running lanes", async () => {
+  const output = new PassThrough();
+  const chunks: Buffer[] = [];
+  output.on("data", chunk => chunks.push(Buffer.from(chunk)));
+  let currentTime = Date.parse("2099-01-01T00:01:00.000Z");
+  let evaluationCalls = 0;
+  let runCalls = 0;
+  const evaluation = { outcome: "CONTINUE_READY_LANES" } as unknown as ContinuationEvaluation;
+  const { value, errors } = session(output, {
+    now: () => currentTime,
+    runtime: runtime({
+      evaluateContinuationCloseout: () => { evaluationCalls += 1; return evaluation; },
+      continueUntilStop: async () => {
+        runCalls += 1;
+        throw new Error("read-only closeout must not run a lane");
+      },
+    }),
+  });
+  const shortLease = {
+    ...lease,
+    expiresAt: "2099-01-01T00:02:00.000Z",
+    renewBy: "2099-01-01T00:01:30.000Z",
+  };
+  const closeout = {
+    ...directive,
+    directive: "CONTINUE_CLOSEOUT" as const,
+    operationClass: "CHECK" as const,
+    allowedRelativePaths: [],
+    parameters: {},
+  };
+
+  await value.handleLine(JSON.stringify(capabilities));
+  await value.handleLine(JSON.stringify(shortLease));
+  currentTime = Date.parse("2099-01-01T00:03:00.000Z");
+  await value.handleLine(JSON.stringify(closeout));
+
+  assert.equal(value.writerLease(), null);
+  assert.equal(errors.length, 0);
+  assert.equal(evaluationCalls, 1);
+  assert.equal(runCalls, 0);
+  assert.equal(chunks.length, 1);
+  const event = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  assert.equal(event.eventType, "PROGRESS");
+  assert.equal(event.status, "PAUSED");
+  assert.equal(event.safeError.code, "EXTERNAL_DEPENDENCY");
+  assert.equal(event.leaseId, authority.leaseId);
+  assert.equal(event.fencingToken, authority.fencingToken);
+});
+
+test("CONTINUE_CLOSEOUT without a WriterLease rejects mutation scope before evaluation", async () => {
+  const output = new PassThrough();
+  const chunks: Buffer[] = [];
+  output.on("data", chunk => chunks.push(Buffer.from(chunk)));
+  const errors: Error[] = [];
+  let evaluationCalls = 0;
+  const value = createCompanionStdioSession({
+    runtime: runtime({
+      evaluateContinuationCloseout: () => {
+        evaluationCalls += 1;
+        return { outcome: "CLOSE_GOAL" } as unknown as ContinuationEvaluation;
+      },
+    }),
+    authority,
+    output,
+    initialPeerCapabilities: capabilities,
+    localCapabilities: {
+      ...capabilities,
+      nodeId: "companion-1",
+      role: "EXECUTION_COMPANION",
+    },
+    now: () => Date.parse("2099-01-01T00:01:00.000Z"),
+    onProtocolError: error => errors.push(error),
+  });
+  const closeout = {
+    ...directive,
+    directive: "CONTINUE_CLOSEOUT" as const,
+    operationClass: "BUILD" as const,
+    allowedRelativePaths: ["runtimes/codex-companion"],
+    parameters: {},
+  };
+
+  await value.handleLine(JSON.stringify(closeout));
+
+  assert.equal(evaluationCalls, 0);
+  assert.equal(chunks.length, 0);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0]?.message ?? "", /CLOSEOUT_MUST_BE_READ_ONLY/u);
 });
 
 test("Desktop-owned process entrypoint defers runtime construction and does not execute on startup", async () => {

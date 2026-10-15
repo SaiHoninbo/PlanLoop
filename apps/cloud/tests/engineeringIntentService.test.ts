@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { canonicalGoalVersionBytes, engineeringIntentDigest, engineeringIntentToGoalContractPayload, engineeringIntentToGoalContractPayloadV2, GOAL_CONTRACT_SCHEMA_VERSION_V2, parseEngineeringIntentV2, type EngineeringIntent } from "@planloop/shared-contracts";
+import { canonicalGoalVersionBytes, createProvenDonorProfileV1, engineeringIntentDigest, engineeringIntentToGoalContractPayload, engineeringIntentToGoalContractPayloadV2, GOAL_CONTRACT_SCHEMA_VERSION_V2, parseEngineeringIntentV2, projectProvenDonorTargetSemanticCandidateIdentitiesV1, type EngineeringIntent } from "@planloop/shared-contracts";
+import { CODEX_USAGE_STATUS_DONOR_CORE_V1 } from "../../../packages/shared-contracts/tests/fixtures/codexUsageStatusProvenDonorProfileV1.js";
 import {
   appendEngineeringIntentRevision,
   createEngineeringIntent,
@@ -161,7 +162,7 @@ describe("Engineering Intent Cloud persistence", () => {
       contractSchemaVersion: GOAL_CONTRACT_SCHEMA_VERSION_V2,
     });
     seedExecutionTarget(prisma, readyV2.intentId, goalId, "goal-version-v2-intent");
-    const linked = await linkEngineeringIntentGoal(prisma, actorUserId, { intentId: readyV2.intentId, organizationId, workspaceId, actorMembershipId, expectedCurrentRevision: 1, goalId });
+    const linked = await linkEngineeringIntentGoal(prisma, actorUserId, { intentId: readyV2.intentId, organizationId, workspaceId, actorMembershipId, expectedCurrentRevision: 1, goalId, requestedPaths: readyV2.requestedPaths ?? [] });
     expect(linked.goal).toMatchObject({ linkedGoalId: goalId, relationship: "LINKED_FROM_INTENT_REVISION" });
     expect(linked.intent.payload).toEqual(readyV2);
     const readback = await readEngineeringIntent(prisma, readyV2.intentId, organizationId, workspaceId);
@@ -173,19 +174,86 @@ describe("Engineering Intent Cloud persistence", () => {
     const prisma = store();
     const first = payload();
     await createEngineeringIntent(prisma, actorUserId, { organizationId, workspaceId, payload: first, payloadDigest: engineeringIntentDigest(first) });
-    const upgraded = parseEngineeringIntentV2({
+    const provenDonorProfile = createProvenDonorProfileV1(CODEX_USAGE_STATUS_DONOR_CORE_V1);
+    const candidateIds = projectProvenDonorTargetSemanticCandidateIdentitiesV1(provenDonorProfile).candidateIds;
+    expect(candidateIds).toHaveLength(2);
+    const [acceptedCandidateId, rejectedCandidateId] = candidateIds;
+    expect(acceptedCandidateId).toBeDefined();
+    expect(rejectedCandidateId).toBeDefined();
+    const profileDigest = provenDonorProfile.profileDigest;
+    const revisionDraft = parseEngineeringIntentV2({
       ...payload({ revisionIdentity: { revisionId: "revision-2-v2-upgrade", revisionNumber: 2, reason: "PM_INTENT_RESOLUTION_ERROR" } }),
       version: 2,
-      semanticRequirements: [{ semanticId: "revision.v2-semantic", statement: "The revision carries stable product semantics.", semanticClass: "INVARIANT", closureBlocking: true }],
+      state: "INTENT_READY",
+      semanticRequirements: [{ semanticId: "existing.target-note", statement: "Existing target semantics remain in force.", semanticClass: "ASSUMPTION", closureBlocking: false }],
     });
     const appended = await appendEngineeringIntentRevision(prisma, actorUserId, {
       intentId: first.intentId, organizationId, workspaceId, expectedCurrentRevision: 1,
-      payload: upgraded, payloadDigest: engineeringIntentDigest(upgraded),
+      payload: revisionDraft, payloadDigest: engineeringIntentDigest(revisionDraft),
+      provenDonorAdmission: {
+        profile: provenDonorProfile,
+        decisions: [
+          {
+            candidateId: acceptedCandidateId,
+            profileDigest,
+            decision: "ACCEPT",
+            targetSemanticId: "revision.v2-semantic",
+            finalStatement: "The target PM explicitly accepts this PlanLoop semantic.",
+            semanticClass: "INVARIANT",
+            closureBlocking: true,
+          },
+          { candidateId: rejectedCandidateId, profileDigest, decision: "REJECT" },
+        ],
+      },
     });
+    const upgraded = parseEngineeringIntentV2(appended.intent.payload);
     expect(appended.intent.revision).toBe(2);
-    expect(appended.intent.payload).toEqual(upgraded);
+    expect(upgraded.semanticRequirements.map(item => item.semanticId)).toEqual(["existing.target-note", "revision.v2-semantic"]);
+    expect(upgraded.provenDonorAdmissions?.map(item => item.decision)).toEqual(["ACCEPT", "REJECT"]);
+    expect(upgraded.provenDonorAdmissions?.every(item => item.profileDigest === profileDigest)).toBe(true);
     expect(prisma.state.revisions.get(`${first.intentId}:2`).payload.version).toBe(2);
     expect((await readEngineeringIntent(prisma, first.intentId, organizationId, workspaceId)).intent.payload).toEqual(upgraded);
+    const goalContract = engineeringIntentToGoalContractPayloadV2(upgraded);
+    expect(goalContract.invariants).toContain("The target PM explicitly accepts this PlanLoop semantic.");
+    expect((goalContract.invariants ?? []).some(statement => provenDonorProfile.semanticProvenance.some(candidate => candidate.statement === statement))).toBe(false);
+    expect(JSON.stringify(goalContract)).not.toContain("provenDonorAdmissions");
+    expect(JSON.stringify(goalContract)).not.toContain(profileDigest);
+  });
+
+  it("rejects direct donor admission payloads that bypass the validated profile-and-decisions context", async () => {
+    const prisma = store();
+    const first = payload();
+    await createEngineeringIntent(prisma, actorUserId, { organizationId, workspaceId, payload: first, payloadDigest: engineeringIntentDigest(first) });
+    const profileDigest = "f".repeat(64);
+    const bypass = parseEngineeringIntentV2({
+      ...first,
+      version: 2,
+      revisionIdentity: { revisionId: "revision-2-bypass", revisionNumber: 2, reason: "PM_INTENT_RESOLUTION_ERROR" },
+      semanticRequirements: [{ semanticId: "target.fake", statement: "An unvalidated donor admission must not be stored.", semanticClass: "INVARIANT", closureBlocking: true }],
+      provenDonorAdmissions: [{
+        candidateId: "donor:CodexUsageStatus@74ec461e69769da1d235b5d4e94cede7d74f8050:DONOR_HUD_FOCUS_VISIBILITY",
+        profileDigest,
+        decision: "ACCEPT",
+        targetSemanticId: "target.fake",
+        finalStatement: "An unvalidated donor admission must not be stored.",
+        semanticClass: "INVARIANT",
+        closureBlocking: true,
+      }],
+    });
+    const initialBypass = parseEngineeringIntentV2({
+      ...bypass,
+      intentId: "intent-create-bypass",
+      revisionIdentity: { revisionId: "revision-create-bypass", revisionNumber: 1, reason: "HUMAN_REQUIREMENT_CHANGED" },
+    });
+    await expect(createEngineeringIntent(prisma, actorUserId, {
+      organizationId, workspaceId, payload: initialBypass, payloadDigest: engineeringIntentDigest(initialBypass),
+    })).rejects.toThrow(/against an existing Intent revision/i);
+    expect(prisma.state.heads.has(initialBypass.intentId)).toBe(false);
+    await expect(appendEngineeringIntentRevision(prisma, actorUserId, {
+      intentId: first.intentId, organizationId, workspaceId, expectedCurrentRevision: 1,
+      payload: bypass, payloadDigest: engineeringIntentDigest(bypass),
+    })).rejects.toThrow(/validated donor profile and explicit ACCEPT\/REJECT request context/i);
+    expect(prisma.state.revisions.has(`${first.intentId}:2`)).toBe(false);
   });
 
   it("rejects stale writers, invalid digests, and detects stored corruption", async () => {
@@ -216,16 +284,16 @@ describe("Engineering Intent Cloud persistence", () => {
       contractSchemaVersion: GOAL_CONTRACT_SCHEMA_VERSION_V2,
     });
     seedExecutionTarget(prisma, ready.intentId, goalId, "goal-version-1");
-    const linked = await linkEngineeringIntentGoal(prisma, actorUserId, { intentId: ready.intentId, organizationId, workspaceId, actorMembershipId, expectedCurrentRevision: 1, goalId });
+    const linked = await linkEngineeringIntentGoal(prisma, actorUserId, { intentId: ready.intentId, organizationId, workspaceId, actorMembershipId, expectedCurrentRevision: 1, goalId, requestedPaths: ready.requestedPaths ?? [] });
     expect(linked.goal).toMatchObject({ linkedGoalId: goalId, relationship: "LINKED_FROM_INTENT_REVISION" });
     expect(prisma.state.executionJobs.get(ready.intentId)).toMatchObject({ intentId: ready.intentId, targetDeviceId: expect.any(String), executionRunId: null, status: "PENDING" });
     const auditCount = prisma.state.audits.length;
-    const relinked = await linkEngineeringIntentGoal(prisma, actorUserId, { intentId: ready.intentId, organizationId, workspaceId, actorMembershipId, expectedCurrentRevision: 1, goalId });
+    const relinked = await linkEngineeringIntentGoal(prisma, actorUserId, { intentId: ready.intentId, organizationId, workspaceId, actorMembershipId, expectedCurrentRevision: 1, goalId, requestedPaths: ready.requestedPaths ?? [] });
     expect(relinked.goal.linkedGoalId).toBe(goalId);
     expect(prisma.state.audits.length).toBe(auditCount);
     const contradictoryGoalId = randomUUID();
     prisma.state.goals.set(contradictoryGoalId, { id: contradictoryGoalId, organizationId, workspaceId });
-    await expect(linkEngineeringIntentGoal(prisma, actorUserId, { intentId: ready.intentId, organizationId, workspaceId, actorMembershipId, expectedCurrentRevision: 1, goalId: contradictoryGoalId })).rejects.toThrow(/different Goal/i);
+    await expect(linkEngineeringIntentGoal(prisma, actorUserId, { intentId: ready.intentId, organizationId, workspaceId, actorMembershipId, expectedCurrentRevision: 1, goalId: contradictoryGoalId, requestedPaths: ready.requestedPaths ?? [] })).rejects.toThrow(/different Goal/i);
   });
 
   it("requires an exact active GoalVersion V2 for a new Intent-to-Goal linkage", async () => {
@@ -241,7 +309,7 @@ describe("Engineering Intent Cloud persistence", () => {
       contractDigest: createHash("sha256").update(canonicalGoalVersionBytes(legacyContract, 1)).digest("hex"),
       contractSchemaVersion: 1,
     });
-    await expect(linkEngineeringIntentGoal(prisma, actorUserId, { intentId: ready.intentId, organizationId, workspaceId, actorMembershipId, expectedCurrentRevision: 1, goalId })).rejects.toThrow(/GoalVersion V2/i);
+    await expect(linkEngineeringIntentGoal(prisma, actorUserId, { intentId: ready.intentId, organizationId, workspaceId, actorMembershipId, expectedCurrentRevision: 1, goalId, requestedPaths: ready.requestedPaths ?? [] })).rejects.toThrow(/GoalVersion V2/i);
   });
 
   it("preserves an already-linked legacy V1 Goal as an idempotent readback", async () => {
@@ -259,7 +327,7 @@ describe("Engineering Intent Cloud persistence", () => {
       contractSchemaVersion: 1,
     });
     seedExecutionTarget(prisma, ready.intentId, goalId, "legacy-linked-goal-version");
-    const linked = await linkEngineeringIntentGoal(prisma, actorUserId, { intentId: ready.intentId, organizationId, workspaceId, actorMembershipId, expectedCurrentRevision: 1, goalId });
+    const linked = await linkEngineeringIntentGoal(prisma, actorUserId, { intentId: ready.intentId, organizationId, workspaceId, actorMembershipId, expectedCurrentRevision: 1, goalId, requestedPaths: ready.requestedPaths ?? [] });
     expect(linked.goal).toMatchObject({ linkedGoalId: goalId, relationship: "LINKED_FROM_INTENT_REVISION" });
     expect(prisma.state.audits.filter((event: any) => event.action === "ENGINEERING_INTENT_GOAL_LINKED")).toHaveLength(0);
   });
@@ -277,7 +345,7 @@ describe("Engineering Intent Cloud persistence", () => {
       contractDigest: createHash("sha256").update(canonicalGoalVersionBytes(mismatchedContract, GOAL_CONTRACT_SCHEMA_VERSION_V2)).digest("hex"),
       contractSchemaVersion: GOAL_CONTRACT_SCHEMA_VERSION_V2,
     });
-    await expect(linkEngineeringIntentGoal(prisma, actorUserId, { intentId: ready.intentId, organizationId, workspaceId, actorMembershipId, expectedCurrentRevision: 1, goalId })).rejects.toThrow(/does not match/i);
+    await expect(linkEngineeringIntentGoal(prisma, actorUserId, { intentId: ready.intentId, organizationId, workspaceId, actorMembershipId, expectedCurrentRevision: 1, goalId, requestedPaths: ready.requestedPaths ?? [] })).rejects.toThrow(/does not match/i);
   });
 
   it("requires and persists a qualifying decision before a ready Intent can change", async () => {

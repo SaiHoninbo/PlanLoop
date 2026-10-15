@@ -12,10 +12,10 @@ import {
 const commitSha = "e90ca3d320ba25e851a30f370f54d99f7cb803b3";
 
 describe("runtime build identity artifact", () => {
-  it("projects the Zeabur build commit and branch into a proven artifact", () => {
+  it("projects normalized build commit and branch into a proven artifact", () => {
     expect(runtimeBuildIdentityFromBuildEnvironment({
-      ZEABUR_GIT_COMMIT_SHA: commitSha,
-      ZEABUR_GIT_BRANCH: "main",
+      PLANLOOP_BUILD_COMMIT_SHA: commitSha,
+      PLANLOOP_BUILD_BRANCH: "main",
     })).toEqual({
       schema: "planloop.runtime-build-identity",
       version: 1,
@@ -32,12 +32,12 @@ describe("runtime build identity artifact", () => {
       branch: null,
     });
     expect(runtimeBuildIdentityFromBuildEnvironment({
-      ZEABUR_GIT_COMMIT_SHA: "main",
-      ZEABUR_GIT_BRANCH: "main",
+      PLANLOOP_BUILD_COMMIT_SHA: "main",
+      PLANLOOP_BUILD_BRANCH: "main",
     })).toMatchObject({ status: "UNPROVEN", commitSha: null, branch: null });
     expect(runtimeBuildIdentityFromBuildEnvironment({
-      ZEABUR_GIT_COMMIT_SHA: commitSha,
-      ZEABUR_GIT_BRANCH: "../main",
+      PLANLOOP_BUILD_COMMIT_SHA: commitSha,
+      PLANLOOP_BUILD_BRANCH: "../main",
     })).toMatchObject({ status: "UNPROVEN", commitSha: null, branch: null });
   });
 

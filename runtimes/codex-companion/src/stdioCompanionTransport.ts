@@ -22,7 +22,7 @@ import {
   type WriterLease,
 } from "@planloop/shared-contracts";
 import type { ManagedCompanionRuntime, ManagedSourceMutationRuntime } from "./managedCompanionRuntime.js";
-import type { ContinuationOutcome, ContinuationRunResult } from "./continuationEngine.js";
+import type { ContinuationEvaluation, ContinuationOutcome, ContinuationRunResult } from "./continuationEngine.js";
 import {
   executeTrustedDirectiveV2,
   type TrustedDirectiveExecutionV2OwnerContext,
@@ -153,7 +153,7 @@ function assertLeaseIdentity(lease: WriterLease, authority: CompanionBridgeAutho
   }
 }
 
-function assertDirectiveIdentity(request: DirectiveRequestEnvelope, lease: WriterLease, authority: CompanionBridgeAuthorityIdentity): void {
+function assertDirectiveAuthorityIdentity(request: DirectiveRequestEnvelope, authority: CompanionBridgeAuthorityIdentity): void {
   if (request.identity.goalVersionId !== authority.goalVersionId
     || request.identity.repositoryBindingId !== authority.repositoryBindingId
     || request.identity.executionRunId !== authority.executionRunId
@@ -161,9 +161,22 @@ function assertDirectiveIdentity(request: DirectiveRequestEnvelope, lease: Write
     || request.expectedHead !== authority.expectedHead) {
     throw new Error("COMPANION_BRIDGE_IDENTITY_MISMATCH: directive does not match Cloud readback");
   }
+}
+
+function assertDirectiveIdentity(request: DirectiveRequestEnvelope, lease: WriterLease, authority: CompanionBridgeAuthorityIdentity): void {
+  assertDirectiveAuthorityIdentity(request, authority);
   assertLeaseIdentity(lease, authority);
   if (request.allowedRelativePaths.some(path => !lease.allowedRelativePaths.some(allowed => isRelativePathWithinAllowedPath(path, allowed)))) {
     throw new Error("COMPANION_BRIDGE_UNAUTHORIZED_SCOPE: directive exceeds the authoritative writer lease");
+  }
+}
+
+function assertContinuationCloseoutIdentity(request: DirectiveRequestEnvelope, authority: CompanionBridgeAuthorityIdentity): void {
+  assertDirectiveAuthorityIdentity(request, authority);
+  if (request.operationClass !== "CHECK"
+    || request.allowedRelativePaths.length > 0
+    || Object.keys(request.parameters).length > 0) {
+    throw new Error("COMPANION_BRIDGE_CLOSEOUT_MUST_BE_READ_ONLY: closeout requires CHECK with no paths or parameters");
   }
 }
 
@@ -191,7 +204,7 @@ function parseLine(line: string): Record<string, unknown> {
 
 function eventFor(
   request: DirectiveRequestEnvelope,
-  lease: WriterLease,
+  lease: Pick<WriterLease, "leaseId" | "fencingToken">,
   outcome: CompanionDirectiveExecutionOutcome,
   sequence: number,
   now: number,
@@ -322,9 +335,13 @@ function v2DiagnosticCode(error: unknown): string {
     : "V2_EXECUTION_FAILED";
 }
 
-function continuationOutcome(result: ContinuationRunResult): CompanionDirectiveExecutionOutcome {
+function continuationOutcome(
+  result: Pick<ContinuationRunResult, "after"> & Partial<Pick<ContinuationRunResult, "turns">>,
+): CompanionDirectiveExecutionOutcome {
   const outcome: ContinuationOutcome = result.after.outcome;
-  const summary = `Continuation ${outcome} after ${result.turns} turn${result.turns === 1 ? "" : "s"}.`;
+  const summary = result.turns === undefined
+    ? `Continuation closeout evaluated ${outcome}.`
+    : `Continuation ${outcome} after ${result.turns} turn${result.turns === 1 ? "" : "s"}.`;
   switch (outcome) {
     case "CLOSE_GOAL":
       return { eventType: "COMPLETED", status: "SUCCEEDED", summary };
@@ -369,6 +386,20 @@ function continuationOutcome(result: ContinuationRunResult): CompanionDirectiveE
         safeError: safeError("EXTERNAL_DEPENDENCY", "Continuation requires the next owner-controlled phase.", true),
       };
   }
+}
+
+function continuationCloseoutOutcome(evaluation: ContinuationEvaluation): CompanionDirectiveExecutionOutcome {
+  if (evaluation.outcome === "CONTINUE_READY_LANES"
+    || evaluation.outcome === "AUTO_REPAIR"
+    || evaluation.outcome === "RUN_VERIFIER") {
+    return {
+      eventType: "PROGRESS",
+      status: "PAUSED",
+      summary: "Continuation has ready work; a WriterLease is required to run it.",
+      safeError: safeError("EXTERNAL_DEPENDENCY", "A live WriterLease is required to execute ready continuation lanes.", true),
+    };
+  }
+  return continuationOutcome({ after: evaluation });
 }
 
 /**
@@ -447,6 +478,26 @@ export function createCompanionStdioSession(options: CompanionStdioSessionOption
       summary: error.message,
       safeError: error,
     }, sequence++, now()));
+  };
+  const emitReadOnlyContinuationCloseout = async (
+    request: DirectiveRequestEnvelope,
+    expiredLease?: WriterLease,
+  ): Promise<void> => {
+    assertContinuationCloseoutIdentity(request, authority);
+    if (expiredLease) assertLeaseIdentity(expiredLease, authority);
+    leaseState.value = null;
+    const runtime = await getRuntime();
+    const evaluateCloseout = runtime.evaluateContinuationCloseout;
+    if (!evaluateCloseout) {
+      write(eventFor(request, authority, {
+        eventType: "FAILED",
+        status: "FAILED",
+        summary: "Read-only continuation closeout is not bound.",
+        safeError: safeError("INTERNAL_RETRYABLE", "Read-only continuation closeout is not bound.", true),
+      }, sequence++, now()));
+      return;
+    }
+    write(eventFor(request, authority, continuationCloseoutOutcome(evaluateCloseout()), sequence++, now()));
   };
 
   const handle = async (line: string): Promise<void> => {
@@ -531,14 +582,23 @@ export function createCompanionStdioSession(options: CompanionStdioSessionOption
       }
       if (type !== "directive.request") throw new Error("COMPANION_BRIDGE_MESSAGE_REJECTED: unsupported message type");
       const request = parseDirectiveRequest(raw);
-      const lease = leaseState.value;
-      if (!lease) throw new Error("COMPANION_BRIDGE_WRITER_LEASE_REQUIRED: directive arrived before lease readback");
-      assertLeaseUsable(lease, now(), authority.fencingToken);
-      assertDirectiveIdentity(request, lease, authority);
       if (!peerFeatures.value || !negotiation) throw new Error("COMPANION_BRIDGE_CAPABILITY_NEGOTIATION_REQUIRED: capability hello must precede execution");
       const missing = request.requiredCapabilities.filter(feature => !negotiation?.acceptedFeatures.includes(feature));
       if (missing.length > 0) throw new Error(`COMPANION_BRIDGE_CAPABILITY_UNSUPPORTED: ${missing.join(",")}`);
       if (request.directive === "CONTINUE_CLOSEOUT") {
+        const lease = leaseState.value;
+        if (!lease) {
+          await emitReadOnlyContinuationCloseout(request);
+          return;
+        }
+        const leaseNow = now();
+        assertLeaseIdentity(lease, authority);
+        if (Date.parse(lease.expiresAt) <= leaseNow) {
+          await emitReadOnlyContinuationCloseout(request, lease);
+          return;
+        }
+        assertLeaseUsable(lease, leaseNow, authority.fencingToken);
+        assertDirectiveIdentity(request, lease, authority);
         const runtime = await getRuntime();
         const continueUntilStop = options.continueUntilStop ?? runtime.continueUntilStop;
         if (!continueUntilStop) {
@@ -549,6 +609,10 @@ export function createCompanionStdioSession(options: CompanionStdioSessionOption
         write(eventFor(request, lease, continuationOutcome(result), sequence++, now()));
         return;
       }
+      const lease = leaseState.value;
+      if (!lease) throw new Error("COMPANION_BRIDGE_WRITER_LEASE_REQUIRED: directive arrived before lease readback");
+      assertLeaseUsable(lease, now(), authority.fencingToken);
+      assertDirectiveIdentity(request, lease, authority);
       const executor = options.executeDirective;
       if (!executor) {
         emitFailure(request, lease, safeError("UNAUTHORIZED_SCOPE", "Companion execution handler is not authorized", false));

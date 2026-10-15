@@ -42,6 +42,7 @@ import {
   evaluateEngineeringEvidenceApplicability,
   type EngineeringEvidenceDependencyAttestationV1,
   type EngineeringEvidenceApplicabilityResult,
+  readGoalExecutableVerifierBindingsV1,
 } from "@planloop/shared-contracts";
 import { CloudDomainError } from "./errors.js";
 import { readAuthoritativeGoalRepoBindingInTransaction } from "./goalBindingService.js";
@@ -214,10 +215,48 @@ export async function recordGoalVerification(prisma: PrismaClient, input: Record
   const db = prisma as Db;
   return db.$transaction(async (tx: any) => {
     await scopeGoal(tx, parsed.goalId, organizationId, workspaceId);
+    const { contract } = await readActiveGoalContractV2(tx, { goalId: parsed.goalId, organizationId, workspaceId });
     const claim = await tx.claim.findUnique({ where: { id: parsed.claimId } });
     if (!claim || claim.goalId !== parsed.goalId || claim.organizationId !== organizationId || claim.workspaceId !== workspaceId) throw domain("CLAIM_NOT_FOUND", "claim is outside the Goal scope", 404);
+    if (!tx.claim?.findMany) throw domain("GOAL_CLAIM_GRAPH_CONTRACT_MISMATCH", "persisted claims are required to resolve the active acceptance identity", 409);
+    const graphClaimRows = await tx.claim.findMany({ where: { goalId: parsed.goalId, organizationId, workspaceId }, orderBy: { createdAt: "asc" } });
+    const authoritativeClaims = projectionClaimsFromContract(contract, graphClaimRows.map(claimFromRow));
+    if (!authoritativeClaims) throw domain("GOAL_CLAIM_GRAPH_CONTRACT_MISMATCH", "persisted claims do not exactly project the active GoalContractV2", 409);
+    const authoritativeMatches = authoritativeClaims.filter(candidate => candidate.id === claim.id);
+    if (authoritativeMatches.length !== 1) throw domain("GOAL_CLAIM_GRAPH_CONTRACT_MISMATCH", "verification claim does not uniquely resolve from the active GoalContractV2", 409);
+    const authoritativeClaim = authoritativeMatches[0];
+
+    if (new Set(parsed.obligationIds).size !== parsed.obligationIds.length) {
+      throw domain("VERIFICATION_OBLIGATION_BINDING_INVALID", "verification obligation IDs must be unique", 409);
+    }
+    for (const obligationId of parsed.obligationIds) {
+      const obligations = contract.proofObligations.filter(candidate => candidate.obligationId === obligationId);
+      if (obligations.length !== 1) throw domain("VERIFICATION_OBLIGATION_BINDING_INVALID", "verification obligation does not resolve uniquely from the active GoalContractV2", 409);
+      const obligationClaimMatches = authoritativeClaims.filter(candidate => candidate.id === obligations[0].claimId || candidate.claimKey === obligations[0].claimId);
+      if (obligationClaimMatches.length !== 1 || obligationClaimMatches[0].id !== authoritativeClaim.id) {
+        throw domain("VERIFICATION_OBLIGATION_CLAIM_MISMATCH", "verification obligation is not bound to the exact authoritative claim", 409);
+      }
+    }
+
+    let executableVerifierBindings: ReturnType<typeof readGoalExecutableVerifierBindingsV1>;
+    try {
+      executableVerifierBindings = readGoalExecutableVerifierBindingsV1(contract);
+    } catch {
+      throw domain("GOAL_VERSION_CONTRACT_INVALID", "active GoalVersion executable verifier bindings are invalid", 409);
+    }
+    const bindingsByObligation = new Map(executableVerifierBindings?.bindings.map(binding => [binding.obligationId, binding]) ?? []);
+    for (const obligationId of parsed.obligationIds) {
+      const binding = bindingsByObligation.get(obligationId);
+      if (binding && (parsed.verifierId !== binding.verification.verifierId || parsed.verifierVersion !== binding.verification.verifierVersion)) {
+        throw domain("VERIFICATION_VERIFIER_BINDING_MISMATCH", "verification verifier identity does not match the active GoalContractV2 binding", 409);
+      }
+    }
+
     const evidenceRows = parsed.evidenceItemIds.length === 0 || !tx.evidenceItem?.findMany ? [] : await tx.evidenceItem.findMany({ where: { id: { in: [...parsed.evidenceItemIds] }, goalId: parsed.goalId, organizationId, workspaceId } });
     if (evidenceRows.length !== new Set(parsed.evidenceItemIds).size) throw domain("EVIDENCE_NOT_FOUND", "verification references evidence outside the Goal scope", 404);
+    if (evidenceRows.some((row: any) => canonicalJson(evidenceFromRow(row).scope) !== canonicalJson(authoritativeClaim.scope))) {
+      throw domain("VERIFICATION_SUBJECT_SCOPE_MISMATCH", "verification evidence scope must exactly match its active acceptance claim subject", 409);
+    }
     if (parsed.verifierId === CANDIDATE_INTEGRITY_VERIFIER_V1.verifierId) throw domain("CANDIDATE_INTEGRITY_VERIFICATION_CLOUD_OWNED", "the reserved candidate verifier tuple can only be issued by its validated producer", 409);
     if (evidenceRows.some((row: any) => row.evidenceClass === CANDIDATE_INTEGRITY_EVIDENCE_CLASS_V1)) throw domain("CANDIDATE_INTEGRITY_VERIFICATION_CLOUD_OWNED", "integrity verification is bound by the producer", 409);
     const now = Date.parse(parsed.evaluatedAt);
@@ -244,6 +283,14 @@ export async function linkGoalClaimEvidence(prisma: PrismaClient, input: Omit<Cl
     ]);
     if (!claim || !evidence || claim.goalId !== parsed.goalId || evidence.goalId !== parsed.goalId || claim.organizationId !== organizationId || evidence.organizationId !== organizationId || claim.workspaceId !== workspaceId || evidence.workspaceId !== workspaceId) throw domain("CLAIM_EVIDENCE_SCOPE_MISMATCH", "claim and evidence must share one Goal scope", 409);
     if (evidence.evidenceClass === CANDIDATE_INTEGRITY_EVIDENCE_CLASS_V1) throw domain("CANDIDATE_INTEGRITY_EDGE_CLOUD_OWNED", "integrity evidence links are bound by the producer", 409);
+    const { contract } = await readActiveGoalContractV2(tx, { goalId: parsed.goalId, organizationId, workspaceId });
+    const graphClaimRows = await tx.claim.findMany({ where: { goalId: parsed.goalId, organizationId, workspaceId }, orderBy: { createdAt: "asc" } });
+    const authoritativeClaims = projectionClaimsFromContract(contract, graphClaimRows.map(claimFromRow));
+    const authoritativeClaim = authoritativeClaims?.find(candidate => candidate.id === claim.id);
+    if (!authoritativeClaim) throw domain("GOAL_CLAIM_GRAPH_CONTRACT_MISMATCH", "claim does not uniquely resolve from the active GoalContractV2", 409);
+    if (canonicalJson(evidenceFromRow(evidence).scope) !== canonicalJson(authoritativeClaim.scope)) {
+      throw domain("CLAIM_EVIDENCE_SUBJECT_SCOPE_MISMATCH", "evidence scope must exactly match its active acceptance claim subject", 409);
+    }
     const created = await tx.claimEvidenceEdge.create({ data: { id: parsed.id, organizationId, workspaceId, goalId: parsed.goalId, claimId: parsed.claimId, evidenceItemId: parsed.evidenceItemId, relation: parsed.relation } });
     await touchGoal(tx, parsed.goalId, organizationId, workspaceId);
     return edgeFromRow(created);
@@ -296,11 +343,21 @@ function projectClaimEvidenceApplicability(input: {
       .sort((left, right) => Date.parse(right.evaluatedAt) - Date.parse(left.evaluatedAt));
     const latest = verifications[0];
     const evidenceIds = latest?.evidenceItemIds ?? [];
+    const latestEvidenceIds = latest
+      ? verifications.filter(verification => verification.evaluatedAt === latest.evaluatedAt).flatMap(verification => verification.evidenceItemIds)
+      : [];
     const unproven = (reason: string) => claimDependencyResult(claim.id, evidenceIds, obligationIds, "NOT_PROVEN", [reason]);
+    if (latest && latestEvidenceIds.length > 0) {
+      if (latestEvidenceIds.some(id => input.evidenceItems.filter(evidence => evidence.id === id).length !== 1)) return unproven("PROOF_EVIDENCE_CORRELATION_INVALID");
+      const proofEvidence = [...new Set(latestEvidenceIds)].map(id => input.evidenceItems.find(evidence => evidence.id === id)!);
+      if (proofEvidence.some(evidence => canonicalJson(evidence.scope) !== canonicalJson(claim.scope))) {
+        return claimDependencyResult(claim.id, evidenceIds, obligationIds, "INAPPLICABLE", ["PROOF_EVIDENCE_SUBJECT_SCOPE_MISMATCH"]);
+      }
+    }
     if (!obligations.length) return unproven("PROOF_OBLIGATION_CORRELATION_MISSING");
     if (!latest || evidenceIds.length === 0) return unproven("REQUIRED_PROOF_EVIDENCE_MISSING");
     if (verifications.filter(verification => verification.evaluatedAt === latest.evaluatedAt).length !== 1) return unproven("PROOF_VERIFICATION_CORRELATION_AMBIGUOUS");
-    if (new Set(evidenceIds).size !== evidenceIds.length || evidenceIds.some(id => input.evidenceItems.filter(evidence => evidence.id === id).length !== 1)) return unproven("PROOF_EVIDENCE_CORRELATION_INVALID");
+    if (new Set(evidenceIds).size !== evidenceIds.length) return unproven("PROOF_EVIDENCE_CORRELATION_INVALID");
     if (latest.epistemicState !== "SUPPORTED" || obligations.some(obligation => input.coverage.unresolvedObligationIds.includes(obligation.obligationId))) return unproven("REQUIRED_PROOF_OBLIGATION_NOT_PROVEN");
     const results = evidenceIds.map(id => input.dependencies.filter(result => result.evidenceId === id));
     if (results.some(matches => matches.length !== 1)) return unproven("PROOF_EVIDENCE_DEPENDENCY_FEED_MISSING");
@@ -444,6 +501,30 @@ export type GoalClaimCoverageReadback =
 
 function goalVersionDigest(payload: VersionedGoalContractPayload, schemaVersion: number): string {
   return createHash("sha256").update(canonicalGoalVersionBytes(payload, schemaVersion)).digest("hex");
+}
+
+async function readActiveGoalContractV2(tx: any, scope: { goalId: string; organizationId: string; workspaceId: string }): Promise<{ version: any; contract: GoalContractPayloadV2 }> {
+  if (!tx.goalVersion?.findFirst) throw domain("ACTIVE_GOAL_VERSION_UNAVAILABLE", "active GoalVersion lookup is required to resolve acceptance identity", 503);
+  const version = await tx.goalVersion.findFirst({
+    where: { goalId: scope.goalId, organizationId: scope.organizationId, workspaceId: scope.workspaceId, status: "ACTIVE" },
+    orderBy: { version: "desc" },
+  });
+  if (!version) throw domain("ACTIVE_GOAL_VERSION_UNAVAILABLE", "an active GoalVersion is required to resolve acceptance identity", 409);
+  if (version.goalId !== scope.goalId || version.organizationId !== scope.organizationId || version.workspaceId !== scope.workspaceId || version.status !== "ACTIVE") {
+    throw domain("GOAL_VERSION_SCOPE_MISMATCH", "active GoalVersion is outside the Goal scope", 409);
+  }
+  if (version.contractSchemaVersion !== 2) throw domain("GOAL_CONTRACT_V2_REQUIRED", "acceptance identity requires GoalContractV2", 409);
+  let parsed: VersionedGoalContractPayload;
+  try {
+    parsed = parseGoalContractPayloadByVersion(version.contractPayload, version.contractSchemaVersion);
+  } catch {
+    throw domain("GOAL_VERSION_CONTRACT_INVALID", "active GoalVersion contract is invalid", 409);
+  }
+  if (!("proofObligations" in parsed)) throw domain("GOAL_CONTRACT_V2_REQUIRED", "acceptance identity requires GoalContractV2", 409);
+  if (!/^[a-f0-9]{64}$/i.test(version.contractDigest ?? "") || goalVersionDigest(parsed, version.contractSchemaVersion) !== version.contractDigest.toLowerCase()) {
+    throw domain("GOAL_VERSION_CONTRACT_INVALID", "active GoalVersion contract digest is invalid", 409);
+  }
+  return { version, contract: parsed as GoalContractPayloadV2 };
 }
 
 function projectionClaimsFromContract(contract: GoalContractPayloadV2, graphClaims: readonly Claim[]): readonly Claim[] | null {
@@ -629,8 +710,10 @@ async function readGoalClaimGraphSnapshot(db: any, input: ReadGoalClaimGraphInpu
   };
   let goalGovernanceConvergence: GoalGovernanceConvergenceReadback = unprovenGoalGovernanceConvergence("ACTIVE_GOAL_VERSION_UNAVAILABLE");
   try {
-    const version = input.goalVersionId
-      ? await db.goalVersion?.findUnique?.({ where: { id: input.goalVersionId } })
+    const requestedVersionConflictsWithBinding = Boolean(context && input.goalVersionId && input.goalVersionId !== context.goalVersionId);
+    const requestedGoalVersionId = context?.goalVersionId ?? input.goalVersionId;
+    const version = requestedVersionConflictsWithBinding ? null : requestedGoalVersionId
+      ? await db.goalVersion?.findUnique?.({ where: { id: requestedGoalVersionId } })
       : await db.goalVersion?.findFirst?.({ where: { goalId: input.goalId, organizationId: input.organizationId, workspaceId: input.workspaceId, status: "ACTIVE" }, orderBy: { version: "desc" } });
     if (!version) {
       goalClaimCoverage = { state: "NOT_PROVEN", reason: "ACTIVE_GOAL_VERSION_UNAVAILABLE", goalVersionId: null, goalVersionDigest: null, semanticRevision: Number.isSafeInteger(goal.semanticRevision) ? goal.semanticRevision : null, projection: null };
@@ -638,6 +721,9 @@ async function readGoalClaimGraphSnapshot(db: any, input: ReadGoalClaimGraphInpu
     } else if (version.goalId !== input.goalId || version.organizationId !== input.organizationId || version.workspaceId !== input.workspaceId) {
       goalClaimCoverage = { state: "NOT_PROVEN", reason: "GOAL_VERSION_SCOPE_MISMATCH", goalVersionId: null, goalVersionDigest: null, semanticRevision: Number.isSafeInteger(goal.semanticRevision) ? goal.semanticRevision : null, projection: null };
       goalGovernanceConvergence = unprovenGoalGovernanceConvergence("GOAL_VERSION_SCOPE_MISMATCH");
+    } else if (version.status !== "ACTIVE") {
+      goalClaimCoverage = { state: "NOT_PROVEN", reason: "ACTIVE_GOAL_VERSION_UNAVAILABLE", goalVersionId: null, goalVersionDigest: null, semanticRevision: Number.isSafeInteger(goal.semanticRevision) ? goal.semanticRevision : null, projection: null };
+      goalGovernanceConvergence = unprovenGoalGovernanceConvergence("ACTIVE_GOAL_VERSION_UNAVAILABLE");
     } else if (version.contractSchemaVersion !== 2) {
       goalClaimCoverage = { state: "NOT_PROVEN", reason: "GOAL_CONTRACT_V2_REQUIRED", goalVersionId: version.id, goalVersionDigest: typeof version.contractDigest === "string" ? version.contractDigest : null, semanticRevision: Number.isSafeInteger(goal.semanticRevision) ? goal.semanticRevision : null, projection: null };
       goalGovernanceConvergence = unprovenGoalGovernanceConvergence("GOAL_CONTRACT_V2_REQUIRED");
@@ -921,14 +1007,6 @@ export async function scanGoalClaimGraphContradictions(
   return readGoalClaimGraph(db, { ...input, now: nowMs });
 }
 
-function obligationsFromContract(contract: VersionedGoalContractPayload): readonly GoalProofObligation[] {
-  if ("proofObligations" in contract) return contract.proofObligations;
-  return contract.acceptanceCriteria.map((criterion) => ({
-    obligationId: `${criterion.criterionId}:v1`, claimId: criterion.criterionId,
-    acceptableEvidenceClasses: ["VERIFICATION", "TEST", "ARTIFACT"], freshnessRequirement: "REQUIRED", independenceRequirement: "REQUIRED", completenessRequirement: criterion.required ? "REQUIRED" : "OPTIONAL",
-  }));
-}
-
 export interface GoalClosurePersistenceInput {
   organizationId: string;
   workspaceId: string;
@@ -952,23 +1030,16 @@ async function persistGoalClosureInTransaction(tx: any, input: GoalClosurePersis
   await resolveClosureAuthority(tx, input);
   await lockGoalForClosure(tx, input.goalId, input.organizationId, input.workspaceId);
   const goal = await scopeGoal(tx, input.goalId, input.organizationId, input.workspaceId);
-  let obligations: readonly GoalProofObligation[] = [];
-  let closureGoalVersionId = input.goalVersionId;
-  if (input.goalVersionId) {
-    const version = await tx.goalVersion.findUnique({ where: { id: input.goalVersionId } });
-    if (!version || version.goalId !== input.goalId || version.organizationId !== input.organizationId || version.workspaceId !== input.workspaceId) throw domain("GOAL_VERSION_NOT_FOUND", "GoalVersion is outside the Goal scope", 404);
-    try { obligations = obligationsFromContract(parseGoalContractPayloadByVersion(version.contractPayload, version.contractSchemaVersion)); } catch { throw domain("GOAL_VERSION_CONTRACT_INVALID", "GoalVersion contract is invalid", 409); }
-  } else {
-    // The closure graph already resolves the current ACTIVE GoalVersion. Use
-    // that same Cloud-owned version to retain every immutable proof obligation
-    // when callers omit the optional selector.
-    const version = await tx.goalVersion.findFirst?.({ where: { goalId: input.goalId, organizationId: input.organizationId, workspaceId: input.workspaceId, status: "ACTIVE" }, orderBy: { version: "desc" } });
-    if (version) {
-      closureGoalVersionId = version.id;
-      try { obligations = obligationsFromContract(parseGoalContractPayloadByVersion(version.contractPayload, version.contractSchemaVersion)); } catch { throw domain("GOAL_VERSION_CONTRACT_INVALID", "GoalVersion contract is invalid", 409); }
-    }
-  }
+  const { version: activeVersion, contract } = await readActiveGoalContractV2(tx, input);
+  if (input.goalVersionId && input.goalVersionId !== activeVersion.id) throw domain("GOAL_VERSION_NOT_ACTIVE", "closure must use the current active GoalVersion", 409);
+  let obligations: readonly GoalProofObligation[] = contract.proofObligations;
+  const closureGoalVersionId = activeVersion.id;
   const graph = await readGoalClaimGraph(tx, { ...input, goalVersionId: closureGoalVersionId });
+  if (graph.goalClaimCoverage.state !== "PROJECTED"
+    || graph.goalClaimCoverage.goalVersionId !== activeVersion.id
+    || graph.goalClaimCoverage.goalVersionDigest !== activeVersion.contractDigest.toLowerCase()) {
+    throw domain("GOAL_CLAIM_GRAPH_CONTRACT_MISMATCH", "closure requires the exact validated active GoalContractV2 claim projection", 409);
+  }
   let resourceBalances: readonly ResourceBalance[] = [];
   if (tx.resourceLedgerEntry?.findMany) {
     const rows = await tx.resourceLedgerEntry.findMany({ where: { organizationId: input.organizationId, workspaceId: input.workspaceId, goalId: input.goalId }, orderBy: { occurredAt: "asc" } });
@@ -986,9 +1057,18 @@ async function persistGoalClosureInTransaction(tx: any, input: GoalClosurePersis
       ?? graph.claims.find((claim) => claim.claimKey === obligation.claimId)?.id
       ?? obligation.claimId,
   }));
-  const result = evaluateGoalClosure({ ...input, ...graph, claimEvidenceEdges: graph.edges,
+  const evaluation = evaluateGoalClosure({ ...input, ...graph, claimEvidenceEdges: graph.edges,
     verifications: qualifyCandidateIntegrityVerifications(graph.verifications, graph.evidenceItems, graph.evidenceDependencyApplicability),
     proofObligations: obligations, resourceBalances });
+  const closureRelevantClaimIds = new Set(graph.claims
+    .filter(claim => claim.applicability === "APPLICABLE" && (claim.required || claim.criticality === "CRITICAL"))
+    .map(claim => claim.id));
+  const hasSubjectScopeMismatch = graph.claimEvidenceApplicability.some(result =>
+    closureRelevantClaimIds.has(result.claimId) && result.reasons.includes("PROOF_EVIDENCE_SUBJECT_SCOPE_MISMATCH"));
+  const result: GoalClosureEvaluation = hasSubjectScopeMismatch
+    ? { ...evaluation, disposition: "CLOSED_NOT_ACHIEVED", accepted: false,
+      reasonCodes: [...new Set([...evaluation.reasonCodes, "PROOF_EVIDENCE_SUBJECT_SCOPE_MISMATCH"])].sort() }
+    : evaluation;
   const closureAdmission = evaluateGoalClosureAdmission({ goalState: goal.status, closureAuthorityValid: true }, result.accepted);
   if (result.accepted && closureAdmission.decision !== "EXECUTABLE") {
     throw domain("GOAL_CLOSURE_ADMISSION_NOT_EXECUTABLE", `closure admission resolved to ${closureAdmission.decision}`, 409);

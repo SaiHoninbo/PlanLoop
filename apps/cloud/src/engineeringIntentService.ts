@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { PrismaClient } from "@prisma/client";
 import {
   ENGINEERING_INTENT_KIND,
+  buildProvenDonorEngineeringIntentV2AdmissionRevisionV1,
   canonicalGoalVersionBytes,
   engineeringIntentDigest,
   engineeringIntentToGoalContractPayloadV2,
@@ -18,6 +19,7 @@ import {
   type EngineeringProposalRequestedDisposition,
   type EngineeringIntent,
   type EngineeringIntentPayload,
+  type ProvenDonorEngineeringIntentAdmissionRequestV1,
   type GoalContractPayloadV2,
 } from "@planloop/shared-contracts";
 import {
@@ -27,6 +29,7 @@ import {
 } from "@planloop/shared-contracts";
 import { CloudDomainError } from "./errors.js";
 import { createEngineeringExecutionJobForLinkedIntent } from "./engineeringExecutionJobService.js";
+import { createGoalVersionInTransaction } from "./goalBindingService.js";
 
 type Db = PrismaClient & Record<string, any>;
 type Tx = Db;
@@ -45,6 +48,7 @@ export interface EngineeringIntentRevisionInput {
   expectedCurrentRevision: number;
   payload: unknown;
   payloadDigest: string;
+  provenDonorAdmission?: ProvenDonorEngineeringIntentAdmissionRequestV1;
   proposalDecision?: EngineeringProposalDecisionInput;
 }
 
@@ -83,6 +87,33 @@ export interface EngineeringIntentGoalLinkInput {
   goalId: string;
 }
 
+export interface EngineeringIntentGoalLinkForExecutionInput extends EngineeringIntentGoalLinkInput {
+  requestedPaths: readonly string[];
+}
+
+export interface EngineeringIntentGoalVersionCreateInput {
+  intentId: string;
+  organizationId: string;
+  workspaceId: string;
+  expectedCurrentRevision: number;
+  goalId: string;
+}
+
+export interface EngineeringIntentGoalVersionCreateReadback {
+  authority: "CLOUD_AUTHORITATIVE";
+  intentId: string;
+  intentRevision: number;
+  organizationId: string;
+  workspaceId: string;
+  goalId: string;
+  goalVersionId: string;
+  version: number;
+  status: "DRAFT" | "ACTIVE" | "SUPERSEDED" | "ARCHIVED";
+  contractSchemaVersion: number;
+  contractDigest: string;
+  created: boolean;
+}
+
 export interface EngineeringIntentReadback {
   authority: "CLOUD_AUTHORITATIVE";
   source: "CLOUD_CONTROL_PLANE";
@@ -105,6 +136,22 @@ export interface EngineeringIntentReadback {
     authority: "CLOUD_AUTHORITATIVE" | "NOT_PROVEN";
   };
   proposalDecision: EngineeringProposalDecisionReadback | null;
+  /** Present only when an executable Goal link materialized or reused a Desktop job. */
+  executionJob?: EngineeringIntentExecutionJobReadback;
+}
+
+export interface EngineeringIntentExecutionJobReadback {
+  jobId: string;
+  organizationId: string;
+  workspaceId: string;
+  intentId: string;
+  intentRevisionId: string;
+  goalId: string;
+  goalVersionId: string;
+  repositoryBindingId: string;
+  repositoryId: string;
+  targetDeviceId: string;
+  status: string;
 }
 
 const DIGEST_PATTERN = /^[a-f0-9]{64}$/u;
@@ -383,6 +430,9 @@ async function readbackInTransaction(tx: Tx, intentId: string, scope?: { organiz
 export async function createEngineeringIntent(prisma: PrismaClient, actorUserId: string, input: EngineeringIntentCreateInput): Promise<EngineeringIntentReadback> {
   const { payload, digest } = parsedPayload(input.payload, input.payloadDigest);
   if (payload.revisionIdentity.revisionNumber !== 1) domain("INTENT_REVISION_INVALID", "initial Engineering Intent revision must be 1", 400);
+  if (payload.version === 2 && (payload.provenDonorAdmissions?.length ?? 0) > 0) {
+    domain("INTENT_DONOR_ADMISSION_CONTEXT_REQUIRED", "donor admission decisions must be made against an existing Intent revision", 400);
+  }
   const intentId = assertIntentId(payload.intentId);
   const client = db(prisma);
   return (client.$transaction as any)(async (tx: Tx) => {
@@ -406,8 +456,13 @@ export async function createEngineeringIntent(prisma: PrismaClient, actorUserId:
 
 export async function appendEngineeringIntentRevision(prisma: PrismaClient, actorUserId: string, input: EngineeringIntentRevisionInput): Promise<EngineeringIntentReadback> {
   const intentId = assertIntentId(input.intentId);
-  const { payload, digest } = parsedPayload(input.payload, input.payloadDigest);
+  const parsedDraft = parsedPayload(input.payload, input.payloadDigest);
+  let payload = parsedDraft.payload;
+  let digest = parsedDraft.digest;
   if (payload.intentId !== intentId) domain("INTENT_ID_MISMATCH", "revision payload intentId does not match the requested Intent", 409);
+  if (input.provenDonorAdmission && payload.version !== 2) {
+    domain("INTENT_DONOR_ADMISSION_V2_REQUIRED", "proven donor admission requires an EngineeringIntent V2 revision draft", 400);
+  }
   if (!Number.isInteger(input.expectedCurrentRevision) || input.expectedCurrentRevision < 1) domain("INTENT_REVISION_INVALID", "expectedCurrentRevision must be positive", 400);
   const client = db(prisma);
   return (client.$transaction as any)(async (tx: Tx) => {
@@ -420,6 +475,24 @@ export async function appendEngineeringIntentRevision(prisma: PrismaClient, acto
     if (!current) domain("INTENT_READBACK_CONTRADICTION", "current Engineering Intent revision is missing", 503);
     const previous = parsedPayload(current.payload, current.payloadDigest).payload;
     if (previous.revisionIdentity.revisionNumber !== head.currentRevision) domain("INTENT_READBACK_CORRUPT", "current Engineering Intent revision number is corrupt", 503);
+    if (input.provenDonorAdmission) {
+      try {
+        payload = buildProvenDonorEngineeringIntentV2AdmissionRevisionV1({
+          previousIntent: previous,
+          revisionDraft: parsedDraft.payload,
+          provenDonorAdmission: input.provenDonorAdmission,
+        });
+        digest = engineeringIntentDigest(payload);
+      } catch {
+        domain("INTENT_DONOR_ADMISSION_INVALID", "proven donor admission must include a complete, current, explicit decision for each target semantic candidate", 400);
+      }
+    } else {
+      const previousAdmissions = previous.version === 2 ? previous.provenDonorAdmissions ?? [] : [];
+      const nextAdmissions = payload.version === 2 ? payload.provenDonorAdmissions ?? [] : [];
+      if (JSON.stringify(previousAdmissions) !== JSON.stringify(nextAdmissions)) {
+        domain("INTENT_DONOR_ADMISSION_CONTEXT_REQUIRED", "new donor admission decisions require the validated donor profile and explicit ACCEPT/REJECT request context", 400);
+      }
+    }
     if (payload.revisionIdentity.revisionNumber !== head.currentRevision + 1) domain("INTENT_REVISION_INVALID", "next Engineering Intent revision must increment by one", 409);
     if (head.currentState === "INTENT_READY" && !input.proposalDecision) {
       domain("PROPOSAL_DECISION_REQUIRED", "an Intent revision from INTENT_READY requires a persisted qualifying proposal decision", 409);
@@ -489,7 +562,69 @@ export async function readEngineeringIntent(prisma: PrismaClient, intentId: stri
   return (client.$transaction as any)((tx: Tx) => readbackInTransaction(tx, intentId, { organizationId, workspaceId }));
 }
 
-export async function linkEngineeringIntentGoal(prisma: PrismaClient, actorUserId: string, input: EngineeringIntentGoalLinkInput): Promise<EngineeringIntentReadback> {
+export async function createEngineeringIntentGoalVersion(
+  prisma: PrismaClient,
+  actorUserId: string,
+  input: EngineeringIntentGoalVersionCreateInput,
+): Promise<EngineeringIntentGoalVersionCreateReadback> {
+  const intentId = assertIntentId(input.intentId);
+  if (!Number.isInteger(input.expectedCurrentRevision) || input.expectedCurrentRevision < 1) domain("INTENT_REVISION_INVALID", "expectedCurrentRevision must be positive", 400);
+  const client = db(prisma);
+  return (client.$transaction as any)(async (tx: Tx) => {
+    const head = await lockHead(tx, intentId);
+    if (!head) domain("INTENT_NOT_FOUND", "Engineering Intent was not found", 404);
+    assertScope(head, input.organizationId, input.workspaceId);
+    if (head.currentRevision !== input.expectedCurrentRevision) domain("INTENT_REVISION_CONFLICT", "Engineering Intent head is stale; GoalVersion was not created", 409);
+    if (head.goalId && head.goalId !== input.goalId) domain("INTENT_GOAL_LINK_CONFLICT", "Engineering Intent is already linked to a different Goal", 409);
+    const revision = await tx.engineeringIntentRevision.findUnique({ where: { intentId_revisionNumber: { intentId: head.id, revisionNumber: head.currentRevision } } });
+    if (!revision) domain("INTENT_READBACK_CONTRADICTION", "current Engineering Intent revision is missing", 503);
+    const parsed = parsedPayload(revision.payload, revision.payloadDigest).payload;
+    if (parsed.state !== "INTENT_READY") domain("INTENT_NOT_READY", "GoalVersion creation requires INTENT_READY", 409);
+    if (parsed.version !== 2) domain("INTENT_GOAL_V2_REQUIRED", "donor-admitted GoalVersion creation requires EngineeringIntent V2", 409);
+    const goal = await tx.goal.findUnique({ where: { id: input.goalId } });
+    if (!goal) domain("GOAL_NOT_FOUND", "Goal was not found in workspace", 404);
+    assertScope(goal, input.organizationId, input.workspaceId, "GOAL_SCOPE_MISMATCH");
+    let contract: GoalContractPayloadV2;
+    try { contract = engineeringIntentToGoalContractPayloadV2(parsed); }
+    catch { domain("INTENT_GOAL_PROVENANCE_INVALID", "Intent cannot be compiled into its canonical Goal contract", 409); }
+    const policy = contract.verificationPolicy;
+    if (policy.source !== ENGINEERING_INTENT_KIND || policy.intentId !== head.id || policy.intentRevisionId !== revision.id) {
+      domain("INTENT_GOAL_PROVENANCE_INVALID", "compiled GoalVersion provenance does not reference the current Intent revision", 409);
+    }
+    const result = await createGoalVersionInTransaction(tx, {
+      goalId: input.goalId,
+      workspaceId: input.workspaceId,
+      actorUserId,
+      version: "NEXT",
+      contractPayload: contract,
+      contractSchemaVersion: GOAL_CONTRACT_SCHEMA_VERSION_V2,
+      status: "DRAFT",
+      reuseMatchingContract: true,
+    });
+    const goalVersion = result.goalVersion as any;
+    return {
+      authority: "CLOUD_AUTHORITATIVE",
+      intentId: head.id,
+      intentRevision: head.currentRevision,
+      organizationId: head.organizationId,
+      workspaceId: head.workspaceId,
+      goalId: goal.id,
+      goalVersionId: goalVersion.id,
+      version: goalVersion.version,
+      status: goalVersion.status,
+      contractSchemaVersion: goalVersion.contractSchemaVersion,
+      contractDigest: goalVersion.contractDigest,
+      created: result.created,
+    };
+  });
+}
+
+async function linkEngineeringIntentGoalInternal(
+  prisma: PrismaClient,
+  actorUserId: string,
+  input: EngineeringIntentGoalLinkInput | EngineeringIntentGoalLinkForExecutionInput,
+  createExecutionJob: boolean,
+): Promise<EngineeringIntentReadback> {
   const client = db(prisma);
   return (client.$transaction as any)(async (tx: Tx) => {
     const head = await lockHead(tx, assertIntentId(input.intentId));
@@ -510,6 +645,20 @@ export async function linkEngineeringIntentGoal(prisma: PrismaClient, actorUserI
     await assertLinkedGoalVersion(tx, head, revision, linkedGoal, contract, head.goalId === linkedGoal.id);
     const policy = contract.verificationPolicy;
     if (policy.source !== ENGINEERING_INTENT_KIND || policy.intentId !== head.id || policy.intentRevisionId !== revision.id) domain("INTENT_GOAL_PROVENANCE_INVALID", "GoalVersion provenance does not reference this Intent revision", 409);
+    let executionRequestedPaths: readonly string[] = [];
+    if (createExecutionJob) {
+      const requestedPaths = "requestedPaths" in input ? input.requestedPaths : [];
+      if (!Array.isArray(requestedPaths) || requestedPaths.length === 0) {
+        domain("EXECUTION_JOB_REQUESTED_PATHS_REQUIRED", "an execution Job requires a non-empty requested path set", 400);
+      }
+      const authoritativeRequestedPaths = parsed.requestedPaths ?? [];
+      const sortedRequestedPaths = [...requestedPaths].sort((left, right) => left < right ? -1 : left > right ? 1 : 0);
+      if (sortedRequestedPaths.length !== authoritativeRequestedPaths.length
+        || sortedRequestedPaths.some((path, index) => path !== authoritativeRequestedPaths[index])) {
+        domain("EXECUTION_JOB_REQUESTED_PATHS_MISMATCH", "execution Job requested paths must match the authoritative Intent revision", 409);
+      }
+      executionRequestedPaths = requestedPaths;
+    }
     // Re-linking the same Goal is a validated no-op.  This keeps the linkage
     // operation idempotent instead of advancing head timestamps or emitting
     // duplicate audit evidence for an already-authoritative relationship.
@@ -517,17 +666,53 @@ export async function linkEngineeringIntentGoal(prisma: PrismaClient, actorUserI
       await tx.engineeringIntent.update({ where: { id: head.id }, data: { goalId: linkedGoal.id, updatedAt: new Date() } });
       await appendAudit(tx, actorUserId, head.organizationId, head.id, "ENGINEERING_INTENT_GOAL_LINKED", { revision: head.currentRevision, revisionId: revision.id, goalId: linkedGoal.id });
     }
-    await createEngineeringExecutionJobForLinkedIntent(tx, {
-      organizationId: head.organizationId,
-      workspaceId: head.workspaceId,
-      actorMembershipId: input.actorMembershipId,
-      intentId: head.id,
-      intentRevisionId: revision.id,
-      goalId: linkedGoal.id,
-      requestedPaths: parsed.requestedPaths ?? [],
-    });
-    return readbackInTransaction(tx, head.id, input);
+    let executionJob: EngineeringIntentExecutionJobReadback | undefined;
+    if (createExecutionJob) {
+      const job = await createEngineeringExecutionJobForLinkedIntent(tx, {
+        organizationId: head.organizationId,
+        workspaceId: head.workspaceId,
+        actorMembershipId: input.actorMembershipId,
+        intentId: head.id,
+        intentRevisionId: revision.id,
+        goalId: linkedGoal.id,
+        requestedPaths: executionRequestedPaths,
+      });
+      if (!job) domain("EXECUTION_JOB_TARGET_UNAVAILABLE", "the linked Goal did not materialize an execution job", 503);
+      const jobReadback = {
+        jobId: job.id,
+        organizationId: job.organizationId,
+        workspaceId: job.workspaceId,
+        intentId: job.intentId,
+        intentRevisionId: job.intentRevisionId,
+        goalId: job.goalId,
+        goalVersionId: job.goalVersionId,
+        repositoryBindingId: job.repositoryBindingId,
+        repositoryId: job.repositoryId,
+        targetDeviceId: job.targetDeviceId,
+        status: job.status,
+      };
+      if (Object.values(jobReadback).some(value => typeof value !== "string" || value.trim().length === 0)
+        || jobReadback.organizationId !== head.organizationId
+        || jobReadback.workspaceId !== head.workspaceId
+        || jobReadback.intentId !== head.id
+        || jobReadback.intentRevisionId !== revision.id
+        || jobReadback.goalId !== linkedGoal.id) {
+        domain("EXECUTION_JOB_IDENTITY_CONFLICT", "the materialized execution job does not match the authoritative Intent and Goal", 409);
+      }
+      executionJob = jobReadback as EngineeringIntentExecutionJobReadback;
+    }
+    const readback = await readbackInTransaction(tx, head.id, input);
+    return executionJob ? { ...readback, executionJob } : readback;
   });
+}
+
+export async function linkEngineeringIntentGoal(prisma: PrismaClient, actorUserId: string, input: EngineeringIntentGoalLinkForExecutionInput): Promise<EngineeringIntentReadback> {
+  return linkEngineeringIntentGoalInternal(prisma, actorUserId, input, true);
+}
+
+/** PM semantic admission links a fully verified active GoalVersion without requiring a Desktop execution target. */
+export async function admitEngineeringIntentGoal(prisma: PrismaClient, actorUserId: string, input: EngineeringIntentGoalLinkInput): Promise<EngineeringIntentReadback> {
+  return linkEngineeringIntentGoalInternal(prisma, actorUserId, input, false);
 }
 
 export function projectPmBootstrap(readback: EngineeringIntentReadback): EngineeringIntentBootstrapContext {

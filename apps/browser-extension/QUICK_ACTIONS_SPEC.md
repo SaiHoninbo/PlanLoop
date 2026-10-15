@@ -8,10 +8,10 @@ Each quick action has a stable `id`, a short `displayLabel` for the toolbar, a c
 
 ## Two-part button semantics
 
-- The ordinary Quick Action's main label is **fill the full prompt and send it**.
-- Its right secondary control is **fill the full prompt only; do not send**.
-- The pink clipboard button's main label is **paste clipboard content and send it**.
-- Its right secondary control is **paste clipboard content only; do not send**.
+- The ordinary Quick Action's main label is **fill the full prompt only; do not send**.
+- Its right secondary control uses the **↵ send affordance** and fills the full prompt before sending it.
+- The pink clipboard button's main label is **paste clipboard content only; do not send**.
+- Its right secondary control uses the **↵ send affordance** and pastes clipboard content before sending it.
 - The clipboard button remains outside ordinary-action usage counts, pinning, and sorting.
 
 ## Toolbar and ordering

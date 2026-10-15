@@ -536,6 +536,11 @@ export async function readAuthoritativeEngineeringWorkStatus(
   if (jobRow && (jobRow.organizationId !== input.organizationId || jobRow.workspaceId !== input.workspaceId || jobRow.intentId !== intent.intent.id || jobRow.goalId !== intent.goal.linkedGoalId)) {
     throw new CloudDomainError("EXECUTION_JOB_STATUS_BINDING_MISMATCH", "the persisted execution job does not match the requested Intent scope", 409);
   }
+  // Candidate identity remains persisted for custody release, but is not part
+  // of the public work-status terminal-result contract.
+  const terminalResultForReadback = jobRow?.terminalResult && typeof jobRow.terminalResult === "object" && !Array.isArray(jobRow.terminalResult)
+    ? Object.fromEntries(Object.entries(jobRow.terminalResult).filter(([key]) => key !== "candidateContentDigest"))
+    : jobRow?.terminalResult ?? null;
   const executionJob: EngineeringWorkStatusReadback["executionJob"] = jobRow ? {
     jobId: jobRow.id,
     status: jobRow.status,
@@ -554,7 +559,7 @@ export async function readAuthoritativeEngineeringWorkStatus(
     claimedAt: jobRow.claimedAt ? new Date(jobRow.claimedAt).toISOString() : null,
     startedAt: jobRow.startedAt ? new Date(jobRow.startedAt).toISOString() : null,
     terminalAt: jobRow.terminalAt ? new Date(jobRow.terminalAt).toISOString() : null,
-    terminalResult: jobRow.terminalResult as Record<string, unknown> | null,
+    terminalResult: terminalResultForReadback as Record<string, unknown> | null,
   } : null;
   let binding: AuthoritativeGoalRepoBindingReadback | null = null;
   const explicitV2 = input.proofVersion === "V2";

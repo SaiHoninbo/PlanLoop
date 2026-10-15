@@ -1,5 +1,6 @@
 import {
   parseProvenDonorProfileV1,
+  projectProvenDonorTargetSemanticCandidateIdentitiesV1,
   type ProvenDonorProfileV1,
   type ProvenDonorEvidenceRefV1,
   type ProvenDonorDispositionV1,
@@ -41,6 +42,8 @@ export interface ProvenDonorAccelerationProjectionV1 {
 /** Projects donor provenance into candidates only; it grants no target authority. */
 export function projectProvenDonorAccelerationV1(input: unknown): ProvenDonorAccelerationProjectionV1 {
   const profile = parseProvenDonorProfileV1(input);
+  const candidateIdentitySet = projectProvenDonorTargetSemanticCandidateIdentitiesV1(profile);
+  const candidateIds = new Set(candidateIdentitySet.candidateIds);
   const ownershipByCapability = new Map(profile.ownershipMappings.map(mapping => [mapping.capabilityId, mapping]));
   const deltaByCapability = new Map(profile.adaptationDeltas.map(delta => [delta.capabilityId, delta]));
   const capabilityById = new Map(profile.capabilities.map(capability => [capability.capabilityId, capability]));
@@ -62,9 +65,10 @@ export function projectProvenDonorAccelerationV1(input: unknown): ProvenDonorAcc
   const targetSemanticCandidates = profile.semanticProvenance.flatMap(semantic => {
     const capability = capabilityById.get(semantic.capabilityId)!;
     const ownership = ownershipByCapability.get(semantic.capabilityId)!;
-    if (capability.disposition === "REJECT" || !capability.targetCapabilityId || !ownership.targetOwnerId) return [];
+    const candidateId = `donor:${profile.donorSourceIdentity.repositoryId}@${profile.donorSourceIdentity.revision}:${semantic.semanticId}`;
+    if (!candidateIds.has(candidateId) || capability.disposition === "REJECT" || !capability.targetCapabilityId || !ownership.targetOwnerId) return [];
     return [{
-      candidateId: `donor:${profile.donorSourceIdentity.repositoryId}@${profile.donorSourceIdentity.revision}:${semantic.semanticId}`,
+      candidateId,
       donorSemanticId: semantic.semanticId,
       statement: semantic.statement,
       semanticKind: semantic.semanticKind,

@@ -36,6 +36,7 @@ export const CAPABILITY_OPERATION_REQUIREMENTS = Object.freeze({
   "pm.planloop_pm_context_get": "CLOUD_SYNC",
   "pm.planloop_engineering_intent_create": "CLOUD_SYNC",
   "pm.planloop_engineering_intent_revision_append": "CLOUD_SYNC",
+  "pm.planloop_engineering_intent_goal_link_for_execution": "CLOUD_SYNC",
   "runtime.source_mutation": "LOCAL_SOURCE_WRITE",
   "runtime.test_build": "TEST_BUILD",
   // AUTO_REPAIR is deliberately compositional: it never implies the source

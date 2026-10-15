@@ -35,10 +35,11 @@ struct PlanLoopDesktopApp: App {
     }
 
     var body: some Scene {
-        WindowGroup("PlanLoop Desktop", id: "main") {
+        Window("PlanLoop Desktop", id: "main") {
             ContentView(store: store)
                 .frame(minWidth: 900, minHeight: 620)
         }
+        .defaultSize(width: 1040, height: 720)
         .commands {
             CommandGroup(after: .newItem) {
                 Button("加入專案") { store.addFolders() }
@@ -49,9 +50,10 @@ struct PlanLoopDesktopApp: App {
             }
         }
 
-        MenuBarExtra("PlanLoop", systemImage: "lock.shield") {
+        MenuBarExtra("PlanLoop", systemImage: store.productReadiness.systemImage) {
             MenuBarView(store: store)
         }
+        .menuBarExtraStyle(.window)
     }
 }
 

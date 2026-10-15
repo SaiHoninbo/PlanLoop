@@ -114,6 +114,7 @@ model User {
   nativeHumanAuthChallenges HumanAuthChallenge[] @relation("NativeHumanAuthChallengeUsers")
   passwordCredential PasswordCredential?
   engineeringExecutionPmAcceptances EngineeringExecutionPmAcceptance[] @relation("EngineeringExecutionPmAcceptanceActors")
+  approvedDeploymentIdentities ApprovedDeploymentIdentity[] @relation("ApprovedDeploymentIdentityApprover")
 }
 
 /// Versioned, one-to-one PlanLoop password factor. Raw passwords are never
@@ -159,6 +160,7 @@ model Organization {
   engineeringExecutionJobs EngineeringExecutionJob[]
   engineeringExecutionPmAcceptances EngineeringExecutionPmAcceptance[]
   acceptedCandidateEscrowAuthorities AcceptedCandidateEscrowAuthority[]
+  approvedDeploymentIdentities ApprovedDeploymentIdentity[]
   repositoryAliases RepositoryAlias[]
   deviceRepositoryLocations DeviceRepositoryLocation[]
   goalLifecycleDispositions GoalLifecycleDisposition[]
@@ -309,6 +311,7 @@ model Workspace {
   engineeringExecutionJobs EngineeringExecutionJob[]
   engineeringExecutionPmAcceptances EngineeringExecutionPmAcceptance[]
   acceptedCandidateEscrowAuthorities AcceptedCandidateEscrowAuthority[]
+  approvedDeploymentIdentities ApprovedDeploymentIdentity[]
   capabilityPolicy WorkspaceCapabilityPolicy?
   capabilityPolicyOverrides WorkspaceCapabilityPolicyOverride[]
   claims Claim[]
@@ -1703,7 +1706,41 @@ model AuditEvent {
   acceptedCandidateEscrowAuthority AcceptedCandidateEscrowAuthority? @relation("AcceptedCandidateEscrowAuthorityAudit")
   externalDurableEscrowAdmission ExternalDurableEscrowAdmission? @relation("ExternalDurableEscrowAdmissionAudit")
   expectedCommitTreeAuthority ExpectedCommitTreeAuthority? @relation("ExpectedCommitTreeAuthorityAudit")
+  approvedDeploymentIdentity ApprovedDeploymentIdentity? @relation("ApprovedDeploymentIdentityAudit")
   @@index([organizationId, createdAt])
+}
+
+/// Immutable, human-admin approved production deployment identity. Runtime
+/// self-report and Deployment Custody remain separate evidence inputs; this
+/// table records the independent approval that Desktop compares with runtime.
+model ApprovedDeploymentIdentity {
+  id                        String   @id @default(uuid()) @db.Uuid
+  schemaVersion             Int      @default(1)
+  organizationId            String   @db.Uuid
+  workspaceId               String   @db.Uuid
+  approvedByUserId          String   @db.Uuid
+  providerId                String
+  projectId                 String
+  projectName               String
+  environmentId             String
+  environmentName           String
+  serviceId                 String
+  serviceName               String
+  deploymentId              String
+  commitSha                 String
+  branch                    String
+  identityDigest            String
+  sourceCustodyRecordDigest String
+  recordDigest              String
+  auditEventId              String   @unique(map: "ApprovedDeploymentIdentity_audit_event_key") @db.Uuid
+  approvedAt                DateTime
+  createdAt                 DateTime @default(now())
+  organization              Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "ApprovedDeploymentIdentity_organization_fk")
+  workspace                 Workspace @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict, onUpdate: Restrict, map: "ApprovedDeploymentIdentity_workspace_fk")
+  approvedByUser            User @relation("ApprovedDeploymentIdentityApprover", fields: [approvedByUserId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "ApprovedDeploymentIdentity_approver_fk")
+  auditEvent                AuditEvent @relation("ApprovedDeploymentIdentityAudit", fields: [auditEventId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "ApprovedDeploymentIdentity_audit_event_fk")
+  @@unique([organizationId, workspaceId, identityDigest, sourceCustodyRecordDigest], map: "ApprovedDeploymentIdentity_idempotency_key")
+  @@index([organizationId, workspaceId, providerId, environmentName, serviceName, createdAt], map: "ApprovedDeploymentIdentity_scope_time_idx")
 }
 
 /// Platform-level one-time guard. It intentionally has no foreign keys to the

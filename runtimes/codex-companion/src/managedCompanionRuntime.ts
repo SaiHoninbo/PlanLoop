@@ -9,7 +9,9 @@ import type {
 } from "./authenticatedTrustedOperatorRuntimeComposition.js";
 import {
   ContinuationCoordinator,
+  evaluateContinuation,
   type ContinuationCoordinatorInput,
+  type ContinuationEvaluation,
   type ContinuationAccelerationShadowInputV1,
   type ContinuationNoNewEvidenceInputV1,
   type ContinuationImpactScopedVerificationInputV1,
@@ -24,6 +26,14 @@ import { resolveVerifiedBundledCodexRuntime, type BundledCodexRuntimeErrorCode }
 import { CodexAppServerProcess, type CodexAppServerTransport } from "./codexAppServerProcess.js";
 import { GitIsolatedWorkspaceProvider, type GitCommandRunner } from "./isolatedWorkspace.js";
 import type { ManagedExecutionWorkspaceContext } from "./managedExecutionWorkspace.js";
+import {
+  createUiSemanticImpactProductWiredProviderV1,
+  type UiSemanticImpactProductReadbackProviderV1,
+} from "./uiSemanticImpactProductWiringV1.js";
+import type {
+  PlanLoopGovernanceBinding,
+  PlanLoopGovernanceCheckpoint,
+} from "./planloopGovernanceBinding.js";
 
 /**
  * Owner-supplied continuation wiring for the real Companion execution path.
@@ -47,9 +57,20 @@ export interface ManagedCompanionContinuationInput {
   readonly semanticProgressProvider?: ContinuationNoNewEvidenceInputV1;
   /** Optional ACC-3 projection; absent product mappings stay NOT_PROVEN. */
   readonly impactScopedVerificationProvider?: ContinuationImpactScopedVerificationInputV1;
+  /** Optional exact GoalContractV2 and complete source-change readbacks used by the existing ACC-3 producer. */
+  readonly uiSemanticImpactProductReadbackProvider?: UiSemanticImpactProductReadbackProviderV1;
   readonly runner: (lane: ContinuationLane) => Promise<LaneRunResult>;
   readonly checkpointStore?: FileContinuationCheckpointStore;
   readonly materialAuthorizationStore?: FileMaterialAuthorizationStore;
+  /**
+   * Owner-provided read of the existing governance-bound checkpoint and the
+   * existing governance binding that performs fresh readback and safe rebind.
+   * Companion does not own a second cursor or authority path.
+   */
+  readonly resume?: {
+    readonly readCheckpoint: () => Promise<PlanLoopGovernanceCheckpoint | null>;
+    readonly governanceBinding: PlanLoopGovernanceBinding;
+  };
   readonly now?: () => Date;
   readonly maxTurns?: number;
 }
@@ -240,6 +261,10 @@ export interface ManagedCompanionRuntime {
   readonly recoverPending: AuthenticatedTrustedOperatorRuntimeComposition["recoverPending"];
   /** Existing continuation engine driven through the product execution owner. */
   readonly continueUntilStop?: () => Promise<ContinuationRunResult>;
+  /** Resume through the existing governance-safe PlanLoop binding when configured. */
+  readonly resumeFromCheckpoint?: () => Promise<ContinuationRunResult>;
+  /** Pure read-only closeout evaluation; never runs a lane or writes a checkpoint. */
+  readonly evaluateContinuationCloseout?: () => ContinuationEvaluation;
 }
 
 /** Construct only the local source-mutation ingress; no material channels are created. */
@@ -310,12 +335,33 @@ export function createManagedCompanionRuntime(
       input.continuation!.maxTurns ?? 32,
     )
     : undefined;
+  const resumeFromCheckpoint = input.continuation?.resume && continuationInput
+    ? async (): Promise<ContinuationRunResult> => {
+      const resume = input.continuation!.resume!;
+      const checkpoint = await resume.readCheckpoint();
+      if (!checkpoint) throw new Error("MANAGED_COMPANION_RESUME_CHECKPOINT_NOT_FOUND");
+      return resume.governanceBinding.resumeFromCheckpoint(
+        checkpoint,
+        continuationInput!.authority,
+        continuationInput!.request,
+        input.continuation!.runner,
+      );
+    }
+    : undefined;
+  const evaluateContinuationCloseout = input.continuation
+    ? (): ContinuationEvaluation => evaluateContinuation(
+      input.continuation!.input,
+      input.continuation!.now?.() ?? new Date(),
+    )
+    : undefined;
 
   return Object.freeze({
     ingress: live.ingress,
     execute: trustedOperatorRuntime.execute,
     recoverPending: trustedOperatorRuntime.recoverPending,
     ...(continueUntilStop ? { continueUntilStop } : {}),
+    ...(resumeFromCheckpoint ? { resumeFromCheckpoint } : {}),
+    ...(evaluateContinuationCloseout ? { evaluateContinuationCloseout } : {}),
   });
 }
 
@@ -375,7 +421,13 @@ function managedContinuationInputWithAccelerationProvider(
     get: () => continuation.semanticProgressProvider,
   });
   Object.defineProperty(governedInput, "accelerationDeltaVerificationV1", {
-    get: () => continuation.impactScopedVerificationProvider,
+    get: () => {
+      const impactProvider = continuation.impactScopedVerificationProvider;
+      const uiReadbacks = continuation.uiSemanticImpactProductReadbackProvider;
+      return impactProvider && uiReadbacks
+        ? createUiSemanticImpactProductWiredProviderV1(impactProvider, uiReadbacks)
+        : impactProvider;
+    },
   });
   return governedInput;
 }

@@ -52,7 +52,7 @@ import {
 import { exchangeValidatedPluginHumanIdentity } from "./pluginHumanBearerExchangeService.js";
 import { batchDeleteProjectCards, createProject, createProjectCard, listProjectCards, listProjects } from "./projectsService.js";
 import { getGoalVclt } from "./vcltService.js";
-import { appendEngineeringIntentRevision, createEngineeringIntent, linkEngineeringIntentGoal, projectPmBootstrap, readEngineeringIntent, recordEngineeringProposalDecision } from "./engineeringIntentService.js";
+import { admitEngineeringIntentGoal, appendEngineeringIntentRevision, createEngineeringIntent, createEngineeringIntentGoalVersion, linkEngineeringIntentGoal, projectPmBootstrap, readEngineeringIntent, recordEngineeringProposalDecision } from "./engineeringIntentService.js";
 import { createGoalClaim, evaluateAndPersistGoalClosure, linkGoalClaimEvidence, readGoalClaimGraph, recordGoalEvidence, recordGoalVerification, scanGoalClaimGraphContradictions } from "./claimEvidenceService.js";
 import { appendResourceLedgerEntry, readGoalResourceBalances } from "./resourceLedgerService.js";
 import { readAuthoritativeEngineeringWorkStatus } from "./engineeringWorkStatusService.js";
@@ -91,6 +91,8 @@ import { readDeploymentCustody, type DeploymentCustodyStore } from "./deployment
 import type { NativeIdentityStateReader } from "./nativeIdentityStateService.js";
 import type { FirstUserEligibilityReader } from "./firstUserEligibilityService.js";
 import { parseRuntimeBuildIdentityArtifact } from "./runtimeBuildIdentity.js";
+import { createRuntimeDeploymentIdentityV1, parseDeploymentIdentityV1, parseRuntimeDeploymentIdentityV1 } from "@planloop/shared-contracts";
+import type { ApprovedDeploymentIdentityStore } from "./approvedDeploymentIdentityService.js";
 
 const uuid = z.string().uuid();
 const enrollmentSchema = z.object({
@@ -388,9 +390,12 @@ const engineeringProposalDecisionSchema = z.object({
   proposalSource: z.string().trim().min(1).max(256).nullable().optional(),
 }).strict();
 const engineeringProposalDecisionRecordSchema = z.object({ organizationId: uuid, workspaceId: uuid, expectedCurrentRevision: z.number().int().positive(), proposalDigest: z.string().regex(/^[a-f0-9]{64}$/i), proposalDecision: engineeringProposalDecisionSchema }).strict();
-const engineeringIntentRevisionSchema = z.object({ organizationId: uuid, workspaceId: uuid, expectedCurrentRevision: z.number().int().positive(), payload: z.unknown(), payloadDigest: z.string().regex(/^[a-f0-9]{64}$/i), proposalDecision: engineeringProposalDecisionSchema.optional() }).strict();
+const provenDonorAdmissionSchema = z.object({ profile: z.unknown(), decisions: z.array(z.unknown()).max(256) }).strict();
+const engineeringIntentRevisionSchema = z.object({ organizationId: uuid, workspaceId: uuid, expectedCurrentRevision: z.number().int().positive(), payload: z.unknown(), payloadDigest: z.string().regex(/^[a-f0-9]{64}$/i), provenDonorAdmission: provenDonorAdmissionSchema.optional(), proposalDecision: engineeringProposalDecisionSchema.optional() }).strict();
 const engineeringIntentReadbackQuerySchema = z.object({ workspaceId: uuid }).strict();
 const engineeringIntentGoalLinkSchema = z.object({ organizationId: uuid, workspaceId: uuid, expectedCurrentRevision: z.number().int().positive(), goalId: uuid }).strict();
+const engineeringIntentGoalLinkForExecutionSchema = engineeringIntentGoalLinkSchema.extend({ requestedPaths: z.array(z.string().min(1).max(4_096)).min(1).max(64) }).strict();
+const engineeringIntentGoalVersionCreateSchema = engineeringIntentGoalLinkSchema;
 const engineeringWorkStatusQuerySchema = z.object({
   workspaceId: uuid,
   sessionId: uuid,
@@ -685,6 +690,10 @@ export interface CloudAppDependencies {
   deploymentCustody?: DeploymentCustodyStore;
   /** Read-only build identity loaded from the immutable runtime image artifact. */
   runtimeBuildIdentity?: unknown;
+  /** Provider-neutral actual deployment identity projected from build artifact plus runtime platform metadata. */
+  runtimeDeploymentIdentity?: unknown;
+  /** Human-admin approved deployment identity, stored separately from runtime self-report and custody evidence. */
+  approvedDeploymentIdentity?: ApprovedDeploymentIdentityStore;
   /** Fixed-scope, redacted native identity readback behind the existing operator trust root. */
   nativeIdentityState?: NativeIdentityStateReader;
   /** Fixed-scope, redacted first-user graph eligibility readback. */
@@ -786,7 +795,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       if (!dependencies.cloudAdministrationPrisma || !dependencies.resolveFreshSessionWorkspaces) {
         throw new CloudDomainError("RUNTIME_NOT_READY", "runtime identity readback is not configured", 503);
       }
-      z.object({}).strict().parse(request.query);
+      const query = z.object({ workspaceId: uuid }).strict().parse(request.query);
       const identity = await validateHumanBearer(request, dependencies);
       const resolution = await dependencies.resolveFreshSessionWorkspaces(identity);
       if (
@@ -805,6 +814,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       }
       const candidate = resolution.workspaces.find((workspace) =>
         workspace.organizationId === identity.organizationId
+        && workspace.workspaceId === query.workspaceId
         && workspace.status === "ACTIVE"
         && ["workspace_owner", "workspace_admin"].includes(workspace.role),
       );
@@ -821,14 +831,114 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
       }
       const buildIdentity = parseRuntimeBuildIdentityArtifact(dependencies.runtimeBuildIdentity);
+      const runtimeDeploymentIdentity = dependencies.runtimeDeploymentIdentity === undefined
+        ? createRuntimeDeploymentIdentityV1(null)
+        : parseRuntimeDeploymentIdentityV1(dependencies.runtimeDeploymentIdentity);
+      const approvedDeploymentIdentity = dependencies.approvedDeploymentIdentity
+        ? await dependencies.approvedDeploymentIdentity.read(identity.organizationId, query.workspaceId)
+        : null;
+      const identityMatchStatus = runtimeDeploymentIdentity?.status !== "PROVEN"
+        ? "ACTUAL_UNPROVEN"
+        : approvedDeploymentIdentity?.status !== "APPROVED"
+          ? "NOT_APPROVED"
+          : runtimeDeploymentIdentity.identityDigest === approvedDeploymentIdentity.identityDigest
+            ? "MATCH"
+            : "MISMATCH";
       return reply.send({
         service: "planloop-cloud",
         commitSha: buildIdentity.commitSha,
         branch: buildIdentity.branch,
         buildIdentityStatus: buildIdentity.status,
+        actualIdentity: runtimeDeploymentIdentity,
+        approvedDeploymentIdentity,
+        identityMatchStatus,
       });
     } catch (error) {
       const domain = asCloudError(error, "RUNTIME_IDENTITY_READBACK_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post("/v1/admin/runtime/approved-deployment-identity", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      assertCloudAdministrationMutationOrigin(request);
+      if (!dependencies.approvedDeploymentIdentity || !dependencies.deploymentCustody || !dependencies.cloudAdministrationPrisma || !dependencies.resolveFreshSessionWorkspaces) {
+        throw new CloudDomainError("RUNTIME_NOT_READY", "approved deployment identity authority is not configured", 503);
+      }
+      const body = z.object({ workspaceId: uuid, identity: z.unknown() }).strict().parse(request.body);
+      const identity = await validateHumanBearer(request, dependencies);
+      const resolution = await dependencies.resolveFreshSessionWorkspaces(identity);
+      if (
+        !["NEW_ONLY", "OLD_ONLY"].includes(resolution.identityResolution)
+        || resolution.truncated
+        || !resolution.userId
+        || identity.organizationId.length === 0
+      ) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an exact active workspace administrator identity is required", 403);
+      }
+      const user = await (dependencies.cloudAdministrationPrisma as any).user.findUnique({
+        where: { id: resolution.userId },
+        select: { id: true, active: true },
+      });
+      if (!user?.active || user.id !== resolution.userId) {
+        throw new CloudDomainError("HUMAN_AUTH_IDENTITY_NOT_PROVISIONED", "the identity is not provisioned for PlanLoop Cloud", 403);
+      }
+      const candidate = resolution.workspaces.find((workspace) =>
+        workspace.organizationId === identity.organizationId
+        && workspace.workspaceId === body.workspaceId
+        && workspace.status === "ACTIVE"
+        && ["workspace_owner", "workspace_admin"].includes(workspace.role),
+      );
+      if (!candidate) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (
+        !membership.membershipActive
+        || !membership.membershipId
+        || !membership.userId
+        || membership.membershipId !== candidate.membershipId
+        || membership.userId !== user.id
+        || !["workspace_owner", "workspace_admin"].includes(membership.role)
+      ) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      }
+
+      const deploymentIdentity = parseDeploymentIdentityV1(body.identity);
+      if (
+        deploymentIdentity.providerId !== "RAILWAY"
+        || deploymentIdentity.projectName !== "PlanLoop-Cloud"
+        || deploymentIdentity.environmentName !== "production"
+        || deploymentIdentity.serviceName !== "planloop-cloud"
+        || deploymentIdentity.branch !== "main"
+      ) {
+        throw new CloudDomainError("APPROVED_DEPLOYMENT_IDENTITY_SCOPE_REJECTED", "only the canonical Railway production deployment may be approved", 400);
+      }
+      const custody = await readDeploymentCustody(dependencies.deploymentCustody, {
+        organizationId: identity.organizationId,
+        deploymentId: deploymentIdentity.deploymentId,
+        sourceCommit: deploymentIdentity.commitSha,
+      });
+      if (
+        !custody
+        || custody.classification !== "COMPLETE"
+        || custody.deploymentId !== deploymentIdentity.deploymentId
+        || custody.environment !== "production"
+        || custody.service !== "planloop-cloud"
+        || custody.sourceCommit !== deploymentIdentity.commitSha
+        || !custody.sourceTree
+      ) {
+        throw new CloudDomainError("DEPLOYMENT_CUSTODY_NOT_APPROVABLE", "complete matching deployment custody evidence is required", 409);
+      }
+      const approved = await dependencies.approvedDeploymentIdentity.approve({
+        organizationId: identity.organizationId,
+        workspaceId: body.workspaceId,
+        approvedByUserId: user.id,
+        identity: deploymentIdentity,
+        sourceCustodyRecordDigest: custody.recordDigest,
+      });
+      return reply.code(201).send(approved);
+    } catch (error) {
+      const domain = asCloudError(error, "APPROVED_DEPLOYMENT_IDENTITY_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });
@@ -2503,12 +2613,54 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     }
   });
 
-  app.post<{ Params: { intentId: string } }>("/v1/engineering-intents/:intentId/goal-link", async (request, reply) => {
+  app.post<{ Params: { intentId: string } }>("/v1/engineering-intents/:intentId/goal-versions", async (request, reply) => {
+    try {
+      if (!dependencies.engineeringIntentPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "Engineering Intent persistence is not configured", 503);
+      if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "Goal persistence is not configured", 503);
+      const params = { intentId: engineeringIntentIdSchema.parse(request.params.intentId) };
+      const body = engineeringIntentGoalVersionCreateSchema.parse(request.body);
+      const identity = await validateHumanBearer(request, dependencies);
+      if (identity.organizationId !== body.organizationId) throw new CloudDomainError("ORGANIZATION_MISMATCH", "human identity is not in the requested organization", 403);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (!membership.membershipActive || !membership.userId || !["workspace_owner", "workspace_admin"].includes(membership.role)) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      const result = await createEngineeringIntentGoalVersion(dependencies.engineeringIntentPrisma, membership.userId, { ...body, intentId: params.intentId });
+      return reply.code(result.created ? 201 : 200).send(result);
+    } catch (error) {
+      const domain = asCloudError(error, "ENGINEERING_INTENT_GOAL_VERSION_CREATE_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  // PM admission is deliberately separate from executable Goal linking: it
+  // validates the same authoritative Intent/GoalVersion contract but does
+  // not require or create a Desktop execution target.
+  app.post<{ Params: { intentId: string } }>("/v1/engineering-intents/:intentId/goal-admission", async (request, reply) => {
     try {
       if (!dependencies.engineeringIntentPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "Engineering Intent persistence is not configured", 503);
       if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "Goal persistence is not configured", 503);
       const params = { intentId: engineeringIntentIdSchema.parse(request.params.intentId) };
       const body = engineeringIntentGoalLinkSchema.parse(request.body);
+      const identity = await validateHumanBearer(request, dependencies);
+      if (identity.organizationId !== body.organizationId) throw new CloudDomainError("ORGANIZATION_MISMATCH", "human identity is not in the requested organization", 403);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (!membership.membershipActive || !membership.userId || !membership.membershipId || !["workspace_owner", "workspace_admin"].includes(membership.role)) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      return reply.send(await admitEngineeringIntentGoal(dependencies.engineeringIntentPrisma, membership.userId, {
+        ...body,
+        intentId: params.intentId,
+        actorMembershipId: membership.membershipId,
+      }));
+    } catch (error) {
+      const domain = asCloudError(error, "ENGINEERING_INTENT_GOAL_ADMISSION_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post<{ Params: { intentId: string } }>("/v1/engineering-intents/:intentId/goal-link", async (request, reply) => {
+    try {
+      if (!dependencies.engineeringIntentPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "Engineering Intent persistence is not configured", 503);
+      if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "Goal persistence is not configured", 503);
+      const params = { intentId: engineeringIntentIdSchema.parse(request.params.intentId) };
+      const body = engineeringIntentGoalLinkForExecutionSchema.parse(request.body);
       const identity = await validateHumanBearer(request, dependencies);
       if (identity.organizationId !== body.organizationId) throw new CloudDomainError("ORGANIZATION_MISMATCH", "human identity is not in the requested organization", 403);
       const membership = await dependencies.resolveMembership(identity, body.workspaceId);

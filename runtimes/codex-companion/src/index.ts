@@ -14,6 +14,7 @@ export * from "./cloudWorkStatusRuntime.js";
 export * from "./liveAuthorityBinding.js";
 export * from "./continuationEngine.js";
 export * from "./goalContinuationDagCompiler.js";
+export * from "./uiSemanticImpactProductWiringV1.js";
 export * from "./trustedOperatorRuntime.js";
 export * from "./trustedOperatorRuntimeJournal.js";
 export * from "./authenticatedTrustedOperatorRuntimeProvider.js";

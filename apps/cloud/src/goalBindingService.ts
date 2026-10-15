@@ -143,33 +143,70 @@ async function assertIntentBackedProductContractPromotion(
   if (!result.allowed) throw new CloudDomainError(`PRODUCT_CONTRACT_${result.reason}`, "Product Contract precedence rejected the proposed mutation", 409);
 }
 
-export async function createGoalVersion(
-  prisma: PrismaClient,
-  input: { goalId: string; workspaceId: string; actorUserId: string; version: number; contractPayload: unknown; contractSchemaVersion: number; status?: "DRAFT" | "ACTIVE" | "SUPERSEDED" | "ARCHIVED" },
+export async function createGoalVersionInTransaction(
+  tx: any,
+  input: { goalId: string; workspaceId: string; actorUserId: string; version: number | "NEXT"; contractPayload: unknown; contractSchemaVersion: number; status?: "DRAFT" | "ACTIVE" | "SUPERSEDED" | "ARCHIVED"; reuseMatchingContract?: boolean },
 ) {
   if (!Number.isInteger(input.contractSchemaVersion) || input.contractSchemaVersion < 1) throw new CloudDomainError("INVALID_GOAL_CONTRACT_SCHEMA", "contract schema version is invalid", 400);
   const payload = parseVersionContract(input.contractPayload, input.contractSchemaVersion);
   const anchor = predecessorAnchor(payload);
-  if (!Number.isInteger(input.version) || input.version < 1) throw new CloudDomainError("INVALID_GOAL_VERSION", "goal version must be a positive integer", 400);
+  if (input.version !== "NEXT" && (!Number.isInteger(input.version) || input.version < 1)) throw new CloudDomainError("INVALID_GOAL_VERSION", "goal version must be a positive integer", 400);
+  const goalProbe = await tx.goal.findUnique({ where: { id: input.goalId } });
+  if (!goalProbe) throw new CloudDomainError("GOAL_NOT_FOUND", "goal was not found in workspace", 404);
+  const scope = await lockAuthorityScope(tx, goalProbe.organizationId, input.workspaceId);
+  assertActiveAuthorityScope(scope, goalProbe.organizationId, input.workspaceId);
+  const actorMembership = await lockActorMembership(tx, input.actorUserId, input.workspaceId);
+  assertActorMembership(actorMembership, input.workspaceId);
+  await tx.$queryRaw`SELECT "id" FROM "Goal" WHERE "id" = ${input.goalId}::uuid AND "organizationId" = ${goalProbe.organizationId}::uuid AND "workspaceId" = ${input.workspaceId}::uuid FOR UPDATE`;
+  const goal = await tx.goal.findUnique({ where: { id: input.goalId } });
+  if (!goal || goal.workspaceId !== input.workspaceId || goal.organizationId !== goalProbe.organizationId) throw new CloudDomainError("GOAL_NOT_FOUND", "goal was not found in workspace", 404);
+  assertGoalIsResumable(goal);
+  const status = input.status ?? "DRAFT";
+  parseGoalVersionStatus(status);
+  if (status !== "DRAFT") throw new CloudDomainError("GOAL_VERSION_TRANSITION_REQUIRED", "new GoalVersion rows must start in DRAFT", 409);
+  if (anchor) await assertAuthoritativePredecessorAnchor(tx, goal.id, anchor);
+
+  const contractDigest = digest(payload, input.contractSchemaVersion);
+  if (input.reuseMatchingContract) {
+    const existing = await tx.goalVersion.findFirst({
+      where: { goalId: goal.id, organizationId: goal.organizationId, workspaceId: goal.workspaceId, contractSchemaVersion: input.contractSchemaVersion, contractDigest },
+      orderBy: { version: "desc" },
+    });
+    if (existing && (existing.status === "DRAFT" || existing.status === "ACTIVE")) {
+      let existingPayload: VersionedGoalContractPayload;
+      try { existingPayload = parseVersionContract(existing.contractPayload, existing.contractSchemaVersion); }
+      catch { throw new CloudDomainError("GOAL_VERSION_CONTRACT_INVALID", "matching GoalVersion contract is invalid", 503); }
+      const existingBytes = canonicalGoalVersionBytes(existingPayload, existing.contractSchemaVersion);
+      const requestedBytes = canonicalGoalVersionBytes(payload, input.contractSchemaVersion);
+      if (existing.contractDigest !== digest(existingPayload, existing.contractSchemaVersion)
+        || !Buffer.from(existingBytes).equals(Buffer.from(requestedBytes))) {
+        throw new CloudDomainError("GOAL_VERSION_CONTRACT_DIGEST_INVALID", "matching GoalVersion does not match the canonical Intent contract", 503);
+      }
+      return { goalVersion: existing, created: false };
+    }
+  }
+
+  let version = input.version;
+  if (version === "NEXT") {
+    const latest = await tx.goalVersion.findFirst({
+      where: { goalId: goal.id, organizationId: goal.organizationId, workspaceId: goal.workspaceId },
+      orderBy: { version: "desc" },
+    });
+    version = latest ? latest.version + 1 : 1;
+  }
+  const created = await tx.goalVersion.create({ data: { id: randomUUID(), organizationId: goal.organizationId, workspaceId: goal.workspaceId, goalId: goal.id, version, status, contractPayload: payload, contractDigest, contractSchemaVersion: input.contractSchemaVersion, createdByUserId: input.actorUserId } });
+  await bumpGoalSemanticRevision(tx, goal, "GoalVersion creation");
+  await tx.auditEvent.create({ data: { organizationId: goal.organizationId, actorUserId: input.actorUserId, action: "GOAL_VERSION_CREATED", resourceType: "GOAL_VERSION", resourceId: created.id, metadata: { goalId: goal.id, version: created.version, contractDigest: created.contractDigest, contractSchemaVersion: created.contractSchemaVersion } } });
+  return { goalVersion: created, created: true };
+}
+
+export async function createGoalVersion(
+  prisma: PrismaClient,
+  input: { goalId: string; workspaceId: string; actorUserId: string; version: number; contractPayload: unknown; contractSchemaVersion: number; status?: "DRAFT" | "ACTIVE" | "SUPERSEDED" | "ARCHIVED" },
+) {
   return (prisma as Db).$transaction(async (tx: any) => {
-    const goalProbe = await tx.goal.findUnique({ where: { id: input.goalId } });
-    if (!goalProbe) throw new CloudDomainError("GOAL_NOT_FOUND", "goal was not found in workspace", 404);
-    const scope = await lockAuthorityScope(tx, goalProbe.organizationId, input.workspaceId);
-    assertActiveAuthorityScope(scope, goalProbe.organizationId, input.workspaceId);
-    const actorMembership = await lockActorMembership(tx, input.actorUserId, input.workspaceId);
-    assertActorMembership(actorMembership, input.workspaceId);
-    await tx.$queryRaw`SELECT "id" FROM "Goal" WHERE "id" = ${input.goalId}::uuid AND "organizationId" = ${goalProbe.organizationId}::uuid AND "workspaceId" = ${input.workspaceId}::uuid FOR UPDATE`;
-    const goal = await tx.goal.findUnique({ where: { id: input.goalId } });
-    if (!goal || goal.workspaceId !== input.workspaceId || goal.organizationId !== goalProbe.organizationId) throw new CloudDomainError("GOAL_NOT_FOUND", "goal was not found in workspace", 404);
-    assertGoalIsResumable(goal);
-    const status = input.status ?? "DRAFT";
-    parseGoalVersionStatus(status);
-    if (status !== "DRAFT") throw new CloudDomainError("GOAL_VERSION_TRANSITION_REQUIRED", "new GoalVersion rows must start in DRAFT", 409);
-    if (anchor) await assertAuthoritativePredecessorAnchor(tx, goal.id, anchor);
-    const created = await tx.goalVersion.create({ data: { id: randomUUID(), organizationId: goal.organizationId, workspaceId: goal.workspaceId, goalId: goal.id, version: input.version, status, contractPayload: payload, contractDigest: digest(payload, input.contractSchemaVersion), contractSchemaVersion: input.contractSchemaVersion, createdByUserId: input.actorUserId } });
-    await bumpGoalSemanticRevision(tx, goal, "GoalVersion creation");
-    await tx.auditEvent.create({ data: { organizationId: goal.organizationId, actorUserId: input.actorUserId, action: "GOAL_VERSION_CREATED", resourceType: "GOAL_VERSION", resourceId: created.id, metadata: { goalId: goal.id, version: created.version, contractDigest: created.contractDigest, contractSchemaVersion: created.contractSchemaVersion } } });
-    return created;
+    const result = await createGoalVersionInTransaction(tx, input);
+    return result.goalVersion;
   });
 }
 

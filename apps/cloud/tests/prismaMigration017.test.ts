@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { expectMigrationPrefix } from "./helpers/migrationLineageAssertions.js";
 
 const testsDir = dirname(fileURLToPath(import.meta.url));
 const cloudDir = join(testsDir, "..");
@@ -14,20 +15,35 @@ const baseline = "281ad1fc9bebd465c6e006cdde43edb87c36dfdb";
 describe("0017 Goal lifecycle closeout migration", () => {
   it("remains ordered in the accepted forward migration lineage", () => {
     const migrations = readdirSync(migrationsDir).filter((entry) => /^\d{4}_/.test(entry)).sort();
-    expect(migrations).toHaveLength(27);
-    expect(migrations[0]).toMatch(/^0001_/);
-    expect(migrations.at(-11)).toBe("0017_goal_lifecycle_closeout_escrow");
-    expect(migrations.at(-10)).toBe("0018_goal_repo_binding_append_only");
-    expect(migrations.at(-9)).toBe("0019_projects_card_persistence");
-    expect(migrations.at(-8)).toBe("0020_goal_git_custody_durable");
-    expect(migrations.at(-7)).toBe("0021_engineering_intent_persistence");
-    expect(migrations.at(-6)).toBe("0022_capability_policy_foundation");
-    expect(migrations.at(-5)).toBe("0023_proposal_decision_persistence");
-    expect(migrations.at(-4)).toBe("0024_cloud_native_human_auth_email_otp");
-    expect(migrations.at(-3)).toBe("0025_password_credential");
-    expect(migrations.at(-2)).toBe("0026_native_human_auth_principal");
-    expect(migrations.at(-1)).toBe("0027_semantic_claim_evidence_resource_core");
-    expect(migrations.map((entry) => Number(entry.slice(0, 4)))).toEqual(Array.from({ length: 27 }, (_, index) => index + 1));
+    expectMigrationPrefix(migrations, [
+      "0001_identity_foundation",
+      "0002_identity_runtime_expand",
+      "0003_identity_runtime_enforce",
+      "0004_control_plane",
+      "0005_project_ref_authority_snapshot",
+      "0006_membership_device_authority",
+      "0007_membership_authority_fk_restrict",
+      "0008_goal_binding_authority",
+      "0009_repository_registry_persistence",
+      "0010_desktop_concurrency_policy",
+      "0011_goal_service_lifecycle",
+      "0012_provider_goal_binding_attestation",
+      "0013_video_request_ledger",
+      "0014_genesis_capability_foundation",
+      "0015_platform_authority_bootstrap",
+      "0016_bootstrap_oidc_callback_transport",
+      "0017_goal_lifecycle_closeout_escrow",
+      "0018_goal_repo_binding_append_only",
+      "0019_projects_card_persistence",
+      "0020_goal_git_custody_durable",
+      "0021_engineering_intent_persistence",
+      "0022_capability_policy_foundation",
+      "0023_proposal_decision_persistence",
+      "0024_cloud_native_human_auth_email_otp",
+      "0025_password_credential",
+      "0026_native_human_auth_principal",
+      "0027_semantic_claim_evidence_resource_core",
+    ]);
   });
 
   it("leaves 0001-0016 byte-identical and makes 0017 additive", () => {

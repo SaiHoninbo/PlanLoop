@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { expectMigrationPrefix } from "./helpers/migrationLineageAssertions.js";
 
 const migrationPath = resolve(dirname(fileURLToPath(import.meta.url)), "../prisma/migrations/0016_bootstrap_oidc_callback_transport/migration.sql");
 const migrationRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../prisma/migrations");
@@ -10,7 +11,7 @@ describe("0016 bootstrap OIDC callback transport migration", () => {
   it("remains ordered after 0015 and defines durable replay guards", async () => {
     const entries = (await import("node:fs/promises")).readdir(migrationRoot, { withFileTypes: true });
     const names = (await entries).filter(entry => entry.isDirectory()).map(entry => entry.name).sort();
-    expect(names).toEqual([
+    expectMigrationPrefix(names, [
       "0001_identity_foundation",
       "0002_identity_runtime_expand",
       "0003_identity_runtime_enforce",

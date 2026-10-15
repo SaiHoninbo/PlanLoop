@@ -1685,28 +1685,29 @@ describe("direct quick-action toolbar", () => {
     dom.window.close();
   });
 
-  it("sends from the main action label and fills only from the secondary control", () => {
+  it("fills from the main action label and sends only from the secondary control", () => {
     const { dom, root, handle, commands } = createToolbarTest(false, [
       action("summary", "總結", "請整理", "send"),
       action("note", "記事", "請記錄"),
     ]);
     const group = root.querySelector<HTMLElement>("[data-planloop-quick-action-location='composer'] .planloop-quick-action-group")!;
     expect([...group.children].filter(child => !(child as HTMLElement).dataset.quickActionPin).map(child => child.getAttribute("data-quick-action-mode") ?? ((child as HTMLElement).dataset.quickActionMain === "true" ? "label" : ((child as HTMLElement).dataset.quickActionEdit === "true" ? "edit" : "unknown")))).toEqual([
-      "send",
       "fill",
+      "send",
     ]);
     expect([...group.querySelectorAll<HTMLButtonElement>("button")]
       .filter(button => !button.dataset.quickActionPin)
-      .map(button => button.textContent)).toEqual(["總結", "↓"]);
+      .map(button => button.textContent)).toEqual(["總結", "↵"]);
     expect(group.draggable).toBe(false);
     expect(group.querySelector("[data-quick-action-edit='true']")).toBeNull();
-    expect(group.querySelector<HTMLButtonElement>("[data-quick-action-mode='fill']")?.title).toBe("一次只填入，不送出");
+    expect(group.querySelector<HTMLButtonElement>("[data-quick-action-main='true']")?.title).toBe("總結（只填入，不送出）");
+    expect(group.querySelector<HTMLButtonElement>("[data-quick-action-mode='send']")?.title).toBe("一次填入並送出");
 
     group.querySelector<HTMLButtonElement>("[data-quick-action-main='true']")!.click();
-    group.querySelector<HTMLButtonElement>("[data-quick-action-mode='fill']")!.click();
+    group.querySelector<HTMLButtonElement>("[data-quick-action-mode='send']")!.click();
     expect(commands).toEqual([
-      { actionId: "summary", mode: "send" },
       { actionId: "summary", mode: "fill" },
+      { actionId: "summary", mode: "send" },
     ]);
     handle.dispose();
     dom.window.close();
@@ -1721,7 +1722,7 @@ describe("direct quick-action toolbar", () => {
     const pin = group.querySelector<HTMLButtonElement>("[data-quick-action-pin]")!;
 
     expect(main.textContent).toBe("改動效果");
-    expect(main.title).toBe("這改動的效果是？（填入並送出）");
+    expect(main.title).toBe("這改動的效果是？（只填入，不送出）");
     expect(main.dataset.quickActionPrompt).toBe("完整提示詞不能被顯示標籤修改。");
     expect(pin.parentElement).toBe(group);
     expect(main.contains(pin)).toBe(false);
@@ -1830,7 +1831,7 @@ describe("direct quick-action toolbar", () => {
       .map(group => group.dataset.quickActionId)).toEqual(["b", "a"]);
 
     panel.querySelector<HTMLButtonElement>("[data-quick-action-id='b'][data-quick-action-main='true']")!.click();
-    panel.querySelector<HTMLButtonElement>("[data-quick-action-id='b'][data-quick-action-mode='fill']")!.click();
+    panel.querySelector<HTMLButtonElement>("[data-quick-action-id='b'][data-quick-action-mode='send']")!.click();
     panel.querySelector<HTMLButtonElement>("[data-planloop-clipboard-main='true']")!.click();
     await Promise.resolve();
     await Promise.resolve();
@@ -1843,7 +1844,7 @@ describe("direct quick-action toolbar", () => {
     dom.window.close();
   });
 
-  it("maps one clipboard enter activation to one busy paste-and-send transaction", async () => {
+  it("maps the clipboard main label to fill and its right control to one busy paste-and-send transaction", async () => {
     vi.useFakeTimers();
     const dom = createDom(`
       <main>
@@ -1875,24 +1876,34 @@ describe("direct quick-action toolbar", () => {
         onTogglePin: vi.fn(),
       },
     );
-    const send = root.querySelector<HTMLButtonElement>("[data-planloop-clipboard-main='true']")!;
-    const fill = root.querySelector<HTMLButtonElement>("[data-planloop-clipboard-mode='fill']")!;
+    const main = root.querySelector<HTMLButtonElement>("[data-planloop-clipboard-main='true']")!;
+    const send = root.querySelector<HTMLButtonElement>("[data-planloop-clipboard-mode='send']")!;
+    expect(main.dataset.planloopClipboardMode).toBe("fill");
+    expect(send.dataset.planloopClipboardMode).toBe("send");
+    expect(main.getAttribute("aria-label")).toBe("只貼上剪貼簿文字或圖片，不送出（文字保留換行格式）");
+    expect(send.textContent).toBe("↵");
+    expect(send.getAttribute("aria-label")).toBe("貼上剪貼簿文字或圖片後送出");
 
-    expect(send.getAttribute("aria-label")).toBe("貼上剪貼簿文字或圖片後送出（文字保留換行格式）");
+    main.click();
+    expect(modes).toEqual(["fill"]);
+    await vi.runAllTimersAsync();
     send.click();
     send.click();
-    expect(modes).toEqual(["send"]);
-    expect(activations).toEqual([{ eventTrusted: false, userActivationActive: false }]);
+    expect(modes).toEqual(["fill", "send"]);
+    expect(activations).toEqual([
+      { eventTrusted: false, userActivationActive: false },
+      { eventTrusted: false, userActivationActive: false },
+    ]);
     expect(send.disabled).toBe(true);
     expect(send.getAttribute("aria-busy")).toBe("true");
 
     await vi.runAllTimersAsync();
     expect(send.disabled).toBe(false);
     expect(send.hasAttribute("aria-busy")).toBe(false);
-    expect(fill.getAttribute("aria-label")).toBe("只貼上剪貼簿文字或圖片，不送出");
-    fill.click();
+    expect(main.disabled).toBe(false);
+    main.click();
     await Promise.resolve();
-    expect(modes).toEqual(["send", "fill"]);
+    expect(modes).toEqual(["fill", "send", "fill"]);
     handle.dispose();
     dom.window.close();
   });
@@ -1932,14 +1943,17 @@ describe("direct quick-action toolbar", () => {
     dom.window.close();
   });
 
-  it("keeps fill enabled while streaming and disables main-action send with an explicit hint", () => {
+  it("keeps main fill enabled while streaming and disables secondary send with an explicit hint", () => {
     const { dom, root, handle } = createToolbarTest(true);
     const panel = root.querySelector<HTMLElement>("[data-planloop-quick-action-location='composer']")!;
-    const send = panel.querySelector<HTMLButtonElement>("[data-quick-action-main='true']")!;
+    const send = panel.querySelector<HTMLButtonElement>("[data-quick-action-mode='send']")!;
     expect(send.disabled).toBe(true);
     expect(send.title).toContain("等待目前回答完成");
     const actionGroup = panel.querySelector<HTMLElement>(".planloop-quick-action-group[data-quick-action-id='summary']")!;
-    expect(actionGroup.querySelector<HTMLButtonElement>("[data-quick-action-mode='fill']")!.disabled).toBe(false);
+    expect(actionGroup.querySelector<HTMLButtonElement>("[data-quick-action-main='true']")!.disabled).toBe(false);
+    const clipboard = panel.querySelector<HTMLElement>("[data-planloop-clipboard-action='true']")!;
+    expect(clipboard.querySelector<HTMLButtonElement>("[data-planloop-clipboard-main='true']")!.disabled).toBe(false);
+    expect(clipboard.querySelector<HTMLButtonElement>("[data-planloop-clipboard-mode='send']")!.disabled).toBe(true);
     handle.dispose();
     dom.window.close();
   });
@@ -1990,7 +2004,7 @@ describe("direct quick-action toolbar", () => {
     const panel = root.querySelector<HTMLElement>("[data-planloop-quick-action-location='composer']")!;
     panel.querySelector<HTMLButtonElement>("[data-quick-action-main='true']")!.click();
     panel.querySelector<HTMLElement>(".planloop-quick-action-group[data-quick-action-id='summary']")!
-      .querySelector<HTMLButtonElement>("[data-quick-action-mode='fill']")!.click();
+      .querySelector<HTMLButtonElement>("[data-quick-action-mode='send']")!.click();
 
     expect(bottom.value).toBe("請整理請整理");
     expect(history.textContent).toBe("歷史草稿");

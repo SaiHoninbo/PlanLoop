@@ -3,6 +3,7 @@ import {
   expandImpactScopedVerificationShadowV1,
   type ImpactScopedVerificationContextV1,
   type ImpactScopedVerificationShadowPlanV1,
+  type UiSemanticImpactVerifierProjectionV1,
 } from "@planloop/shared-contracts";
 
 export type ContinuationImpactScopedVerificationInputV1 =
@@ -10,7 +11,10 @@ export type ContinuationImpactScopedVerificationInputV1 =
   | {
     readonly mode: "SHADOW";
     /** Existing readbacks/mapping only; no test discovery or permission creation. */
-    readonly readCurrentImpactProjection: (context: ImpactScopedVerificationContextV1) => unknown | Promise<unknown>;
+    readonly readCurrentImpactProjection: (
+      context: ImpactScopedVerificationContextV1,
+      uiSemanticImpact?: UiSemanticImpactVerifierProjectionV1,
+    ) => unknown | Promise<unknown>;
   };
 
 const PROJECTION_READ_TIMEOUT_MS = 250;

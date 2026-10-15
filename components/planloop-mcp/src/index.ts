@@ -974,8 +974,8 @@ export function createReadonlyApp(
 
   // Engineering Intent writes are an independent, human-bearer-authenticated
   // PM lane. The canonical /mcp filesystem connector remains readonly and
-  // keeps its frozen nineteen-tool surface; this route only exposes the two
-  // typed Cloud Intent operations.
+  // keeps its frozen nineteen-tool surface; this route exposes the typed
+  // Cloud Intent and explicit pending-execution-job operations.
   app.post(PM_INTENT_MCP_PATH, async (req: Request, res: Response) => {
     try {
       const bearer = parseEngineeringIntentBearer(req.headers.authorization);

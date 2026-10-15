@@ -34,11 +34,11 @@ function canonicalBranch(value: unknown): string | null {
 }
 
 export function runtimeBuildIdentityFromBuildEnvironment(env: {
-  ZEABUR_GIT_COMMIT_SHA?: string;
-  ZEABUR_GIT_BRANCH?: string;
+  PLANLOOP_BUILD_COMMIT_SHA?: string;
+  PLANLOOP_BUILD_BRANCH?: string;
 }): RuntimeBuildIdentity {
-  const commitSha = canonicalCommitSha(env.ZEABUR_GIT_COMMIT_SHA);
-  const branch = canonicalBranch(env.ZEABUR_GIT_BRANCH);
+  const commitSha = canonicalCommitSha(env.PLANLOOP_BUILD_COMMIT_SHA);
+  const branch = canonicalBranch(env.PLANLOOP_BUILD_BRANCH);
   if (!commitSha || !branch) return unprovenRuntimeBuildIdentity();
   return {
     schema: RUNTIME_BUILD_IDENTITY_SCHEMA,

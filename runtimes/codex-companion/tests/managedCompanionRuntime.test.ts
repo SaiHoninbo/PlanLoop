@@ -8,10 +8,15 @@ import {
   ACCELERATION_CAPSULE_SOURCE_KEYS_V1,
   INFORMATION_GAIN_KEYS_V1,
   compileMinimumSufficientExecutionCapsuleV1,
+  createPlanLoopGovernanceBinding,
   type MinimumSufficientExecutionCapsuleV1Input,
   type InformationGainObservationV1,
+  type PlanLoopGovernanceBinding as PlanLoopGovernanceContract,
 } from "@planloop/shared-contracts";
 import {
+  FailClosedAdmission,
+  PlanLoopGovernanceBinding,
+  bindPlanLoopGovernanceCheckpoint,
   createManagedCompanionRuntime,
   createManagedSourceMutationRuntime,
   createProductionManagedCompanionRuntime,
@@ -25,9 +30,14 @@ import {
   type IsolatedWorkspaceProvider,
   type JsonRpcMessage,
 } from "../src/index.js";
-import { createAuthoritySatisfactionRecord, type ContinuationAccelerationNormalPathV1, type ContinuationLane, type FileContinuationCheckpointStore } from "../src/continuationEngine.js";
+import { createAuthoritySatisfactionRecord, type ContinuationAccelerationNormalPathV1, type ContinuationCheckpoint, type ContinuationLane, type FileContinuationCheckpointStore } from "../src/continuationEngine.js";
 import type { ManagedCompanionContinuationInput } from "../src/managedCompanionRuntime.js";
+import type { PlanLoopGovernanceCheckpoint } from "../src/planloopGovernanceBinding.js";
 import { impactScopedVerificationFixtureV1 } from "./impactScopedVerificationFixtureV1.js";
+import {
+  UI_SEMANTIC_PRODUCT_LANE_ID,
+  uiSemanticProductReadbacks,
+} from "./uiSemanticImpactProductWiringV1.fixture.js";
 
 type TestAccelerationProjectionProvider = NonNullable<NonNullable<Parameters<typeof createManagedCompanionRuntime>[0]["continuation"]>["accelerationProjectionProvider"]>;
 
@@ -219,6 +229,119 @@ function managedAccelerationContinuation(provider: TestAccelerationProjectionPro
   };
 }
 
+function managedResumeGovernanceBinding(overrides: {
+  goalId?: string;
+  authorityRevision?: number;
+  humanIntent?: "GO" | "STOP" | "CANCEL" | "NONE";
+  materialGate?: boolean;
+} = {}): PlanLoopGovernanceContract {
+  const goalId = overrides.goalId ?? "goal-companion-entrypoint-v1";
+  const goalVersionId = "goal-version-companion-entrypoint-v1";
+  return createPlanLoopGovernanceBinding({
+    goalId,
+    goalVersionId,
+    authorityRevision: overrides.authorityRevision ?? 5,
+    observedAt: "2099-01-01T00:00:00.000Z",
+    freshness: "FRESH",
+    sourceAuthority: "PLANLOOP_CONTROL_PLANE",
+    semanticIdentity: {
+      goalId,
+      goalVersionId,
+      repositoryId: "repository-companion-entrypoint-v1",
+      repositoryBindingId: "binding-companion-entrypoint-v1",
+      worktreeIdentity: "worktree-companion-entrypoint-v1",
+      writerCustody: "lease-companion-entrypoint-v1",
+      runtimeIdentity: "runtime-companion-entrypoint-v1",
+      evidenceFreshness: "FRESH",
+      verifierState: "READY",
+      lifecyclePhase: "EXECUTION",
+      nextExecutableLane: "managed-acc-lane",
+      materialGate: overrides.materialGate ?? false,
+      humanIntent: overrides.humanIntent ?? "GO",
+    },
+  });
+}
+
+function managedResumeCheckpoint(
+  governanceBinding: PlanLoopGovernanceContract,
+  overrides: Partial<ContinuationCheckpoint> = {},
+): PlanLoopGovernanceCheckpoint {
+  const checkpoint: ContinuationCheckpoint = {
+    checkpointVersion: 1,
+    goalId: "goal-companion-entrypoint-v1",
+    repositoryId: "repository-companion-entrypoint-v1",
+    authorityRecordId: "managed-acc-authority-1",
+    lanes: [{
+      laneId: "managed-acc-lane",
+      mode: "READONLY",
+      status: "READY",
+      dependencies: [],
+      scope: ["runtimes/codex-companion"],
+      requiredCapabilities: ["LOCAL_REPO_READONLY"],
+    }],
+    criteria: [],
+    lastOutcome: "CONTINUE_READY_LANES",
+    updatedAt: "2099-01-01T00:01:00.000Z",
+    ...overrides,
+  };
+  return bindPlanLoopGovernanceCheckpoint(checkpoint, governanceBinding);
+}
+
+function managedResumeFixture(options: {
+  checkpoint?: PlanLoopGovernanceCheckpoint | null;
+  checkpointBinding?: PlanLoopGovernanceContract;
+  checkpointOverrides?: Partial<ContinuationCheckpoint>;
+  currentBinding?: PlanLoopGovernanceContract;
+  requestAuthorityRevision?: number;
+} = {}) {
+  const { input } = ownerInput();
+  let runnerCalls = 0;
+  let checkpointReads = 0;
+  let governanceReads = 0;
+  const callSequence: string[] = [];
+  const base = managedAccelerationContinuation(undefined, async lane => {
+    runnerCalls += 1;
+    callSequence.push(`runner:${lane.laneId}`);
+    return { laneId: lane.laneId, status: "PASS" };
+  });
+  const checkpoint = options.checkpoint === undefined
+    ? managedResumeCheckpoint(
+      options.checkpointBinding ?? managedResumeGovernanceBinding(),
+      options.checkpointOverrides,
+    )
+    : options.checkpoint;
+  const governanceBinding = new PlanLoopGovernanceBinding({
+    read: async () => {
+      governanceReads += 1;
+      callSequence.push("current-governance-read");
+      return options.currentBinding ?? managedResumeGovernanceBinding();
+    },
+  }, new FailClosedAdmission(), { now: () => new Date("2099-01-01T00:01:00.000Z") });
+  const continuation: ManagedCompanionContinuationInput = {
+    ...base,
+    input: {
+      ...base.input,
+      request: {
+        ...base.input.request,
+        authorityRevision: options.requestAuthorityRevision ?? base.input.request.authorityRevision,
+      },
+    },
+    resume: {
+      readCheckpoint: async () => {
+        checkpointReads += 1;
+        callSequence.push("checkpoint-read");
+        return checkpoint;
+      },
+      governanceBinding,
+    },
+  };
+  return {
+    runtime: createManagedCompanionRuntime({ ...input, continuation }),
+    counts: () => ({ runnerCalls, checkpointReads, governanceReads }),
+    callSequence: () => [...callSequence],
+  };
+}
+
 test("construction exposes only bounded ingress and trusted-runtime operations", () => {
   const { input, counters } = ownerInput();
   const companion = createManagedCompanionRuntime(input);
@@ -229,6 +352,74 @@ test("construction exposes only bounded ingress and trusted-runtime operations",
   assert.equal("lifecycle" in companion, false);
   assert.equal("executionJournal" in companion, false);
   assert.deepEqual(counters(), { provisioningCalls: 0, executionCalls: 0 });
+});
+
+test("managed resume reads a governance-bound checkpoint and runs its READY lane", async () => {
+  const fixture = managedResumeFixture();
+  assert.equal(typeof fixture.runtime.resumeFromCheckpoint, "function");
+  assert.deepEqual(fixture.counts(), { runnerCalls: 0, checkpointReads: 0, governanceReads: 0 });
+
+  const result = await fixture.runtime.resumeFromCheckpoint!();
+
+  assert.deepEqual(result.results, [{ laneId: "managed-acc-lane", status: "PASS" }]);
+  assert.deepEqual(fixture.counts(), { runnerCalls: 1, checkpointReads: 1, governanceReads: 1 });
+  assert.deepEqual(fixture.callSequence(), ["checkpoint-read", "current-governance-read", "runner:managed-acc-lane"]);
+});
+
+test("managed resume fails closed when no checkpoint is available", async () => {
+  const fixture = managedResumeFixture({ checkpoint: null });
+
+  await assert.rejects(
+    () => fixture.runtime.resumeFromCheckpoint!(),
+    /MANAGED_COMPANION_RESUME_CHECKPOINT_NOT_FOUND/u,
+  );
+  assert.deepEqual(fixture.counts(), { runnerCalls: 0, checkpointReads: 1, governanceReads: 0 });
+});
+
+test("managed resume rejects checkpoints for another Goal or repository", async t => {
+  await t.test("another Goal", async () => {
+    const fixture = managedResumeFixture({ checkpointOverrides: { goalId: "goal-other" } });
+    await assert.rejects(() => fixture.runtime.resumeFromCheckpoint!(), /CONTINUATION_REBIND_MISMATCH/u);
+    assert.deepEqual(fixture.counts(), { runnerCalls: 0, checkpointReads: 1, governanceReads: 1 });
+  });
+
+  await t.test("another repository", async () => {
+    const fixture = managedResumeFixture({ checkpointOverrides: { repositoryId: "repository-other" } });
+    await assert.rejects(() => fixture.runtime.resumeFromCheckpoint!(), /CONTINUATION_REBIND_MISMATCH/u);
+    assert.deepEqual(fixture.counts(), { runnerCalls: 0, checkpointReads: 1, governanceReads: 1 });
+  });
+});
+
+test("managed resume rebinds a stale authority revision only after current governance readback", async () => {
+  const fixture = managedResumeFixture({
+    checkpointBinding: managedResumeGovernanceBinding({ authorityRevision: 4 }),
+    currentBinding: managedResumeGovernanceBinding({ authorityRevision: 5 }),
+    requestAuthorityRevision: 4,
+  });
+
+  const result = await fixture.runtime.resumeFromCheckpoint!();
+
+  assert.equal(result.results.length, 1);
+  assert.deepEqual(fixture.counts(), { runnerCalls: 1, checkpointReads: 1, governanceReads: 1 });
+  assert.deepEqual(fixture.callSequence(), ["checkpoint-read", "current-governance-read", "runner:managed-acc-lane"]);
+});
+
+test("managed resume blocks current human STOP and material gates", async t => {
+  await t.test("human STOP", async () => {
+    const fixture = managedResumeFixture({
+      currentBinding: managedResumeGovernanceBinding({ humanIntent: "STOP" }),
+    });
+    await assert.rejects(() => fixture.runtime.resumeFromCheckpoint!(), /CURRENT_HUMAN_STOP/u);
+    assert.deepEqual(fixture.counts(), { runnerCalls: 0, checkpointReads: 1, governanceReads: 1 });
+  });
+
+  await t.test("material gate", async () => {
+    const fixture = managedResumeFixture({
+      currentBinding: managedResumeGovernanceBinding({ materialGate: true }),
+    });
+    await assert.rejects(() => fixture.runtime.resumeFromCheckpoint!(), /HUMAN_MATERIAL_GATE/u);
+    assert.deepEqual(fixture.counts(), { runnerCalls: 0, checkpointReads: 1, governanceReads: 1 });
+  });
 });
 
 test("construction requires explicit trusted runtime and owner channels", () => {
@@ -886,6 +1077,102 @@ test("managed ACC-3 owner provider emits only a Shadow plan after every Normal v
   assert.equal(Object.hasOwn(result.checkpoint!, "accelerationDeltaVerificationV1"), false);
 });
 
+test("managed ACC-3 product wiring reads Goal/source facts after Normal and passes UI facts to the full projection producer", async () => {
+  const { input } = ownerInput();
+  const { provider: _fixtureProvider, createTransport: _fixtureTransport, ...owner } = input;
+  void _fixtureProvider;
+  void _fixtureTransport;
+  const fixture = codexRuntimeFixture();
+  const laneId = UI_SEMANTIC_PRODUCT_LANE_ID;
+  const runs: string[] = [];
+  const base = managedAccelerationContinuation(undefined, async lane => {
+    runs.push(lane.laneId);
+    return { laneId: lane.laneId, status: "PASS" };
+  });
+  const at = new Date().toISOString();
+  base.input.authority = createAuthoritySatisfactionRecord({
+    recordId: "managed-acc3-ui-authority-1",
+    goalId: base.input.request.goalId,
+    workspaceId: base.input.request.workspaceId,
+    repositoryId: base.input.request.repositoryId,
+    approvedScope: ["runtimes/codex-companion"],
+    allowedCapabilities: ["LOCAL_REPO_READONLY", "TEST_BUILD", "INDEPENDENT_VERIFIER"],
+    authorityRevision: base.input.request.authorityRevision,
+    approvedBy: "human-1",
+    approvalEvidenceRef: "approval-managed-acc3-ui-v1",
+    approvedAt: "2098-01-01T00:00:00.000Z",
+    validUntil: "2099-01-02T00:00:00.000Z",
+    executionContextId: "context-managed-acc3-ui-v1",
+  });
+  base.input.request = {
+    ...base.input.request,
+    capabilities: ["LOCAL_REPO_READONLY", "TEST_BUILD", "INDEPENDENT_VERIFIER"],
+  };
+  base.input.lanes = [{
+    laneId,
+    mode: "VERIFIER",
+    status: "READY",
+    scope: ["runtimes/codex-companion"],
+    dependencies: [],
+    requiredCapabilities: ["LOCAL_REPO_READONLY", "INDEPENDENT_VERIFIER"],
+  }];
+  const continuation: ManagedCompanionContinuationInput = {
+    ...base,
+    checkpointStore: { write: async () => undefined } as unknown as FileContinuationCheckpointStore,
+    input: {
+      ...base.input,
+      executionResilience: {
+        contractVersion: 1, goalId: base.input.request.goalId, repositoryId: base.input.request.repositoryId,
+        executionRunId: "run-managed-acc3-ui", executorId: "executor-1", authorityRevision: 5,
+        status: "RUNNING", reason: "NONE", retryAfterMs: null, resetAt: null,
+        lastMeaningfulProgressAt: at, lastEventAt: at, heartbeatTimeoutMs: 30_000,
+        recoveryAttempts: 0, maxRecoveryAttempts: 2, updatedAt: at,
+      },
+    },
+    impactScopedVerificationProvider: {
+      mode: "SHADOW",
+      readCurrentImpactProjection: (context, uiProjection) => {
+        assert.deepEqual(runs, [laneId]);
+        assert.equal(uiProjection?.disposition, "IMPACT_SCOPED_VERIFICATION");
+        assert.deepEqual(uiProjection?.requiredObligationIds, ["semantic:semantic.send:proof"]);
+        return uiSemanticProductReadbacks(context).acc3Projection;
+      },
+    },
+    uiSemanticImpactProductReadbackProvider: {
+      readCurrentGoalContractV2: context => {
+        assert.deepEqual(runs, [laneId]);
+        return uiSemanticProductReadbacks(context).goalContractReadback;
+      },
+      readCurrentSourceChangeSet: context => {
+        assert.deepEqual(runs, [laneId]);
+        return uiSemanticProductReadbacks(context).sourceChangeReadback;
+      },
+    },
+  };
+  try {
+    const companion = createProductionManagedCompanionRuntime({
+      ...owner,
+      continuation,
+      canonicalRepositoryPath: "/private/tmp/planloop-ui-semantic-canonical",
+      isolatedWorkspaceRoot: "/private/tmp",
+      codexHomePath: "/private/tmp/PlanLoop Desktop/Managed Companion/ui-semantic-codex-home",
+      runtimeDirectory: fixture.root,
+      gitCommandRunner: async () => { throw new Error("Git must remain lazy until an admitted execution run"); },
+    });
+    const result = await companion.continueUntilStop!();
+
+    assert.deepEqual(runs, [laneId]);
+    assert.equal(result.results[0]?.status, "PASS");
+    assert.equal(result.accelerationDeltaVerificationV1?.disposition, "PROPOSED_MINIMUM_VERIFIER_SET");
+    assert.equal(result.accelerationDeltaVerificationV1?.normalVerificationDisposition, "NORMAL_VERIFICATION_UNCHANGED");
+    assert.equal(result.accelerationDeltaVerificationV1?.verificationReductionActive, false);
+    assert.equal(result.accelerationDeltaVerificationV1?.executionControl, "NONE");
+    assert.equal(Object.hasOwn(result.checkpoint!, "accelerationDeltaVerificationV1"), false);
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
 test("managed ACC-3 owner getter failure leaves Normal continuation untouched", async () => {
   const { input } = ownerInput();
   const runs: string[] = [];
@@ -895,4 +1182,26 @@ test("managed ACC-3 owner getter failure leaves Normal continuation untouched", 
   assert.deepEqual(runs, ["managed-acc-lane"]); assert.equal(result.results[0]?.status, "PASS");
   assert.deepEqual(result.accelerationDeltaVerificationV1?.reasonCodes, ["PROJECTION_ERROR"]);
   assert.equal(result.accelerationDeltaVerificationV1?.executionControl, "NONE");
+});
+
+test("read-only continuation closeout evaluates READY lanes without running or checkpointing them", () => {
+  const { input } = ownerInput();
+  const runs: string[] = [];
+  let checkpointWrites = 0;
+  const continuation = {
+    ...managedAccelerationContinuation(undefined, async lane => {
+      runs.push(lane.laneId);
+      return { laneId: lane.laneId, status: "PASS" as const };
+    }),
+    checkpointStore: {
+      write: async () => { checkpointWrites += 1; },
+    } as unknown as FileContinuationCheckpointStore,
+  };
+  const companion = createManagedCompanionRuntime({ ...input, continuation });
+
+  const evaluation = companion.evaluateContinuationCloseout?.();
+
+  assert.equal(evaluation?.outcome, "CONTINUE_READY_LANES");
+  assert.deepEqual(runs, []);
+  assert.equal(checkpointWrites, 0);
 });
