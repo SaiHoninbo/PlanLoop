@@ -1,3 +1,4 @@
+import CodexUsageStatusCore
 import Foundation
 
 /// Owner Capability Protocol V1 adapter over the reusable secure local

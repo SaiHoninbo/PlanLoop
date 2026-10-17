@@ -1,3 +1,4 @@
+import CodexUsageStatusCore
 import Foundation
 
 /// V2 execution-owner callbacks share the secure Unix socket mechanics with

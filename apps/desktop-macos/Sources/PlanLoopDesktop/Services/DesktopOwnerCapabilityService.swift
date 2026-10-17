@@ -1,3 +1,4 @@
+import CodexUsageStatusCore
 import Foundation
 
 struct DesktopMaterialAuthorizationOwnerContext: Equatable, Sendable {

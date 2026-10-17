@@ -1,3 +1,5 @@
+import CodexUsageStatusCore
+import Darwin
 import Foundation
 
 enum AuthorityBrokerSocketError: Error, Equatable, LocalizedError {
@@ -89,6 +91,9 @@ final class AuthorityBrokerSocket: @unchecked Sendable {
         case .existingPathNotSocket: return .existingPathNotSocket
         case .alreadyRunning: return .alreadyRunning
         case .staleSocketUncertain: return .staleSocketUncertain
+        case .peerUserMismatch: return .system(EACCES)
+        case .requestTooLarge, .responseTooLarge, .invalidFrame: return .requestTooLarge
+        case .timedOut: return .system(ETIMEDOUT)
         case .system(let code): return .system(code)
         }
     }

@@ -1,4 +1,6 @@
 import AppKit
+import CodexUsageStatusCore
+import Darwin
 import Foundation
 import SwiftUI
 
@@ -8,8 +10,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var onOpenURL: ((URL) -> Void)?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.regular)
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.setActivationPolicy(.accessory)
         onDidFinishLaunching?()
     }
 
@@ -25,34 +26,65 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 struct PlanLoopDesktopApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var store: DesktopStore
+    @StateObject private var hudController: PlanLoopFloatingHUDController
+    @StateObject private var usageProjection: CodexUsageProjectionProvider
 
     init() {
-        let store = DesktopStore()
+        let store: DesktopStore
+        let usageCursorURL: URL
+        let accountQuotaBridgeSocketURL: URL
+        do {
+            switch try DisposableDesktopStagingProfile.resolveLaunchSelection(arguments: CommandLine.arguments) {
+            case .production:
+                store = DesktopStore()
+                usageCursorURL = DesktopUsageObserverCursorLocation.production()
+                accountQuotaBridgeSocketURL = CodexUsageAccountQuotaBridgePaths.production()
+            case .staging(let profile):
+                store = try profile.makeStore()
+                usageCursorURL = profile.usageObserverCursorURL
+                accountQuotaBridgeSocketURL = profile.accountQuotaBridgeSocketURL
+            case .cleanup(let profileID):
+                try DisposableDesktopStagingProfile.cleanup(profileID: profileID)
+                Darwin.exit(EXIT_SUCCESS)
+            }
+        } catch {
+            fatalError("PlanLoop Desktop refused the requested launch profile: \(error.localizedDescription)")
+        }
         _store = StateObject(wrappedValue: store)
-        appDelegate.onDidFinishLaunching = { store.autoStartIfConfigured() }
-        appDelegate.onWillTerminate = { store.stopEverything() }
+        let usageProjection = CodexUsageProjectionProvider(
+            rootURL: CodexUsageProjectionProvider.resolvedObservationRoot(),
+            cursorURL: usageCursorURL,
+            accountQuotaSource: CodexUsageAccountQuotaBridgeClient(socketURL: accountQuotaBridgeSocketURL),
+        )
+        _usageProjection = StateObject(wrappedValue: usageProjection)
+        let hudController = PlanLoopFloatingHUDController(
+            store: store,
+            usageProjection: usageProjection,
+        )
+        _hudController = StateObject(wrappedValue: hudController)
+        appDelegate.onDidFinishLaunching = {
+            hudController.start()
+            store.autoStartIfConfigured()
+        }
+        appDelegate.onWillTerminate = {
+            hudController.stop()
+            usageProjection.stop()
+            store.stopEverything()
+        }
         appDelegate.onOpenURL = { url in store.receiveGenesisDeepLink(url) }
     }
 
     var body: some Scene {
-        WindowGroup("PlanLoop Desktop", id: "main") {
-            ContentView(store: store)
-                .frame(minWidth: 900, minHeight: 620)
+        MenuBarExtra("PlanLoop", systemImage: store.productReadiness.systemImage) {
+            MenuBarView(
+                store: store,
+                hudController: hudController,
+                usageProjection: usageProjection,
+            )
         }
-        .commands {
-            CommandGroup(after: .newItem) {
-                Button("加入專案") { store.addFolders() }
-                    .keyboardShortcut("o", modifiers: [.command, .shift])
-            }
-            CommandGroup(replacing: .appInfo) {
-                Button("開啟 ChatGPT") { store.openGPTWebSettings() }
-            }
-        }
-
-        MenuBarExtra("PlanLoop", systemImage: "lock.shield") {
-            MenuBarView(store: store)
-        }
+        .menuBarExtraStyle(.window)
     }
+
 }
 
 @main

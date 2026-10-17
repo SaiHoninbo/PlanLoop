@@ -1265,24 +1265,133 @@ struct DeviceRepositoryDeclarationResponse: Decodable {
     let registryRevision: Int
 }
 
+struct CloudDeploymentIdentityV1: Decodable, Equatable, Sendable {
+    let providerId: String
+    let projectId: String
+    let projectName: String
+    let environmentId: String
+    let environmentName: String
+    let serviceId: String
+    let serviceName: String
+    let deploymentId: String
+    let commitSha: String
+    let branch: String
+
+    private enum CodingKeys: String, CodingKey, CaseIterable {
+        case providerId, projectId, projectName, environmentId, environmentName
+        case serviceId, serviceName, deploymentId, commitSha, branch
+    }
+
+    init(from decoder: Decoder) throws {
+        try rejectUnknownCloudResponseKeys(decoder, allowed: Set(CodingKeys.allCases.map(\.rawValue)))
+        let value = try decoder.container(keyedBy: CodingKeys.self)
+        providerId = try value.decode(String.self, forKey: .providerId)
+        projectId = try value.decode(String.self, forKey: .projectId)
+        projectName = try value.decode(String.self, forKey: .projectName)
+        environmentId = try value.decode(String.self, forKey: .environmentId)
+        environmentName = try value.decode(String.self, forKey: .environmentName)
+        serviceId = try value.decode(String.self, forKey: .serviceId)
+        serviceName = try value.decode(String.self, forKey: .serviceName)
+        deploymentId = try value.decode(String.self, forKey: .deploymentId)
+        commitSha = try value.decode(String.self, forKey: .commitSha)
+        branch = try value.decode(String.self, forKey: .branch)
+    }
+}
+
+struct CloudRuntimeDeploymentIdentityV1: Decodable, Equatable, Sendable {
+    let schema: String
+    let version: Int
+    let status: String
+    let identity: CloudDeploymentIdentityV1?
+    let identityDigest: String?
+
+    private enum CodingKeys: String, CodingKey, CaseIterable {
+        case schema, version, status, identity, identityDigest
+    }
+
+    init(from decoder: Decoder) throws {
+        try rejectUnknownCloudResponseKeys(decoder, allowed: Set(CodingKeys.allCases.map(\.rawValue)))
+        let value = try decoder.container(keyedBy: CodingKeys.self)
+        schema = try value.decode(String.self, forKey: .schema)
+        version = try value.decode(Int.self, forKey: .version)
+        status = try value.decode(String.self, forKey: .status)
+        identity = try value.decodeIfPresent(CloudDeploymentIdentityV1.self, forKey: .identity)
+        identityDigest = try value.decodeIfPresent(String.self, forKey: .identityDigest)
+    }
+}
+
+struct CloudApprovedDeploymentIdentityV1: Decodable, Equatable, Sendable {
+    let schema: String
+    let version: Int
+    let status: String
+    let approvalId: String
+    let organizationId: String
+    let workspaceId: String
+    let approvedByUserId: String
+    let approvedAt: String
+    let identity: CloudDeploymentIdentityV1
+    let identityDigest: String
+    let sourceCustodyRecordDigest: String
+    let recordDigest: String
+
+    private enum CodingKeys: String, CodingKey, CaseIterable {
+        case schema, version, status, approvalId, organizationId, workspaceId, approvedByUserId
+        case approvedAt, identity, identityDigest, sourceCustodyRecordDigest, recordDigest
+    }
+
+    init(from decoder: Decoder) throws {
+        try rejectUnknownCloudResponseKeys(decoder, allowed: Set(CodingKeys.allCases.map(\.rawValue)))
+        let value = try decoder.container(keyedBy: CodingKeys.self)
+        schema = try value.decode(String.self, forKey: .schema)
+        version = try value.decode(Int.self, forKey: .version)
+        status = try value.decode(String.self, forKey: .status)
+        approvalId = try value.decode(String.self, forKey: .approvalId)
+        organizationId = try value.decode(String.self, forKey: .organizationId)
+        workspaceId = try value.decode(String.self, forKey: .workspaceId)
+        approvedByUserId = try value.decode(String.self, forKey: .approvedByUserId)
+        approvedAt = try value.decode(String.self, forKey: .approvedAt)
+        identity = try value.decode(CloudDeploymentIdentityV1.self, forKey: .identity)
+        identityDigest = try value.decode(String.self, forKey: .identityDigest)
+        sourceCustodyRecordDigest = try value.decode(String.self, forKey: .sourceCustodyRecordDigest)
+        recordDigest = try value.decode(String.self, forKey: .recordDigest)
+    }
+}
+
 struct CloudRuntimeBuildIdentityReadback: Decodable, Equatable, Sendable {
     let service: String
     let commitSha: String
     let branch: String
     let buildIdentityStatus: String
+    let actualIdentity: CloudRuntimeDeploymentIdentityV1?
+    let approvedDeploymentIdentity: CloudApprovedDeploymentIdentityV1?
+    let identityMatchStatus: String?
 
     private enum CodingKeys: String, CodingKey, CaseIterable {
         case service
         case commitSha
         case branch
         case buildIdentityStatus
+        case actualIdentity
+        case approvedDeploymentIdentity
+        case identityMatchStatus
     }
 
-    init(service: String, commitSha: String, branch: String, buildIdentityStatus: String) {
+    init(
+        service: String,
+        commitSha: String,
+        branch: String,
+        buildIdentityStatus: String,
+        actualIdentity: CloudRuntimeDeploymentIdentityV1? = nil,
+        approvedDeploymentIdentity: CloudApprovedDeploymentIdentityV1? = nil,
+        identityMatchStatus: String? = nil
+    ) {
         self.service = service
         self.commitSha = commitSha
         self.branch = branch
         self.buildIdentityStatus = buildIdentityStatus
+        self.actualIdentity = actualIdentity
+        self.approvedDeploymentIdentity = approvedDeploymentIdentity
+        self.identityMatchStatus = identityMatchStatus
     }
 
     init(from decoder: Decoder) throws {
@@ -1292,6 +1401,9 @@ struct CloudRuntimeBuildIdentityReadback: Decodable, Equatable, Sendable {
         commitSha = try value.decode(String.self, forKey: .commitSha)
         branch = try value.decode(String.self, forKey: .branch)
         buildIdentityStatus = try value.decode(String.self, forKey: .buildIdentityStatus)
+        actualIdentity = try value.decodeIfPresent(CloudRuntimeDeploymentIdentityV1.self, forKey: .actualIdentity)
+        approvedDeploymentIdentity = try value.decodeIfPresent(CloudApprovedDeploymentIdentityV1.self, forKey: .approvedDeploymentIdentity)
+        identityMatchStatus = try value.decodeIfPresent(String.self, forKey: .identityMatchStatus)
 
         let shaBytes = Array(commitSha.utf8)
         let branchBytes = Array(branch.utf8)
@@ -3544,6 +3656,21 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
 
     func fetchProductionRuntimeBuildIdentity(accessToken: String) async throws -> CloudRuntimeBuildIdentityReadback {
         var request = bearerRequest(path: "v1/admin/runtime/readback", accessToken: accessToken)
+        request.httpMethod = "GET"
+        return try await execute(request, operation: .runtimeBuildIdentityReadback)
+    }
+
+    func fetchProductionRuntimeBuildIdentity(accessToken: String, workspaceId: String) async throws -> CloudRuntimeBuildIdentityReadback {
+        guard var components = URLComponents(
+            url: baseURL.appendingPathComponent("v1/admin/runtime/readback"),
+            resolvingAgainstBaseURL: false,
+        ) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        components.queryItems = [URLQueryItem(name: "workspaceId", value: workspaceId)]
+        guard let url = components.url else { throw CloudDeviceClientError.invalidResponse }
+        var request = URLRequest(url: url)
+        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
         request.httpMethod = "GET"
         return try await execute(request, operation: .runtimeBuildIdentityReadback)
     }

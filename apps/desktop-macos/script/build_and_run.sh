@@ -81,6 +81,16 @@ CLOUDFLARED_BIN="${PLANLOOP_CLOUDFLARED_BIN:-$(command -v cloudflared 2>/dev/nul
 RIPGREP_BIN="${PLANLOOP_RIPGREP_BIN:-$(command -v rg 2>/dev/null || true)}"
 NODE_DEPENDENCY_ROOTS_RAW="${PLANLOOP_NODE_DEPENDENCY_ROOTS:-}"
 NODE_DEPENDENCY_ROOTS=()
+STAGING_PROFILE_ID=""
+STAGING_CLOUD_URL="${PLANLOOP_STAGING_CLOUD_URL:-}"
+
+if [[ "$MODE" == "--staging-verify" ]]; then
+  if [[ -z "$STAGING_CLOUD_URL" ]]; then
+    echo "Set PLANLOOP_STAGING_CLOUD_URL to launch a disposable staging profile; the profile UUID is generated locally." >&2
+    exit 2
+  fi
+  STAGING_PROFILE_ID="${PLANLOOP_STAGING_PROFILE_ID:-$(uuidgen | tr '[:upper:]' '[:lower:]')}"
+fi
 
 cleanup_mcp_snapshot() {
   if [[ -n "$NODE_RUNTIME_EXTRACT_DIR" && -d "$NODE_RUNTIME_EXTRACT_DIR" ]]; then
@@ -965,7 +975,59 @@ write_desktop_build_identity_manifest() {
   }
 }
 
+stage_preverified_runtime() {
+  verify_runtime_inputs
+  [[ "$MCP_SOURCE_SNAPSHOT_ACTIVE" == "true" ]] || {
+    echo "Preverified runtime reuse requires an exact MCP source snapshot." >&2
+    exit 1
+  }
+
+  local presealed_contents presealed_mcp_runtime module_graph_digest
+  local reuse_readback reuse_file_count
+  presealed_contents="${PLANLOOP_RUNTIME_PRESEALED_CONTENTS:?}"
+  presealed_mcp_runtime="$presealed_contents/Resources/Runtime/planloop-mcp"
+  [[ -d "$presealed_mcp_runtime" ]] || {
+    echo "Presealed PlanLoopMCP runtime is missing." >&2
+    exit 1
+  }
+
+  module_graph_digest="$(compute_runtime_module_graph_digest "$presealed_mcp_runtime" "dist/index.js")"
+  reuse_readback="$(python3 "$ROOT_DIR/script/verify_preverified_runtime.py" \
+    --presealed-contents "$presealed_contents" \
+    --expected-manifest "$MCP_MANIFEST" \
+    --source-root "$MCP_SOURCE_REPO" \
+    --snapshot-digest "$MCP_SOURCE_SNAPSHOT_DIGEST" \
+    --companion-snapshot-digest "$COMPANION_SOURCE_SNAPSHOT_DIGEST" \
+    --module-graph-digest "$module_graph_digest" \
+    --node-bin "$NODE_RUNTIME_BIN" \
+    --cloudflared-bin "$CLOUDFLARED_BIN" \
+    --ripgrep-bin "$RIPGREP_BIN" \
+    --codex-bin "$CODEX_RUNTIME_BIN" \
+    --codex-version "$CODEX_VERSION" \
+    --codex-source "$CODEX_ARCHIVE_URL" \
+    --codex-relative-path "$CODEX_RUNTIME_RELATIVE_PATH" \
+    --runtime-destination "$APP_RESOURCES" \
+    --lib-destination "$APP_LIB")"
+  reuse_file_count="$(printf '%s' "$reuse_readback" | jq -er '.runtime_file_count')"
+  [[ "$(printf '%s' "$reuse_readback" | jq -er '.applicability')" == "REUSABLE" ]] || {
+    echo "Preverified runtime applicability was not proven." >&2
+    exit 1
+  }
+  printf 'RUNTIME_REUSE_APPLICABILITY=REUSABLE\n'
+  printf 'RUNTIME_REUSED_FILE_COUNT=%s\n' "$reuse_file_count"
+
+  assert_no_broken_bundle_symlinks
+  sign_staged_node_dependency_closure
+  verify_staged_node_dependency_closure
+  write_staged_codex_runtime_manifest
+  write_desktop_build_identity_manifest
+}
+
 stage_runtime() {
+  if [[ -n "${PLANLOOP_RUNTIME_PRESEALED_CONTENTS:-}" ]]; then
+    stage_preverified_runtime
+    return
+  fi
   prepare_mcp_runtime
   prepare_companion_runtime
   # BSD mktemp only substitutes a template when the X run is the final
@@ -1267,7 +1329,11 @@ verify_staged_node_dependency_closure() {
   done
 
   expected_version="$(manifest_value '.node.version')"
-  actual_version="$(env -i PATH=/usr/bin:/bin HOME="${HOME:-/private/tmp}" TMPDIR="${TMPDIR:-/private/tmp}" "$APP_RESOURCES/node" --version)"
+  if [[ -n "${PLANLOOP_RUNTIME_PRESEALED_CONTENTS:-}" ]]; then
+    actual_version="$(node_runtime_version "$NODE_RUNTIME_BIN")"
+  else
+    actual_version="$(env -i PATH=/usr/bin:/bin HOME="${HOME:-/private/tmp}" TMPDIR="${TMPDIR:-/private/tmp}" "$APP_RESOURCES/node" --version)"
+  fi
   [[ "$actual_version" == "$expected_version" ]] || {
     echo "Staged Node runtime failed its sanitized launch check." >&2
     exit 1
@@ -1349,7 +1415,9 @@ sign_local_bundle() {
     echo "Packaged Desktop nested signature verification failed." >&2
     exit 1
   }
-  verify_codex_runtime_binary "$APP_RESOURCES/$CODEX_RUNTIME_RELATIVE_PATH"
+  if [[ -z "${PLANLOOP_RUNTIME_PRESEALED_CONTENTS:-}" ]]; then
+    verify_codex_runtime_binary "$APP_RESOURCES/$CODEX_RUNTIME_RELATIVE_PATH"
+  fi
   [[ "$CODEX_RUNTIME_BINARY_SHA256" == "$(jq -er '.codex_runtime.artifact_sha256' "$APP_RESOURCES/runtime-manifest.json")" ]] || {
     echo "Final Codex executable bytes differ from the runtime manifest after app signing." >&2
     exit 1
@@ -1366,11 +1434,93 @@ build_bundle() {
   stage_runtime
   write_info_plist
   sign_local_bundle
+  if [[ -n "${PLANLOOP_RUNTIME_PRESEALED_CONTENTS:-}" ]]; then
+    printf 'RUNTIME_ARTIFACT_IDENTITY=PROVEN\n'
+  fi
 }
 
 open_app() {
-  /usr/bin/open -n "$APP_BUNDLE"
+  if (( $# > 0 )); then
+    /usr/bin/open -n "$APP_BUNDLE" --args "$@"
+  else
+    /usr/bin/open -n "$APP_BUNDLE"
+  fi
 }
+
+run_native_desktop_verifier() (
+  local verifier_directory runner_app runner_binary client_binary runner_instance_id
+  local runner_bundle_id socket_directory socket_path runner_info runner_config
+  local swift_bin_path codex_usage_core_object
+  verifier_directory="$(mktemp -d "${TMPDIR:-/private/tmp}/planloop-native-desktop-verifier.XXXXXX")"
+  trap 'rm -rf "$verifier_directory"' EXIT
+  runner_instance_id="$(uuidgen | tr '[:upper:]' '[:lower:]')"
+  runner_bundle_id="org.planloop.native-desktop-verifier.$runner_instance_id"
+  runner_app="$verifier_directory/NativeDesktopVerifierRunner.app"
+  runner_binary="$runner_app/Contents/MacOS/NativeDesktopVerifierRunner"
+  client_binary="$verifier_directory/native_desktop_verifier_client"
+  socket_directory="${HOME:-/Users/$(id -un)}/Library/Caches/PlanLoop/NativeDesktopVerifierV1"
+  socket_path="$socket_directory/$runner_instance_id.sock"
+  runner_info="$runner_app/Contents/Info.plist"
+  runner_config="$runner_app/Contents/Resources/native-verifier-runner.json"
+  swift_bin_path="$(swift build --show-bin-path --configuration debug --package-path "$ROOT_DIR")"
+  codex_usage_core_object="$swift_bin_path/CodexUsageStatusCore.o"
+  [[ -f "$swift_bin_path/CodexUsageStatusCore.swiftmodule/arm64-apple-macos.swiftmodule" && -f "$codex_usage_core_object" ]] || {
+    echo "Native verifier runner requires the already-built CodexUsageStatusCore module and object." >&2
+    exit 1
+  }
+
+  mkdir -p "$runner_app/Contents/MacOS" "$runner_app/Contents/Resources"
+  cat > "$runner_info" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleExecutable</key><string>NativeDesktopVerifierRunner</string>
+  <key>CFBundleIdentifier</key><string>$runner_bundle_id</string>
+  <key>CFBundleName</key><string>PlanLoop Native Verifier</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>1</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>LSUIElement</key><true/>
+  <key>NSPrincipalClass</key><string>NSApplication</string>
+</dict>
+</plist>
+PLIST
+  jq -n \
+    --arg runnerInstanceID "$runner_instance_id" \
+    --arg socketPath "$socket_path" \
+    '{protocolVersion: 1, runnerInstanceID: $runnerInstanceID, socketPath: $socketPath}' \
+    > "$runner_config"
+  chmod 700 "$verifier_directory"
+  chmod 600 "$runner_info" "$runner_config"
+
+  swiftc -swift-version 5 -O -I "$swift_bin_path" \
+    "$codex_usage_core_object" \
+    "$ROOT_DIR/script/native_desktop_verifier_engine.swift" \
+    "$ROOT_DIR/script/native_desktop_verifier_runner.swift" \
+    "$ROOT_DIR/Sources/PlanLoopDesktop/Services/NativeDesktopVerifierProtocol.swift" \
+    -o "$runner_binary"
+  swiftc -swift-version 5 -O -I "$swift_bin_path" \
+    "$codex_usage_core_object" \
+    "$ROOT_DIR/script/native_desktop_verifier.swift" \
+    "$ROOT_DIR/Sources/PlanLoopDesktop/Services/NativeDesktopVerifierProtocol.swift" \
+    -o "$client_binary"
+  codesign --force --sign - --timestamp=none "$runner_app" >/dev/null
+  codesign --verify --strict "$runner_app" >/dev/null 2>&1 || {
+    echo "Native verifier runner signature verification failed." >&2
+    exit 1
+  }
+
+  printf 'NATIVE_VERIFIER_RUNNER_APP=%s\n' "$runner_app"
+  printf 'NATIVE_VERIFIER_RUNNER_INSTANCE_ID=%s\n' "$runner_instance_id"
+  if (( $# > 0 )); then
+    "$client_binary" "$socket_path" "$runner_instance_id" "$APP_BUNDLE" "$BUNDLE_ID" -- "$@"
+  else
+    "$client_binary" "$socket_path" "$runner_instance_id" "$APP_BUNDLE" "$BUNDLE_ID"
+  fi
+)
 
 if [[ "${PLANLOOP_BUILD_AND_RUN_SOURCE_ONLY:-false}" == "true" ]]; then
   return 0 2>/dev/null || exit 0
@@ -1410,13 +1560,21 @@ case "$MODE" in
     build_bundle
     cleanup_content_addressed_snapshot_dependencies
     assert_forbidden_scope_unchanged
-    open_app
-    sleep 2
-    pgrep -x "$APP_NAME" >/dev/null
-    echo "PlanLoop Desktop launched successfully."
+    run_native_desktop_verifier
+    echo "PlanLoop Desktop native verifier completed successfully."
+    ;;
+  --staging-verify)
+    FORBIDDEN_STATUS_BEFORE="$(capture_forbidden_status)"
+    build_bundle
+    cleanup_content_addressed_snapshot_dependencies
+    assert_forbidden_scope_unchanged
+    run_native_desktop_verifier \
+      --planloop-staging-profile-id "$STAGING_PROFILE_ID" \
+      --planloop-staging-cloud-url "$STAGING_CLOUD_URL"
+    echo "PlanLoop Desktop staging profile passed the native process verifier (profile ID: $STAGING_PROFILE_ID)."
     ;;
   *)
-    echo "usage: $0 [run|package|--debug|--logs|--telemetry|--verify]" >&2
+    echo "usage: $0 [run|package|--debug|--logs|--telemetry|--verify|--staging-verify]" >&2
     exit 2
     ;;
 esac

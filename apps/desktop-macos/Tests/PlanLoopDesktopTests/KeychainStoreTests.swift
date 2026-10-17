@@ -164,6 +164,7 @@ final class TestKeychainSecurityAPI: KeychainSecurityAPI, @unchecked Sendable {
     private(set) var copyCount = 0
     private(set) var copyAuthenticationContextCount = 0
     private(set) var lastCopyAuthenticationContext: KeychainAuthenticationContext?
+    private(set) var deleteAllServices: [String] = []
     private var values: [String: Data] = [:]
 
     func update(
@@ -229,6 +230,13 @@ final class TestKeychainSecurityAPI: KeychainSecurityAPI, @unchecked Sendable {
             values.removeValue(forKey: itemKey)
         }
         return status
+    }
+
+    func deleteAll(service: String) -> OSStatus {
+        deleteAllServices.append(service)
+        let prefix = "\(service)\u{001F}"
+        values.keys.filter { $0.hasPrefix(prefix) }.forEach { values.removeValue(forKey: $0) }
+        return errSecSuccess
     }
 
     private func key(service: String, account: String) -> String {

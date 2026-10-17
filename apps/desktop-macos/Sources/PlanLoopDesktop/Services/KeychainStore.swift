@@ -72,6 +72,7 @@ protocol KeychainSecurityAPI: AnyObject, Sendable {
         account: String,
         authenticationContext: KeychainAuthenticationContext?,
     ) -> OSStatus
+    func deleteAll(service: String) -> OSStatus
 }
 
 protocol KeychainAsyncExecutor: AnyObject, Sendable {
@@ -132,6 +133,13 @@ final class SystemKeychainSecurityAPI: KeychainSecurityAPI, @unchecked Sendable 
         return SecItemDelete(query as CFDictionary)
     }
 
+    func deleteAll(service: String) -> OSStatus {
+        SecItemDelete([
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+        ] as CFDictionary)
+    }
+
     private func keyQuery(service: String, account: String) -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
@@ -150,7 +158,7 @@ final class SystemKeychainSecurityAPI: KeychainSecurityAPI, @unchecked Sendable 
 }
 
 final class KeychainStore: @unchecked Sendable {
-    private let service = "com.planloop.desktop.cloudflare"
+    private let service: String
     private let account = "tunnel-token"
     private let security: any KeychainSecurityAPI
     private let executor: any KeychainAsyncExecutor
@@ -158,9 +166,11 @@ final class KeychainStore: @unchecked Sendable {
     init(
         security: any KeychainSecurityAPI = SystemKeychainSecurityAPI(),
         executor: any KeychainAsyncExecutor = DetachedKeychainExecutor(),
+        tunnelTokenService: String = "com.planloop.desktop.cloudflare",
     ) {
         self.security = security
         self.executor = executor
+        self.service = tunnelTokenService
     }
 
     func saveTunnelToken(_ token: String) throws {
@@ -267,6 +277,13 @@ final class KeychainStore: @unchecked Sendable {
 
     func deleteData(service: String, account: String) throws {
         try deleteData(service: service, account: account, authenticationContext: nil)
+    }
+
+    func deleteAll(service: String) throws {
+        let status = security.deleteAll(service: service)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw operationError(.delete, service: service, account: "*", status: status)
+        }
     }
 
     func deleteDataAsync(

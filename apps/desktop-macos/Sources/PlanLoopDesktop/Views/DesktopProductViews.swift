@@ -1,78 +1,6 @@
 import SwiftUI
 
-private enum DesktopSurface: Hashable {
-    case home
-    case projects
-    case settings
-    case advancedDiagnostics
-}
-
-struct ContentView: View {
-    @ObservedObject var store: DesktopStore
-    @State private var selectedSurface: DesktopSurface? = .home
-
-    var body: some View {
-        NavigationSplitView {
-            SidebarView(selection: $selectedSurface)
-        } detail: {
-            switch selectedSurface ?? .home {
-            case .home:
-                HomeView(store: store)
-            case .projects:
-                ProjectsView(store: store)
-            case .settings:
-                SettingsView(
-                    store: store,
-                    openProjects: { selectedSurface = .projects },
-                    openAdvancedDiagnostics: { selectedSurface = .advancedDiagnostics },
-                )
-            case .advancedDiagnostics:
-                AdvancedDiagnosticsView(store: store)
-            }
-        }
-        .sheet(
-            isPresented: Binding(
-                get: { store.currentPendingRepositorySelection != nil },
-                set: { presented in
-                    if !presented { store.cancelCurrentRepositorySelection() }
-                }
-            )
-        ) {
-            if let selection = store.currentPendingRepositorySelection {
-                RepositoryAliasConfirmationView(store: store, selection: selection)
-                    .id(selection.id)
-            }
-        }
-        .sheet(
-            isPresented: Binding(
-                get: { store.pendingGenesisAdmission != nil },
-                set: { presented in
-                    if !presented { store.cancelPendingGenesisAdmission() }
-                }
-            )
-        ) {
-            if let pending = store.pendingGenesisAdmission {
-                GenesisAdmissionConfirmationView(store: store, pending: pending)
-                .id(pending.intentDigest)
-            }
-        }
-        .sheet(
-            isPresented: Binding(
-                get: { store.pendingMaterialOperation != nil },
-                set: { presented in
-                    if !presented { store.cancelPendingMaterialOperation() }
-                }
-            )
-        ) {
-            if let pending = store.pendingMaterialOperation {
-                MaterialApprovalCardView(store: store, event: pending)
-                    .id(pending.eventId)
-            }
-        }
-    }
-}
-
-private struct MaterialApprovalCardView: View {
+struct MaterialApprovalCardView: View {
     @ObservedObject var store: DesktopStore
     let event: PendingMaterialOperationEvent
     @State private var showTechnicalDetails = false
@@ -170,7 +98,7 @@ private struct TechnicalDetailRow: View {
     }
 }
 
-private struct GenesisAdmissionConfirmationView: View {
+struct GenesisAdmissionConfirmationView: View {
     @ObservedObject var store: DesktopStore
     let pending: PendingGenesisAdmission
 
@@ -217,7 +145,7 @@ private struct GenesisAdmissionConfirmationView: View {
     }
 }
 
-private struct RepositoryAliasConfirmationView: View {
+struct RepositoryAliasConfirmationView: View {
     @ObservedObject var store: DesktopStore
     let selection: DesktopStore.PendingRepositorySelection
     @State private var selectedAlias = ""
@@ -258,139 +186,7 @@ private struct RepositoryAliasConfirmationView: View {
     }
 }
 
-private struct SidebarView: View {
-    @Binding var selection: DesktopSurface?
-
-    var body: some View {
-        List(selection: $selection) {
-            Section("PlanLoop") {
-                NavigationLink(value: DesktopSurface.home) {
-                    Label("總覽", systemImage: "house")
-                }
-                NavigationLink(value: DesktopSurface.projects) {
-                    Label("專案", systemImage: "folder")
-                }
-                NavigationLink(value: DesktopSurface.settings) {
-                    Label("設定", systemImage: "gearshape")
-                }
-            }
-        }
-        .listStyle(.sidebar)
-        .navigationTitle("PlanLoop")
-        .frame(minWidth: 250)
-    }
-}
-
-struct HomeView: View {
-    @ObservedObject var store: DesktopStore
-    @ObservedObject private var identityLifecycleService: DesktopIdentityLifecycleService
-
-    init(store: DesktopStore) {
-        self.store = store
-        _identityLifecycleService = ObservedObject(wrappedValue: store.identityLifecycleService)
-    }
-
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
-                HStack(alignment: .firstTextBaseline) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("PlanLoop")
-                            .font(.largeTitle.bold())
-                        Text("你的本機開發入口")
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Label(presentationTitle, systemImage: store.productReadiness.systemImage)
-                        .foregroundStyle(readinessTint)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(.regularMaterial, in: Capsule())
-                }
-
-                OnboardingProgressCard(
-                    snapshot: store.productReadiness,
-                    hasPendingEnrollmentApproval: identityLifecycleService.hasPendingEnrollmentApproval,
-                )
-
-                ProductReadinessCard(
-                    snapshot: store.productReadiness,
-                    hasPendingEnrollmentApproval: identityLifecycleService.hasPendingEnrollmentApproval,
-                    primaryAction: {
-                        if identityLifecycleService.hasPendingEnrollmentApproval {
-                            store.approvePendingEnrollment()
-                        } else {
-                            store.performPrimaryReadinessAction()
-                        }
-                    },
-                )
-
-                ExecutionAdmissionCard(store: store)
-
-                HStack(alignment: .top, spacing: 16) {
-                    ProductSummaryCard(
-                        title: "此 Mac",
-                        systemImage: "desktopcomputer",
-                        value: identitySummary,
-                        detail: "使用現有 Desktop 連線狀態",
-                    )
-                    ProductSummaryCard(
-                        title: "ChatGPT",
-                        systemImage: "bubble.left.and.bubble.right",
-                        value: store.productReadiness.chatGPTSummary,
-                        detail: "在 ChatGPT 完成連接與驗證",
-                    )
-                }
-
-                ProductSummaryCard(
-                    title: "專案",
-                    systemImage: "folder",
-                    value: store.productReadiness.repositorySummary,
-                    detail: "專案資料只留在本機",
-                )
-
-                EngineeringWorkStatusCard(
-                    readback: store.engineeringWorkStatus,
-                    refresh: store.refreshEngineeringWorkStatus,
-                )
-            }
-            .padding(28)
-        }
-        .background(.windowBackground)
-        .onAppear {
-            store.refreshProductReadiness()
-            store.refreshEngineeringWorkStatus()
-        }
-    }
-
-    private var presentationTitle: String {
-        DesktopProductReadinessPresentation.title(
-            for: store.productReadiness,
-            hasPendingEnrollmentApproval: identityLifecycleService.hasPendingEnrollmentApproval,
-        )
-    }
-
-    private var identitySummary: String {
-        switch identityLifecycleService.snapshot.state {
-        case .active: return "已連線"
-        case .awaitingApproval: return "等待核准"
-        case .authenticating, .enrolling: return "正在連線"
-        case .failed, .revoked: return "需要重新連線"
-        default: return "尚未連線"
-        }
-    }
-
-    private var readinessTint: Color {
-        switch store.productReadiness.state {
-        case .ready: return .green
-        case .starting: return .orange
-        case .degraded: return .red
-        default: return .secondary
-        }
-    }
-}
-
-private struct EngineeringWorkStatusCard: View {
+struct EngineeringWorkStatusCard: View {
     let readback: EngineeringWorkStatusReadback
     let refresh: () -> Void
 
@@ -440,7 +236,7 @@ private struct EngineeringWorkStatusCard: View {
     }
 }
 
-private struct EngineeringReadbackLine: View {
+struct EngineeringReadbackLine: View {
     let label: String
     let field: EngineeringReadbackField
 
@@ -475,43 +271,7 @@ private struct EngineeringReadbackLine: View {
     }
 }
 
-private struct OnboardingProgressCard: View {
-    let snapshot: DesktopProductReadinessSnapshot
-    let hasPendingEnrollmentApproval: Bool
-
-    private var currentStep: DesktopOnboardingStep {
-        DesktopOnboardingProgress.currentStep(
-            for: snapshot,
-            hasPendingEnrollmentApproval: hasPendingEnrollmentApproval,
-        )
-    }
-
-    var body: some View {
-        StatusCard(title: "開始使用", systemImage: "list.number") {
-            HStack(alignment: .top, spacing: 8) {
-                ForEach(DesktopOnboardingStep.allCases, id: \.self) { step in
-                    HStack(spacing: 8) {
-                        Image(systemName: step.rawValue < currentStep.rawValue ? "checkmark.circle.fill" : "\(step.rawValue).circle")
-                            .foregroundStyle(step.rawValue <= currentStep.rawValue ? Color.accentColor : Color.secondary)
-                        Text(step.title)
-                            .font(.callout.weight(step == currentStep ? .semibold : .regular))
-                            .foregroundStyle(step.rawValue <= currentStep.rawValue ? .primary : .secondary)
-                            .fixedSize()
-                    }
-                    if step != DesktopOnboardingStep.allCases.last {
-                        Image(systemName: "chevron.right")
-                            .font(.caption)
-                            .foregroundStyle(.tertiary)
-                            .padding(.horizontal, 2)
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-    }
-}
-
-private struct ExecutionAdmissionCard: View {
+struct ExecutionAdmissionCard: View {
     @ObservedObject var store: DesktopStore
     @State private var trustedExecutionPathDraft = ""
 
@@ -633,78 +393,6 @@ private struct ExecutionAdmissionCard: View {
     }
 }
 
-private struct ProductSummaryCard: View {
-    let title: String
-    let systemImage: String
-    let value: String
-    let detail: String
-
-    var body: some View {
-        StatusCard(title: title, systemImage: systemImage) {
-            Text(value)
-                .font(.title3.bold())
-            Text(detail)
-                .font(.callout)
-                .foregroundStyle(.secondary)
-        }
-    }
-}
-
-private struct ProductReadinessCard: View {
-    let snapshot: DesktopProductReadinessSnapshot
-    let hasPendingEnrollmentApproval: Bool
-    let primaryAction: () -> Void
-
-    var body: some View {
-        StatusCard(
-            title: DesktopProductReadinessPresentation.title(
-                for: snapshot,
-                hasPendingEnrollmentApproval: hasPendingEnrollmentApproval,
-            ),
-            systemImage: snapshot.systemImage,
-        ) {
-            Text(DesktopProductReadinessPresentation.detail(
-                for: snapshot,
-                hasPendingEnrollmentApproval: hasPendingEnrollmentApproval,
-            ))
-            .font(.title3)
-            .foregroundStyle(.primary)
-            .fixedSize(horizontal: false, vertical: true)
-
-            HStack(spacing: 12) {
-                Button(DesktopProductReadinessPresentation.primaryActionTitle(
-                    for: snapshot,
-                    hasPendingEnrollmentApproval: hasPendingEnrollmentApproval,
-                ), action: primaryAction)
-                .buttonStyle(.borderedProminent)
-                .disabled(DesktopProductReadinessPresentation.primaryActionDisabled(
-                    for: snapshot,
-                    hasPendingEnrollmentApproval: hasPendingEnrollmentApproval,
-                ))
-            }
-
-            Divider()
-            ReadinessSummaryRow(label: "專案", value: snapshot.repositorySummary)
-            ReadinessSummaryRow(label: "ChatGPT", value: snapshot.chatGPTSummary)
-        }
-    }
-}
-
-private struct ReadinessSummaryRow: View {
-    let label: String
-    let value: String
-
-    var body: some View {
-        HStack {
-            Text(label).foregroundStyle(.secondary)
-            Spacer()
-            Text(value)
-                .fontWeight(.semibold)
-                .multilineTextAlignment(.trailing)
-        }
-    }
-}
-
 struct ProjectsView: View {
     @ObservedObject var store: DesktopStore
 
@@ -755,6 +443,7 @@ struct ProjectsView: View {
         .padding(28)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(.windowBackground)
+        .navigationTitle("專案")
     }
 }
 
