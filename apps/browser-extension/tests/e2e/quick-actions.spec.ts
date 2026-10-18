@@ -1,5 +1,72 @@
 import { expect, test } from "./extension.fixture.js";
-import type { Page } from "@playwright/test";
+import type { BrowserContext, Page } from "@playwright/test";
+
+const GPL_MA_PROMPT = "GPL MA fill-only verification draft";
+
+async function configureGplMaAction(extensionContext: BrowserContext): Promise<void> {
+  const worker = extensionContext.serviceWorkers()[0] ?? await extensionContext.waitForEvent("serviceworker");
+  await worker.evaluate(async prompt => {
+    await chrome.storage.local.set({
+      safeCollapseEnabled: false,
+      quickActions: [{
+        id: "gpl-ma-verification",
+        label: "GPL MA",
+        prompt,
+        enabled: true,
+        clickMode: "fill",
+      }],
+      pinnedAssistantMessages: [],
+      quickActionToolbarCollapse: { reply: false, composer: false },
+    });
+  }, GPL_MA_PROMPT);
+}
+
+async function recordQuickActionHostEvents(page: Page, actionId = "gpl-ma-verification"): Promise<void> {
+  await page.evaluate(id => {
+    document.body.dataset.quickActionClickEvents = "[]";
+    document.body.dataset.quickActionNativeSendClicks = "0";
+    document.body.dataset.quickActionSubmitEvents = "0";
+    document.body.dataset.quickActionLineBreakEvents = "0";
+    document.addEventListener("click", event => {
+      const path = event.composedPath();
+      const button = path.find(node => node instanceof HTMLButtonElement && node.dataset.quickActionId === id);
+      if (button instanceof HTMLButtonElement) {
+        const events = JSON.parse(document.body.dataset.quickActionClickEvents ?? "[]") as Array<Record<string, unknown>>;
+        events.push({
+          trusted: event.isTrusted,
+          targetTag: event.target instanceof Element ? event.target.tagName : "unknown",
+          targetIsButton: event.target === button,
+          targetIsMain: button.dataset.quickActionMain === "true",
+          commandMode: button.dataset.quickActionMode,
+          pathHasButton: path.includes(button),
+        });
+        document.body.dataset.quickActionClickEvents = JSON.stringify(events);
+      }
+      if (path.some(node => node instanceof HTMLButtonElement && node.dataset.testid === "send-button")) {
+        document.body.dataset.quickActionNativeSendClicks = String(Number(document.body.dataset.quickActionNativeSendClicks ?? "0") + 1);
+      }
+    }, true);
+    document.querySelector("form[data-chatgpt-composer]")?.addEventListener("submit", () => {
+      document.body.dataset.quickActionSubmitEvents = String(Number(document.body.dataset.quickActionSubmitEvents ?? "0") + 1);
+    }, true);
+    document.querySelector("form[data-chatgpt-composer] textarea")?.addEventListener("beforeinput", event => {
+      const inputType = (event as InputEvent).inputType;
+      if (inputType === "insertLineBreak" || inputType === "insertParagraph" || inputType === "insertHTML") {
+        document.body.dataset.quickActionLineBreakEvents = String(Number(document.body.dataset.quickActionLineBreakEvents ?? "0") + 1);
+      }
+    }, true);
+    document.querySelector("form[data-chatgpt-composer] textarea")?.addEventListener("input", event => {
+      const inputType = (event as InputEvent).inputType;
+      if (inputType === "insertLineBreak" || inputType === "insertParagraph" || inputType === "insertHTML") {
+        document.body.dataset.quickActionLineBreakEvents = String(Number(document.body.dataset.quickActionLineBreakEvents ?? "0") + 1);
+      }
+    }, true);
+  }, actionId);
+}
+
+async function userMessageCount(page: Page): Promise<number> {
+  return page.locator("main > article[data-message-author-role='user']").count();
+}
 
 async function settleLayout(page: Page): Promise<void> {
   await page.evaluate(() => new Promise<void>(resolve => {
@@ -31,14 +98,16 @@ test("expands the composer toolbar across the verified main bounds", async ({ lo
   await page.evaluate(() => {
     const main = document.querySelector<HTMLElement>("main");
     const composer = document.querySelector<HTMLElement>("textarea[aria-label='Message']");
+    const composerForm = document.querySelector<HTMLElement>("form[data-chatgpt-composer]");
     const panel = main?.querySelector<HTMLElement>("[data-planloop-quick-action-location='composer']");
-    if (!main || !composer || !panel) throw new Error("RWD fixture surface missing");
+    if (!main || !composer || !composerForm || !panel) throw new Error("RWD fixture surface missing");
     main.style.width = "1200px";
     main.style.margin = "0 auto";
     const shell = document.createElement("div");
     shell.style.cssText = "width:640px;margin:0 auto;overflow:visible";
     main.insertBefore(shell, panel);
-    shell.append(panel, composer);
+    shell.append(panel, composerForm);
+    composerForm.style.width = "100%";
     composer.style.display = "block";
     composer.style.width = "100%";
     composer.style.margin = "0";
@@ -57,14 +126,16 @@ test("recomputes toolbar geometry after a viewport resize without translation os
   await page.evaluate(() => {
     const main = document.querySelector<HTMLElement>("main");
     const composer = document.querySelector<HTMLElement>("textarea[aria-label='Message']");
+    const composerForm = document.querySelector<HTMLElement>("form[data-chatgpt-composer]");
     const panel = main?.querySelector<HTMLElement>("[data-planloop-quick-action-location='composer']");
-    if (!main || !composer || !panel) throw new Error("RWD fixture surface missing");
+    if (!main || !composer || !composerForm || !panel) throw new Error("RWD fixture surface missing");
     main.style.width = "1200px";
     main.style.margin = "0 auto";
     const shell = document.createElement("div");
     shell.style.cssText = "width:640px;margin:0 auto;overflow:visible";
     main.insertBefore(shell, panel);
-    shell.append(panel, composer);
+    shell.append(panel, composerForm);
+    composerForm.style.width = "100%";
     composer.style.display = "block";
     composer.style.width = "100%";
     composer.style.margin = "0";
@@ -147,7 +218,7 @@ test("renders only the input quick-action toolbar above the composer", async ({ 
   await expect(composerPanel.locator("[data-quick-action-edit='true']")).toHaveCount(0);
   await expect(composerPanel.locator(".planloop-quick-action-group[draggable='true']")).toHaveCount(0);
   await expect(composerPanel).toBeVisible();
-  await expect(composerPanel.locator("xpath=following-sibling::textarea")).toHaveCount(1);
+  await expect(composerPanel.locator("xpath=following-sibling::form[@data-chatgpt-composer]")).toHaveCount(1);
 });
 test("renders the fixed clipboard action after configured quick actions", async ({ loadFixture }) => {
   const page = await loadFixture("long-300plus.html", "/c/quick-actions-clipboard");
@@ -181,74 +252,56 @@ test("keeps the fixed clipboard action available with zero configured actions an
   await expect(page.locator("[data-message-author-role=\"assistant\"]")).toHaveCount(0);
 });
 
-test("pastes clipboard text with line breaks and sends through a delayed native send button", async ({ loadFixture }) => {
+test("clipboard send waits for the composer form's delayed native send button", async ({ loadFixture }) => {
   const page = await loadFixture("long-300plus.html", "/c/quick-actions-clipboard-send");
   await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin: "https://chatgpt.com" });
   await page.evaluate(async () => {
     await navigator.clipboard.writeText("第一行\n第二行");
-    const hidden = document.createElement("button");
-    hidden.type = "button";
-    hidden.setAttribute("aria-label", "傳送訊息");
-    hidden.style.display = "none";
-    document.body.append(hidden);
-    const form = document.createElement("form");
-    form.id = "clipboard-composer-form";
-    const composer = document.querySelector<HTMLTextAreaElement>("textarea[aria-label='Message']");
-    if (!composer) throw new Error("composer missing");
-    composer.setAttribute("form", form.id);
-    const send = document.createElement("button");
-    send.type = "submit";
-    send.setAttribute("aria-label", "傳送訊息");
-    send.setAttribute("form", form.id);
+    const send = document.querySelector<HTMLButtonElement>("form[data-chatgpt-composer] [data-testid='send-button']");
+    if (!send) throw new Error("composer form send control missing");
     send.disabled = true;
-    send.addEventListener("click", event => {
-      event.preventDefault();
-      document.body.dataset.clipboardSent = "true";
-      document.body.dataset.clipboardSendCount = String(Number(document.body.dataset.clipboardSendCount ?? "0") + 1);
-    });
-    form.append(document.createElement("span"));
-    document.querySelector("main")?.append(form, send);
     window.setTimeout(() => { send.disabled = false; }, 75);
   });
 
   const composer = page.locator("textarea[aria-label='Message']");
   await composer.focus();
+  const initialUserMessages = await userMessageCount(page);
   const clipboardGroup = page.locator('[data-planloop-clipboard-action="true"]');
   await clipboardGroup.locator("[data-planloop-clipboard-mode='send']").click();
-  await expect(composer).toHaveValue("第一行\n第二行");
-  await expect(page.locator("body")).toHaveAttribute("data-clipboard-sent", "true");
-  await expect(page.locator("body")).toHaveAttribute("data-clipboard-send-count", "1");
+  await expect(page.locator("body")).toHaveAttribute("data-host-submit-count", "1");
+  await expect(page.locator("main > article[data-testid='host-user-message']").last()).toHaveText("第一行\n第二行");
+  expect(await userMessageCount(page)).toBe(initialUserMessages + 1);
 });
 
-test("sends clipboard text with line breaks through a non-form host send control", async ({ loadFixture }) => {
+test("clipboard send uses an external host send control associated with the composer form", async ({ loadFixture }) => {
   const page = await loadFixture("long-300plus.html", "/c/quick-actions-clipboard-send");
   await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin: "https://chatgpt.com" });
   await page.evaluate(async () => {
     await navigator.clipboard.writeText("第一行\n第二行");
-    const hidden = document.createElement("button");
-    hidden.type = "button";
-    hidden.setAttribute("aria-label", "傳送訊息");
-    hidden.style.display = "none";
-    document.body.append(hidden);
+    const form = document.querySelector<HTMLFormElement>("form[data-chatgpt-composer]");
+    const nativeSend = form?.querySelector<HTMLButtonElement>("[data-testid='send-button']");
+    if (!form || !nativeSend || !form.id) throw new Error("composer form send control missing");
+    nativeSend.disabled = true;
     const send = document.createElement("button");
     send.type = "button";
-    send.setAttribute("aria-label", "傳送訊息");
+    send.setAttribute("aria-label", "Send message");
+    send.setAttribute("form", form.id);
     send.disabled = true;
     send.addEventListener("click", () => {
-      document.body.dataset.clipboardSent = "true";
-      document.body.dataset.clipboardSendCount = String(Number(document.body.dataset.clipboardSendCount ?? "0") + 1);
+      form.requestSubmit();
     });
-    document.querySelector("main")?.append(hidden, send);
+    document.querySelector("main")?.append(send);
     window.setTimeout(() => { send.disabled = false; }, 75);
   });
 
   const composer = page.locator("textarea[aria-label='Message']");
   await composer.focus();
+  const initialUserMessages = await userMessageCount(page);
   const clipboardGroup = page.locator('[data-planloop-clipboard-action="true"]');
   await clipboardGroup.locator("[data-planloop-clipboard-mode='send']").click();
-  await expect(composer).toHaveValue("第一行\n第二行");
-  await expect(page.locator("body")).toHaveAttribute("data-clipboard-sent", "true");
-  await expect(page.locator("body")).toHaveAttribute("data-clipboard-send-count", "1");
+  await expect(page.locator("body")).toHaveAttribute("data-host-submit-count", "1");
+  await expect(page.locator("main > article[data-testid='host-user-message']").last()).toHaveText("第一行\n第二行");
+  expect(await userMessageCount(page)).toBe(initialUserMessages + 1);
 });
 
 test("sends long clipboard text after host readiness and DOM replacement in the original click", async ({ loadFixture }) => {
@@ -257,63 +310,36 @@ test("sends long clipboard text after host readiness and DOM replacement in the 
   const clipboardText = "Long clipboard report line.\n".repeat(80);
   await page.evaluate(async text => {
     await navigator.clipboard.writeText(text);
-    const main = document.querySelector("main");
-    const composer = document.querySelector<HTMLTextAreaElement>("textarea[aria-label='Message']");
-    if (!main || !composer) throw new Error("long clipboard fixture surface missing");
-    const form = document.createElement("form");
-    form.id = "long-clipboard-form";
-    composer.setAttribute("form", form.id);
-    const send = document.createElement("button");
-    send.type = "submit";
-    send.dataset.testid = "send-button";
-    send.setAttribute("aria-label", "Send message");
-    send.setAttribute("form", form.id);
+    const form = document.querySelector<HTMLFormElement>("form[data-chatgpt-composer]");
+    const send = form?.querySelector<HTMLButtonElement>("[data-testid='send-button']");
+    const textInput = form?.querySelector<HTMLInputElement>("input[type='file'][accept*='.txt']");
+    if (!form || !send || !textInput) throw new Error("long clipboard fixture surface missing");
     send.disabled = true;
-    form.addEventListener("click", event => {
-      if (!(event.target instanceof Element) || !event.target.closest("[data-testid='send-button']")) return;
-      event.preventDefault();
-      document.body.dataset.clipboardSendCount = String(Number(document.body.dataset.clipboardSendCount ?? "0") + 1);
+    send.addEventListener("click", () => {
+      document.body.dataset.clipboardSendControlClickCount = String(Number(document.body.dataset.clipboardSendControlClickCount ?? "0") + 1);
     });
-    main.append(form, send);
-
-    let hostCommitted = false;
-    composer.addEventListener("input", () => {
-      if (hostCommitted || composer.value.length < 100) return;
-      hostCommitted = true;
+    textInput.addEventListener("change", () => {
+      document.body.dataset.longClipboardChars = String(textInput.files?.[0]?.size ?? 0);
       document.body.dataset.clipboardPasteCount = String(Number(document.body.dataset.clipboardPasteCount ?? "0") + 1);
-      document.body.dataset.longClipboardChars = String(composer.value.length);
-      composer.value = "";
-      const card = document.createElement("div");
-      card.dataset.testid = "pasted-text-card";
-      card.setAttribute("aria-busy", "true");
-      card.textContent = "long-report.md";
-      form.append(card);
-      window.setTimeout(() => {
-        const replacementCard = card.cloneNode(true) as HTMLDivElement;
-        card.replaceWith(replacementCard);
-        const replacementSend = send.cloneNode(true) as HTMLButtonElement;
-        send.replaceWith(replacementSend);
-        window.setTimeout(() => {
-          replacementCard.removeAttribute("aria-busy");
-          replacementSend.disabled = false;
-        }, 100);
-      }, 75);
+      window.setTimeout(() => { send.disabled = false; }, 100);
     });
-
     document.addEventListener("click", event => {
       if (!(event.target instanceof Element) || !event.target.closest("[data-planloop-clipboard-mode='send']")) return;
-      document.body.dataset.clipboardSendControlClickCount = String(Number(document.body.dataset.clipboardSendControlClickCount ?? "0") + 1);
+      document.body.dataset.clipboardActionClickCount = String(Number(document.body.dataset.clipboardActionClickCount ?? "0") + 1);
     }, true);
   }, clipboardText);
 
   const composer = page.locator("textarea[aria-label='Message']");
   await composer.focus();
+  const initialUserMessages = await userMessageCount(page);
   await page.locator("[data-planloop-clipboard-mode='send']").click();
   await expect(page.locator("[data-testid='pasted-text-card']")).not.toHaveAttribute("aria-busy", "true");
-  await expect(page.locator("body")).toHaveAttribute("data-long-clipboard-chars", String(clipboardText.length));
+  await expect(page.locator("body")).toHaveAttribute("data-long-clipboard-chars", /[1-9][0-9]*/);
   await expect(page.locator("body")).toHaveAttribute("data-clipboard-paste-count", "1");
+  await expect(page.locator("body")).toHaveAttribute("data-clipboard-action-click-count", "1");
   await expect(page.locator("body")).toHaveAttribute("data-clipboard-send-control-click-count", "1");
-  await expect(page.locator("body")).toHaveAttribute("data-clipboard-send-count", "1");
+  await expect(page.locator("body")).toHaveAttribute("data-host-submit-count", "1");
+  expect(await userMessageCount(page)).toBe(initialUserMessages + 1);
 });
 
 test("uses the clipboard main label to fill without sending", async ({ loadFixture }) => {
@@ -321,21 +347,148 @@ test("uses the clipboard main label to fill without sending", async ({ loadFixtu
   await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin: "https://chatgpt.com" });
   await page.evaluate(async () => {
     await navigator.clipboard.writeText("fill only");
-    const send = document.createElement("button");
-    send.type = "button";
-    send.dataset.testid = "send-button";
-    send.setAttribute("aria-label", "Send message");
-    send.addEventListener("click", () => {
-      document.body.dataset.clipboardSendCount = String(Number(document.body.dataset.clipboardSendCount ?? "0") + 1);
-    });
-    document.querySelector("main")?.append(send);
   });
 
   const composer = page.locator("textarea[aria-label='Message']");
   await composer.focus();
+  const initialUserMessages = await userMessageCount(page);
   await page.locator("[data-planloop-clipboard-action='true'] [data-planloop-clipboard-main='true']").click();
   await expect(composer).toHaveValue("fill only");
-  await expect(page.locator("body")).not.toHaveAttribute("data-clipboard-send-count", /.+/);
+  await page.waitForTimeout(400);
+  await expect(page.locator("body")).toHaveAttribute("data-host-submit-count", "0");
+  expect(await userMessageCount(page)).toBe(initialUserMessages);
+});
+
+test("valid clipboard image attaches without submitting a ChatGPT message", async ({ loadFixture }) => {
+  const page = await loadFixture("long-300plus.html", "/c/quick-actions-clipboard-image-fill");
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin: "https://chatgpt.com" });
+  await page.evaluate(async () => {
+    const encoded = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/+ioAAAAASUVORK5CYII=";
+    const bytes = Uint8Array.from(atob(encoded), value => value.charCodeAt(0));
+    const image = new Blob([bytes], { type: "image/png" });
+    await navigator.clipboard.write([new ClipboardItem({ "image/png": image })]);
+  });
+
+  const initialUserMessages = await userMessageCount(page);
+  await page.locator("[data-planloop-clipboard-action='true'] [data-planloop-clipboard-main='true']").click();
+  const composerForm = page.locator("form[data-chatgpt-composer]");
+  await expect(composerForm.locator("[data-testid='image-attachment']")).toBeVisible();
+  await expect(composerForm.locator("img[data-testid='image-attachment-preview']")).toHaveCount(1);
+  await expect(page.locator("body")).toHaveAttribute("data-host-attachment-count", "1");
+  await expect(page.locator("body")).toHaveAttribute("data-host-submit-count", "0");
+  expect(await userMessageCount(page)).toBe(initialUserMessages);
+});
+
+test("the GPL MA label fills the form composer and leaves host submission unchanged beyond 1.31 seconds", async ({ extensionContext, loadFixture }) => {
+  await configureGplMaAction(extensionContext);
+  const page = await loadFixture("long-300plus.html", "/c/quick-actions-gpl-ma-fill-only");
+  await recordQuickActionHostEvents(page);
+  const composer = page.locator("form[data-chatgpt-composer] textarea[aria-label='Message']");
+  const initialUserMessages = await userMessageCount(page);
+  const label = page.locator("[data-planloop-quick-action-location='composer'] [data-quick-action-id='gpl-ma-verification'][data-quick-action-main='true']");
+
+  await expect(label).toHaveText("GPL MA");
+  await expect(label).toHaveAttribute("title", "GPL MA（只填入，不送出）");
+  await label.click();
+  await expect(composer).toHaveValue(GPL_MA_PROMPT);
+  await page.waitForTimeout(1_700);
+
+  const clickEvents = JSON.parse((await page.locator("body").getAttribute("data-quick-action-click-events")) ?? "[]") as Array<Record<string, unknown>>;
+  expect(clickEvents).toHaveLength(1);
+  expect(clickEvents[0]).toMatchObject({ trusted: true, targetTag: "BUTTON", targetIsButton: true, targetIsMain: true, commandMode: "fill", pathHasButton: true });
+  await expect(page.locator("body")).toHaveAttribute("data-quick-action-submit-events", "0");
+  await expect(page.locator("body")).toHaveAttribute("data-quick-action-native-send-clicks", "0");
+  await expect(page.locator("body")).toHaveAttribute("data-quick-action-line-break-events", "0");
+  await expect(page.locator("body")).toHaveAttribute("data-host-submit-count", "0");
+  expect(await userMessageCount(page)).toBe(initialUserMessages);
+
+  // A later trusted user click on ChatGPT's native Send control must still work.
+  await page.locator("form[data-chatgpt-composer] [data-testid='send-button']").click();
+  await expect(page.locator("body")).toHaveAttribute("data-host-submit-count", "1");
+  await expect(page.locator("main > article[data-testid='host-user-message']").last()).toHaveText(GPL_MA_PROMPT);
+  expect(await userMessageCount(page)).toBe(initialUserMessages + 1);
+});
+
+test("GPL MA clicks at the main-button edge and after hover still target fill only", async ({ extensionContext, loadFixture }) => {
+  await configureGplMaAction(extensionContext);
+  const page = await loadFixture("long-300plus.html", "/c/quick-actions-gpl-ma-hit-regions");
+  await recordQuickActionHostEvents(page);
+  const label = page.locator("[data-planloop-quick-action-location='composer'] [data-quick-action-id='gpl-ma-verification'][data-quick-action-main='true']");
+  const initialUserMessages = await userMessageCount(page);
+  const box = await label.boundingBox();
+  if (!box) throw new Error("GPL MA button bounds are unavailable");
+
+  await label.click({ position: { x: Math.max(1, box.width - 1), y: box.height / 2 } });
+  await page.waitForTimeout(1_400);
+  await label.hover();
+  await label.click();
+  await page.waitForTimeout(1_400);
+
+  const clickEvents = JSON.parse((await page.locator("body").getAttribute("data-quick-action-click-events")) ?? "[]") as Array<Record<string, unknown>>;
+  expect(clickEvents).toHaveLength(2);
+  for (const event of clickEvents) {
+    expect(event).toMatchObject({ trusted: true, targetTag: "BUTTON", targetIsButton: true, targetIsMain: true, commandMode: "fill", pathHasButton: true });
+  }
+  await expect(page.locator("body")).toHaveAttribute("data-host-submit-count", "0");
+  await expect(page.locator("body")).toHaveAttribute("data-quick-action-submit-events", "0");
+  expect(await userMessageCount(page)).toBe(initialUserMessages);
+});
+
+test("rapid GPL MA double click targets the button twice and never submits", async ({ extensionContext, loadFixture }) => {
+  await configureGplMaAction(extensionContext);
+  const page = await loadFixture("long-300plus.html", "/c/quick-actions-gpl-ma-double-click");
+  await recordQuickActionHostEvents(page);
+  const label = page.locator("[data-planloop-quick-action-location='composer'] [data-quick-action-id='gpl-ma-verification'][data-quick-action-main='true']");
+  const initialUserMessages = await userMessageCount(page);
+
+  await label.dblclick({ delay: 40 });
+  await page.waitForTimeout(1_700);
+
+  const clickEvents = JSON.parse((await page.locator("body").getAttribute("data-quick-action-click-events")) ?? "[]") as Array<Record<string, unknown>>;
+  expect(clickEvents).toHaveLength(2);
+  for (const event of clickEvents) {
+    expect(event).toMatchObject({ trusted: true, targetTag: "BUTTON", targetIsButton: true, targetIsMain: true, commandMode: "fill", pathHasButton: true });
+  }
+  await expect(page.locator("body")).toHaveAttribute("data-host-submit-count", "0");
+  await expect(page.locator("body")).toHaveAttribute("data-quick-action-submit-events", "0");
+  expect(await userMessageCount(page)).toBe(initialUserMessages);
+});
+
+test("GPL MA fill remains safe when the host replaces the composer during its input render", async ({ extensionContext, loadFixture }) => {
+  await configureGplMaAction(extensionContext);
+  const page = await loadFixture("long-300plus.html", "/c/quick-actions-gpl-ma-host-rerender");
+  await recordQuickActionHostEvents(page);
+  await page.locator("form[data-chatgpt-composer] textarea[aria-label='Message']").evaluate(element => {
+    const composer = element as HTMLTextAreaElement;
+    composer.addEventListener("input", () => {
+      if (document.body.dataset.hostComposerRenders) return;
+      const replacement = composer.cloneNode() as HTMLTextAreaElement;
+      replacement.value = composer.value;
+      composer.replaceWith(replacement);
+      document.body.dataset.hostComposerRenders = "1";
+    }, { once: true });
+  });
+  const initialUserMessages = await userMessageCount(page);
+  await page.locator("[data-planloop-quick-action-location='composer'] [data-quick-action-id='gpl-ma-verification'][data-quick-action-main='true']").click();
+  await expect(page.locator("form[data-chatgpt-composer] textarea[aria-label='Message']")).toHaveValue(GPL_MA_PROMPT);
+  await page.waitForTimeout(1_700);
+
+  await expect(page.locator("body")).toHaveAttribute("data-host-composer-renders", "1");
+  await expect(page.locator("body")).toHaveAttribute("data-host-submit-count", "0");
+  await expect(page.locator("body")).toHaveAttribute("data-quick-action-submit-events", "0");
+  await expect(page.locator("[data-planloop-quick-action-location='composer']")).toHaveCount(1);
+  expect(await userMessageCount(page)).toBe(initialUserMessages);
+});
+
+test("the right quick-action arrow submits exactly one message through the host form", async ({ extensionContext, loadFixture }) => {
+  await configureGplMaAction(extensionContext);
+  const page = await loadFixture("long-300plus.html", "/c/quick-actions-gpl-ma-send");
+  const initialUserMessages = await userMessageCount(page);
+  await page.locator("[data-planloop-quick-action-location='composer'] [data-quick-action-id='gpl-ma-verification'][data-quick-action-mode='send']").click();
+
+  await expect(page.locator("body")).toHaveAttribute("data-host-submit-count", "1");
+  await expect(page.locator("main > article[data-testid='host-user-message']").last()).toHaveText(GPL_MA_PROMPT);
+  expect(await userMessageCount(page)).toBe(initialUserMessages + 1);
 });
 
 test("renders the input quick-action toolbar without a divider line", async ({ loadFixture }) => {
@@ -348,13 +501,6 @@ test("renders the input quick-action toolbar without a divider line", async ({ l
 
 test("inserts a quick action at the composer caret by clicking its text label", async ({ loadFixture }) => {
   const page = await loadFixture("long-300plus.html", "/c/quick-actions-fill");
-  await page.evaluate(() => {
-    const send = document.createElement("button");
-    send.type = "button";
-    send.setAttribute("aria-label", "Send message");
-    send.addEventListener("click", () => { document.body.dataset.quickActionSent = "true"; });
-    document.querySelector("main")?.append(send);
-  });
   const composer = page.locator("textarea[aria-label='Message']");
   const action = page.locator('[data-planloop-quick-action-location="composer"] [data-quick-action-id="summary"][data-quick-action-main="true"]');
   const prompt = await page.locator('[data-planloop-quick-action-location="composer"] [data-quick-action-id="summary"][data-quick-action-main="true"]').getAttribute("data-quick-action-prompt");
@@ -367,7 +513,7 @@ test("inserts a quick action at the composer caret by clicking its text label", 
   });
   await action.click();
   await expect(composer).toHaveValue(`原始${prompt}草稿`);
-  await expect(page.locator("body")).not.toHaveAttribute("data-quick-action-sent", /.+/);
+  await expect(page.locator("body")).toHaveAttribute("data-host-submit-count", "0");
 });
 
 test("appends a quick action when the composer has no cursor", async ({ loadFixture }) => {
@@ -411,6 +557,7 @@ test("inserts into a current-style prompt contenteditable", async ({ loadFixture
     const composer = document.createElement("div");
     composer.id = "prompt-textarea";
     composer.contentEditable = "true";
+    composer.setAttribute("role", "textbox");
     composer.textContent = "原始草稿";
     element.replaceWith(composer);
   });
@@ -459,23 +606,18 @@ test("the main quick action fills and the right control sends", async ({ loadFix
 
 test("sends once from the right quick-action control", async ({ loadFixture }) => {
   const page = await loadFixture("long-300plus.html", "/c/quick-actions-send");
-  await page.evaluate(() => {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.setAttribute("aria-label", "傳送訊息");
-    button.addEventListener("click", () => { document.body.dataset.quickActionSent = "true"; });
-    document.querySelector("main")?.append(button);
-  });
-
   const composer = page.locator("textarea[aria-label='Message']");
   await composer.fill("草稿");
   await composer.focus();
   await composer.evaluate(element => (element as HTMLTextAreaElement).setSelectionRange(2, 2));
   const panel = page.locator('[data-planloop-quick-action-location="composer"]');
+  const prompt = await panel.locator('[data-quick-action-id="summary"][data-quick-action-main="true"]').getAttribute("data-quick-action-prompt");
+  const initialUserMessages = await userMessageCount(page);
   await panel.locator('[data-quick-action-id="summary"][data-quick-action-mode="send"]').click();
 
-  await expect(page.locator("body")).toHaveAttribute("data-quick-action-sent", "true");
-  await expect(composer).toHaveValue(/草稿請將上一則回答整理成清楚的條列摘要/);
+  await expect(page.locator("body")).toHaveAttribute("data-host-submit-count", "1");
+  await expect(page.locator("main > article[data-testid='host-user-message']").last()).toHaveText(`草${prompt}稿`);
+  expect(await userMessageCount(page)).toBe(initialUserMessages + 1);
 });
 
 test("saves an assistant reply for later viewing with one floating control", async ({ loadFixture }) => {

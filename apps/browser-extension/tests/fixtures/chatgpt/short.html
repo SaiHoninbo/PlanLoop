@@ -1,1 +1,14 @@
-<!doctype html><meta charset="utf-8"><main><article data-message-author-role="user" data-message-id="m1"><a href="#one">one</a></article><article data-message-author-role="assistant" data-message-id="m2"><button>two</button></article><textarea aria-label="Message"></textarea></main>
+<!doctype html>
+<html>
+<head><meta charset="utf-8"></head>
+<body>
+  <main>
+    <article data-message-author-role="user" data-message-id="m1"><a href="#one">one</a></article>
+    <article data-message-author-role="assistant" data-message-id="m2"><button>two</button></article>
+    <form id="chatgpt-composer" data-chatgpt-composer>
+      <textarea id="prompt-textarea" aria-label="Message"></textarea>
+      <button type="submit" data-testid="send-button" aria-label="Send message">Send</button>
+    </form>
+  </main>
+</body>
+</html>

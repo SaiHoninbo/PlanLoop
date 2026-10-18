@@ -1616,9 +1616,8 @@ function fillComposerWithResultUsingMode(
 }
 
 /**
- * Fill a Quick Action prompt as its own transaction, then best-effort place the
- * caret on the next line. A line-break failure must never turn a complete
- * prompt insertion into a partial Quick Action failure.
+ * Fill a Quick Action prompt as one composer transaction and leave the caret
+ * at the insertion point. No deferred line-break edit follows the fill.
  */
 export async function fillQuickActionComposerWithResult(
   document: Document,

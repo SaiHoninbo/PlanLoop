@@ -1,1 +1,106 @@
-<!doctype html><meta charset="utf-8"><main><textarea aria-label="Message"></textarea></main><script>const m=document.querySelector('main'),t=m.lastElementChild;for(let i=0;i<320;i++){const a=document.createElement('article');a.dataset.messageAuthorRole=i%2?'assistant':'user';a.dataset.messageId='m'+i;a.innerHTML='<a href="#'+i+'">message '+i+'</a><pre><code>'+('payload '.repeat(30))+'</code></pre>';m.insertBefore(a,t)}const stress=()=>{const nodes=[...document.querySelectorAll('article')];const benchmark=location.pathname.includes('__planloop_fixture__');const passes=benchmark?120:20;const started=performance.now();let total=0;let visible=0;for(let pass=0;pass<passes;pass++){visible=0;for(const node of nodes){const rect=node.getBoundingClientRect();if(rect.width&&rect.height)visible+=1;total+=rect.height+rect.width+node.textContent.length}}if(benchmark){const targetMs=Math.min(90,10+visible*.2);while(performance.now()-started<targetMs){total+=Math.sqrt(total+visible)}}document.body.dataset.fixtureWork=String(total)};document.querySelector('textarea').addEventListener('input',stress);addEventListener('scroll',stress,{passive:true});</script>
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <style>
+    main { min-height: 100vh; }
+    form[data-chatgpt-composer] { display: block; }
+    textarea[aria-label="Message"] { display: block; box-sizing: border-box; min-height: 42px; min-width: 300px; }
+    input[type="file"] { display: none; }
+  </style>
+</head>
+<body>
+  <main>
+    <form id="chatgpt-composer" data-chatgpt-composer>
+      <textarea id="prompt-textarea" aria-label="Message"></textarea>
+      <input id="image-upload" type="file" accept="image/*" multiple>
+      <input id="text-upload" type="file" accept=".txt,.md,.markdown,text/plain" multiple>
+      <button type="submit" data-testid="send-button" aria-label="Send message">Send</button>
+    </form>
+  </main>
+  <script>
+    const main = document.querySelector('main');
+    const form = document.querySelector('form[data-chatgpt-composer]');
+    const composer = document.querySelector('textarea[aria-label="Message"]');
+    const sendButton = form.querySelector('[data-testid="send-button"]');
+    const imageInput = form.querySelector('#image-upload');
+    const textInput = form.querySelector('#text-upload');
+    document.body.dataset.hostSubmitCount = '0';
+    document.body.dataset.hostAttachmentCount = '0';
+
+    for (let index = 0; index < 320; index += 1) {
+      const article = document.createElement('article');
+      article.dataset.messageAuthorRole = index % 2 ? 'assistant' : 'user';
+      article.dataset.messageId = 'm' + index;
+      article.innerHTML = '<a href="#' + index + '">message ' + index + '</a><pre><code>' + 'payload '.repeat(30) + '</code></pre>';
+      main.insertBefore(article, form);
+    }
+
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      const message = document.createElement('article');
+      const submission = Number(document.body.dataset.hostSubmitCount || '0') + 1;
+      message.dataset.messageAuthorRole = 'user';
+      message.dataset.messageId = 'host-user-' + submission;
+      message.dataset.testid = 'host-user-message';
+      message.textContent = composer.value || (form.querySelector('[data-testid="image-attachment"]') ? 'Image attachment sent' : 'Submitted host message');
+      main.insertBefore(message, form);
+      document.body.dataset.hostSubmitCount = String(submission);
+      composer.value = '';
+      composer.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    const recordFileInput = input => {
+      input.addEventListener('change', () => {
+        const file = input.files && input.files[0];
+        if (!file) return;
+        const isImage = file.type.startsWith('image/');
+        const preview = document.createElement('div');
+        preview.dataset.testid = isImage ? 'image-attachment' : 'pasted-text-card';
+        preview.dataset.state = 'ready';
+        preview.dataset.mimeType = file.type;
+        preview.setAttribute('aria-label', isImage ? 'Image attachment preview' : 'Pasted text attachment');
+        if (isImage) {
+          const image = document.createElement('img');
+          image.dataset.testid = 'image-attachment-preview';
+          image.alt = file.name;
+          image.src = URL.createObjectURL(file);
+          preview.append(image);
+        } else {
+          preview.textContent = file.name;
+          document.body.dataset.hostTextAttachmentBytes = String(file.size);
+        }
+        form.append(preview);
+        document.body.dataset.hostAttachmentCount = String(Number(document.body.dataset.hostAttachmentCount || '0') + 1);
+      });
+    };
+    recordFileInput(imageInput);
+    recordFileInput(textInput);
+
+    const stress = () => {
+      const nodes = [...document.querySelectorAll('article')];
+      const benchmark = location.pathname.includes('__planloop_fixture__');
+      const passes = benchmark ? 120 : 20;
+      const started = performance.now();
+      let total = 0;
+      let visible = 0;
+      for (let pass = 0; pass < passes; pass += 1) {
+        visible = 0;
+        for (const node of nodes) {
+          const rect = node.getBoundingClientRect();
+          if (rect.width && rect.height) visible += 1;
+          total += rect.height + rect.width + node.textContent.length;
+        }
+      }
+      if (benchmark) {
+        const targetMs = Math.min(90, 10 + visible * 0.2);
+        while (performance.now() - started < targetMs) total += Math.sqrt(total + visible);
+      }
+      document.body.dataset.fixtureWork = String(total);
+    };
+    composer.addEventListener('input', stress);
+    addEventListener('scroll', stress, { passive: true });
+    sendButton.dataset.hostControl = 'true';
+  </script>
+</body>
+</html>
