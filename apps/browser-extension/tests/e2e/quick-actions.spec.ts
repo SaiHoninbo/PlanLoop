@@ -109,7 +109,7 @@ test("wraps narrow content-width actions and preserves the send control for long
   const result = await page.evaluate(() => {
     const panel = document.querySelector<HTMLElement>("[data-planloop-quick-action-location='composer']");
     const label = panel?.querySelector<HTMLElement>("[data-quick-action-main='true']");
-    const send = panel?.querySelector<HTMLElement>("[data-quick-action-main='true']");
+    const send = panel?.querySelector<HTMLElement>("[data-quick-action-mode='send']");
     const groups = panel ? [...panel.querySelectorAll<HTMLElement>(".planloop-quick-action-group")] : [];
     if (!panel || !label || !send) throw new Error("narrow RWD surface missing");
     const tops = new Set(groups.map(group => Math.round(group.getBoundingClientRect().top)));
@@ -141,8 +141,9 @@ test("renders only the input quick-action toolbar above the composer", async ({ 
   await expect(composerPanel.locator('[data-quick-action-main="true"]')).toHaveCount(14);
   const firstGroup = composerPanel.locator(".planloop-quick-action-group").first();
   await expect(firstGroup.locator("[data-quick-action-main='true']")).toHaveText("記事");
-  await expect(firstGroup.locator("[data-quick-action-mode='fill']")).toHaveText("↓");
-  await expect(firstGroup.locator("[data-quick-action-mode='send']")).toHaveCount(0);
+  await expect(firstGroup.locator("[data-quick-action-main='true']")).toHaveAttribute("data-quick-action-mode", "fill");
+  await expect(firstGroup.locator("[data-quick-action-main='true']")).toHaveAttribute("title", /只填入，不送出/);
+  await expect(firstGroup.locator("[data-quick-action-mode='send']")).toHaveText("↵");
   await expect(composerPanel.locator("[data-quick-action-edit='true']")).toHaveCount(0);
   await expect(composerPanel.locator(".planloop-quick-action-group[draggable='true']")).toHaveCount(0);
   await expect(composerPanel).toBeVisible();
@@ -154,8 +155,9 @@ test("renders the fixed clipboard action after configured quick actions", async 
 
   await expect(clipboardGroup).toHaveCount(1);
   await expect(clipboardGroup.locator("[data-planloop-clipboard-main='true']")).toHaveText("貼上剪貼簿");
-  await expect(clipboardGroup.locator("[data-planloop-clipboard-mode='send']")).toHaveAttribute("data-planloop-clipboard-main", "true");
-  await expect(clipboardGroup.locator("[data-planloop-clipboard-mode='fill']")).toHaveText("↓");
+  await expect(clipboardGroup.locator("[data-planloop-clipboard-main='true']")).toHaveAttribute("data-planloop-clipboard-mode", "fill");
+  await expect(clipboardGroup.locator("[data-planloop-clipboard-main='true']")).toHaveAttribute("title", /只貼上.*不送出/);
+  await expect(clipboardGroup.locator("[data-planloop-clipboard-mode='send']")).toHaveText("↵");
 });
 
 test("keeps the fixed clipboard action available with zero configured actions and no assistant reply", async ({ extensionContext, loadFixture }) => {
@@ -212,7 +214,7 @@ test("pastes clipboard text with line breaks and sends through a delayed native 
   const composer = page.locator("textarea[aria-label='Message']");
   await composer.focus();
   const clipboardGroup = page.locator('[data-planloop-clipboard-action="true"]');
-  await clipboardGroup.locator("[data-planloop-clipboard-main='true']").click();
+  await clipboardGroup.locator("[data-planloop-clipboard-mode='send']").click();
   await expect(composer).toHaveValue("第一行\n第二行");
   await expect(page.locator("body")).toHaveAttribute("data-clipboard-sent", "true");
   await expect(page.locator("body")).toHaveAttribute("data-clipboard-send-count", "1");
@@ -243,7 +245,7 @@ test("sends clipboard text with line breaks through a non-form host send control
   const composer = page.locator("textarea[aria-label='Message']");
   await composer.focus();
   const clipboardGroup = page.locator('[data-planloop-clipboard-action="true"]');
-  await clipboardGroup.locator("[data-planloop-clipboard-main='true']").click();
+  await clipboardGroup.locator("[data-planloop-clipboard-mode='send']").click();
   await expect(composer).toHaveValue("第一行\n第二行");
   await expect(page.locator("body")).toHaveAttribute("data-clipboard-sent", "true");
   await expect(page.locator("body")).toHaveAttribute("data-clipboard-send-count", "1");
@@ -299,22 +301,22 @@ test("sends long clipboard text after host readiness and DOM replacement in the 
     });
 
     document.addEventListener("click", event => {
-      if (!(event.target instanceof Element) || !event.target.closest("[data-planloop-clipboard-main='true']")) return;
-      document.body.dataset.clipboardMainClickCount = String(Number(document.body.dataset.clipboardMainClickCount ?? "0") + 1);
+      if (!(event.target instanceof Element) || !event.target.closest("[data-planloop-clipboard-mode='send']")) return;
+      document.body.dataset.clipboardSendControlClickCount = String(Number(document.body.dataset.clipboardSendControlClickCount ?? "0") + 1);
     }, true);
   }, clipboardText);
 
   const composer = page.locator("textarea[aria-label='Message']");
   await composer.focus();
-  await page.locator("[data-planloop-clipboard-main='true']").click();
+  await page.locator("[data-planloop-clipboard-mode='send']").click();
   await expect(page.locator("[data-testid='pasted-text-card']")).not.toHaveAttribute("aria-busy", "true");
   await expect(page.locator("body")).toHaveAttribute("data-long-clipboard-chars", String(clipboardText.length));
   await expect(page.locator("body")).toHaveAttribute("data-clipboard-paste-count", "1");
-  await expect(page.locator("body")).toHaveAttribute("data-clipboard-main-click-count", "1");
+  await expect(page.locator("body")).toHaveAttribute("data-clipboard-send-control-click-count", "1");
   await expect(page.locator("body")).toHaveAttribute("data-clipboard-send-count", "1");
 });
 
-test("uses the clipboard secondary control to fill without sending", async ({ loadFixture }) => {
+test("uses the clipboard main label to fill without sending", async ({ loadFixture }) => {
   const page = await loadFixture("long-300plus.html", "/c/quick-actions-clipboard-fill");
   await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin: "https://chatgpt.com" });
   await page.evaluate(async () => {
@@ -331,7 +333,7 @@ test("uses the clipboard secondary control to fill without sending", async ({ lo
 
   const composer = page.locator("textarea[aria-label='Message']");
   await composer.focus();
-  await page.locator("[data-planloop-clipboard-action='true'] [data-planloop-clipboard-mode='fill']").click();
+  await page.locator("[data-planloop-clipboard-action='true'] [data-planloop-clipboard-main='true']").click();
   await expect(composer).toHaveValue("fill only");
   await expect(page.locator("body")).not.toHaveAttribute("data-clipboard-send-count", /.+/);
 });
@@ -346,6 +348,13 @@ test("renders the input quick-action toolbar without a divider line", async ({ l
 
 test("inserts a quick action at the composer caret by clicking its text label", async ({ loadFixture }) => {
   const page = await loadFixture("long-300plus.html", "/c/quick-actions-fill");
+  await page.evaluate(() => {
+    const send = document.createElement("button");
+    send.type = "button";
+    send.setAttribute("aria-label", "Send message");
+    send.addEventListener("click", () => { document.body.dataset.quickActionSent = "true"; });
+    document.querySelector("main")?.append(send);
+  });
   const composer = page.locator("textarea[aria-label='Message']");
   const action = page.locator('[data-planloop-quick-action-location="composer"] [data-quick-action-id="summary"][data-quick-action-main="true"]');
   const prompt = await page.locator('[data-planloop-quick-action-location="composer"] [data-quick-action-id="summary"][data-quick-action-main="true"]').getAttribute("data-quick-action-prompt");
@@ -358,6 +367,7 @@ test("inserts a quick action at the composer caret by clicking its text label", 
   });
   await action.click();
   await expect(composer).toHaveValue(`原始${prompt}草稿`);
+  await expect(page.locator("body")).not.toHaveAttribute("data-quick-action-sent", /.+/);
 });
 
 test("appends a quick action when the composer has no cursor", async ({ loadFixture }) => {
@@ -438,16 +448,16 @@ test("keeps the input toolbar collapse state across reloads", async ({ loadFixtu
   await expect(page.locator('[data-planloop-quick-action-location="composer"] [data-quick-action-main="true"]').first()).toBeHidden();
 });
 
-test("the main quick action sends and the right control fills only", async ({ loadFixture }) => {
+test("the main quick action fills and the right control sends", async ({ loadFixture }) => {
   const page = await loadFixture("long-300plus.html", "/c/quick-actions-mode");
   const summaryLabel = page.locator('[data-planloop-quick-action-location="composer"] [data-quick-action-id="summary"][data-quick-action-main="true"]');
-  const summaryFill = page.locator('[data-planloop-quick-action-location="composer"] [data-quick-action-id="summary"][data-quick-action-mode="fill"]');
-  await expect(summaryLabel).toHaveAttribute("title", /填入並送出/);
-  await expect(summaryFill).toHaveText("↓");
-  await expect(page.locator('[data-planloop-quick-action-location="composer"] [data-quick-action-mode="send"]')).toHaveCount(0);
+  const summarySend = page.locator('[data-planloop-quick-action-location="composer"] [data-quick-action-id="summary"][data-quick-action-mode="send"]');
+  await expect(summaryLabel).toHaveAttribute("data-quick-action-mode", "fill");
+  await expect(summaryLabel).toHaveAttribute("title", /只填入，不送出/);
+  await expect(summarySend).toHaveText("↵");
 });
 
-test("sends once from the main quick-action label", async ({ loadFixture }) => {
+test("sends once from the right quick-action control", async ({ loadFixture }) => {
   const page = await loadFixture("long-300plus.html", "/c/quick-actions-send");
   await page.evaluate(() => {
     const button = document.createElement("button");
@@ -462,7 +472,7 @@ test("sends once from the main quick-action label", async ({ loadFixture }) => {
   await composer.focus();
   await composer.evaluate(element => (element as HTMLTextAreaElement).setSelectionRange(2, 2));
   const panel = page.locator('[data-planloop-quick-action-location="composer"]');
-  await panel.locator('[data-quick-action-id="summary"][data-quick-action-main="true"]').click();
+  await panel.locator('[data-quick-action-id="summary"][data-quick-action-mode="send"]').click();
 
   await expect(page.locator("body")).toHaveAttribute("data-quick-action-sent", "true");
   await expect(composer).toHaveValue(/草稿請將上一則回答整理成清楚的條列摘要/);

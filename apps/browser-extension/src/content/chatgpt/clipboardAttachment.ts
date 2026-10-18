@@ -60,6 +60,40 @@ const PASTED_TEXT_CARD_SELECTOR = [
   "[class*='group/composer-attachment'] button[aria-label$='.md' i]",
   "[class*='group/composer-attachment'] button[aria-label$='.markdown' i]",
 ].join(",");
+// Unlike ATTACHMENT_ROOT_SELECTOR, this only matches cards with concrete text
+// file evidence. ChatGPT can create a generic composer-attachment shell before
+// handing a file to the host, then populate that same node with the text card.
+// Baseline fencing must preserve that distinction.
+const NATIVE_TEXT_FILE_TILE_EVIDENCE_SELECTOR = [
+  "[data-library-file-icon-kind='text']",
+  "[data-library-file-icon-kind='document']",
+  "button[name='expand-file-tile']",
+  "button[aria-label='顯示於文字欄位']",
+  "svg[class*='text-file-document']",
+  "button[aria-label$='.txt' i]",
+  "button[aria-label$='.md' i]",
+  "button[aria-label$='.markdown' i]",
+].join(",");
+const NATIVE_PASTED_TEXT_CARD_EVIDENCE_SELECTOR = [
+  "[data-testid*='pasted-text' i]",
+  "[data-testid*='text-attachment' i]",
+  "[data-testid*='text-file' i]",
+  "[data-mime-type='text/plain' i]",
+  "[data-content-type='text/plain' i]",
+  "[data-file-type='text/plain' i]",
+  "[aria-label*='pasted text' i]",
+  "[aria-label*='貼上文字']",
+  "[aria-label*='貼上的文字']",
+  "[title*='貼上的文字']",
+  "[class*='group/composer-attachment'] [data-library-file-icon-kind='text']",
+  "[class*='group/composer-attachment'] [data-library-file-icon-kind='document']",
+  "[class*='group/composer-attachment'] button[name='expand-file-tile']",
+  "[class*='group/composer-attachment'] button[aria-label='顯示於文字欄位']",
+  "[class*='group/composer-attachment'] svg[class*='text-file-document']",
+  "[class*='group/composer-attachment'] button[aria-label$='.txt' i]",
+  "[class*='group/composer-attachment'] button[aria-label$='.md' i]",
+  "[class*='group/composer-attachment'] button[aria-label$='.markdown' i]",
+].join(",");
 const ATTACHMENT_READY_SELECTOR = [
   "[data-state='ready']",
   "[data-state='complete']",
@@ -139,6 +173,7 @@ export interface NativeAttachmentObservation {
   binding: ComposerActivationBinding;
   shell: HTMLElement;
   baselineIndicators: ReadonlySet<Element>;
+  baselinePastedTextIndicators: ReadonlySet<Element>;
   baselineBusy: ReadonlySet<Element>;
   baselineErrors: ReadonlySet<Element>;
 }
@@ -276,10 +311,21 @@ export function captureNativeAttachmentObservation(
     // would allow an inherited tile to be mistaken for this activation.
     if (hostOwned(tile)) baselineIndicators.add(tile);
   }
+  const baselinePastedTextIndicators = new Set(
+    [...document.querySelectorAll(NATIVE_PASTED_TEXT_CARD_EVIDENCE_SELECTOR)].filter(hostOwned),
+  );
+  // Fence the whole concrete text card when a selector matched one of its
+  // descendants. A generic, empty composer-attachment shell is deliberately
+  // absent here so the host may fill it during this clipboard transaction.
+  for (const indicator of [...baselinePastedTextIndicators]) {
+    const root = indicator.closest(ATTACHMENT_ROOT_SELECTOR);
+    if (root && hostOwned(root)) baselinePastedTextIndicators.add(root);
+  }
   return {
     binding,
     shell,
     baselineIndicators,
+    baselinePastedTextIndicators,
     baselineBusy: matchingSet(shell, ATTACHMENT_BUSY_SELECTOR),
     baselineErrors: matchingSet(shell, ATTACHMENT_ERROR_SELECTOR),
   };
@@ -587,15 +633,13 @@ function nativePastedTextCardTiles(
 ): Element[] {
   return [...document.querySelectorAll(NATIVE_IMAGE_FILE_TILE_SELECTOR)]
     .filter(tile => hostOwned(tile)
-      && !observation.baselineIndicators.has(tile)
+      && !observation.baselinePastedTextIndicators.has(tile)
       && (observation.shell.contains(tile) || !tile.closest("[data-message-author-role]"))
       && !tile.querySelector("img")
       // ChatGPT may first render a generic composer-attachment shell. Wait for
       // a document icon or text filename before classifying it; an image tile
       // must remain on the image path.
-      && Boolean(tile.querySelector(
-        "[data-library-file-icon-kind='text'], [data-library-file-icon-kind='document'], button[name='expand-file-tile'], button[aria-label='顯示於文字欄位'], svg[class*='text-file-document'], button[aria-label$='.txt' i], button[aria-label$='.md' i], button[aria-label$='.markdown' i]",
-      )));
+      && Boolean(tile.querySelector(NATIVE_TEXT_FILE_TILE_EVIDENCE_SELECTOR)));
 }
 
 function nativePastedTextCardCandidates(
@@ -606,9 +650,9 @@ function nativePastedTextCardCandidates(
   for (const node of document.querySelectorAll<Element>(
     "[data-testid*='pasted-text' i], [data-testid*='text-attachment' i], [data-testid*='text-file' i], [data-mime-type='text/plain' i], [data-content-type='text/plain' i], [data-file-type='text/plain' i], [aria-label*='pasted text' i], [aria-label*='貼上文字'], [aria-label*='貼上的文字'], [title*='貼上的文字']",
   )) {
-    if (!hostOwned(node) || observation.baselineIndicators.has(node) || node.querySelector("img")) continue;
+    if (!hostOwned(node) || observation.baselinePastedTextIndicators.has(node) || node.querySelector("img")) continue;
     const root = node.closest(ATTACHMENT_ROOT_SELECTOR) ?? node;
-    if (observation.baselineIndicators.has(root) || root.closest("[data-message-author-role]")) continue;
+    if (observation.baselinePastedTextIndicators.has(root) || root.closest("[data-message-author-role]")) continue;
     candidates.add(root);
   }
   return [...candidates].filter(candidate => ![...candidates].some(other => other !== candidate && other.contains(candidate)));
@@ -874,7 +918,7 @@ function pastedTextCardStable(
   const tile = indicator.closest(NATIVE_IMAGE_FILE_TILE_SELECTOR);
   const outsideShellTile = Boolean(tile
     && hostOwned(tile)
-    && !observation.baselineIndicators.has(tile)
+    && !observation.baselinePastedTextIndicators.has(tile)
     && !tile.closest("[data-message-author-role]")
     && nativePastedTextCardCandidates(document, observation).length === 1
     && nativePastedTextCardCandidates(document, observation)[0] === tile);
@@ -884,8 +928,11 @@ function pastedTextCardStable(
     || !hasEvidence(indicator, PASTED_TEXT_CARD_SELECTOR)
     || hasNewNativeError(observation)
     || (outsideShellTile && tile !== null && hasAttachmentError(tile))) return false;
-  if (!outsideShellTile
-    && !rootsContainIndicator(positiveRoots(nativeAttachmentRoots(observation), PASTED_TEXT_CARD_SELECTOR), indicator)) return false;
+  if (!outsideShellTile) {
+    const shellCards = nativePastedTextCardCandidates(document, observation)
+      .filter(candidate => observation.shell.contains(candidate));
+    if (shellCards.length !== 1 || !rootsContainIndicator(shellCards, indicator)) return false;
+  }
   const busy = outsideShellTile
     ? tile!.matches(ATTACHMENT_BUSY_SELECTOR)
       || Boolean(tile!.querySelector(ATTACHMENT_BUSY_SELECTOR))
@@ -1050,8 +1097,8 @@ export async function waitForNativeComposerPastedTextCardReady(
       // disconnected pre-settlement node forever.
       const discoveredIndicator = findNativeComposerPastedTextCardIndicator(document, observation);
       if (discoveredIndicator) currentIndicator = discoveredIndicator;
-      const roots = positiveRoots(nativeAttachmentRoots(observation), PASTED_TEXT_CARD_SELECTOR);
-      if (roots.length > 1) {
+      const cards = nativePastedTextCardCandidates(document, observation);
+      if (cards.length > 1) {
         finish({ status: "AMBIGUOUS" });
         return;
       }

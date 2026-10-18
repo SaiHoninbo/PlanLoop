@@ -58,10 +58,11 @@ const NATIVE_TEXT_SEND_TIMEOUT_MS = 15_000;
 // independent timeout.
 const NATIVE_PASTED_TEXT_SEND_TIMEOUT_MS = 60_000;
 // ChatGPT can return false from execCommand("paste") immediately and only
-// commit its native image tile after several React/render cycles. Preserve the
-// verified 5.5-second late-tile window, then allow the compatibility file
-// input fallback; text/card acceptance paths do not pay this delay.
-const NATIVE_IMAGE_RECHECK_GRACE_MS = 6_000;
+// commit its native image tile after several React/render cycles. Keep the
+// verified image-only discovery window before allowing the compatibility file
+// input fallback, after first trying the host paste-event route; text/card
+// acceptance paths do not pay this delay.
+const NATIVE_IMAGE_RECHECK_GRACE_MS = 45_000;
 const NATIVE_IMAGE_MIXED_RECHECK_GRACE_MS = 6_000;
 // An explicit native acceptance with no classified mutation remains
 // fail-closed. A shorter discovery window still covers hosts that materialize
@@ -82,7 +83,6 @@ const REJECTED_NATIVE_TEXT_CARD_RECHECK_MS = 1_200;
 // recreate the 1.0.2 renderer freeze when the native route is unavailable.
 const MAX_CUSTOM_TEXT_FALLBACK_LENGTH = 32 * 1024;
 const ATTACHMENT_NATIVE_SEND_TARGET_OPTIONS: NativeComposerSendTargetOptions = {
-  allowUnscopedNativeFallback: true,
   allowButtonReplacement: true,
 };
 const RICH_HANDOFF_INDICATOR_SELECTOR = [
@@ -110,24 +110,42 @@ function remainingNativePastedTextSendMs(startedAt: number, options: ClipboardCo
 }
 
 function nativePastedTextCardIdentity(indicator: Element): string | null {
-  for (const attribute of ["data-attachment-id", "data-file-id", "data-file-name", "data-filename"]) {
-    const value = indicator.getAttribute(attribute)?.trim();
-    if (value) return `${attribute}:${value}`;
-  }
-  const source = [indicator.getAttribute("aria-label"), indicator.getAttribute("title"), indicator.textContent]
+  const source = [
+    indicator.getAttribute("data-file-name"),
+    indicator.getAttribute("data-filename"),
+    indicator.getAttribute("aria-label"),
+    indicator.getAttribute("title"),
+    indicator.textContent,
+  ]
     .filter((value): value is string => Boolean(value))
     .join(" ");
   const filenameSource = source
     .replace(/\b(?:uploading|uploaded|processing|preparing|reading|loading|pending|completed?)\b/giu, " ")
-    .replace(/(?:正在)?(?:上傳|處理|準備|讀取|載入)(?:中)?|貼上的文字|貼上文字|pasted text/giu, " ");
+    .replace(/(?:正在)?(?:上傳|處理|準備|讀取|載入)(?:中)?/giu, " ");
+  const generatedTextFilenames = filenameSource.match(
+    /(?:貼上(?:的)?文字|pasted text)(?:\s*\(\d+\))?(?:\s*\(\d{4}[-/.]\d{1,2}[-/.]\d{1,2}[^)]*\))?\.(?:txt|md|markdown)/giu,
+  );
+  if (generatedTextFilenames?.length) {
+    const normalizedFilenames = [...new Set(generatedTextFilenames.map(name => name
+      .replace(/\s+\(\d{4}[-/.]\d{1,2}[-/.]\d{1,2}[^)]*\)(?=\.(?:txt|md|markdown)$)/iu, "")
+      .replace(/\s*\(\d+\)(?=\.(?:txt|md|markdown)$)/iu, "")
+      .replace(/\s+/gu, " ")
+      .trim()
+      .toLowerCase()))].sort();
+    return `filename:${normalizedFilenames.join("|")}`;
+  }
   const filenames = filenameSource.match(/[\p{L}\p{N}_ ().-]+\.(?:txt|md|markdown)/giu);
   if (filenames?.length) {
-    return `filename:${filenames.map(name => name.trim().replace(/\s+/g, " ")).sort().join("|")}`;
+    return `filename:${[...new Set(filenames.map(name => name.trim().replace(/\s+/g, " ").toLowerCase()))].sort().join("|")}`;
+  }
+  for (const attribute of ["data-attachment-id", "data-file-id"]) {
+    const value = indicator.getAttribute(attribute)?.trim();
+    if (value) return `${attribute}:${value}`;
   }
   const text = source
     .replace(/\b(?:uploading|uploaded|processing|preparing|reading|loading|pending|completed?)\b/giu, " ")
     .replace(/\b\d{1,3}\s*%\b/gu, " ")
-    .replace(/(?:正在)?(?:上傳|處理|準備|讀取|載入)(?:中)?|已完成|完成|失敗/gu, " ")
+    .replace(/(?:正在)?(?:上傳|處理|準備|讀取|載入)(?:中)?|貼上的文字|貼上文字|pasted text|已完成|完成|失敗/giu, " ")
     .replace(/\s+/gu, " ")
     .trim();
   return text ? `text:${text}` : null;
@@ -492,32 +510,20 @@ async function finishNativeMutation(
       || !isNativeComposerPastedTextCardCurrent(document, nativeAttachmentObservation, currentCard)) {
       return finishResult(options.diagnostics, { status: "BLOCKED", reason: "ATTACHMENT_NOT_READY" });
     }
-    const cardReadyTimeoutMs = remainingNativePastedTextSendMs(transactionStartedAt ?? Date.now(), options);
-    if (cardReadyTimeoutMs <= 0) {
-      return finishResult(options.diagnostics, { status: "BLOCKED", reason: "ATTACHMENT_NOT_READY" });
-    }
-    const cardReady = await waitForPastedTextCardReadyWithDiagnostics(
-      document,
-      nativeAttachmentObservation,
-      currentCard,
-      cardReadyTimeoutMs,
-      options.diagnostics,
-    );
-    if (cardReady.status !== "READY") {
-      return finishResult(options.diagnostics, {
-        status: "BLOCKED",
-        reason: cardReady.status === "STALE" ? "SEND_UNAVAILABLE" : "ATTACHMENT_NOT_READY",
-      });
-    }
-    effectivePastedTextCardIndicator = cardReady.indicator;
+    // ChatGPT's native Send control is authoritative for submission readiness.
+    // Its pasted-text card can keep a busy/progress marker (or be re-rendered)
+    // after Send is enabled, so card stability must not veto a ready host send.
+    // Keep the exact route/composer, unique current card, semantic identity,
+    // and error checks below before submitting once.
+    effectivePastedTextCardIndicator = currentCard;
     const readyCardIdentity = nativePastedTextCardIdentity(effectivePastedTextCardIndicator) ?? undefined;
     if ((expectedPastedTextCardIdentity !== undefined
         && readyCardIdentity !== undefined
         && readyCardIdentity !== expectedPastedTextCardIdentity)
-      || !isNativeComposerPastedTextCardCurrent(document, nativeAttachmentObservation, effectivePastedTextCardIndicator)
-      || !isNativeComposerPastedTextCardStable(document, nativeAttachmentObservation, effectivePastedTextCardIndicator)) {
+      || !isNativeComposerPastedTextCardCurrent(document, nativeAttachmentObservation, effectivePastedTextCardIndicator)) {
       return finishResult(options.diagnostics, { status: "BLOCKED", reason: "ATTACHMENT_NOT_READY" });
     }
+    recordCommandDiagnostic(options.diagnostics, "native_probe", { resultCode: "CARD_PRESENT" });
     expectedPastedTextCardIdentity = readyCardIdentity ?? expectedPastedTextCardIdentity;
   } else if (mode === "fill") {
     return finishResult(options.diagnostics, { status: "FILLED" });
@@ -573,8 +579,7 @@ async function finishNativeMutation(
       || !isNativeComposerPastedTextCardCurrent(document, nativeAttachmentObservation, currentCard)
       || (expectedPastedTextCardIdentity !== undefined
         && currentCardIdentity !== undefined
-        && currentCardIdentity !== expectedPastedTextCardIdentity)
-      || !isNativeComposerPastedTextCardStable(document, nativeAttachmentObservation, currentCard)) {
+        && currentCardIdentity !== expectedPastedTextCardIdentity)) {
       return finishResult(options.diagnostics, { status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
     }
     effectivePastedTextCardIndicator = currentCard;
@@ -918,34 +923,6 @@ export async function executeClipboardCommand(
       }
     }
 
-    if (nativeImageRecheckPending && nativeImageRecheckObservation && images.length > 0) {
-      // ChatGPT can report a rejected paste before committing its native image
-      // tile. Once the clipboard MIME confirms an image, wait the bounded
-      // interval before permitting file-input fallback so the same image is
-      // never attached twice.
-      const delayedNativeImageIndicator = await waitForNativeImageIndicatorWithDiagnostics(
-        document,
-        nativeImageRecheckObservation,
-        text.length === 0 ? NATIVE_IMAGE_RECHECK_GRACE_MS : NATIVE_IMAGE_MIXED_RECHECK_GRACE_MS,
-        options.diagnostics,
-        "IMAGE_RECHECK",
-      );
-      if (delayedNativeImageIndicator) {
-        return finishNativeMutation(
-          document,
-          mode,
-          signaledStreaming,
-          binding,
-          { kind: "IMAGE_ATTACHMENT", indicator: delayedNativeImageIndicator },
-          nativeImageRecheckObservation,
-          options,
-          null,
-          null,
-          transactionStartedAt,
-        );
-      }
-    }
-
     // Some hosts ignore execCommand("paste") but honor a paste event. This
     // remains best-effort (and untrusted); observed host mutation is required
     // before it can short-circuit the custom fallback.
@@ -992,6 +969,35 @@ export async function executeClipboardCommand(
           binding,
           { kind: "IMAGE_ATTACHMENT", indicator: hostNativeImageIndicator },
           eventAttachmentObservation,
+          options,
+          null,
+          null,
+          transactionStartedAt,
+        );
+      }
+    }
+    if (nativeImageRecheckPending && nativeImageRecheckObservation && images.length > 0) {
+      // Try ChatGPT's compatibility paste-event route first. Some host builds
+      // ignore execCommand("paste") but materialize the same clipboard image
+      // immediately from a paste event. Only after that route has had its
+      // bounded observation window do we wait for a late native-command tile;
+      // the original activation-fenced observation still prevents duplicate
+      // file-input fallback if React commits that tile late.
+      const delayedNativeImageIndicator = await waitForNativeImageIndicatorWithDiagnostics(
+        document,
+        nativeImageRecheckObservation,
+        text.length === 0 ? NATIVE_IMAGE_RECHECK_GRACE_MS : NATIVE_IMAGE_MIXED_RECHECK_GRACE_MS,
+        options.diagnostics,
+        "IMAGE_RECHECK",
+      );
+      if (delayedNativeImageIndicator) {
+        return finishNativeMutation(
+          document,
+          mode,
+          signaledStreaming,
+          binding,
+          { kind: "IMAGE_ATTACHMENT", indicator: delayedNativeImageIndicator },
+          nativeImageRecheckObservation,
           options,
           null,
           null,

@@ -35,7 +35,7 @@ interface Fixture {
 }
 
 function fixture(extra = ""): Fixture {
-  const dom = new JSDOM(`<!doctype html><body><main><form data-testid="composer-shell"><textarea></textarea><input type="file" accept="image/png" hidden>${extra}</form></main></body>`, {
+  const dom = new JSDOM(`<!doctype html><body><main><form data-testid="composer-shell" data-chatgpt-composer data-composer-placement="conversation"><textarea></textarea><input type="file" accept="image/png" hidden>${extra}</form></main></body>`, {
     url: "https://chatgpt.com/c/A",
     pretendToBeVisual: true,
   });

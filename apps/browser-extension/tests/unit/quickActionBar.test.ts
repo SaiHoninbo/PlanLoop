@@ -2,8 +2,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { JSDOM } from "jsdom";
 import {
   activeComposerMount,
+  captureComposerSelection,
   createQuickActionUi,
   fillComposer,
+  fillComposerWithResult,
   fillQuickActionComposerWithResult,
   isMessageOccluded,
   isPinEligible,
@@ -35,6 +37,43 @@ function createDom(
   url = "https://chatgpt.com/c/A",
 ): JSDOM {
   const dom = new JSDOM(`<!doctype html><body>${markup}</body>`, { url });
+  const document = dom.window.document;
+  let main = document.querySelector<HTMLElement>("main");
+  if (!main) {
+    main = document.createElement("main");
+    while (document.body.firstChild) main.append(document.body.firstChild);
+    document.body.append(main);
+  }
+  if (!document.querySelector("main form[data-chatgpt-composer]")) {
+    const editors = [...main.querySelectorAll<HTMLElement>("textarea, [contenteditable='true']")]
+      .filter(editor => !editor.closest("[data-message-author-role]"))
+      .filter(editor => {
+        for (let current: HTMLElement | null = editor; current; current = current.parentElement) {
+          const style = dom.window.getComputedStyle(current);
+          if (style.display === "none" || style.visibility === "hidden") return false;
+        }
+        return true;
+      });
+    const preferred = editors.filter(editor => editor.id === "prompt-textarea");
+    const editor = preferred.length === 1 ? preferred[0] : editors.length === 1 ? editors[0] : undefined;
+    if (editor) {
+      let form = editor.closest("form");
+      if (!form) {
+        form = document.createElement("form");
+        editor.parentNode?.insertBefore(form, editor);
+        form.append(editor);
+      }
+      form.dataset.chatgptComposer = "";
+      form.dataset.composerPlacement = "conversation";
+      if (editor.matches("[contenteditable='true']") && !editor.hasAttribute("role")) editor.setAttribute("role", "textbox");
+    }
+  }
+  // Existing canonical fixtures may declare the form explicitly while omitting
+  // the host textbox role. Keep the test DOM aligned with ChatGPT's current
+  // composer contract in either case.
+  for (const editor of document.querySelectorAll<HTMLElement>("main form[data-chatgpt-composer] [contenteditable='true']")) {
+    if (!editor.hasAttribute("role")) editor.setAttribute("role", "textbox");
+  }
   Object.assign(globalThis, {
     HTMLInputElement: dom.window.HTMLInputElement,
     HTMLTextAreaElement: dom.window.HTMLTextAreaElement,
@@ -45,13 +84,14 @@ function createDom(
     MutationObserver: dom.window.MutationObserver,
     window: dom.window,
   });
-  [...dom.window.document.querySelectorAll<HTMLElement>("textarea, [contenteditable='true']")]
+  [...document.querySelectorAll<HTMLElement>("textarea, [contenteditable='true']")]
     .forEach((composer, index) => {
       Object.defineProperty(composer, "getBoundingClientRect", {
         configurable: true,
         value: () => new dom.window.DOMRect(0, 100 + index * 80, 240, 32),
       });
     });
+  [...document.querySelectorAll<HTMLButtonElement>("button")].forEach(button => markRendered(button));
   return dom;
 }
 
@@ -61,10 +101,10 @@ afterEach(() => {
 });
 
 describe("active composer resolution", () => {
-  it("does not treat a shared form's focused submit control as focus for every composer", () => {
+  it("fails closed when one ChatGPT form exposes two visible editors", () => {
     const dom = createDom(`
       <main>
-        <form id="shared-composer-form">
+        <form id="shared-composer-form" data-chatgpt-composer>
           <textarea id="upper-composer" aria-label="Message"></textarea>
           <textarea id="lower-composer" aria-label="Message"></textarea>
           <button id="shared-submit" type="button">Send</button>
@@ -79,9 +119,63 @@ describe("active composer resolution", () => {
     Object.defineProperty(lower, "getBoundingClientRect", {
       value: () => new dom.window.DOMRect(0, 300, 240, 32),
     });
-    dom.window.document.querySelector<HTMLButtonElement>("#shared-submit")!.focus();
+    lower.focus();
 
-    expect(activeComposerMount(dom.window.document)?.composer).toBe(lower);
+    expect(activeComposerMount(dom.window.document)).toBeNull();
+    dom.window.close();
+  });
+
+  it("keeps the verified chat composer when a Writing Block is focused", () => {
+    const dom = createDom(`
+      <main>
+        <section aria-label="Writing Block">
+          <div id="writing-block" role="textbox" contenteditable="true">draft</div>
+        </section>
+        <form id="chat-composer" data-chatgpt-composer data-composer-placement="conversation">
+          <textarea id="chat-input" aria-label="Ask ChatGPT"></textarea>
+        </form>
+      </main>
+    `);
+    const writingBlock = dom.window.document.querySelector<HTMLElement>("#writing-block")!;
+    const chatInput = dom.window.document.querySelector<HTMLTextAreaElement>("#chat-input")!;
+    writingBlock.focus();
+
+    const mount = activeComposerMount(dom.window.document);
+    expect(mount?.composer).toBe(chatInput);
+    expect(mount?.anchor).toBe(dom.window.document.querySelector("#chat-composer"));
+    expect(captureComposerSelection(dom.window.document)).toBeNull();
+
+    const result = fillComposerWithResult(dom.window.document, "Only the chat input", null, chatInput);
+    expect(result.status).toBe("FILLED");
+    expect(chatInput.value).toBe("Only the chat input");
+    expect(writingBlock.textContent).toBe("draft");
+    dom.window.close();
+  });
+
+  it("resolves a thread composer inside a pointer-events-none wrapper", () => {
+    const dom = createDom(`
+      <main>
+        <div id="overlay-shell" style="pointer-events: none">
+          <form id="thread-composer" data-chatgpt-composer data-composer-placement="thread" style="pointer-events: auto">
+            <div id="thread-editor" role="textbox" contenteditable="true" style="pointer-events: auto"></div>
+          </form>
+        </div>
+      </main>
+    `);
+    const editor = dom.window.document.querySelector<HTMLElement>("#thread-editor")!;
+    const form = dom.window.document.querySelector<HTMLElement>("#thread-composer")!;
+
+    const mount = activeComposerMount(dom.window.document);
+
+    expect(mount?.composer).toBe(editor);
+    expect(mount?.anchor).toBe(form);
+    dom.window.close();
+  });
+
+  it("does not infer the chat composer from a standalone textarea", () => {
+    const dom = createDom(`<main><textarea id="message" aria-label="Message"></textarea><textarea id="other"></textarea></main>`);
+    expect(activeComposerMount(dom.window.document)).toBeNull();
+    expect(fillComposer(dom.window.document, "must not be guessed")).toBe(false);
     dom.window.close();
   });
 });
@@ -173,6 +267,7 @@ function replaceContentEditableComposer(
   const replacement = dom.window.document.createElement("div");
   replacement.id = composer.id;
   replacement.setAttribute("contenteditable", "true");
+  if (composer.hasAttribute("role")) replacement.setAttribute("role", composer.getAttribute("role")!);
   replacement.innerHTML = composer.innerHTML;
   Object.defineProperty(replacement, "isContentEditable", { value: true });
   Object.defineProperty(replacement, "getBoundingClientRect", {
@@ -1046,11 +1141,13 @@ describe("quick action composer insertion", () => {
   it("submits a contenteditable composer through a localized send button", () => {
     const dom = createDom(`
       <main>
-        <div id="prompt-textarea" contenteditable="true">草稿</div>
-        <section data-planloop-owned="quick-actions">
-          <button aria-label="記事：一次插入後送出" type="button">↵</button>
-        </section>
-        <button aria-label="傳送訊息" type="button">送出</button>
+        <form data-chatgpt-composer>
+          <div id="prompt-textarea" role="textbox" contenteditable="true">草稿</div>
+          <section data-planloop-owned="quick-actions">
+            <button aria-label="記事：一次插入後送出" type="button">↵</button>
+          </section>
+          <button aria-label="傳送訊息" type="button">送出</button>
+        </form>
       </main>
     `);
     const composer = dom.window.document.querySelector<HTMLElement>("#prompt-textarea")!;
@@ -1099,7 +1196,7 @@ describe("quick action composer insertion", () => {
     expect(clicked).toBe(1);
   });
 
-  it("prefers the exact ChatGPT send-button over a generic associated candidate", () => {
+  it("fails closed when a composer exposes multiple native send controls", () => {
     const dom = createDom(`
       <form id="composer-form">
         <textarea aria-label="Message"></textarea>
@@ -1114,8 +1211,9 @@ describe("quick action composer insertion", () => {
     exact.addEventListener("click", () => { exactClicks += 1; });
     generic.addEventListener("click", () => { genericClicks += 1; });
 
-    expect(submitComposer(dom.window.document)).toBe(true);
-    expect(exactClicks).toBe(1);
+    expect(isComposerSendReady(dom.window.document)).toBe(false);
+    expect(submitComposer(dom.window.document)).toBe(false);
+    expect(exactClicks).toBe(0);
     expect(genericClicks).toBe(0);
   });
 
@@ -1157,7 +1255,7 @@ describe("quick action composer insertion", () => {
       submitted += 1;
     });
 
-    expect(isComposerSendReady(dom.window.document)).toBe(true);
+    expect(isComposerSendReady(dom.window.document)).toBe(false);
     expect(isNativeComposerSendReady(dom.window.document)).toBe(false);
     const composer = dom.window.document.querySelector<HTMLTextAreaElement>("textarea")!;
     const pending = waitForNativeComposerSendTarget(dom.window.document, composer, 100);
@@ -1227,7 +1325,7 @@ describe("quick action composer insertion", () => {
     dom.window.close();
   });
 
-  it("uses one visible unscoped native send control when fallback is explicitly enabled", async () => {
+  it("rejects a native send control that is not associated with the verified composer", async () => {
     vi.useFakeTimers();
     const dom = createDom(`
       <form id="composer-form">
@@ -1242,16 +1340,16 @@ describe("quick action composer insertion", () => {
     markRendered(portalSend);
     const clicked = vi.fn();
     portalSend.addEventListener("click", clicked);
-    const options = { allowUnscopedNativeFallback: true, allowButtonReplacement: true };
+    const options = { allowButtonReplacement: true };
 
     expect(isNativeComposerSendReady(dom.window.document)).toBe(false);
     const pending = waitForNativeComposerSendTarget(dom.window.document, composer, 200, options);
-    await vi.advanceTimersByTimeAsync(50);
+    await vi.advanceTimersByTimeAsync(201);
     const target = await pending;
 
-    expect(target?.button).toBe(portalSend);
-    expect(target && submitNativeComposerTarget(dom.window.document, target, options)).toBe(true);
-    expect(clicked).toHaveBeenCalledTimes(1);
+    expect(target).toBeNull();
+    expect(submitComposer(dom.window.document, composer)).toBe(false);
+    expect(clicked).not.toHaveBeenCalled();
     dom.window.close();
   });
 
@@ -1268,9 +1366,7 @@ describe("quick action composer insertion", () => {
       .filter(button => button.textContent?.startsWith("portal"))
       .forEach(markRendered);
 
-    const pending = waitForNativeComposerSendTarget(dom.window.document, composer, 80, {
-      allowUnscopedNativeFallback: true,
-    });
+    const pending = waitForNativeComposerSendTarget(dom.window.document, composer, 80);
     await vi.advanceTimersByTimeAsync(81);
 
     expect(await pending).toBeNull();
@@ -1623,6 +1719,44 @@ describe("direct quick-action toolbar", () => {
     dom.window.close();
   });
 
+  it("requests a composer toolbar remount when the host removes its sibling", async () => {
+    const dom = createDom(`
+      <main>
+        <article data-message-author-role="assistant" data-message-id="assistant-1">reply</article>
+        <form><textarea aria-label="Message"></textarea></form>
+      </main>
+    `);
+    const root = dom.window.document.querySelector("main") as HTMLElement;
+    const onComposerMountChange = vi.fn();
+    const handle = createQuickActionUi(
+      dom.window.document,
+      root,
+      null,
+      [action("summary", "總結", "請整理")],
+      { composer: false },
+      false,
+      {
+        onCommand: () => ({ status: "FILLED" }),
+        onToolbarCollapseChange: vi.fn(),
+        onComposerMountChange,
+        canPin: () => false,
+        isPinned: () => false,
+        onTogglePin: vi.fn(),
+      },
+    );
+    const composer = root.querySelector("form[data-chatgpt-composer]")!;
+    const toolbar = root.querySelector<HTMLElement>("[data-planloop-quick-actions='true']")!;
+
+    toolbar.remove();
+    await new Promise(resolve => dom.window.setTimeout(resolve, 0));
+
+    expect(composer.isConnected).toBe(true);
+    expect(onComposerMountChange).toHaveBeenCalledTimes(1);
+
+    handle.dispose();
+    dom.window.close();
+  });
+
   it("reports composer collapse changes without a reply toolbar", () => {
     const dom = createDom(`
       <main>
@@ -1685,28 +1819,29 @@ describe("direct quick-action toolbar", () => {
     dom.window.close();
   });
 
-  it("sends from the main action label and fills only from the secondary control", () => {
+  it("fills from the main action label and sends only from the secondary control", () => {
     const { dom, root, handle, commands } = createToolbarTest(false, [
       action("summary", "總結", "請整理", "send"),
       action("note", "記事", "請記錄"),
     ]);
     const group = root.querySelector<HTMLElement>("[data-planloop-quick-action-location='composer'] .planloop-quick-action-group")!;
     expect([...group.children].filter(child => !(child as HTMLElement).dataset.quickActionPin).map(child => child.getAttribute("data-quick-action-mode") ?? ((child as HTMLElement).dataset.quickActionMain === "true" ? "label" : ((child as HTMLElement).dataset.quickActionEdit === "true" ? "edit" : "unknown")))).toEqual([
-      "send",
       "fill",
+      "send",
     ]);
     expect([...group.querySelectorAll<HTMLButtonElement>("button")]
       .filter(button => !button.dataset.quickActionPin)
-      .map(button => button.textContent)).toEqual(["總結", "↓"]);
+      .map(button => button.textContent)).toEqual(["總結", "↵"]);
     expect(group.draggable).toBe(false);
     expect(group.querySelector("[data-quick-action-edit='true']")).toBeNull();
-    expect(group.querySelector<HTMLButtonElement>("[data-quick-action-mode='fill']")?.title).toBe("一次只填入，不送出");
+    expect(group.querySelector<HTMLButtonElement>("[data-quick-action-main='true']")?.title).toBe("總結（只填入，不送出）");
+    expect(group.querySelector<HTMLButtonElement>("[data-quick-action-mode='send']")?.title).toBe("一次填入並送出");
 
     group.querySelector<HTMLButtonElement>("[data-quick-action-main='true']")!.click();
-    group.querySelector<HTMLButtonElement>("[data-quick-action-mode='fill']")!.click();
+    group.querySelector<HTMLButtonElement>("[data-quick-action-mode='send']")!.click();
     expect(commands).toEqual([
-      { actionId: "summary", mode: "send" },
       { actionId: "summary", mode: "fill" },
+      { actionId: "summary", mode: "send" },
     ]);
     handle.dispose();
     dom.window.close();
@@ -1721,7 +1856,7 @@ describe("direct quick-action toolbar", () => {
     const pin = group.querySelector<HTMLButtonElement>("[data-quick-action-pin]")!;
 
     expect(main.textContent).toBe("改動效果");
-    expect(main.title).toBe("這改動的效果是？（填入並送出）");
+    expect(main.title).toBe("這改動的效果是？（只填入，不送出）");
     expect(main.dataset.quickActionPrompt).toBe("完整提示詞不能被顯示標籤修改。");
     expect(pin.parentElement).toBe(group);
     expect(main.contains(pin)).toBe(false);
@@ -1830,7 +1965,7 @@ describe("direct quick-action toolbar", () => {
       .map(group => group.dataset.quickActionId)).toEqual(["b", "a"]);
 
     panel.querySelector<HTMLButtonElement>("[data-quick-action-id='b'][data-quick-action-main='true']")!.click();
-    panel.querySelector<HTMLButtonElement>("[data-quick-action-id='b'][data-quick-action-mode='fill']")!.click();
+    panel.querySelector<HTMLButtonElement>("[data-quick-action-id='b'][data-quick-action-mode='send']")!.click();
     panel.querySelector<HTMLButtonElement>("[data-planloop-clipboard-main='true']")!.click();
     await Promise.resolve();
     await Promise.resolve();
@@ -1843,7 +1978,7 @@ describe("direct quick-action toolbar", () => {
     dom.window.close();
   });
 
-  it("maps one clipboard enter activation to one busy paste-and-send transaction", async () => {
+  it("maps the clipboard main label to fill and its right control to one busy paste-and-send transaction", async () => {
     vi.useFakeTimers();
     const dom = createDom(`
       <main>
@@ -1875,24 +2010,34 @@ describe("direct quick-action toolbar", () => {
         onTogglePin: vi.fn(),
       },
     );
-    const send = root.querySelector<HTMLButtonElement>("[data-planloop-clipboard-main='true']")!;
-    const fill = root.querySelector<HTMLButtonElement>("[data-planloop-clipboard-mode='fill']")!;
+    const main = root.querySelector<HTMLButtonElement>("[data-planloop-clipboard-main='true']")!;
+    const send = root.querySelector<HTMLButtonElement>("[data-planloop-clipboard-mode='send']")!;
+    expect(main.dataset.planloopClipboardMode).toBe("fill");
+    expect(send.dataset.planloopClipboardMode).toBe("send");
+    expect(main.getAttribute("aria-label")).toBe("只貼上剪貼簿文字或圖片，不送出（文字保留換行格式）");
+    expect(send.textContent).toBe("↵");
+    expect(send.getAttribute("aria-label")).toBe("貼上剪貼簿文字或圖片後送出");
 
-    expect(send.getAttribute("aria-label")).toBe("貼上剪貼簿文字或圖片後送出（文字保留換行格式）");
+    main.click();
+    expect(modes).toEqual(["fill"]);
+    await vi.runAllTimersAsync();
     send.click();
     send.click();
-    expect(modes).toEqual(["send"]);
-    expect(activations).toEqual([{ eventTrusted: false, userActivationActive: false }]);
+    expect(modes).toEqual(["fill", "send"]);
+    expect(activations).toEqual([
+      { eventTrusted: false, userActivationActive: false },
+      { eventTrusted: false, userActivationActive: false },
+    ]);
     expect(send.disabled).toBe(true);
     expect(send.getAttribute("aria-busy")).toBe("true");
 
     await vi.runAllTimersAsync();
     expect(send.disabled).toBe(false);
     expect(send.hasAttribute("aria-busy")).toBe(false);
-    expect(fill.getAttribute("aria-label")).toBe("只貼上剪貼簿文字或圖片，不送出");
-    fill.click();
+    expect(main.disabled).toBe(false);
+    main.click();
     await Promise.resolve();
-    expect(modes).toEqual(["send", "fill"]);
+    expect(modes).toEqual(["fill", "send", "fill"]);
     handle.dispose();
     dom.window.close();
   });
@@ -1932,14 +2077,17 @@ describe("direct quick-action toolbar", () => {
     dom.window.close();
   });
 
-  it("keeps fill enabled while streaming and disables main-action send with an explicit hint", () => {
+  it("keeps main fill enabled while streaming and disables secondary send with an explicit hint", () => {
     const { dom, root, handle } = createToolbarTest(true);
     const panel = root.querySelector<HTMLElement>("[data-planloop-quick-action-location='composer']")!;
-    const send = panel.querySelector<HTMLButtonElement>("[data-quick-action-main='true']")!;
+    const send = panel.querySelector<HTMLButtonElement>("[data-quick-action-mode='send']")!;
     expect(send.disabled).toBe(true);
     expect(send.title).toContain("等待目前回答完成");
     const actionGroup = panel.querySelector<HTMLElement>(".planloop-quick-action-group[data-quick-action-id='summary']")!;
-    expect(actionGroup.querySelector<HTMLButtonElement>("[data-quick-action-mode='fill']")!.disabled).toBe(false);
+    expect(actionGroup.querySelector<HTMLButtonElement>("[data-quick-action-main='true']")!.disabled).toBe(false);
+    const clipboard = panel.querySelector<HTMLElement>("[data-planloop-clipboard-action='true']")!;
+    expect(clipboard.querySelector<HTMLButtonElement>("[data-planloop-clipboard-main='true']")!.disabled).toBe(false);
+    expect(clipboard.querySelector<HTMLButtonElement>("[data-planloop-clipboard-mode='send']")!.disabled).toBe(true);
     handle.dispose();
     dom.window.close();
   });
@@ -1990,7 +2138,7 @@ describe("direct quick-action toolbar", () => {
     const panel = root.querySelector<HTMLElement>("[data-planloop-quick-action-location='composer']")!;
     panel.querySelector<HTMLButtonElement>("[data-quick-action-main='true']")!.click();
     panel.querySelector<HTMLElement>(".planloop-quick-action-group[data-quick-action-id='summary']")!
-      .querySelector<HTMLButtonElement>("[data-quick-action-mode='fill']")!.click();
+      .querySelector<HTMLButtonElement>("[data-quick-action-mode='send']")!.click();
 
     expect(bottom.value).toBe("請整理請整理");
     expect(history.textContent).toBe("歷史草稿");

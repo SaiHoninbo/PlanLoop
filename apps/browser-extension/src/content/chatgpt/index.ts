@@ -687,7 +687,7 @@ function runtimeEnabled(): boolean {
   return extensionSettings.safeCollapseEnabled
     || extensionSettings.quickActions.some(action => action.enabled && action.label.trim() && action.prompt.trim())
     || extensionSettings.pinnedAssistantMessages.length > 0
-    || Boolean(document.querySelector(SELECTORS.composer))
+    || Boolean(activeComposerMount(document))
     || FIXED_COMPOSER_CLIPBOARD_ACTION_ENABLED;
 }
 
@@ -1115,8 +1115,8 @@ function renderQuickActionUi(root: HTMLElement, messages: readonly HTMLElement[]
   disposeQuickActionUi();
   quickActionUiRoot = root;
   quickActionUiSignature = signature;
-  if (enabledActions.length === 0 && !document.querySelector(SELECTORS.composer)) return;
-  const hasComposer = Boolean(document.querySelector<HTMLElement>(SELECTORS.composer));
+  if (enabledActions.length === 0 && !composerMount) return;
+  const hasComposer = Boolean(composerMount);
   if (
     enabledActions.length === 0
     && !hasComposer
@@ -1441,7 +1441,11 @@ function removesActiveConversationRoot(node: Node): boolean {
 
 function containsComposerBoundary(node: Node): boolean {
   if (!(node instanceof Element)) return false;
-  return node.matches(SELECTORS.composer) || Boolean(node.querySelector(SELECTORS.composer));
+  // Any host editor surface can affect which page areas must be excluded from
+  // composer identity. Reconcile on those changes, but resolve the actual
+  // target through activeComposerMount's verified ChatGPT form contract.
+  const editorSelector = "textarea, [contenteditable='true']";
+  return node.matches(editorSelector) || Boolean(node.querySelector(editorSelector));
 }
 
 function containsReadableText(node: Node): boolean {

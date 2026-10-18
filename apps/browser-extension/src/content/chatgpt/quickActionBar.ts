@@ -1,7 +1,7 @@
 import type { QuickAction, QuickActionClickMode } from "../../shared/quickActions.js";
 import { QUICK_ACTION_PIN_LIMIT } from "../../shared/settingsSchema.js";
 import type { ClipboardContent, ClipboardDiagnosticsSink } from "./clipboardPayload.js";
-import { SELECTORS } from "./selectorContract.js";
+import { CHATGPT_COMPOSER_ROOT_SELECTOR, resolveChatGPTComposerIdentity, SELECTORS } from "./selectorContract.js";
 import {
   calculateResponsiveToolbarBounds,
   calculateToolbarTranslateX,
@@ -97,8 +97,6 @@ export interface StableDocumentRouteResult<T> {
 export interface ComposerActivationBinding {
   routeIdentity: string;
   composer: HTMLElement;
-  /** Explicit selection/toolbar bindings may coexist with unrelated editors. */
-  allowMultipleCandidates?: boolean;
 }
 
 /**
@@ -289,87 +287,32 @@ export interface ComposerMount {
 }
 
 function visibleComposerCandidates(document: Document): VisibleComposerCandidate[] {
-  return [...document.querySelectorAll<HTMLElement>(SELECTORS.composer)]
-    .filter(composer => composer.isConnected)
-    .filter(composer => !composer.closest("[data-message-author-role]"))
-    .filter(isUsableComposer)
-    .map(composer => ({ composer, rect: composer.getBoundingClientRect() }))
-    .filter(({ rect }) => rect.width > 0 && rect.height > 0);
+  const identity = resolveChatGPTComposerIdentity(document);
+  if (!identity) return [];
+  const rect = identity.editor.getBoundingClientRect();
+  return rect.width > 0 && rect.height > 0 ? [{ composer: identity.editor, rect }] : [];
 }
 
 function activeComposer(document: Document): HTMLElement | null {
-  const candidates = visibleComposerCandidates(document);
-  // Unscoped editing and send operations must not guess when the page exposes
-  // multiple usable editors. Toolbar placement has a separate active-mount
-  // resolver, while commands stay fail closed unless explicitly bound.
-  return candidates.length === 1 ? candidates[0]?.composer ?? null : null;
+  return resolveChatGPTComposerIdentity(document)?.editor ?? null;
 }
 
 export function activeComposerMount(document: Document): ComposerMount | null {
-  const candidates = visibleComposerCandidates(document);
-  if (candidates.length === 0) return null;
-  if (candidates.length === 1) {
-    const composer = candidates[0]!.composer;
-    return { composer, anchor: composer.closest("form") ?? composer };
-  }
-  const focusedElement = document.activeElement;
-  const focused = candidates.filter(({ composer }) =>
-    composer === focusedElement
-      || (focusedElement instanceof Node && composer.contains(focusedElement)),
-  );
-  let selected: HTMLElement | null = focused.length === 1 ? focused[0]!.composer : null;
-  if (focused.length > 1) return null;
-
-  if (!selected) {
-    // ChatGPT can briefly keep more than one visible editor during a composer
-    // transition. The new-message composer is the lowest editor in the viewport;
-    // retain the fail-closed behavior when geometry cannot distinguish a tie.
-    const lowestBottom = Math.max(...candidates.map(candidate => candidate.rect.bottom));
-    const bottommost = candidates.filter(candidate => Math.abs(candidate.rect.bottom - lowestBottom) < 1);
-    if (bottommost.length !== 1) return null;
-    selected = bottommost[0]!.composer;
-  }
-  const composer = selected;
-  return { composer, anchor: composer.closest("form") ?? composer };
+  const identity = resolveChatGPTComposerIdentity(document);
+  return identity ? { composer: identity.editor, anchor: identity.root } : null;
 }
 
 function containsComposerBoundary(node: Node): boolean {
   if (!(node instanceof Element)) return false;
-  return node.matches(SELECTORS.composer) || Boolean(node.querySelector(SELECTORS.composer));
+  // Observe every editor surface so a Writing Block or other host editor
+  // triggers a fresh reconciliation, while identity selection remains scoped
+  // to the verified ChatGPT composer form below.
+  const editorSelector = "textarea, [contenteditable='true']";
+  return node.matches(editorSelector) || Boolean(node.querySelector(editorSelector));
 }
 
 function authoritativeClipboardComposer(document: Document): HTMLElement | null {
-  const candidates = [...document.querySelectorAll<HTMLElement>(SELECTORS.composer)]
-    .filter(composer => !composer.closest("[data-message-author-role]"))
-    .filter(isUsableComposer);
-  return candidates.length === 1 ? candidates[0] ?? null : null;
-}
-
-function composerForFocusedPlanLoopToolbar(document: Document): HTMLElement | null {
-  const activeElement = document.activeElement;
-  if (!(activeElement instanceof Element)) return null;
-  const toolbar = activeElement.closest<HTMLElement>(
-    "[data-planloop-quick-actions='true'][data-planloop-quick-action-location='composer']",
-  );
-  const anchor = toolbar?.nextElementSibling;
-  if (!toolbar || !anchor) return null;
-  const candidates = [
-    ...(anchor.matches(SELECTORS.composer) ? [anchor as HTMLElement] : []),
-    ...anchor.querySelectorAll<HTMLElement>(SELECTORS.composer),
-  ].filter(isUsableComposer);
-  return candidates.length === 1 ? candidates[0] ?? null : null;
-}
-
-function focusedPlanLoopComposerToolbarMatches(document: Document, composer: HTMLElement): boolean {
-  return composerForFocusedPlanLoopToolbar(document) === composer;
-}
-
-function isSoleUsableComposerInBoundary(composer: HTMLElement): boolean {
-  const boundary = composer.closest("form, [data-testid*='composer' i], [role='group'], [class*='composer' i]")
-    ?? composer.parentElement;
-  if (!boundary) return false;
-  const candidates = [...boundary.querySelectorAll<HTMLElement>(SELECTORS.composer)].filter(isUsableComposer);
-  return candidates.length === 1 && candidates[0] === composer;
+  return resolveChatGPTComposerIdentity(document)?.editor ?? null;
 }
 
 /**
@@ -382,34 +325,15 @@ export function captureComposerActivationBinding(
   selection?: ComposerSelection | null,
   expectedComposer?: ExpectedComposer,
 ): ComposerActivationBinding | null {
-  if (expectedComposer) {
-    if (!expectedComposer.isConnected
-      || expectedComposer.ownerDocument !== document
-      || !isUsableComposer(expectedComposer)
-      || expectedComposer.closest("[data-message-author-role]")) return null;
-    // A selection captured in a historical editor is foreign to the toolbar
-    // transaction.  The caller may still proceed at the bottom composer, but
-    // the foreign range must never be reused.
-    return { routeIdentity: documentRouteIdentity(document), composer: expectedComposer, allowMultipleCandidates: true };
-  }
-  const selectedComposer = selection?.composer;
-  const selectedComposerIsAuthoritative = selectedComposer
-    && selectedComposer.isConnected
-    && selectedComposer.ownerDocument === document
-    && isUsableComposer(selectedComposer)
-    && !selectedComposer.closest("[data-message-author-role]");
-  const toolbarComposer = composerForFocusedPlanLoopToolbar(document);
-  const composer = selectedComposerIsAuthoritative
-    ? selectedComposer
-    : toolbarComposer ?? authoritativeClipboardComposer(document);
-  if (!composer || (selection && selection.composer !== composer)) return null;
-  return {
-    routeIdentity: documentRouteIdentity(document),
-    composer,
-    ...((selectedComposerIsAuthoritative || toolbarComposer === composer)
-      ? { allowMultipleCandidates: true }
-      : {}),
-  };
+  const identity = resolveChatGPTComposerIdentity(document);
+  const composer = expectedComposer ?? identity?.editor;
+  if (!identity || !composer || identity.editor !== composer) return null;
+  if (!composer.isConnected || composer.ownerDocument !== document || !isUsableComposer(composer)) return null;
+  // A saved selection from a Writing Block is never reused. The exact toolbar
+  // composer remains the only legal target and paste/fill helpers discard any
+  // selection whose editor reference differs from this one.
+  if (selection && selection.composer !== composer && !expectedComposer) return null;
+  return { routeIdentity: documentRouteIdentity(document), composer };
 }
 
 export function composerBindingFailureReason(
@@ -421,15 +345,11 @@ export function composerBindingFailureReason(
     if (!expectedComposer.isConnected || expectedComposer.ownerDocument !== document) {
       return "COMPOSER_REPLACED";
     }
-    if (!isUsableComposer(expectedComposer) || expectedComposer.closest("[data-message-author-role]")) {
+    if (!isUsableComposer(expectedComposer)) {
       return "COMPOSER_UNAVAILABLE";
     }
-    const visibleCandidates = visibleComposerCandidates(document);
-    if (visibleCandidates.length > 0
-      && !visibleCandidates.some(candidate => candidate.composer === expectedComposer)) {
-      return "COMPOSER_REPLACED";
-    }
-    return "COMPOSER_UNAVAILABLE";
+    const identity = resolveChatGPTComposerIdentity(document);
+    return identity && identity.editor !== expectedComposer ? "COMPOSER_REPLACED" : "COMPOSER_UNAVAILABLE";
   }
 
   const selectedComposer = selection?.composer;
@@ -437,30 +357,25 @@ export function composerBindingFailureReason(
     if (!selectedComposer.isConnected || selectedComposer.ownerDocument !== document) {
       return "COMPOSER_REPLACED";
     }
-    if (!isUsableComposer(selectedComposer) || selectedComposer.closest("[data-message-author-role]")) {
+    if (!isUsableComposer(selectedComposer)) {
       return "COMPOSER_UNAVAILABLE";
     }
-    const currentComposer = composerForFocusedPlanLoopToolbar(document) ?? authoritativeClipboardComposer(document);
-    return currentComposer && currentComposer !== selectedComposer
-      ? "COMPOSER_REPLACED"
-      : "COMPOSER_UNAVAILABLE";
+    const identity = resolveChatGPTComposerIdentity(document);
+    return identity && identity.editor !== selectedComposer ? "COMPOSER_REPLACED" : "COMPOSER_UNAVAILABLE";
   }
 
-  if (composerForFocusedPlanLoopToolbar(document)) return "COMPOSER_UNAVAILABLE";
-  const candidates = [...document.querySelectorAll<HTMLElement>(SELECTORS.composer)]
-    .filter(composer => !composer.closest("[data-message-author-role]"));
-  if (candidates.length === 0) return "COMPOSER_NOT_FOUND";
-  const usable = candidates.filter(isUsableComposer);
-  if (usable.length === 0) return "COMPOSER_UNAVAILABLE";
-  return "COMPOSER_UNAVAILABLE";
+  return resolveChatGPTComposerIdentity(document)
+    || document.querySelector(CHATGPT_COMPOSER_ROOT_SELECTOR)
+    ? "COMPOSER_UNAVAILABLE"
+    : "COMPOSER_NOT_FOUND";
 }
 
 function composerNodeFailureReason(document: Document, composer: HTMLElement): ComposerCommandFailureReason | null {
   if (!composer.isConnected || composer.ownerDocument !== document) return "COMPOSER_REPLACED";
-  if (!isUsableComposer(composer) || composer.closest("[data-message-author-role]")) {
-    return "COMPOSER_UNAVAILABLE";
-  }
-  return null;
+  if (!isUsableComposer(composer)) return "COMPOSER_UNAVAILABLE";
+  const identity = resolveChatGPTComposerIdentity(document);
+  if (!identity) return "COMPOSER_UNAVAILABLE";
+  return identity.editor === composer ? null : "COMPOSER_REPLACED";
 }
 
 export function composerActivationFailureReason(
@@ -475,13 +390,8 @@ export function isComposerActivationCurrent(document: Document, binding: Compose
   if (!binding.composer.isConnected
     || binding.composer.ownerDocument !== document
     || !isUsableComposer(binding.composer)
-    || binding.composer.closest("[data-message-author-role]")
     || !isSameDocumentRoute(document, binding.routeIdentity)) return false;
-  if (binding.allowMultipleCandidates) return true;
-  const authoritative = authoritativeClipboardComposer(document);
-  if (authoritative) return authoritative === binding.composer;
-  return focusedPlanLoopComposerToolbarMatches(document, binding.composer)
-    && isSoleUsableComposerInBoundary(binding.composer);
+  return authoritativeClipboardComposer(document) === binding.composer;
 }
 
 function isTextComposer(composer: HTMLElement): composer is HTMLTextAreaElement | HTMLInputElement {
@@ -1066,14 +976,7 @@ export function attemptClipboardPasteEvent(
 }
 
 export function captureComposerSelection(document: Document): ComposerSelection | null {
-  const focusedElement = document.activeElement;
-  const focusedComposer = focusedElement instanceof HTMLElement
-    && focusedElement.matches(SELECTORS.composer)
-    && !focusedElement.closest("[data-message-author-role]")
-    && isUsableComposer(focusedElement)
-    ? focusedElement
-    : null;
-  const composer = focusedComposer ?? activeComposer(document);
+  const composer = activeComposer(document);
   if (!composer || ("disabled" in composer && Boolean((composer as HTMLInputElement).disabled))) return null;
 
   if (isTextComposer(composer)) {
@@ -1727,7 +1630,11 @@ export async function fillQuickActionComposerWithResult(
   const originalAnchor = originalComposer ? composerMountAnchor(originalComposer) : null;
   const routeIdentity = documentRouteIdentity(document);
   const baselineText = originalComposer ? composerTextSnapshot(originalComposer) : "";
-  const result = fillComposerWithResult(document, prompt, savedSelection, expectedComposer);
+  const result = runQuickActionFillOnlyEdit(
+    document,
+    originalComposer ?? undefined,
+    () => fillComposerWithResult(document, prompt, savedSelection, expectedComposer),
+  );
   if (result.status === "BLOCKED") return result;
   if (!originalComposer || !originalAnchor) {
     return { status: "BLOCKED", reason: "COMPOSER_REPLACED" };
@@ -1760,12 +1667,16 @@ export async function fillQuickActionComposerWithResult(
       && !composerNodeFailureReason(document, retryComposer)
     ) {
       const retrySelection = retryComposer === originalComposer ? savedSelection : null;
-      const retryResult = fillComposerWithResultUsingMode(
+      const retryResult = runQuickActionFillOnlyEdit(
         document,
-        prompt,
-        retrySelection,
         retryComposer,
-        "DETERMINISTIC_FALLBACK",
+        () => fillComposerWithResultUsingMode(
+          document,
+          prompt,
+          retrySelection,
+          retryComposer,
+          "DETERMINISTIC_FALLBACK",
+        ),
       );
       if (retryResult.status === "BLOCKED") return retryResult;
       const retryExpectedText = composerTextSnapshot(retryComposer);
@@ -1898,7 +1809,9 @@ function scheduleQuickActionCaretLineBreak(
       ) return;
     }
 
-    insertComposerLineBreakBestEffort(document, currentComposer);
+    runQuickActionFillOnlyEdit(document, currentComposer, () => {
+      insertComposerLineBreakBestEffort(document, currentComposer);
+    });
   };
 
   const view = document.defaultView;
@@ -1911,8 +1824,15 @@ function scheduleQuickActionCaretLineBreak(
   }
 }
 
+const composerMountAnchorCache = new WeakMap<HTMLElement, HTMLElement>();
+
 function composerMountAnchor(composer: HTMLElement): HTMLElement {
-  return composer.closest("form") ?? composer;
+  const cached = composerMountAnchorCache.get(composer);
+  if (cached) return cached;
+  const identity = resolveChatGPTComposerIdentity(composer.ownerDocument);
+  const anchor = identity?.editor === composer ? identity.root : composer.closest("form") ?? composer;
+  composerMountAnchorCache.set(composer, anchor);
+  return anchor;
 }
 
 function composerTextSnapshot(composer: HTMLElement): string {
@@ -2169,18 +2089,13 @@ function fillComposerInternal(
   return { status: "FILLED" };
 }
 
-type ComposerSubmitTarget = { kind: "button"; button: HTMLButtonElement } | { kind: "form"; form: HTMLFormElement } | null;
+type ComposerSubmitTarget = { kind: "button"; button: HTMLButtonElement } | null;
 
 interface ComposerSubmitTargetOptions {
-  allowFormFallback?: boolean;
-  allowUnscopedNativeFallback?: boolean;
   expectedComposer?: HTMLElement;
-  requireRenderedButton?: boolean;
 }
 
 export interface NativeComposerSendTargetOptions {
-  /** Permit a unique visible host send control outside the composer shell/form. */
-  allowUnscopedNativeFallback?: boolean;
   /** Permit React to replace the host button between readiness and the click. */
   allowButtonReplacement?: boolean;
 }
@@ -2189,68 +2104,27 @@ function resolveComposerSubmitTarget(
   document: Document,
   options: ComposerSubmitTargetOptions = {},
 ): ComposerSubmitTarget {
-  const composer = options.expectedComposer ?? activeComposer(document);
-  if (!composer || !composer.isConnected || composer.ownerDocument !== document) return null;
-  if (!isUsableComposer(composer)) return null;
-  if (options.expectedComposer && composer.closest("[data-message-author-role]")) return null;
-  const form = composer.closest("form")
-    ?? ((composer as unknown as HTMLInputElement | HTMLTextAreaElement).form ?? null);
-  const sendSelector = "button[data-testid='send-button'], button[data-testid*='send'], button[aria-label*='Send' i], button[aria-label*='傳送'], button[aria-label*='送出'], button[title*='Send' i], button[title*='傳送'], button[title*='送出'], button[type='submit']";
-  const isVisibleAndEnabled = (candidate: HTMLButtonElement): boolean => {
-    if (!candidate.isConnected || candidate.ownerDocument !== document) return false;
-    if (candidate.closest("[data-planloop-owned], [data-planloop-quick-actions='true']")) return false;
-    if (candidate.disabled || candidate.getAttribute("aria-disabled") === "true") return false;
-    if (candidate.getAttribute("aria-hidden") === "true") return false;
-    const view = candidate.ownerDocument.defaultView;
-    if (view) {
-      const style = view.getComputedStyle(candidate);
-      if (style.display === "none" || style.visibility === "hidden" || style.pointerEvents === "none") return false;
-    }
-    const rects = typeof candidate.getClientRects === "function" ? candidate.getClientRects() : [];
-    const hasPositiveRect = [...rects].some(rect => rect.width > 0 && rect.height > 0);
-    if (options.requireRenderedButton && !hasPositiveRect) return false;
-    if (rects.length > 0 && !hasPositiveRect) return false;
-    return true;
-  };
-  const composerShell = composer.closest<HTMLElement>("[data-testid*='composer' i], [role='group'], [class*='composer' i]")
-    ?? form
-    ?? composer.parentElement
-    ?? document.body;
-  const isAssociatedWithComposer = (candidate: HTMLButtonElement): boolean => {
-    if (composerShell.contains(candidate)) return true;
-    if (!form) return false;
-    if (candidate.form === form) return true;
-    const formId = form.getAttribute("id");
-    return Boolean(formId && candidate.getAttribute("form") === formId);
-  };
-  const allCandidates = [...document.querySelectorAll<HTMLButtonElement>(sendSelector)];
-  const scopedCandidates = allCandidates.filter(isAssociatedWithComposer);
-  // Some ChatGPT builds render the native send control through a portal or as
-  // a sibling of the composer shell. When explicitly allowed, use the global
-  // host candidate set only if no scoped host control is currently usable;
-  // visibility, enabled state, uniqueness, and the exact composer binding are
-  // still checked before the caller may click it.
-  const hasUsableScopedCandidate = scopedCandidates.some(isVisibleAndEnabled);
-  const usingUnscopedNativeFallback = !hasUsableScopedCandidate && Boolean(options.allowUnscopedNativeFallback);
-  const candidates = !usingUnscopedNativeFallback
-    ? scopedCandidates
-    : allCandidates;
-  const validCandidates = candidates.filter(isVisibleAndEnabled);
-  if (usingUnscopedNativeFallback && validCandidates.length !== 1) return null;
-  const exactTestIdCandidates = validCandidates.filter(candidate => candidate.getAttribute("data-testid") === "send-button");
-  if (exactTestIdCandidates.length === 1) {
-    const [button] = exactTestIdCandidates;
-    if (button) return { kind: "button", button };
+  const identity = resolveChatGPTComposerIdentity(document);
+  const composer = options.expectedComposer ?? identity?.editor;
+  if (!identity || !composer || identity.editor !== composer || !composer.isConnected || composer.ownerDocument !== document) return null;
+  const button = identity.sendButton;
+  if (!button || !button.isConnected || button.ownerDocument !== document) return null;
+  if (button.disabled || button.getAttribute("aria-disabled") === "true" || button.getAttribute("aria-hidden") === "true") return null;
+  if (button.closest("[data-planloop-owned], [data-planloop-quick-actions='true']")) return null;
+  const view = button.ownerDocument.defaultView;
+  if (view) {
+    const style = view.getComputedStyle(button);
+    if (style.display === "none" || style.visibility === "hidden" || style.pointerEvents === "none") return null;
   }
-  if (exactTestIdCandidates.length > 1) return null;
-  if (validCandidates.length === 1) {
-    const [button] = validCandidates;
-    if (button) return { kind: "button", button };
-  }
-  if (validCandidates.length > 1) return null;
-  if (options.allowFormFallback !== false && candidates.length === 0 && form) return { kind: "form", form };
-  /* Synthetic Enter is intentionally not used as a primary send path. */
-  return null;
+  const clientRects = [...button.getClientRects()];
+  const hasPositiveRenderedArea = clientRects.length > 0
+    ? clientRects.some(rect => rect.width > 0 && rect.height > 0)
+    : (() => {
+        const rect = button.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      })();
+  if (!hasPositiveRenderedArea) return null;
+  return { kind: "button", button };
 }
 
 function resolveNativeComposerSendTarget(
@@ -2259,10 +2133,7 @@ function resolveNativeComposerSendTarget(
   options: NativeComposerSendTargetOptions = {},
 ): NativeComposerSendTarget | null {
   const target = resolveComposerSubmitTarget(document, {
-    allowFormFallback: false,
-    allowUnscopedNativeFallback: options.allowUnscopedNativeFallback,
     expectedComposer: composer,
-    requireRenderedButton: true,
   });
   return target?.kind === "button" ? { composer, button: target.button } : null;
 }
@@ -2360,17 +2231,70 @@ export function isComposerSendReady(document: Document): boolean {
 export function submitComposer(document: Document, expectedComposer?: ExpectedComposer): boolean {
   const target = resolveComposerSubmitTarget(document, expectedComposer ? { expectedComposer } : undefined);
   if (!target) return false;
-  if (target.kind === "button") {
-    target.button.click();
-    return true;
-  }
-  if (typeof target.form.requestSubmit === "function") target.form.requestSubmit();
-  else target.form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  target.button.click();
   return true;
 }
 
 function modeLabel(mode: QuickActionClickMode): string {
   return mode === "send" ? "填入並送出" : "只填入，不送出";
+}
+
+function installQuickActionFillOnlySubmitGuard(
+  document: Document,
+  expectedComposer?: ExpectedComposer,
+): () => void {
+  const composer = expectedComposer ?? activeComposer(document);
+  if (!composer || !composer.isConnected || composer.ownerDocument !== document) return () => undefined;
+
+  const routeIdentity = documentRouteIdentity(document);
+  const composerAnchor = composerMountAnchor(composer);
+  let active = true;
+  const bindingIsCurrent = (): boolean => active
+    && composer.isConnected
+    && documentRouteIdentity(document) === routeIdentity
+    && composerMountAnchor(composer) === composerAnchor;
+  const preventImplicitSubmit = (event: Event): void => {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  };
+  const onNativeSendClick = (event: MouseEvent): void => {
+    if (!bindingIsCurrent() || event.isTrusted || !(event.target instanceof Element)) return;
+    const clickedButton = event.target.closest("button");
+    if (!clickedButton) return;
+    const target = resolveComposerSubmitTarget(document, {
+      expectedComposer: composer,
+    });
+    if (target?.kind === "button" && target.button === clickedButton) preventImplicitSubmit(event);
+  };
+  const form = composer.closest("form")
+    ?? ((composer as unknown as HTMLInputElement | HTMLTextAreaElement).form ?? null);
+  const onNativeFormSubmit = (event: SubmitEvent): void => {
+    if (bindingIsCurrent() && !event.isTrusted && form && event.target === form) {
+      preventImplicitSubmit(event);
+    }
+  };
+
+  document.addEventListener("click", onNativeSendClick, true);
+  document.addEventListener("submit", onNativeFormSubmit, true);
+  return () => {
+    if (!active) return;
+    active = false;
+    document.removeEventListener("click", onNativeSendClick, true);
+    document.removeEventListener("submit", onNativeFormSubmit, true);
+  };
+}
+
+function runQuickActionFillOnlyEdit<T>(
+  document: Document,
+  composer: ExpectedComposer | undefined,
+  edit: () => T,
+): T {
+  const releaseSubmitGuard = installQuickActionFillOnlySubmitGuard(document, composer);
+  try {
+    return edit();
+  } finally {
+    queueMicrotask(releaseSubmitGuard);
+  }
 }
 
 function bindQuickActionCommandButton(
@@ -2385,8 +2309,14 @@ function bindQuickActionCommandButton(
   onCommandFeedback?: (result: QuickActionCommandResult) => void,
   expectedComposer?: ExpectedComposer,
 ): void {
-  button.dataset.quickActionMode = mode;
-  if (mode === "send" && streaming) {
+  // The primary quick-action label is a fill-only control by contract. Keep
+  // that invariant at the event boundary too, so a caller cannot accidentally
+  // wire the main label to the send path.
+  const commandMode: QuickActionClickMode = button.dataset.quickActionMain === "true"
+    ? "fill"
+    : mode;
+  button.dataset.quickActionMode = commandMode;
+  if (commandMode === "send" && streaming) {
     button.disabled = true;
     button.setAttribute("aria-label", `${action.label}：等待目前回答完成`);
     button.title = "等待目前回答完成";
@@ -2396,11 +2326,12 @@ function bindQuickActionCommandButton(
   let sendBlockedUntil = 0;
   button.addEventListener("pointerdown", onBeforeInteraction);
   button.addEventListener("click", event => {
+    if (commandMode === "fill") event.preventDefault();
     event.stopPropagation();
-    if (button.disabled || (mode === "send" && (sendInFlight || Date.now() < sendBlockedUntil))) return;
+    if (button.disabled || (commandMode === "send" && (sendInFlight || Date.now() < sendBlockedUntil))) return;
     onBeforeInteraction();
-    const command = () => onCommand(getAction(action.id) ?? action, mode, consumeSelection(), expectedComposer);
-    if (mode !== "send") {
+    const command = () => onCommand(getAction(action.id) ?? action, commandMode, consumeSelection(), expectedComposer);
+    if (commandMode !== "send") {
       deliverCommandFeedback(command(), onCommandFeedback);
       return;
     }
@@ -2470,8 +2401,8 @@ function updateActionLabelElement(element: HTMLElement, action: QuickAction): vo
   element.textContent = displayLabel;
   element.dataset.quickActionDisplayLabel = displayLabel;
   element.dataset.quickActionPrompt = action.prompt;
-  element.title = `${action.label}（填入並送出）`;
-  element.setAttribute("aria-label", `${displayLabel}；${action.label}（填入並送出）`);
+  element.title = `${action.label}（只填入，不送出）`;
+  element.setAttribute("aria-label", `${displayLabel}；${action.label}（只填入，不送出）`);
 }
 
 function reportQuickActionResult(
@@ -2539,7 +2470,7 @@ function createQuickActionCommandGroup(
   bindQuickActionCommandButton(
     label,
     action,
-    "send",
+    "fill",
     streaming,
     callbacks.getAction,
     callbacks.onBeforeInteraction,
@@ -2548,10 +2479,10 @@ function createQuickActionCommandGroup(
     report,
     expectedComposer,
   );
-  const fillButton = createModeButton(
+  const sendButton = createModeButton(
     document,
     action,
-    "fill",
+    "send",
     streaming,
     callbacks.getAction,
     callbacks.onBeforeInteraction,
@@ -2568,7 +2499,7 @@ function createQuickActionCommandGroup(
     inlinePin,
     onPinToggle,
   );
-  group.append(label, fillButton, pinButton);
+  group.append(label, sendButton, pinButton);
   return group;
 }
 
@@ -2614,28 +2545,28 @@ function createClipboardGroup(
   label.className = "planloop-quick-action-main";
   label.dataset.quickActionId = CLIPBOARD_ACTION_ID;
   label.dataset.quickActionMain = "true";
-  label.dataset.quickActionMode = "send";
+  label.dataset.quickActionMode = "fill";
   label.dataset.planloopClipboardMain = "true";
-  label.dataset.planloopClipboardMode = "send";
+  label.dataset.planloopClipboardMode = "fill";
   label.textContent = "貼上剪貼簿";
-  label.title = "將剪貼簿文字或圖片貼入並送出；文字保留換行格式";
-  label.setAttribute("aria-label", "貼上剪貼簿文字或圖片後送出（文字保留換行格式）");
+  label.title = "只貼上剪貼簿文字或圖片，不送出（文字保留換行格式）";
+  label.setAttribute("aria-label", "只貼上剪貼簿文字或圖片，不送出（文字保留換行格式）");
 
-  const fill = document.createElement("button");
-  fill.type = "button";
-  fill.className = "planloop-quick-action-mode";
-  fill.dataset.quickActionId = CLIPBOARD_ACTION_ID;
-  fill.dataset.quickActionMode = "fill";
-  fill.dataset.planloopClipboardMode = "fill";
-  fill.textContent = "↓";
-  fill.title = "只貼上剪貼簿，不送出";
-  fill.setAttribute("aria-label", "只貼上剪貼簿文字或圖片，不送出");
+  const sendButton = document.createElement("button");
+  sendButton.type = "button";
+  sendButton.className = "planloop-quick-action-mode";
+  sendButton.dataset.quickActionId = CLIPBOARD_ACTION_ID;
+  sendButton.dataset.quickActionMode = "send";
+  sendButton.dataset.planloopClipboardMode = "send";
+  sendButton.textContent = "↵";
+  sendButton.title = "貼上剪貼簿後送出";
+  sendButton.setAttribute("aria-label", "貼上剪貼簿文字或圖片後送出");
 
   if (streaming) {
-    label.disabled = true;
-    label.title = "回答串流中，暫時不能送出";
-    label.setAttribute("aria-label", "貼上剪貼簿後送出：等待目前回答完成");
-    label.dataset.disabledReason = "streaming";
+    sendButton.disabled = true;
+    sendButton.title = "回答串流中，暫時不能送出";
+    sendButton.setAttribute("aria-label", "貼上剪貼簿後送出：等待目前回答完成");
+    sendButton.dataset.disabledReason = "streaming";
   }
 
   const bindClipboardCommand = (button: HTMLButtonElement, mode: QuickActionClickMode): void => {
@@ -2682,9 +2613,9 @@ function createClipboardGroup(
     });
   };
 
-  bindClipboardCommand(label, "send");
-  bindClipboardCommand(fill, "fill");
-  group.append(label, fill);
+  bindClipboardCommand(label, "fill");
+  bindClipboardCommand(sendButton, "send");
+  group.append(label, sendButton);
   return group;
 }
 
@@ -3117,7 +3048,13 @@ export function createQuickActionUi(
       const mountChanged = records.some(record =>
         [...record.addedNodes, ...record.removedNodes].some(containsComposerBoundary),
       );
-      if (mountChanged) callbacks.onComposerMountChange?.();
+      const toolbarMountChanged = Boolean(composerToolbar && composerAnchor && (
+        !composerToolbar.isConnected
+        || !composerAnchor.isConnected
+        || composerToolbar.parentElement !== composerAnchor.parentElement
+        || composerToolbar.nextElementSibling !== composerAnchor
+      ));
+      if (mountChanged || toolbarMountChanged) callbacks.onComposerMountChange?.();
     });
     const observedTargets = new Set<Node>([composerAnchor]);
     if (composerAnchor.parentElement) observedTargets.add(composerAnchor.parentElement);
