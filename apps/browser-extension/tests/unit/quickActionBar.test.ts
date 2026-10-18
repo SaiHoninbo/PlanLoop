@@ -340,7 +340,7 @@ describe("quick action composer insertion", () => {
     expect(selection?.anchorOffset).toBe(composer.childNodes.length);
   });
 
-  it("fills an empty Quick Action composer before adding a separate caret line break on the next frame", async () => {
+  it("fills a Quick Action composer without a delayed caret edit", async () => {
     const dom = createDom(`<main><div id="prompt-textarea" contenteditable="true"></div></main>`);
     const composer = dom.window.document.querySelector<HTMLElement>("#prompt-textarea")!;
     Object.defineProperty(composer, "isContentEditable", { value: true });
@@ -351,11 +351,8 @@ describe("quick action composer insertion", () => {
     await expect(fillQuickActionComposerWithResult(dom.window.document, prompt, null, composer)).resolves.toEqual({ status: "FILLED" });
     expect(execCommand.mock.calls).toEqual([["insertText", false, prompt]]);
     await flushQuickActionCaretFrame(dom);
-    expect(execCommand.mock.calls).toEqual([
-      ["insertText", false, prompt],
-      ["insertHTML", false, "<br>"],
-    ]);
-    expect(composer.innerHTML).toBe(`${prompt}<br>`);
+    expect(execCommand.mock.calls).toEqual([["insertText", false, prompt]]);
+    expect(composer.innerHTML).toBe(prompt);
     const selection = dom.window.document.getSelection();
     expect(selection?.isCollapsed).toBe(true);
     expect(selection?.anchorNode).toBe(composer);
@@ -363,7 +360,7 @@ describe("quick action composer insertion", () => {
     dom.window.close();
   });
 
-  it("re-resolves a React-replaced composer after the host update before adding the caret line break", async () => {
+  it("does not edit a React-replaced composer after the host update", async () => {
     const dom = createDom(`<main><form id="composer-form"><div id="prompt-textarea" contenteditable="true"></div></form></main>`);
     const composer = dom.window.document.querySelector<HTMLElement>("#prompt-textarea")!;
     Object.defineProperty(composer, "isContentEditable", { value: true });
@@ -383,42 +380,13 @@ describe("quick action composer insertion", () => {
     expect(replacement).not.toBeNull();
     expect(execCommand.mock.calls).toEqual([["insertText", false, prompt]]);
     await flushQuickActionCaretFrame(dom);
-    expect(execCommand.mock.calls).toEqual([
-      ["insertText", false, prompt],
-      ["insertHTML", false, "<br>"],
-    ]);
+    expect(execCommand.mock.calls).toEqual([["insertText", false, prompt]]);
     expect(replacement?.textContent).toBe(prompt);
-    expect(replacement?.innerHTML).toBe(`${prompt}<br>`);
-    const selection = dom.window.document.getSelection();
-    expect(selection?.isCollapsed).toBe(true);
-    expect(replacement?.contains(selection?.anchorNode ?? null)).toBe(true);
+    expect(replacement?.innerHTML).toBe(prompt);
     dom.window.close();
   });
 
-  it("uses a structural br instead of a line-break command ChatGPT normalizes to spaces", async () => {
-    const dom = createDom(`<main><div id="prompt-textarea" contenteditable="true"></div></main>`);
-    const composer = dom.window.document.querySelector<HTMLElement>("#prompt-textarea")!;
-    Object.defineProperty(composer, "isContentEditable", { value: true });
-    composer.focus();
-    const execCommand = installNativeContenteditableEditor(dom, composer, { lineBreakAsSpaces: true });
-    const prompt = "空白輸入框中的完整提示詞";
-
-    await expect(fillQuickActionComposerWithResult(dom.window.document, prompt, null, composer)).resolves.toEqual({ status: "FILLED" });
-    await flushQuickActionCaretFrame(dom);
-    expect(execCommand.mock.calls).toEqual([
-      ["insertText", false, prompt],
-      ["insertHTML", false, "<br>"],
-    ]);
-    expect(composer.textContent).toBe(prompt);
-    expect(composer.innerHTML).toBe(`${prompt}<br>`);
-    const selection = dom.window.document.getSelection();
-    expect(selection?.isCollapsed).toBe(true);
-    expect(selection?.anchorNode).toBe(composer);
-    expect(selection?.anchorOffset).toBe(composer.childNodes.length);
-    dom.window.close();
-  });
-
-  it("does not accept a replacement composer in another form or add a caret line break", async () => {
+  it("does not accept a replacement composer in another form", async () => {
     const dom = createDom(`
       <main>
         <form id="original-form"><div id="prompt-textarea" contenteditable="true"></div></form>
@@ -444,7 +412,7 @@ describe("quick action composer insertion", () => {
     dom.window.close();
   });
 
-  it("does not add a caret line break after the conversation route changes", async () => {
+  it("does not perform a delayed composer edit after the conversation route changes", async () => {
     const dom = createDom(`<main><div id="prompt-textarea" contenteditable="true"></div></main>`);
     const composer = dom.window.document.querySelector<HTMLElement>("#prompt-textarea")!;
     Object.defineProperty(composer, "isContentEditable", { value: true });
@@ -463,30 +431,7 @@ describe("quick action composer insertion", () => {
     dom.window.close();
   });
 
-  it("keeps a successful Quick Action fill when the separate caret line break is unavailable", async () => {
-    const dom = createDom(`<main><div id="prompt-textarea" contenteditable="true"></div></main>`);
-    const composer = dom.window.document.querySelector<HTMLElement>("#prompt-textarea")!;
-    Object.defineProperty(composer, "isContentEditable", { value: true });
-    composer.focus();
-    const execCommand = installNativeContenteditableEditor(dom, composer, {
-      lineBreak: false,
-      lineBreakHtml: false,
-    });
-    const prompt = "空輸入框中的完整提示詞";
-
-    await expect(fillQuickActionComposerWithResult(dom.window.document, prompt, null, composer)).resolves.toEqual({ status: "FILLED" });
-    await flushQuickActionCaretFrame(dom);
-    expect(execCommand.mock.calls).toEqual([
-      ["insertText", false, prompt],
-      ["insertHTML", false, "<br>"],
-      ["insertLineBreak", false],
-    ]);
-    expect(composer.textContent).toBe(prompt);
-    expect(composer.innerHTML).toBe(prompt);
-    dom.window.close();
-  });
-
-  it("does not steal focus to add the convenience break after the user moves to another composer", async () => {
+  it("does not steal focus after the user moves to another composer following fill", async () => {
     const dom = createDom(`
       <main>
         <form id="quick-action-form"><div id="prompt-textarea" contenteditable="true"></div></form>
@@ -535,7 +480,7 @@ describe("quick action composer insertion", () => {
     expect(currentComposer.textContent).toBe(prompt);
     expect(execCommand.mock.calls).toEqual([["insertText", false, prompt]]);
     await flushQuickActionCaretFrame(dom);
-    expect(currentComposer.innerHTML).toBe(`${prompt}<br>`);
+    expect(currentComposer.innerHTML).toBe(prompt);
     dom.window.close();
   });
 
@@ -600,7 +545,7 @@ describe("quick action composer insertion", () => {
     dom.window.close();
   });
 
-  it("does not add a second caret line break when the prompt already ends with one", async () => {
+  it("keeps a prompt-provided trailing newline without a follow-up edit", async () => {
     const dom = createDom(`<main><div id="prompt-textarea" contenteditable="true"></div></main>`);
     const composer = dom.window.document.querySelector<HTMLElement>("#prompt-textarea")!;
     Object.defineProperty(composer, "isContentEditable", { value: true });

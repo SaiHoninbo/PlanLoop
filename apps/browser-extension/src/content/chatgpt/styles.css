@@ -328,17 +328,14 @@
   flex: 1 1 auto;
   /* Keep a permanent left pin slot so hover/focus never moves or covers text. */
   padding-left: 30px;
-  padding-right: 34px;
+  padding-right: 10px;
   max-width: none;
   border-right: 0;
   text-align: left;
 }
 
 .planloop-quick-action-ordinary-scroll > .planloop-quick-action-group > .planloop-quick-action-mode {
-  position: absolute;
-  top: 0;
-  right: 0;
-  bottom: 0;
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;

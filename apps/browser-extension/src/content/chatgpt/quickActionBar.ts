@@ -1703,14 +1703,6 @@ export async function fillQuickActionComposerWithResult(
     };
   }
 
-  if (!/(?:\r\n|\n)$/.test(prompt)) {
-    scheduleQuickActionCaretLineBreak(document, {
-      originalComposer: committedComposer,
-      originalAnchor: composerMountAnchor(committedComposer),
-      routeIdentity,
-      expectedText: composerTextSnapshot(committedComposer),
-    });
-  }
   return { status: "FILLED" };
 }
 
@@ -1775,55 +1767,6 @@ function resolveQuickActionCommitComposer(
   return composerNodeFailureReason(document, currentComposer) ? null : currentComposer;
 }
 
-interface QuickActionCaretLineBreakContext {
-  originalComposer: HTMLElement;
-  originalAnchor: HTMLElement | null;
-  routeIdentity: string;
-  expectedText: string;
-}
-
-function scheduleQuickActionCaretLineBreak(
-  document: Document,
-  context: QuickActionCaretLineBreakContext,
-): void {
-  const insertOnCurrentFrame = (): void => {
-    const currentComposer = resolveQuickActionCaretComposer(
-      document,
-      context.originalComposer,
-      context.originalAnchor,
-      context.routeIdentity,
-    );
-    if (!currentComposer || document.activeElement !== currentComposer) return;
-    if (composerTextSnapshot(currentComposer) !== context.expectedText) return;
-
-    if (isTextComposer(currentComposer)) {
-      const textComposer = currentComposer as HTMLInputElement | HTMLTextAreaElement;
-      if (textComposer.selectionStart !== textComposer.selectionEnd) return;
-    } else {
-      const selection = document.getSelection();
-      if (
-        !selection
-        || selection.rangeCount === 0
-        || !selection.isCollapsed
-        || !currentComposer.contains(selection.anchorNode)
-      ) return;
-    }
-
-    runQuickActionFillOnlyEdit(document, currentComposer, () => {
-      insertComposerLineBreakBestEffort(document, currentComposer);
-    });
-  };
-
-  const view = document.defaultView;
-  if (typeof view?.requestAnimationFrame === "function") {
-    view.requestAnimationFrame(insertOnCurrentFrame);
-  } else if (view) {
-    view.setTimeout(insertOnCurrentFrame, 0);
-  } else {
-    queueMicrotask(insertOnCurrentFrame);
-  }
-}
-
 const composerMountAnchorCache = new WeakMap<HTMLElement, HTMLElement>();
 
 function composerMountAnchor(composer: HTMLElement): HTMLElement {
@@ -1837,122 +1780,6 @@ function composerMountAnchor(composer: HTMLElement): HTMLElement {
 
 function composerTextSnapshot(composer: HTMLElement): string {
   return isTextComposer(composer) ? composer.value : composer.textContent ?? "";
-}
-
-function resolveQuickActionCaretComposer(
-  document: Document,
-  originalComposer: HTMLElement,
-  originalAnchor: HTMLElement | null,
-  routeIdentity: string,
-): HTMLElement | null {
-  if (!originalAnchor || documentRouteIdentity(document) !== routeIdentity) return null;
-
-  // The fill transaction already bound this exact node. Keep using it when
-  // ChatGPT retains the composer element; a page-wide active-composer scan can
-  // briefly fail while React updates the editor's internal children.
-  if (originalComposer.isConnected) {
-    if (composerMountAnchor(originalComposer) !== originalAnchor) return null;
-    return composerNodeFailureReason(document, originalComposer) ? null : originalComposer;
-  }
-
-  const currentMount = activeComposerMount(document);
-  if (!currentMount || currentMount.anchor !== originalAnchor) return null;
-  const currentComposer = currentMount.composer;
-  if (composerNodeFailureReason(document, currentComposer)) return null;
-
-  // Accept a React replacement only when the previous node was actually
-  // detached and it is the sole visible editor inside the same stable form.
-  // Matching post-fill text confirms that the completed prompt survived the
-  // remount; an unrelated composer is never used for the convenience break.
-  if (originalComposer.isConnected) return null;
-  const sameAnchorCandidates = visibleComposerCandidates(document)
-    .filter(({ composer }) => originalAnchor === composer || originalAnchor.contains(composer));
-  if (sameAnchorCandidates.length !== 1 || sameAnchorCandidates[0]?.composer !== currentComposer) return null;
-  if (composerTextSnapshot(currentComposer) !== composerTextSnapshot(originalComposer)) return null;
-  return currentComposer;
-}
-
-function insertComposerLineBreakBestEffort(document: Document, composer: HTMLElement): void {
-  try {
-    if (composerNodeFailureReason(document, composer)) return;
-    if ("disabled" in composer && Boolean((composer as HTMLInputElement).disabled)) return;
-
-    if (isTextComposer(composer)) {
-      // Single-line inputs cannot represent a caret on a following line.
-      if (!(composer instanceof HTMLTextAreaElement)) return;
-      composer.focus();
-      const beforeInputValue = composer.value;
-      const initialStart = Math.max(0, Math.min(beforeInputValue.length, composer.selectionStart ?? beforeInputValue.length));
-      const initialEnd = Math.max(initialStart, Math.min(beforeInputValue.length, composer.selectionEnd ?? initialStart));
-      if (!dispatchBeforeInput(composer, "\n", "insertText")) return;
-      if (composerNodeFailureReason(document, composer) || composer.value !== beforeInputValue) return;
-
-      setNativeValue(composer, `${beforeInputValue.slice(0, initialStart)}\n${beforeInputValue.slice(initialEnd)}`);
-      const caret = initialStart + 1;
-      composer.setSelectionRange(caret, caret);
-      dispatchComposerInput(composer, "\n");
-      return;
-    }
-
-    if (!composer.isContentEditable) return;
-    const initialSelection = document.getSelection();
-    if (
-      !initialSelection
-      || initialSelection.rangeCount === 0
-      || !initialSelection.isCollapsed
-      || !composer.contains(initialSelection.anchorNode)
-    ) return;
-
-    const execCommand = (document as Document & {
-      execCommand?: (command: string, showUi?: boolean, value?: string) => boolean;
-    }).execCommand;
-    if (typeof execCommand !== "function") return;
-
-    composer.focus();
-    const insertNativeBreak = (command: string, value?: string): boolean => {
-      const beforeHtml = composer.innerHTML;
-      const beforeText = composer.textContent;
-      const beforeBreakCount = composer.querySelectorAll("br").length;
-      const beforeBlockCount = composer.querySelectorAll("p, div, li, pre, blockquote, h1, h2, h3, h4, h5, h6").length;
-      const beforeSelection = document.getSelection();
-      const beforeAnchor = beforeSelection?.anchorNode ?? null;
-      const beforeOffset = beforeSelection?.anchorOffset ?? -1;
-      try {
-        if (value === undefined) execCommand.call(document, command, false);
-        else execCommand.call(document, command, false, value);
-      } catch {
-        // Treat unsupported editing commands as a best-effort miss.
-      }
-      const afterSelection = document.getSelection();
-      const mutationObserved = composer.innerHTML !== beforeHtml
-        || composer.textContent !== beforeText
-        || afterSelection?.anchorNode !== beforeAnchor
-        || afterSelection?.anchorOffset !== beforeOffset;
-      if (!mutationObserved) return false;
-
-      // ChatGPT may acknowledge insertLineBreak while normalizing it to
-      // trailing spaces. Treat only an actual break node or block split as
-      // success; innerText can report a newline for paragraph layout alone.
-      return composer.querySelectorAll("br").length > beforeBreakCount
-        || composer.querySelectorAll("p, div, li, pre, blockquote, h1, h2, h3, h4, h5, h6").length > beforeBlockCount;
-    };
-
-    // ChatGPT can turn insertLineBreak into spaces while still reporting a
-    // successful edit. Prefer an actual native <br> transaction, then use the
-    // line-break command only as a fallback for editors that reject insertHTML.
-    if (insertNativeBreak("insertHTML", "<br>")) return;
-    if (composerNodeFailureReason(document, composer)) return;
-    const currentSelection = document.getSelection();
-    if (
-      !currentSelection
-      || currentSelection.rangeCount === 0
-      || !currentSelection.isCollapsed
-      || !composer.contains(currentSelection.anchorNode)
-    ) return;
-    insertNativeBreak("insertLineBreak");
-  } catch {
-    // Prompt insertion has already succeeded; caret convenience is optional.
-  }
 }
 
 function fillComposerInternal(
