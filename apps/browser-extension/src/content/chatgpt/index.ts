@@ -257,9 +257,15 @@ export function setClipboardDiagnosticsSinkForTests(sink: ClipboardDiagnosticsSi
   clipboardDiagnosticsSink = sink ?? (extensionSettings.diagnosticsEnabled ? clipboardDiagnosticsSink : undefined);
 }
 
-function recordClipboardDiagnostic(phase: "click", at = Date.now(), requestId?: string): void {
+function recordClipboardDiagnostic(phase: "click", at = Date.now(), requestId?: string, resultCode?: string): void {
   try {
-    clipboardDiagnosticsSink?.record({ phase, at, context: "COORDINATOR", ...(requestId === undefined ? {} : { requestId }) });
+    clipboardDiagnosticsSink?.record({
+      phase,
+      at,
+      context: "COORDINATOR",
+      ...(requestId === undefined ? {} : { requestId }),
+      ...(resultCode === undefined ? {} : { resultCode }),
+    });
   } catch {
     // Diagnostics cannot affect a user clipboard transaction.
   }
@@ -521,11 +527,19 @@ async function executeClipboardFromToolbar(
   activation: ClipboardActivation,
   expectedComposer?: ExpectedComposer,
 ): Promise<QuickActionCommandResult> {
+  const diagnosticsRequestId = clipboardDiagnosticsSink ? createClipboardDiagnosticsRequestId() : undefined;
+  const clickResultCode = [
+    `MODE_${mode.toUpperCase()}`,
+    `TGT_${(activation.eventTargetTag ?? "unknown").toUpperCase().slice(0, 6)}`,
+    `HIT_${activation.hitMode?.toUpperCase() ?? "UNKNOWN"}`,
+    `PATH_${activation.pathContainsButton === true ? "OK" : "MISS"}`,
+    `TRUST_${activation.eventTrusted ? "YES" : "NO"}`,
+    `ACTIVE_${activation.userActivationActive ? "YES" : "NO"}`,
+  ].join("_");
+  recordClipboardDiagnostic("click", Date.now(), diagnosticsRequestId, clickResultCode);
   if (!isTrustedClipboardActivation(activation)) {
     return { status: "BLOCKED", reason: "USER_GESTURE_REQUIRED" };
   }
-  const diagnosticsRequestId = clipboardDiagnosticsSink ? createClipboardDiagnosticsRequestId() : undefined;
-  recordClipboardDiagnostic("click", Date.now(), diagnosticsRequestId);
   const commandDiagnostics = scopedClipboardDiagnostics(clipboardDiagnosticsSink, "COORDINATOR", diagnosticsRequestId);
   // Read the focused page first. This keeps FAST_TEXT independent from the
   // optional extension permission: ordinary text can use the page Clipboard
@@ -1036,6 +1050,7 @@ function quickActionResultMessage(result: QuickActionCommandResult): { message: 
     case "HOST_COMMIT_NOT_PERSISTED": return { message: "ChatGPT 尚未保留這段提示詞；未送出，請檢查輸入框後再試。", tone: "error" };
     case "STREAMING": return { message: "回答串流中，暫時不能送出。", tone: "error" };
     case "SEND_UNAVAILABLE": return { message: "已插入，但目前無法自動送出。", tone: "error" };
+    case "HOST_SEND_NOT_CONFIRMED": return { message: "ChatGPT 尚未確認已建立訊息；請先檢查對話，避免重複送出。", tone: "error" };
     case "CLIPBOARD_UNAVAILABLE": return { message: "無法讀取剪貼簿，請確認權限後再試。", tone: "error" };
     case "CLIPBOARD_EMPTY": return { message: "剪貼簿沒有可貼上的文字或圖片。", tone: "error" };
     case "CLIPBOARD_UNSUPPORTED": return { message: "目前不支援這種剪貼簿內容。", tone: "error" };

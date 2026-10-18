@@ -1970,8 +1970,20 @@ describe("direct quick-action toolbar", () => {
     send.click();
     expect(modes).toEqual(["fill", "send"]);
     expect(activations).toEqual([
-      { eventTrusted: false, userActivationActive: false },
-      { eventTrusted: false, userActivationActive: false },
+      {
+        eventTrusted: false,
+        userActivationActive: false,
+        eventTargetTag: "button",
+        hitMode: "fill",
+        pathContainsButton: true,
+      },
+      {
+        eventTrusted: false,
+        userActivationActive: false,
+        eventTargetTag: "button",
+        hitMode: "send",
+        pathContainsButton: true,
+      },
     ]);
     expect(send.disabled).toBe(true);
     expect(send.getAttribute("aria-busy")).toBe("true");

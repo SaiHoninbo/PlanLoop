@@ -57,6 +57,7 @@ const NATIVE_TEXT_SEND_TIMEOUT_MS = 15_000;
 // from the original toolbar click so the stages cannot each consume a full
 // independent timeout.
 const NATIVE_PASTED_TEXT_SEND_TIMEOUT_MS = 60_000;
+const HOST_SEND_ACCEPTANCE_TIMEOUT_MS = 8_000;
 // ChatGPT can return false from execCommand("paste") immediately and only
 // commit its native image tile after several React/render cycles. Keep the
 // verified image-only discovery window before allowing the compatibility file
@@ -168,6 +169,7 @@ let richHandoffGuard: RichHandoffGuard | null = null;
 export interface ClipboardCommandOptions {
   attachmentTimeoutMs?: number;
   sendTimeoutMs?: number;
+  hostAcceptanceTimeoutMs?: number;
   /** @internal Deterministic test override; toolbar callers use the fixed 60-second deadline. */
   nativePastedTextSendTimeoutMs?: number;
   activation?: ClipboardActivation;
@@ -280,6 +282,121 @@ function recordCommandDiagnostic(
   } catch {
     // Diagnostics are observational only and cannot affect the transaction.
   }
+}
+
+interface HostUserMessageSnapshot {
+  count: number;
+  identities: ReadonlySet<string>;
+}
+
+type HostSendAcceptance = "ACCEPTED" | "TIMEOUT" | "AMBIGUOUS" | "OBSERVER_UNAVAILABLE";
+
+function captureHostUserMessageSnapshot(document: Document): HostUserMessageSnapshot | null {
+  const health = inspectSelectorHealth(document);
+  if (health.health !== "HEALTHY") return null;
+  const messages = health.messages.filter(message => message.dataset.messageAuthorRole === "user");
+  const identities = new Set(messages.flatMap(message => {
+    const identity = message.getAttribute("data-message-id")
+      ?? message.querySelector<HTMLElement>("[data-message-id]")?.getAttribute("data-message-id")
+      ?? message.id;
+    return identity?.trim() ? [`message:${identity.trim()}`] : [];
+  }));
+  return { count: messages.length, identities };
+}
+
+async function waitForHostSendAcceptance(
+  document: Document,
+  baseline: HostUserMessageSnapshot,
+  timeoutMs: number,
+  diagnostics: ClipboardDiagnosticsSink | undefined,
+  mimeCategory?: ClipboardDiagnosticMetadata["mimeCategory"],
+): Promise<HostSendAcceptance> {
+  const view = document.defaultView;
+  const Observer = view?.MutationObserver;
+  const observedRoot = document.documentElement;
+  if (!view || typeof Observer !== "function" || !observedRoot) {
+    recordCommandDiagnostic(diagnostics, "host_acceptance", { resultCode: "OBSERVER_UNAVAILABLE", mimeCategory });
+    return "OBSERVER_UNAVAILABLE";
+  }
+
+  const startedAt = Date.now();
+  recordCommandDiagnostic(diagnostics, "host_acceptance", {
+    resultCode: "WAIT_START",
+    mimeCategory,
+  });
+  return new Promise(resolve => {
+    let settled = false;
+    const observer = new Observer(check);
+    const timeout = view.setTimeout(() => finish("TIMEOUT"), Math.max(0, timeoutMs));
+    const finish = (status: HostSendAcceptance): void => {
+      if (settled) return;
+      settled = true;
+      observer.disconnect();
+      view.clearTimeout(timeout);
+      const current = captureHostUserMessageSnapshot(document);
+      const addedIdentities = current
+        ? [...current.identities].filter(identity => !baseline.identities.has(identity)).length
+        : 0;
+      const messageDelta = current ? current.count - baseline.count : 0;
+      recordCommandDiagnostic(diagnostics, "host_acceptance", {
+        resultCode: status === "ACCEPTED" ? "NEW_USER_MESSAGE"
+          : status === "AMBIGUOUS" ? "MULTIPLE_NEW_MESSAGES" : "TIMEOUT_NO_NEW_MESSAGE",
+        mimeCategory,
+        durationMs: Math.max(0, Date.now() - startedAt),
+        itemCount: Math.max(0, Math.max(addedIdentities, messageDelta)),
+      });
+      resolve(status);
+    };
+    function check(): void {
+      if (settled) return;
+      const current = captureHostUserMessageSnapshot(document);
+      if (!current) return;
+      const addedIdentities = [...current.identities].filter(identity => !baseline.identities.has(identity)).length;
+      const messageDelta = current.count - baseline.count;
+      if (addedIdentities > 1 || messageDelta > 1) {
+        finish("AMBIGUOUS");
+      } else if (addedIdentities === 1 || messageDelta === 1) {
+        finish("ACCEPTED");
+      }
+    }
+    observer.observe(observedRoot, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ["data-message-author-role", "data-message-id", "id"],
+    });
+    check();
+  });
+}
+
+async function submitAndConfirmHostAcceptance(
+  document: Document,
+  binding: ComposerActivationBinding,
+  target: NonNullable<Awaited<ReturnType<typeof waitForNativeComposerSendTarget>>>,
+  options: ClipboardCommandOptions,
+  targetOptions?: NativeComposerSendTargetOptions,
+  mimeCategory?: ClipboardDiagnosticMetadata["mimeCategory"],
+): Promise<QuickActionCommandResult> {
+  const baseline = captureHostUserMessageSnapshot(document);
+  if (!baseline) return { status: "BLOCKED", reason: "SELECTOR_UNHEALTHY" };
+  try {
+    if (!isComposerActivationCurrent(document, binding) || !submitNativeComposerTarget(document, target, targetOptions)) {
+      return { status: "BLOCKED", reason: "SEND_UNAVAILABLE" };
+    }
+  } catch {
+    return { status: "BLOCKED", reason: "SEND_UNAVAILABLE" };
+  }
+  recordCommandDiagnostic(options.diagnostics, "submit", { resultCode: "BUTTON_CLICK_DISPATCHED", mimeCategory });
+  const acceptance = await waitForHostSendAcceptance(
+    document,
+    baseline,
+    options.hostAcceptanceTimeoutMs ?? HOST_SEND_ACCEPTANCE_TIMEOUT_MS,
+    options.diagnostics,
+    mimeCategory,
+  );
+  return acceptance === "ACCEPTED"
+    ? { status: "SENT" }
+    : { status: "BLOCKED", reason: "HOST_SEND_NOT_CONFIRMED" };
 }
 
 function recordNativeMutationEvidence(
@@ -606,13 +723,17 @@ async function finishNativeMutation(
     && !isComposerImageAccepted(document, attachmentReceipt)) {
     return finishResult(options.diagnostics, { status: "BLOCKED", reason: "ATTACHMENT_NOT_READY" });
   }
-  if (!sendTarget
-    || !isComposerActivationCurrent(document, binding)
-    || !submitNativeComposerTarget(document, sendTarget, sendTargetOptions)) {
+  if (!sendTarget) {
     return finishResult(options.diagnostics, { status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
   }
-  try { options.diagnostics?.record({ phase: "submit", at: Date.now() }); } catch { /* best effort */ }
-  return finishResult(options.diagnostics, { status: "SENT" });
+  return finishResult(options.diagnostics, await submitAndConfirmHostAcceptance(
+    document,
+    binding,
+    sendTarget,
+    options,
+    sendTargetOptions,
+    mutation.kind === "IMAGE_ATTACHMENT" ? "image" : "plain",
+  ));
 }
 
 /**
@@ -631,7 +752,9 @@ export async function executeClipboardCommand(
   options: ClipboardCommandOptions = {},
 ): Promise<QuickActionCommandResult> {
   const commandStartedAt = Date.now();
+  recordCommandDiagnostic(options.diagnostics, "native_probe", { resultCode: `COMMAND_${mode.toUpperCase()}_ENTERED` });
   if (!options.activation?.eventTrusted || !options.activation.userActivationActive) {
+    recordCommandDiagnostic(options.diagnostics, "native_probe", { resultCode: `COMMAND_${mode.toUpperCase()}_ACTIVATION_BLOCKED` });
     return finishResult(options.diagnostics, { status: "BLOCKED", reason: "USER_GESTURE_REQUIRED" });
   }
   const health = inspectSelectorHealth(document);
@@ -640,11 +763,17 @@ export async function executeClipboardCommand(
   if (mode === "send" && isCompositionActive(document)) return finishResult(options.diagnostics, { status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
   const binding = captureComposerActivationBinding(document, selection, options.expectedComposer);
   if (!binding) {
+    recordCommandDiagnostic(options.diagnostics, "native_probe", {
+      resultCode: `COMMAND_${mode.toUpperCase()}_${options.expectedComposer ? "EXPECTED_COMPOSER_MISMATCH" : "COMPOSER_UNBOUND"}`,
+    });
     return finishResult(options.diagnostics, {
       status: "BLOCKED",
       reason: composerBindingFailureReason(document, selection, options.expectedComposer),
     });
   }
+  recordCommandDiagnostic(options.diagnostics, "native_probe", {
+    resultCode: `COMMAND_${mode.toUpperCase()}_${options.expectedComposer ? "EXPECTED_COMPOSER_MATCH" : "COMPOSER_RESOLVED"}`,
+  });
 
   if (clipboardTransactionInFlight || Date.now() < clipboardTransactionBlockedUntil) {
     return finishResult(options.diagnostics, { status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
@@ -1133,11 +1262,14 @@ export async function executeClipboardCommand(
       if (isStreaming(document, signaledStreaming) || isCompositionActive(document)) {
         return finishResult(options.diagnostics, { status: "BLOCKED", reason: isStreaming(document, signaledStreaming) ? "STREAMING" : "SEND_UNAVAILABLE" });
       }
-      if (!isComposerActivationCurrent(document, binding) || !submitNativeComposerTarget(document, sendTarget)) {
-        return finishResult(options.diagnostics, { status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
-      }
-      try { options.diagnostics?.record({ phase: "submit", at: Date.now() }); } catch { /* best effort */ }
-      return finishResult(options.diagnostics, { status: "SENT" });
+      return finishResult(options.diagnostics, await submitAndConfirmHostAcceptance(
+        document,
+        binding,
+        sendTarget,
+        options,
+        undefined,
+        html !== undefined ? "rich" : "plain",
+      ));
     }
 
     // Rich-only checks begin after classification. This preserves FAST_TEXT

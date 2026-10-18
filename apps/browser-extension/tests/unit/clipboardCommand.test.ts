@@ -39,6 +39,8 @@ interface CommandFixture {
   input: HTMLInputElement;
   send: HTMLButtonElement;
   assignedFiles: File[];
+  hostSend: { accepts: boolean; delayMs: number; clickCount: number; acceptedMessageCount: number };
+  simulateHostAccept(): void;
 }
 
 function commandFixture(): CommandFixture {
@@ -68,14 +70,31 @@ function commandFixture(): CommandFixture {
   const composer = dom.window.document.querySelector<HTMLTextAreaElement>("textarea")!;
   const input = dom.window.document.querySelector<HTMLInputElement>("input[type=file]")!;
   const send = dom.window.document.querySelector<HTMLButtonElement>("button[data-testid=send-button]")!;
+  const hostSend = { accepts: true, delayMs: 0, clickCount: 0, acceptedMessageCount: 0 };
+  const simulateHostAccept = (): void => {
+    if (!hostSend.accepts) return;
+    const appendAcceptedMessage = (): void => {
+      const message = dom.window.document.createElement("div");
+      message.dataset.messageAuthorRole = "user";
+      message.dataset.messageId = `fixture-user-message-${hostSend.acceptedMessageCount + 1}`;
+      dom.window.document.querySelector("main")?.append(message);
+      hostSend.acceptedMessageCount += 1;
+    };
+    if (hostSend.delayMs > 0) dom.window.setTimeout(appendAcceptedMessage, hostSend.delayMs);
+    else appendAcceptedMessage();
+  };
   Object.defineProperty(send, "getClientRects", { configurable: true, value: () => [{ width: 32, height: 32 }] });
   Object.defineProperty(input, "files", {
     configurable: true,
     get: () => Object.assign([...assignedFiles], { item: (index: number) => assignedFiles[index] ?? null }) as unknown as FileList,
     set: (files: FileList) => assignedFiles.splice(0, assignedFiles.length, ...Array.from(files)),
   });
+  send.addEventListener("click", () => {
+    hostSend.clickCount += 1;
+    simulateHostAccept();
+  });
   composer.focus();
-  return { dom, composer, input, send, assignedFiles };
+  return { dom, composer, input, send, assignedFiles, hostSend, simulateHostAccept };
 }
 
 function imageItem(dom: JSDOM, text?: string): ClipboardItem {
@@ -962,6 +981,8 @@ describe("one-click clipboard image command", () => {
     expect(host.changeCount()).toBe(1);
     expect(fixture.assignedFiles).toHaveLength(1);
     expect(sendClick).toHaveBeenCalledTimes(1);
+    expect(fixture.hostSend.clickCount).toBe(1);
+    expect(fixture.hostSend.acceptedMessageCount).toBe(1);
     expect(events).toEqual(expect.arrayContaining([
       expect.objectContaining({ phase: "image_handoff", resultCode: "FILE_FALLBACK_START", fallbackStarted: true, mimeCategory: "image" }),
       expect.objectContaining({ phase: "image_handoff", mimeCategory: "image" }),
@@ -969,6 +990,49 @@ describe("one-click clipboard image command", () => {
       expect.objectContaining({ phase: "native_send_ready", resultCode: "ENABLED" }),
       expect.objectContaining({ phase: "submit" }),
     ]));
+  });
+
+  it("does not report an image send as SENT when ChatGPT creates no user message", async () => {
+    const fixture = commandFixture();
+    fixture.hostSend.accepts = false;
+    const host = installReadyAttachmentHost(fixture);
+    const events: Array<Record<string, unknown>> = [];
+
+    const result = await executeClipboardCommand(fixture.dom.window.document, "send", null, false, {
+      read: async () => [imageItem(fixture.dom)],
+    }, {
+      attachmentTimeoutMs: 500,
+      sendTimeoutMs: 500,
+      hostAcceptanceTimeoutMs: 35,
+      diagnostics: { record: event => events.push(event as unknown as Record<string, unknown>) },
+    });
+
+    expect(result).toEqual({ status: "BLOCKED", reason: "HOST_SEND_NOT_CONFIRMED" });
+    expect(host.changeCount()).toBe(1);
+    expect(fixture.assignedFiles).toHaveLength(1);
+    expect(fixture.hostSend.clickCount).toBe(1);
+    expect(fixture.hostSend.acceptedMessageCount).toBe(0);
+    expect(fixture.dom.window.document.querySelectorAll('[data-message-author-role="user"]')).toHaveLength(0);
+    expect(events).toEqual(expect.arrayContaining([
+      expect.objectContaining({ phase: "submit", resultCode: "BUTTON_CLICK_DISPATCHED" }),
+      expect.objectContaining({ phase: "host_acceptance", resultCode: "TIMEOUT_NO_NEW_MESSAGE" }),
+      expect.objectContaining({ phase: "result", resultCode: "BLOCKED:HOST_SEND_NOT_CONFIRMED" }),
+    ]));
+  });
+
+  it("waits for a delayed host user message before confirming an image send", async () => {
+    const fixture = commandFixture();
+    fixture.hostSend.delayMs = 35;
+    const host = installReadyAttachmentHost(fixture);
+    const result = await executeClipboardCommand(fixture.dom.window.document, "send", null, false, {
+      read: async () => [imageItem(fixture.dom)],
+    }, { attachmentTimeoutMs: 500, sendTimeoutMs: 500, hostAcceptanceTimeoutMs: 250 });
+
+    expect(result).toEqual({ status: "SENT" });
+    expect(host.changeCount()).toBe(1);
+    expect(fixture.assignedFiles).toHaveLength(1);
+    expect(fixture.hostSend.clickCount).toBe(1);
+    expect(fixture.hostSend.acceptedMessageCount).toBe(1);
   });
 
   it("sends an accepted image through a unique host send button outside the composer shell", async () => {
@@ -1114,6 +1178,10 @@ describe("one-click clipboard image command", () => {
     fixture.dom.window.document.body.append(portalSend);
     const sendClick = vi.fn();
     portalSend.addEventListener("click", sendClick);
+    portalSend.addEventListener("click", () => {
+      fixture.hostSend.clickCount += 1;
+      fixture.simulateHostAccept();
+    });
     const card = fixture.dom.window.document.createElement("div");
     card.dataset.testid = "pasted-text-card";
     card.setAttribute("aria-busy", "true");
@@ -1220,6 +1288,42 @@ describe("one-click clipboard image command", () => {
     expect(pasteCalls).toBe(1);
     expect(read).not.toHaveBeenCalled();
     expect(sendClick).toHaveBeenCalledTimes(1);
+    expect(fixture.hostSend.clickCount).toBe(1);
+    expect(fixture.hostSend.acceptedMessageCount).toBe(1);
+  });
+
+  it("does not report a long-text card as SENT when no host user message appears", async () => {
+    vi.useFakeTimers();
+    const fixture = commandFixture();
+    fixture.hostSend.accepts = false;
+    const read = vi.fn(async () => [textItem(fixture.dom, "clipboard read must not run")]);
+    const card = fixture.dom.window.document.createElement("div");
+    card.dataset.testid = "pasted-text-card";
+    card.textContent = "report.md";
+    let pasteCalls = 0;
+    Object.defineProperty(fixture.dom.window.document, "execCommand", {
+      configurable: true,
+      value: vi.fn((command: string) => {
+        if (command !== "paste") return false;
+        pasteCalls += 1;
+        fixture.input.closest("form")!.append(card);
+        fixture.send.disabled = false;
+        return true;
+      }),
+    });
+
+    const pending = executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read }, {
+      nativePastedTextSendTimeoutMs: 500,
+      hostAcceptanceTimeoutMs: 80,
+    });
+    await vi.advanceTimersByTimeAsync(250);
+
+    await expect(pending).resolves.toEqual({ status: "BLOCKED", reason: "HOST_SEND_NOT_CONFIRMED" });
+    expect(pasteCalls).toBe(1);
+    expect(read).not.toHaveBeenCalled();
+    expect(fixture.hostSend.clickCount).toBe(1);
+    expect(fixture.hostSend.acceptedMessageCount).toBe(0);
+    expect(fixture.dom.window.document.querySelectorAll('[data-message-author-role="user"]')).toHaveLength(0);
   });
 
   it("preserves a still-processing text card on timeout without asking for another click", async () => {

@@ -110,6 +110,9 @@ export type ExpectedComposer = HTMLElement;
 export interface ClipboardActivation {
   eventTrusted: boolean;
   userActivationActive: boolean;
+  eventTargetTag?: string;
+  hitMode?: QuickActionClickMode;
+  pathContainsButton?: boolean;
 }
 
 export type ComposerCommandFailureReason =
@@ -144,6 +147,7 @@ export type QuickActionCommandResult =
         | ComposerCommandFailureReason
         | "STREAMING"
         | "SEND_UNAVAILABLE"
+        | "HOST_SEND_NOT_CONFIRMED"
         | "CLIPBOARD_UNAVAILABLE"
         | "CLIPBOARD_EMPTY"
         | "CLIPBOARD_UNSUPPORTED"
@@ -2401,9 +2405,16 @@ function createClipboardGroup(
     button.addEventListener("pointerdown", callbacks.onBeforeInteraction);
     button.addEventListener("click", event => {
       if (button.disabled || inFlight || (mode === "send" && Date.now() < blockedUntil)) return;
+      const eventTarget = event.target instanceof Element ? event.target : null;
+      const hitButton = eventTarget?.closest<HTMLButtonElement>("button") ?? null;
+      const hitMode: QuickActionClickMode | undefined = hitButton?.dataset.planloopClipboardMode === "send" ? "send"
+        : hitButton?.dataset.planloopClipboardMode === "fill" ? "fill" : undefined;
       const activation: ClipboardActivation = {
         eventTrusted: event.isTrusted === true,
         userActivationActive: document.defaultView?.navigator.userActivation?.isActive === true,
+        eventTargetTag: eventTarget?.tagName.toLowerCase() ?? "unknown",
+        hitMode,
+        pathContainsButton: event.composedPath().includes(button),
       };
       event.stopPropagation();
       callbacks.onBeforeInteraction();

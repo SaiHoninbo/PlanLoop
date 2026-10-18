@@ -46,6 +46,7 @@ export type ClipboardDiagnosticPhase =
   | "attachment_ready"
   | "native_send_ready"
   | "submit"
+  | "host_acceptance"
   | "read_result"
   | "result";
 
