@@ -363,14 +363,28 @@ test("valid clipboard image attaches without submitting a ChatGPT message", asyn
   const page = await loadFixture("long-300plus.html", "/c/quick-actions-clipboard-image-fill");
   await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin: "https://chatgpt.com" });
   await page.evaluate(async () => {
-    const encoded = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/+ioAAAAASUVORK5CYII=";
-    const bytes = Uint8Array.from(atob(encoded), value => value.charCodeAt(0));
-    const image = new Blob([bytes], { type: "image/png" });
+    const canvas = document.createElement("canvas");
+    canvas.width = 2;
+    canvas.height = 2;
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error("synthetic clipboard image canvas is unavailable");
+    context.fillStyle = "#e11d48";
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    const image = await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob(blob => blob ? resolve(blob) : reject(new Error("synthetic PNG encoding failed")), "image/png");
+    });
     await navigator.clipboard.write([new ClipboardItem({ "image/png": image })]);
   });
+  const clipboardTypes = await page.evaluate(async () => {
+    const items = await navigator.clipboard.read();
+    return items.flatMap(item => item.types);
+  });
+  expect(clipboardTypes).toContain("image/png");
 
   const initialUserMessages = await userMessageCount(page);
-  await page.locator("[data-planloop-clipboard-action='true'] [data-planloop-clipboard-main='true']").click();
+  const clipboardFill = page.locator("[data-planloop-clipboard-action='true'] [data-planloop-clipboard-main='true']");
+  await clipboardFill.click();
+  await expect(clipboardFill).not.toHaveAttribute("aria-busy", "true", { timeout: 15_000 });
   const composerForm = page.locator("form[data-chatgpt-composer]");
   await expect(composerForm.locator("[data-testid='image-attachment']")).toBeVisible();
   await expect(composerForm.locator("img[data-testid='image-attachment-preview']")).toHaveCount(1);
@@ -484,6 +498,7 @@ test("the right quick-action arrow submits exactly one message through the host 
   await configureGplMaAction(extensionContext);
   const page = await loadFixture("long-300plus.html", "/c/quick-actions-gpl-ma-send");
   const initialUserMessages = await userMessageCount(page);
+  await page.locator("[data-planloop-quick-action-location='composer'] [data-quick-action-id='gpl-ma-verification'][data-quick-action-main='true']").hover();
   await page.locator("[data-planloop-quick-action-location='composer'] [data-quick-action-id='gpl-ma-verification'][data-quick-action-mode='send']").click();
 
   await expect(page.locator("body")).toHaveAttribute("data-host-submit-count", "1");
@@ -609,10 +624,12 @@ test("sends once from the right quick-action control", async ({ loadFixture }) =
   const composer = page.locator("textarea[aria-label='Message']");
   await composer.fill("草稿");
   await composer.focus();
-  await composer.evaluate(element => (element as HTMLTextAreaElement).setSelectionRange(2, 2));
+  await composer.press("ArrowLeft");
   const panel = page.locator('[data-planloop-quick-action-location="composer"]');
-  const prompt = await panel.locator('[data-quick-action-id="summary"][data-quick-action-main="true"]').getAttribute("data-quick-action-prompt");
+  const summaryMain = panel.locator('[data-quick-action-id="summary"][data-quick-action-main="true"]');
+  const prompt = await summaryMain.getAttribute("data-quick-action-prompt");
   const initialUserMessages = await userMessageCount(page);
+  await summaryMain.hover();
   await panel.locator('[data-quick-action-id="summary"][data-quick-action-mode="send"]').click();
 
   await expect(page.locator("body")).toHaveAttribute("data-host-submit-count", "1");
