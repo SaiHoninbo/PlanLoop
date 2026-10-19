@@ -237,6 +237,52 @@
   font-weight: 700;
 }
 
+.planloop-quick-action-sort-toggle {
+  align-self: flex-end;
+  min-height: 30px;
+  padding: 5px 10px;
+  border: 1px solid color-mix(in srgb, CanvasText 18%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, Canvas 94%, transparent);
+  box-shadow: none;
+  font-size: 12px;
+}
+
+.planloop-quick-action-sort-row {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 5px;
+  min-height: 36px;
+  padding: 3px 5px;
+  border-radius: 9px;
+  background: color-mix(in srgb, CanvasText 4%, transparent);
+}
+
+.planloop-quick-action-sort-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+
+.planloop-quick-action-sort-row button {
+  flex: 0 0 30px;
+  width: 30px;
+  min-height: 30px;
+  padding: 3px;
+  border: 1px solid color-mix(in srgb, CanvasText 18%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, Canvas 94%, transparent);
+  box-shadow: none;
+}
+
+.planloop-quick-action-sort-row button:disabled {
+  opacity: 0.45;
+}
+
 .planloop-quick-action-more-action {
   display: flex;
   flex: 0 0 auto;

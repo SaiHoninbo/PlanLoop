@@ -1,7 +1,7 @@
 import type { QuickAction, QuickActionClickMode } from "../../shared/quickActions.js";
 import { QUICK_ACTION_PIN_LIMIT } from "../../shared/settingsSchema.js";
 import type { ClipboardContent, ClipboardDiagnosticsSink } from "./clipboardPayload.js";
-import { CHATGPT_COMPOSER_ROOT_SELECTOR, resolveChatGPTComposerIdentity, SELECTORS } from "./selectorContract.js";
+import { CHATGPT_COMPOSER_ROOT_SELECTOR, inspectSelectorHealth, resolveChatGPTComposerIdentity, SELECTORS } from "./selectorContract.js";
 import {
   calculateResponsiveToolbarBounds,
   calculateToolbarTranslateX,
@@ -13,6 +13,8 @@ export const PIN_CONTROL_ATTRIBUTE = "data-planloop-pin-control";
 export const CLIPBOARD_ACTION_ATTRIBUTE = "data-planloop-clipboard-action";
 export const CLIPBOARD_ACTION_ID = "planloop-clipboard";
 const SEND_DEDUPE_WINDOW_MS = 750;
+const QUICK_ACTION_SEND_READY_TIMEOUT_MS = 3_000;
+const QUICK_ACTION_HOST_ACCEPTANCE_TIMEOUT_MS = 8_000;
 
 export interface ComposerSelection {
   composer: HTMLElement;
@@ -148,6 +150,7 @@ export type QuickActionCommandResult =
         | "STREAMING"
         | "SEND_UNAVAILABLE"
         | "HOST_SEND_NOT_CONFIRMED"
+        | "COMPOSER_CHANGED_BEFORE_SEND"
         | "CLIPBOARD_UNAVAILABLE"
         | "CLIPBOARD_EMPTY"
         | "CLIPBOARD_UNSUPPORTED"
@@ -206,6 +209,7 @@ export interface QuickActionPriorityUiState {
   pinnedIds: readonly string[];
   usage: Readonly<Record<string, number>>;
   orderedActionIds: readonly string[];
+  orderRevision: string;
 }
 
 export interface QuickActionUiCallbacks {
@@ -225,6 +229,7 @@ export interface QuickActionUiCallbacks {
   onToolbarCollapseChange(collapsed: boolean): void;
   getQuickActionPriorityState?(): QuickActionPriorityUiState;
   onQuickActionPinToggle?(actionId: string): Promise<boolean>;
+  onQuickActionReorder?(actionIds: string[], expectedRevision: string): Promise<boolean>;
   onQuickActionCommandResult?(actionId: string, result: QuickActionCommandResult): void;
   onComposerMountChange?(): void;
   canPin(message: HTMLElement): boolean;
@@ -260,6 +265,7 @@ interface ToolbarCallbacks {
   onCommandFeedback?(result: QuickActionCommandResult): void;
   getQuickActionPriorityState?(): QuickActionPriorityUiState;
   onQuickActionPinToggle?(actionId: string): Promise<boolean>;
+  onQuickActionReorder?(actionIds: string[], expectedRevision: string): Promise<boolean>;
   onQuickActionCommandResult?(actionId: string, result: QuickActionCommandResult): void;
   onCollapseChange(collapsed: boolean): void;
 }
@@ -1623,12 +1629,23 @@ function fillComposerWithResultUsingMode(
  * Fill a Quick Action prompt as one composer transaction and leave the caret
  * at the insertion point. No deferred line-break edit follows the fill.
  */
-export async function fillQuickActionComposerWithResult(
+interface QuickActionCommittedFill {
+  composer: HTMLElement;
+  composerAnchor: HTMLElement;
+  routeIdentity: string;
+  text: string;
+}
+
+type QuickActionCommittedFillResult =
+  | { status: "FILLED"; committed: QuickActionCommittedFill }
+  | { status: "BLOCKED"; reason: ComposerCommandFailureReason };
+
+async function fillQuickActionComposerAndResolve(
   document: Document,
   prompt: string,
   savedSelection?: ComposerSelection | null,
   expectedComposer?: ExpectedComposer,
-): Promise<QuickActionFillResult> {
+): Promise<QuickActionCommittedFillResult> {
   const originalComposer = expectedComposer ?? activeComposer(document);
   const originalAnchor = originalComposer ? composerMountAnchor(originalComposer) : null;
   const routeIdentity = documentRouteIdentity(document);
@@ -1706,7 +1723,154 @@ export async function fillQuickActionComposerWithResult(
     };
   }
 
-  return { status: "FILLED" };
+  return {
+    status: "FILLED",
+    committed: {
+      composer: committedComposer,
+      composerAnchor: originalAnchor,
+      routeIdentity,
+      text: composerTextSnapshot(committedComposer),
+    },
+  };
+}
+
+export async function fillQuickActionComposerWithResult(
+  document: Document,
+  prompt: string,
+  savedSelection?: ComposerSelection | null,
+  expectedComposer?: ExpectedComposer,
+): Promise<QuickActionFillResult> {
+  const result = await fillQuickActionComposerAndResolve(document, prompt, savedSelection, expectedComposer);
+  return result.status === "BLOCKED" ? result : { status: "FILLED" };
+}
+
+export interface QuickActionSendExecutionOptions {
+  sendReadyTimeoutMs?: number;
+  hostAcceptanceTimeoutMs?: number;
+}
+
+interface QuickActionHostUserMessageSnapshot {
+  count: number;
+  identities: ReadonlySet<string>;
+}
+
+type QuickActionHostSendAcceptance = "ACCEPTED" | "TIMEOUT" | "AMBIGUOUS" | "OBSERVER_UNAVAILABLE";
+
+function captureQuickActionHostUserMessageSnapshot(document: Document): QuickActionHostUserMessageSnapshot | null {
+  const health = inspectSelectorHealth(document);
+  if (health.health !== "HEALTHY") return null;
+  const messages = health.messages.filter(message => message.dataset.messageAuthorRole === "user");
+  const identities = new Set(messages.flatMap(message => {
+    const identity = message.getAttribute("data-message-id")
+      ?? message.querySelector<HTMLElement>("[data-message-id]")?.getAttribute("data-message-id")
+      ?? message.id;
+    return identity?.trim() ? [`message:${identity.trim()}`] : [];
+  }));
+  return { count: messages.length, identities };
+}
+
+async function waitForQuickActionHostAcceptance(
+  document: Document,
+  baseline: QuickActionHostUserMessageSnapshot,
+  timeoutMs: number,
+): Promise<QuickActionHostSendAcceptance> {
+  const view = document.defaultView;
+  const Observer = view?.MutationObserver;
+  const observedRoot = document.documentElement;
+  if (!view || typeof Observer !== "function" || !observedRoot) return "OBSERVER_UNAVAILABLE";
+
+  return new Promise(resolve => {
+    let settled = false;
+    const observer = new Observer(check);
+    const timeout = view.setTimeout(() => finish("TIMEOUT"), Math.max(0, timeoutMs));
+    const finish = (status: QuickActionHostSendAcceptance): void => {
+      if (settled) return;
+      settled = true;
+      observer.disconnect();
+      view.clearTimeout(timeout);
+      const current = captureQuickActionHostUserMessageSnapshot(document);
+      const addedIdentities = current
+        ? [...current.identities].filter(identity => !baseline.identities.has(identity)).length
+        : 0;
+      const messageDelta = current ? current.count - baseline.count : 0;
+      resolve(status === "ACCEPTED" && (addedIdentities > 1 || messageDelta > 1) ? "AMBIGUOUS" : status);
+    };
+    function check(): void {
+      if (settled) return;
+      const current = captureQuickActionHostUserMessageSnapshot(document);
+      if (!current) return;
+      const addedIdentities = [...current.identities].filter(identity => !baseline.identities.has(identity)).length;
+      const messageDelta = current.count - baseline.count;
+      if (addedIdentities > 1 || messageDelta > 1) finish("AMBIGUOUS");
+      else if (addedIdentities === 1 || messageDelta === 1) finish("ACCEPTED");
+    }
+    observer.observe(observedRoot, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ["data-message-author-role", "data-message-id", "id"],
+    });
+    check();
+  });
+}
+
+/**
+ * Send-mode quick actions wait for the host to commit the exact filled text,
+ * then for a stable native send control on the same composer. One click is
+ * issued at most once, and SENT is returned only after one new host user
+ * message appears. The fill-only button never calls this function.
+ */
+export async function fillAndSendQuickActionComposerWithResult(
+  document: Document,
+  prompt: string,
+  savedSelection?: ComposerSelection | null,
+  expectedComposer?: ExpectedComposer,
+  options: QuickActionSendExecutionOptions = {},
+): Promise<QuickActionCommandResult> {
+  const fillResult = await fillQuickActionComposerAndResolve(document, prompt, savedSelection, expectedComposer);
+  if (fillResult.status === "BLOCKED") return fillResult;
+  const committed = fillResult.committed;
+  const view = document.defaultView;
+  if (!view || typeof view.MutationObserver !== "function" || !document.documentElement) {
+    return { status: "BLOCKED", reason: "SEND_UNAVAILABLE" };
+  }
+
+  const target = await waitForNativeComposerSendTarget(
+    document,
+    committed.composer,
+    options.sendReadyTimeoutMs ?? QUICK_ACTION_SEND_READY_TIMEOUT_MS,
+  );
+  if (!target) return { status: "BLOCKED", reason: "SEND_UNAVAILABLE" };
+  if (!committed.composer.isConnected
+    || composerMountAnchor(committed.composer) !== committed.composerAnchor
+    || documentRouteIdentity(document) !== committed.routeIdentity) {
+    return { status: "BLOCKED", reason: "COMPOSER_REPLACED" };
+  }
+  if (composerTextSnapshot(committed.composer) !== committed.text) {
+    return { status: "BLOCKED", reason: "COMPOSER_CHANGED_BEFORE_SEND" };
+  }
+
+  const health = inspectSelectorHealth(document);
+  if (health.health !== "HEALTHY") return { status: "BLOCKED", reason: "SELECTOR_UNHEALTHY" };
+  if (health.messages.some(message => message.dataset.messageStreaming === "true")) {
+    return { status: "BLOCKED", reason: "STREAMING" };
+  }
+  const baseline = captureQuickActionHostUserMessageSnapshot(document);
+  if (!baseline) return { status: "BLOCKED", reason: "SELECTOR_UNHEALTHY" };
+
+  try {
+    if (!submitNativeComposerTarget(document, target)) return { status: "BLOCKED", reason: "SEND_UNAVAILABLE" };
+  } catch {
+    return { status: "BLOCKED", reason: "SEND_UNAVAILABLE" };
+  }
+  const acceptance = await waitForQuickActionHostAcceptance(
+    document,
+    baseline,
+    options.hostAcceptanceTimeoutMs ?? QUICK_ACTION_HOST_ACCEPTANCE_TIMEOUT_MS,
+  );
+  return acceptance === "ACCEPTED"
+    ? { status: "SENT" }
+    : { status: "BLOCKED", reason: "HOST_SEND_NOT_CONFIRMED" };
 }
 
 async function waitForQuickActionHostCommit(
@@ -2607,7 +2771,9 @@ function createToolbar(
     pinnedIds: [],
     usage: {},
     orderedActionIds: validActions.map(action => action.id),
+    orderRevision: JSON.stringify(validActions.map(action => action.id)),
   };
+  let sortingActions = false;
 
   const togglePin = (actionId: string): void => {
     const toggle = callbacks.onQuickActionPinToggle;
@@ -2622,24 +2788,18 @@ function createToolbar(
   const renderPriorityActions = (): void => {
     const latestState = callbacks.getQuickActionPriorityState?.();
     if (latestState) priorityState = latestState;
-    const byId = new Map(validActions.map(action => [action.id, action] as const));
+    const byId = new Map(actions.map(action => [action.id, action] as const));
     const orderedIds = [...new Set(priorityState.orderedActionIds)];
-    const orderedActions = [
+    const canonicalActions = [
       ...orderedIds.map(actionId => byId.get(actionId)).filter((action): action is QuickAction => Boolean(action)),
-      ...validActions.filter(action => !orderedIds.includes(action.id)),
+      ...actions.filter(action => !orderedIds.includes(action.id)),
     ];
+    const runnableIds = new Set(validActions.map(action => action.id));
+    const orderedActions = canonicalActions.filter(action => runnableIds.has(action.id));
     const pinnedIds = new Set(priorityState.pinnedIds);
-    const pinnedActions = priorityState.pinnedIds
-      .map(actionId => byId.get(actionId))
-      .filter((action): action is QuickAction => Boolean(action));
     const mainActions = orderedActions.slice(0, 5);
     const mainIds = new Set(mainActions.map(action => action.id));
-    const overflowActions = orderedActions.filter(action => !mainIds.has(action.id) && !pinnedIds.has(action.id));
-    const commonActions = overflowActions.filter(action => {
-      const count = priorityState.usage[action.id];
-      return typeof count === "number" && Number.isFinite(count) && Number.isInteger(count) && count > 0;
-    });
-    const otherActions = overflowActions.filter(action => !commonActions.includes(action));
+    const overflowActions = orderedActions.filter(action => !mainIds.has(action.id));
     const pinLimitReached = priorityState.pinnedIds.length >= QUICK_ACTION_PIN_LIMIT;
 
     actionScroller.replaceChildren();
@@ -2658,45 +2818,84 @@ function createToolbar(
     }
 
     moreMenu.replaceChildren();
-    if (pinnedActions.length > 0) {
-      moreMenu.append(createQuickActionMenuHeading(document, "📌 已釘選"));
-      for (const action of pinnedActions) {
-        moreMenu.append(createPinnedQuickActionMenuRow(document, action, pinLimitReached, togglePin));
+    const sortToggle = document.createElement("button");
+    sortToggle.type = "button";
+    sortToggle.className = "planloop-quick-action-sort-toggle";
+    sortToggle.textContent = sortingActions ? "完成排序" : "調整順序";
+    sortToggle.setAttribute("aria-pressed", String(sortingActions));
+    sortToggle.addEventListener("click", () => {
+      sortingActions = !sortingActions;
+      renderPriorityActions();
+      updateMoreMenuState(true);
+      if (sortingActions) {
+        moreMenu.querySelector<HTMLButtonElement>(".planloop-quick-action-sort-row button:not(:disabled)")?.focus();
+      } else {
+        moreMenu.querySelector<HTMLButtonElement>(".planloop-quick-action-sort-toggle")?.focus();
       }
-    }
-    if (commonActions.length > 0) {
-      moreMenu.append(createQuickActionMenuHeading(document, "常用"));
-      for (const action of commonActions) {
+    });
+    moreMenu.append(sortToggle);
+
+    if (sortingActions) {
+      moreMenu.append(createQuickActionMenuHeading(document, "所有快速鈕順序"));
+      for (const [index, action] of canonicalActions.entries()) {
+        const row = document.createElement("div");
+        row.className = "planloop-quick-action-sort-row";
+        row.dataset.actionId = action.id;
+        const name = document.createElement("span");
+        name.className = "planloop-quick-action-sort-name";
+        name.textContent = `${index + 1}. ${action.displayLabel ?? action.label}${action.enabled ? "" : "（停用）"}`;
+        const up = document.createElement("button");
+        up.type = "button";
+        up.dataset.quickActionReorder = "up";
+        up.textContent = "↑";
+        up.title = "上移";
+        up.setAttribute("aria-label", `將 ${action.label} 上移`);
+        up.disabled = index === 0 || !callbacks.onQuickActionReorder;
+        const down = document.createElement("button");
+        down.type = "button";
+        down.dataset.quickActionReorder = "down";
+        down.textContent = "↓";
+        down.title = "下移";
+        down.setAttribute("aria-label", `將 ${action.label} 下移`);
+        down.disabled = index === canonicalActions.length - 1 || !callbacks.onQuickActionReorder;
+        const move = async (to: number): Promise<void> => {
+          const nextIds = canonicalActions.map(candidate => candidate.id);
+          const [selected] = nextIds.splice(index, 1);
+          nextIds.splice(to, 0, selected!);
+          const focusedActionId = action.id;
+          const focusedDirection = document.activeElement instanceof document.defaultView!.HTMLButtonElement
+            ? document.activeElement.dataset.quickActionReorder
+            : undefined;
+          for (const button of moreMenu.querySelectorAll<HTMLButtonElement>(".planloop-quick-action-sort-row button")) button.disabled = true;
+          const accepted = await callbacks.onQuickActionReorder?.(nextIds, priorityState.orderRevision);
+          if (!accepted) priorityState = callbacks.getQuickActionPriorityState?.() ?? priorityState;
+          renderPriorityActions();
+          updateMoreMenuState(true);
+          const focusedRow = [...moreMenu.querySelectorAll<HTMLElement>(".planloop-quick-action-sort-row")]
+            .find(candidate => candidate.dataset.actionId === focusedActionId);
+          focusedRow?.querySelector<HTMLButtonElement>(`[data-quick-action-reorder="${focusedDirection === "down" ? "down" : "up"}"]`)?.focus();
+        };
+        up.addEventListener("click", () => { void move(index - 1); });
+        down.addEventListener("click", () => { void move(index + 1); });
+        row.append(name, up, down);
+        moreMenu.append(row);
+      }
+    } else {
+      for (const action of overflowActions) {
         moreMenu.append(createQuickActionCommandGroup(
           document,
           action,
           streaming,
           callbacks,
           expectedComposer,
-          false,
+          pinnedIds.has(action.id),
           pinLimitReached,
           true,
           togglePin,
         ));
       }
     }
-    if (otherActions.length > 0) {
-      moreMenu.append(createQuickActionMenuHeading(document, "其他"));
-      for (const action of otherActions) {
-        moreMenu.append(createQuickActionCommandGroup(
-          document,
-          action,
-          streaming,
-          callbacks,
-          expectedComposer,
-          false,
-          pinLimitReached,
-          true,
-          togglePin,
-        ));
-      }
-    }
-    if (pinnedActions.length === 0 && overflowActions.length === 0) {
+    if (!sortingActions && overflowActions.length === 0) {
       const empty = document.createElement("div");
       empty.className = "planloop-quick-action-menu-empty";
       empty.textContent = "沒有其他快捷操作";
@@ -2794,6 +2993,7 @@ export function createQuickActionUi(
     onCommandFeedback: callbacks.onCommandFeedback,
     getQuickActionPriorityState: callbacks.getQuickActionPriorityState,
     onQuickActionPinToggle: callbacks.onQuickActionPinToggle,
+    onQuickActionReorder: callbacks.onQuickActionReorder,
     onQuickActionCommandResult: callbacks.onQuickActionCommandResult,
     onCollapseChange: callbacks.onToolbarCollapseChange,
   };

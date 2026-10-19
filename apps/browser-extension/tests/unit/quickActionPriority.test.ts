@@ -8,24 +8,20 @@ function action(id: string, enabled = true): QuickAction {
 }
 
 describe("quick-action priority metadata", () => {
-  it("normalizes pins and usage without changing quick-action definitions", () => {
+  it("preserves pin and usage metadata without changing quick-action definitions", () => {
     const quickActions = ["a", "b", "c", "d", "e", "f", "disabled"].map(id => action(id, id !== "disabled"));
     const normalized = normalizeExtensionSettings({
       quickActions,
-      quickActionPinnedIds: ["a", "a", "missing", "b", "c", "d", "e", "f"],
+      quickActionPinnedIds: ["a", "b", "disabled"],
       quickActionUsage: {
         a: 3,
-        b: -1,
-        c: 2.5,
-        d: Number.POSITIVE_INFINITY,
-        e: Number.NaN,
+        b: 2,
         disabled: 8,
-        missing: 100,
       },
     });
 
-    expect(normalized.quickActionPinnedIds).toEqual(["a", "b", "c", "d", "e"]);
-    expect(normalized.quickActionUsage).toEqual({ a: 3, b: 0, c: 0, d: 0, e: 0, disabled: 8 });
+    expect(normalized.quickActionPinnedIds).toEqual(["a", "b", "disabled"]);
+    expect(normalized.quickActionUsage).toEqual({ a: 3, b: 2, disabled: 8 });
     expect(normalized.quickActions).toEqual(quickActions.map(action => ({ ...action, displayLabel: action.label })));
     expect(quickActions).toEqual(["a", "b", "c", "d", "e", "f", "disabled"].map(id => action(id, id !== "disabled")));
 
@@ -34,11 +30,11 @@ describe("quick-action priority metadata", () => {
       quickActionPinnedIds: ["disabled"],
       quickActionUsage: { disabled: 8 },
     });
-    expect(disabledPin.quickActionPinnedIds).toEqual([]);
+    expect(disabledPin.quickActionPinnedIds).toEqual(["disabled"]);
     expect(disabledPin.quickActionUsage).toEqual({ disabled: 8 });
   });
 
-  it("orders pins by pin sequence, then usage descending with configured order as a stable tie-breaker", () => {
+  it("uses configured manual order regardless of pin or usage metadata", () => {
     const quickActions = [
       action("first"),
       action("same-a"),
@@ -54,13 +50,7 @@ describe("quick-action priority metadata", () => {
       { "same-a": 4, "same-b": 4, first: 1, disabled: 99 },
     );
 
-    expect(result.map(candidate => candidate.id)).toEqual([
-      "pinned-b",
-      "pinned-a",
-      "same-a",
-      "same-b",
-      "first",
-    ]);
+    expect(result.map(candidate => candidate.id)).toEqual(["first", "same-a", "pinned-a", "same-b", "pinned-b"]);
     expect(quickActions.map(candidate => candidate.id)).toEqual([
       "first",
       "same-a",

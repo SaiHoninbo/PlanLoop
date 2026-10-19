@@ -15,6 +15,11 @@ import type {
 import type { PanelSnapshot, PerformanceSnapshot, PerformanceSnapshotPayload } from "../shared/panelProtocol.js";
 import { acceptsPerformanceSnapshot, isValidPerformanceSnapshotPayload } from "../shared/performanceSnapshot.js";
 import { normalizePinnedAssistantMessages } from "../shared/quickActions.js";
+import { createChromeLocalSettingsStorage } from "../shared/settingsStorage.js";
+import {
+  createSerializedQuickActionMutationProcessor,
+  isQuickActionMutation,
+} from "../shared/quickActionMutations.js";
 import {
   asPanelWindowId,
   nextPanelBindingGeneration,
@@ -59,6 +64,10 @@ const panelBindingSuppressed = new Set<number>();
 const pendingNavigationInFlight = new Set<string>();
 const panelToggleState = createPanelToggleState();
 let clipboardReadPermissionState: boolean | undefined;
+const quickActionStorage = createChromeLocalSettingsStorage();
+const processQuickActionMutation = quickActionStorage
+  ? createSerializedQuickActionMutationProcessor(quickActionStorage)
+  : null;
 
 const DISCUSSION_SESSION_STORAGE_KEY = "planloop.discussion.active.v1";
 let discussionState: DiscussionState | null = null;
@@ -2559,6 +2568,28 @@ chrome.runtime.onConnect.addListener(port => {
 });
 
 chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendResponse) => {
+  if (message && typeof message === "object" && message.type === "QUICK_ACTION_MUTATION") {
+    if (sender.id !== chrome.runtime.id || !isQuickActionMutation(message.mutation) || !processQuickActionMutation) {
+      sendResponse({
+        type: "QUICK_ACTION_MUTATION_RESULT",
+        ok: false,
+        code: "INVALID_REQUEST",
+        message: "快速鈕更新請求無效；未寫入任何資料。",
+      });
+      return false;
+    }
+    const pending = processQuickActionMutation(message.mutation);
+    void pending.then(
+      result => sendResponse({ type: "QUICK_ACTION_MUTATION_RESULT", ...result }),
+      () => sendResponse({
+        type: "QUICK_ACTION_MUTATION_RESULT",
+        ok: false,
+        code: "MUTATION_FAILED",
+        message: "快速鈕更新失敗；原始資料已保留。",
+      }),
+    );
+    return true;
+  }
   if (message && typeof message === "object" && typeof (message as { type?: unknown }).type === "string"
     && (message as { type: string }).type.startsWith("DISCUSSION_")
     && !isDiscussionRuntimeMessage(message)) {

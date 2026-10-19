@@ -1,11 +1,8 @@
 import { createSettingsDefaults } from "../../shared/settingsNormalization.js";
-import {
-  createChromeLocalSettingsStorage,
-  loadSharedSettings,
-  saveSharedSettings,
-} from "../../shared/settingsStorage.js";
-import { QUICK_ACTION_PIN_LIMIT, type ExtensionSettings } from "../../shared/settingsSchema.js";
-import { QUICK_ACTION_DISPLAY_LABEL_MAX_LENGTH, type QuickAction } from "../../shared/quickActions.js";
+import { createChromeLocalSettingsStorage, loadSharedSettingsResult } from "../../shared/settingsStorage.js";
+import { type ExtensionSettings } from "../../shared/settingsSchema.js";
+import { quickActionCharacterCount, type QuickAction } from "../../shared/quickActions.js";
+import { quickActionOrderRevision, sendQuickActionMutation } from "../../shared/quickActionMutations.js";
 
 export type { ExtensionSettings } from "../../shared/settingsSchema.js";
 
@@ -35,98 +32,48 @@ export const EXTENSION_SETTING_KEYS = [
 ] as const;
 
 export let extensionSettings: ExtensionSettings = compiledExtensionSettings;
+export let extensionSettingsReady = false;
+let extensionSettingsReadInitialized = false;
 
-let quickActionPrioritySaveQueue: Promise<void> = Promise.resolve();
-
-function saveQuickActionPriorityValues(values: Record<string, unknown>): Promise<void> {
-  const pending = quickActionPrioritySaveQueue.then(() =>
-    saveSharedSettings(createChromeLocalSettingsStorage(), values),
-  );
-  quickActionPrioritySaveQueue = pending.catch(() => undefined);
-  return pending;
+function applyMutationState(state: {
+  quickActions: QuickAction[];
+  quickActionPinnedIds: string[];
+  quickActionUsage: Record<string, number>;
+  quickActionToolbarCollapse: ExtensionSettings["quickActionToolbarCollapse"];
+}): void {
+  extensionSettings = Object.freeze({
+    ...extensionSettings,
+    quickActions: state.quickActions,
+    quickActionPinnedIds: state.quickActionPinnedIds,
+    quickActionUsage: state.quickActionUsage,
+    quickActionToolbarCollapse: state.quickActionToolbarCollapse,
+  });
 }
 
 export function getQuickActionPriorityOrder(
   actions: readonly QuickAction[],
-  pinnedIds: readonly string[],
-  usage: Readonly<Record<string, number>>,
+  _pinnedIds: readonly string[],
+  _usage: Readonly<Record<string, number>>,
 ): QuickAction[] {
-  const pinOrder = new Map(pinnedIds.map((actionId, index) => [actionId, index] as const));
-  return actions
-    .map((action, index) => ({ action, index }))
-    .filter(({ action }) => action.enabled && action.label.trim() && action.prompt.trim())
-    .sort((left, right) => {
-      const leftPinOrder = pinOrder.get(left.action.id);
-      const rightPinOrder = pinOrder.get(right.action.id);
-      if (leftPinOrder !== undefined || rightPinOrder !== undefined) {
-        if (leftPinOrder === undefined) return 1;
-        if (rightPinOrder === undefined) return -1;
-        return leftPinOrder - rightPinOrder;
-      }
-      const leftUsage = Number.isFinite(usage[left.action.id])
-        && Number.isInteger(usage[left.action.id])
-        && usage[left.action.id]! >= 0
-        ? usage[left.action.id]!
-        : 0;
-      const rightUsage = Number.isFinite(usage[right.action.id])
-        && Number.isInteger(usage[right.action.id])
-        && usage[right.action.id]! >= 0
-        ? usage[right.action.id]!
-        : 0;
-      return rightUsage - leftUsage || left.index - right.index;
-    })
-    .map(({ action }) => action);
+  return actions.filter(action => action.enabled && action.label.trim().length > 0 && action.prompt.trim().length > 0);
 }
 
 export type QuickActionPinToggleResult = "PINNED" | "UNPINNED" | "LIMIT_REACHED" | "UNKNOWN_ACTION" | "SAVE_FAILED";
 
 export async function toggleQuickActionPinned(actionId: string): Promise<QuickActionPinToggleResult> {
-  const action = extensionSettings.quickActions.find(candidate => candidate.id === actionId);
-  if (!action || !action.enabled || !action.label.trim() || !action.prompt.trim()) return "UNKNOWN_ACTION";
-
-  const previous = extensionSettings;
-  const nextPinnedIds = [...extensionSettings.quickActionPinnedIds];
-  const pinnedIndex = nextPinnedIds.indexOf(actionId);
-  const result: QuickActionPinToggleResult = pinnedIndex >= 0 ? "UNPINNED" : "PINNED";
-  if (pinnedIndex >= 0) nextPinnedIds.splice(pinnedIndex, 1);
-  else {
-    if (nextPinnedIds.length >= QUICK_ACTION_PIN_LIMIT) return "LIMIT_REACHED";
-    nextPinnedIds.push(actionId);
-  }
-  const next = Object.freeze({ ...extensionSettings, quickActionPinnedIds: nextPinnedIds });
-  extensionSettings = next;
-  try {
-    await saveQuickActionPriorityValues({ quickActionPinnedIds: nextPinnedIds });
-    return result;
-  } catch {
-    if (extensionSettings === next) extensionSettings = previous;
-    return "SAVE_FAILED";
-  }
+  const before = extensionSettings.quickActionPinnedIds.includes(actionId);
+  const result = await sendQuickActionMutation({ kind: "toggle-pin", actionId });
+  if (result.state) applyMutationState(result.state);
+  if (result.ok) return before ? "UNPINNED" : "PINNED";
+  if (result.code === "PIN_LIMIT") return "LIMIT_REACHED";
+  if (result.code === "UNKNOWN_ACTION") return "UNKNOWN_ACTION";
+  return "SAVE_FAILED";
 }
 
 export async function recordQuickActionSuccess(actionId: string): Promise<boolean> {
-  if (!extensionSettings.quickActions.some(action => action.id === actionId)) return false;
-  const currentCount = extensionSettings.quickActionUsage[actionId];
-  const safeCount = typeof currentCount === "number"
-    && Number.isFinite(currentCount)
-    && Number.isInteger(currentCount)
-    && currentCount >= 0
-    ? currentCount
-    : 0;
-  const nextUsage = {
-    ...extensionSettings.quickActionUsage,
-    [actionId]: safeCount >= Number.MAX_SAFE_INTEGER ? safeCount : safeCount + 1,
-  };
-  const previous = extensionSettings;
-  const next = Object.freeze({ ...extensionSettings, quickActionUsage: nextUsage });
-  extensionSettings = next;
-  try {
-    await saveQuickActionPriorityValues({ quickActionUsage: nextUsage });
-    return true;
-  } catch {
-    if (extensionSettings === next) extensionSettings = previous;
-    return false;
-  }
+  const result = await sendQuickActionMutation({ kind: "record-usage", actionId });
+  if (result.state) applyMutationState(result.state);
+  return result.ok;
 }
 
 export function applyPinnedAssistantMessages(
@@ -139,68 +86,55 @@ export async function persistQuickActionDefinition(
   actionId: string,
   patch: Pick<QuickAction, "label" | "displayLabel" | "prompt" | "enabled" | "clickMode">,
 ): Promise<boolean> {
-  const label = patch.label.trim();
-  const prompt = patch.prompt.trim();
-  if (!label || !prompt) return false;
   const current = extensionSettings.quickActions.find(action => action.id === actionId);
   if (!current) return false;
-  const displayLabel = patch.displayLabel === undefined
-    ? current.displayLabel?.trim() || label
-    : patch.displayLabel.trim().slice(0, QUICK_ACTION_DISPLAY_LABEL_MAX_LENGTH) || label;
-  const previous = extensionSettings;
-  const quickActions = extensionSettings.quickActions.map(action =>
-    action.id === actionId ? { ...action, ...patch, label, displayLabel, prompt } : action,
-  );
-  extensionSettings = Object.freeze({ ...extensionSettings, quickActions });
-  try {
-    await saveSharedSettings(createChromeLocalSettingsStorage(), { quickActions });
-    return true;
-  } catch {
-    extensionSettings = previous;
-    return false;
+  for (const field of ["label", "displayLabel", "prompt", "enabled", "clickMode"] as const) {
+    if (patch[field] === undefined || patch[field] === current[field]) continue;
+    const result = await sendQuickActionMutation({
+      kind: "edit-field",
+      actionId,
+      field,
+      value: patch[field],
+      expectedValue: current[field],
+      baselineLength: typeof current[field] === "string" ? quickActionCharacterCount(current[field]) : 0,
+    });
+    if (result.state) applyMutationState(result.state);
+    if (!result.ok) return false;
   }
+  return true;
 }
 
-export async function persistQuickActionOrder(actionIds: readonly string[]): Promise<boolean> {
-  const current = extensionSettings.quickActions;
-  const knownIds = new Set(current.map(action => action.id));
-  const requested = [...new Set(actionIds)].filter(actionId => knownIds.has(actionId));
-  const requestedIds = new Set(requested);
-  const orderedIds = [
-    ...requested,
-    ...current.map(action => action.id).filter(actionId => !requestedIds.has(actionId)),
-  ];
-  if (orderedIds.length !== current.length) return false;
-  const byId = new Map(current.map(action => [action.id, action] as const));
-  const quickActions = orderedIds
-    .map(actionId => byId.get(actionId))
-    .filter((action): action is QuickAction => Boolean(action));
-  const previous = extensionSettings;
-  extensionSettings = Object.freeze({ ...extensionSettings, quickActions });
-  try {
-    await saveSharedSettings(createChromeLocalSettingsStorage(), { quickActions });
-    return true;
-  } catch {
-    extensionSettings = previous;
-    return false;
-  }
+export async function persistQuickActionOrder(
+  actionIds: readonly string[],
+  expectedRevision = quickActionOrderRevision(extensionSettings.quickActions.map(action => action.id)),
+): Promise<boolean> {
+  const result = await sendQuickActionMutation({ kind: "reorder", actionIds: [...actionIds], expectedRevision });
+  if (result.state) applyMutationState(result.state);
+  return result.ok;
 }
 
 export async function persistQuickActionToolbarCollapse(
   collapsed: boolean,
 ): Promise<void> {
-  const quickActionToolbarCollapse = {
-    ...extensionSettings.quickActionToolbarCollapse,
-    // Reply toolbar state remains in persisted settings for backward
-    // compatibility, but the composer is the only supported runtime surface.
-    composer: collapsed,
-  };
-  extensionSettings = Object.freeze({ ...extensionSettings, quickActionToolbarCollapse });
-  await saveSharedSettings(createChromeLocalSettingsStorage(), { quickActionToolbarCollapse });
+  const result = await sendQuickActionMutation({ kind: "set-toolbar-collapse", collapsed });
+  if (result.state) applyMutationState(result.state);
 }
 
 export async function loadExtensionSettings(): Promise<ExtensionSettings> {
   const storage = createChromeLocalSettingsStorage();
-  extensionSettings = Object.freeze(await loadSharedSettings(storage, compiledExtensionSettings));
+  const result = await loadSharedSettingsResult(storage, compiledExtensionSettings);
+  if (result.status === "ready") {
+    extensionSettings = Object.freeze(result.settings);
+    extensionSettingsReadInitialized = true;
+    extensionSettingsReady = true;
+  } else if (result.status === "missing" && !extensionSettingsReadInitialized) {
+    extensionSettings = Object.freeze(result.settings);
+    extensionSettingsReadInitialized = true;
+    extensionSettingsReady = true;
+  } else if (result.status === "missing") {
+    extensionSettingsReady = false;
+  } else {
+    extensionSettingsReady = false;
+  }
   return extensionSettings;
 }

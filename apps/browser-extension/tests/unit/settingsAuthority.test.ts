@@ -9,16 +9,16 @@ describe("shared settings authority", () => {
     const settings = normalizeExtensionSettings({
       quickActionClickMode: "send",
       quickActions: [{ id: "a", label: " A ", prompt: " P ", enabled: true }],
-      quickActionToolbarCollapse: { reply: true },
+      quickActionToolbarCollapse: { reply: true, composer: false },
       retainedMessages: 40,
     }, createSettingsDefaults({ buildId: "test" }));
 
     expect(settings.retainedMessages).toBe(40);
     expect(settings.quickActions).toEqual([{
       id: "a",
-      label: "A",
-      displayLabel: "A",
-      prompt: "P",
+      label: " A ",
+      displayLabel: " A ",
+      prompt: " P ",
       enabled: true,
       clickMode: "send",
     }]);

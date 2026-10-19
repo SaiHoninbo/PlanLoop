@@ -36,17 +36,15 @@ function normalizeQuickActionPinnedIds(
   actions: readonly ExtensionSettings["quickActions"][number][],
   fallback: readonly string[],
 ): string[] {
-  const validIds = new Set(actions
-    .filter(action => action.enabled && action.label.trim() && action.prompt.trim())
-    .map(action => action.id));
-  const source = Array.isArray(value) ? value : fallback;
-  const result: string[] = [];
-  for (const candidate of source) {
-    if (typeof candidate !== "string" || !validIds.has(candidate) || result.includes(candidate)) continue;
-    result.push(candidate);
-    if (result.length === QUICK_ACTION_PIN_LIMIT) break;
+  const validIds = new Set(actions.map(action => action.id));
+  const source = value === undefined ? fallback : value;
+  if (!Array.isArray(source)
+    || source.length > QUICK_ACTION_PIN_LIMIT
+    || source.some(candidate => typeof candidate !== "string" || !validIds.has(candidate))
+    || new Set(source).size !== source.length) {
+    throw new Error("快速鈕釘選資料無效；已保留原始資料並停用設定寫入。");
   }
-  return result;
+  return [...source] as string[];
 }
 
 function normalizeQuickActionUsage(
@@ -54,17 +52,23 @@ function normalizeQuickActionUsage(
   actions: readonly ExtensionSettings["quickActions"][number][],
   fallback: Readonly<Record<string, number>>,
 ): Record<string, number> {
-  const source = isRecord(value) ? value : fallback;
+  const source = value === undefined ? fallback : value;
+  if (!isRecord(source)) throw new Error("快速鈕使用次數資料無效；已保留原始資料並停用設定寫入。");
   const validIds = new Set(actions.map(action => action.id));
   const result: Record<string, number> = {};
   for (const [actionId, candidate] of Object.entries(source)) {
-    if (!validIds.has(actionId)) continue;
+    if (!validIds.has(actionId)
+      || typeof candidate !== "number"
+      || !Number.isSafeInteger(candidate)
+      || candidate < 0) {
+      throw new Error("快速鈕使用次數包含無效資料；已保留原始資料並停用設定寫入。");
+    }
     result[actionId] = typeof candidate === "number"
       && Number.isFinite(candidate)
       && Number.isInteger(candidate)
       && candidate >= 0
       ? candidate
-      : 0;
+      : candidate;
   }
   return result;
 }

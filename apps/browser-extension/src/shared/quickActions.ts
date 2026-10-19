@@ -23,11 +23,23 @@ export interface PinnedAssistantMessage {
   preview?: string;
 }
 
-const MAX_QUICK_ACTIONS = 24;
-const MAX_LABEL_LENGTH = 32;
+export const MAX_QUICK_ACTIONS = 24;
+export const MAX_QUICK_ACTION_LABEL_LENGTH = 32;
 export const QUICK_ACTION_DISPLAY_LABEL_MAX_LENGTH = 20;
-const MAX_PROMPT_LENGTH = 4000;
+export const MAX_QUICK_ACTION_PROMPT_LENGTH = 4000;
 export const MAX_PINNED_MESSAGES = 10;
+
+export class QuickActionDataValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "QuickActionDataValidationError";
+  }
+}
+
+/** Counts Unicode code points consistently across editor validation and storage. */
+export function quickActionCharacterCount(value: string): number {
+  return Array.from(value).length;
+}
 
 const LEGACY_QUICK_ACTION_DISPLAY_LABEL_MIGRATIONS: readonly [RegExp, string][] = [
   [/^比對本地\s*repo/i, "比對 Repo"],
@@ -149,43 +161,45 @@ export function createQuickActionId(): string {
   return `quick-action-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
 
-function stringValue(value: unknown): string | null {
-  return typeof value === "string" ? value.trim() : null;
-}
-
 export function normalizeQuickActions(
   input: unknown,
   fallback: readonly QuickAction[] = DEFAULT_QUICK_ACTIONS,
   legacyClickMode: QuickActionClickMode = DEFAULT_QUICK_ACTION_CLICK_MODE,
 ): QuickAction[] {
-  if (!Array.isArray(input)) return fallback.map(action => ({ ...action }));
+  if (input === undefined) return fallback.map(action => ({ ...action }));
+  if (!Array.isArray(input)) throw new QuickActionDataValidationError("快速鈕設定格式無效；已停止儲存以保留原始範本。");
+  if (input.length > MAX_QUICK_ACTIONS) throw new QuickActionDataValidationError("快速鈕數量超過上限；已停止儲存以保留原始範本。");
 
   const seen = new Set<string>();
   const normalized: QuickAction[] = [];
   for (const candidate of input) {
-    if (!candidate || typeof candidate !== "object") continue;
+    if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+      throw new QuickActionDataValidationError("快速鈕資料不完整；已停止儲存以保留原始範本。");
+    }
     const record = candidate as Record<string, unknown>;
-    const label = stringValue(record.label)?.slice(0, MAX_LABEL_LENGTH) ?? "";
-    if (!label) continue;
-    const displayLabel = stringValue(record.displayLabel)?.slice(0, QUICK_ACTION_DISPLAY_LABEL_MAX_LENGTH)
-      || (Object.prototype.hasOwnProperty.call(record, "displayLabel")
-        ? label
-        : migratedQuickActionDisplayLabel(label).slice(0, QUICK_ACTION_DISPLAY_LABEL_MAX_LENGTH));
-    const prompt = stringValue(record.prompt)?.slice(0, MAX_PROMPT_LENGTH) ?? "";
-    const rawId = stringValue(record.id);
-    if (rawId && seen.has(rawId)) continue;
-    const id = rawId ?? createQuickActionId();
-    if (seen.has(id)) continue;
+    const id = record.id;
+    const label = record.label;
+    const prompt = record.prompt;
+    if (typeof id !== "string" || id.length === 0 || id.trim() !== id
+      || typeof label !== "string" || typeof prompt !== "string"
+      || typeof record.enabled !== "boolean"
+      || (record.clickMode !== undefined && record.clickMode !== "fill" && record.clickMode !== "send")
+      || (record.displayLabel !== undefined && typeof record.displayLabel !== "string")) {
+      throw new QuickActionDataValidationError("快速鈕資料不完整或識別碼無效；已停止儲存以保留原始範本。");
+    }
+    if (seen.has(id)) throw new QuickActionDataValidationError("快速鈕識別碼重複；已停止儲存以保留原始範本。");
     seen.add(id);
+    const displayLabel = typeof record.displayLabel === "string"
+      ? record.displayLabel
+      : migratedQuickActionDisplayLabel(label);
     normalized.push({
       id,
       label,
       displayLabel,
       prompt,
-      enabled: prompt.length > 0 && record.enabled === true,
+      enabled: record.enabled,
       clickMode: normalizeQuickActionClickMode(record.clickMode ?? legacyClickMode),
     });
-    if (normalized.length >= MAX_QUICK_ACTIONS) break;
   }
   return normalized;
 }
@@ -204,25 +218,31 @@ export function normalizeQuickActionClickMode(value: unknown): QuickActionClickM
  */
 export function formatQuickActionsForClipboard(actions: readonly QuickAction[]): string {
   return actions.map((action, index) => {
-    const label = action.label.trim();
-    const prompt = action.prompt.trim().replace(/\r\n?/g, "\n");
-    const contentLines = prompt.length > 0
-      ? ["   指令內容：", ...prompt.split("\n").map(line => `   ${line}`)]
-      : ["   指令內容：（未填寫）"];
+    const content = `   指令內容 JSON：${JSON.stringify(action.prompt)}`;
     return [
-      `${index + 1}. 快捷鈕名稱：${label}`,
-      ...contentLines,
+      `${index + 1}. 快捷鈕名稱 JSON：${JSON.stringify(action.label)}`,
+      content,
     ].join("\n");
   }).join("\n\n");
 }
 
 export function normalizeQuickActionToolbarCollapse(input: unknown): QuickActionToolbarCollapse {
-  if (!input || typeof input !== "object") return { ...DEFAULT_QUICK_ACTION_TOOLBAR_COLLAPSE };
+  if (input === undefined) return { ...DEFAULT_QUICK_ACTION_TOOLBAR_COLLAPSE };
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    throw new QuickActionDataValidationError("快速鈕工具列設定格式無效；已停止儲存以保留原始資料。");
+  }
   const record = input as Record<string, unknown>;
+  if (typeof record.reply !== "boolean" || typeof record.composer !== "boolean") {
+    throw new QuickActionDataValidationError("快速鈕工具列設定不完整；已停止儲存以保留原始資料。");
+  }
   return {
-    reply: record.reply === true,
-    composer: record.composer === true,
+    reply: record.reply,
+    composer: record.composer,
   };
+}
+
+function stringValue(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
 export function normalizePinnedAssistantMessages(input: unknown): PinnedAssistantMessage[] {

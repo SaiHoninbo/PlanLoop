@@ -9,6 +9,7 @@ import type {
   WorkflowStatusCardPatch,
 } from "./workflowStatus.js";
 import type { DiscussionRuntimeMessage } from "./discussionProtocol.js";
+import type { QuickActionMutation } from "./quickActionMutations.js";
 
 export interface PanelContext {
   tabId: number;
@@ -221,6 +222,7 @@ export function isWorkflowStatusStateMessage(value: unknown): value is WorkflowS
 
 export type RuntimeMessage =
   | DiscussionRuntimeMessage
+  | { type: "QUICK_ACTION_MUTATION"; mutation: QuickActionMutation }
   | { type: "CLIPBOARD_PERMISSION_STATE_REQUEST" }
   | { type: "CLIPBOARD_PERMISSION_STATE_RESULT"; granted: boolean }
   | {

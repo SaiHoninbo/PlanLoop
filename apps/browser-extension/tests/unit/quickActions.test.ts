@@ -19,18 +19,16 @@ describe("quick action contracts", () => {
     expect(DEFAULT_QUICK_ACTIONS.find(action => action.id === "markmap")?.prompt).toContain("不要輸出 Mermaid");
   });
 
-  it("normalizes invalid actions without resetting valid siblings", () => {
-    const result = normalizeQuickActions([
-      { id: "a", label: " A ", prompt: " do ", enabled: true },
-      { id: "a", label: "duplicate", prompt: "ignored", enabled: true },
-      { id: "b", label: "empty prompt", prompt: "", enabled: true },
-      { id: "c", label: "", prompt: "discard", enabled: true },
-    ], []);
-
-    expect(result).toEqual([
-      { id: "a", label: "A", displayLabel: "A", prompt: "do", enabled: true, clickMode: "fill" },
-      { id: "b", label: "empty prompt", displayLabel: "empty prompt", prompt: "", enabled: false, clickMode: "fill" },
-    ]);
+  it("preserves exact prompt and label bytes while validating stable IDs", () => {
+    const prompt = ` \t${String.fromCharCode(13, 10)}原始內容${String.fromCharCode(13, 10)}結尾空白  `;
+    const label = " 自訂名稱 ";
+    const result = normalizeQuickActions([{ id: "a", label, prompt, enabled: true }], []);
+    expect(result[0]).toMatchObject({ id: "a", label, prompt });
+    expect(() => normalizeQuickActions([
+      { id: "a", label, prompt, enabled: true },
+      { id: "a", label: "重複", prompt: "第二筆", enabled: true },
+    ], [])).toThrow(/重複/u);
+    expect(() => normalizeQuickActions([{ label, prompt, enabled: true }], [])).toThrow(/識別碼/u);
   });
 
   it("keeps the toolbar display label independent from the full name and prompt", () => {
@@ -74,14 +72,16 @@ describe("quick action contracts", () => {
     ]);
   });
 
-  it("migrates legacy actions using the old global mode only when needed", () => {
+  it("uses the old global click mode only for valid legacy records and rejects invalid records", () => {
     const result = normalizeQuickActions([
       { id: "legacy", label: "Legacy", prompt: "keep", enabled: true },
       { id: "explicit", label: "Explicit", prompt: "keep", enabled: true, clickMode: "send" },
-      { id: "invalid", label: "Invalid", prompt: "keep", enabled: true, clickMode: "unknown" },
     ], [], "send");
 
-    expect(result.map(action => action.clickMode)).toEqual(["send", "send", "fill"]);
+    expect(result.map(action => action.clickMode)).toEqual(["send", "send"]);
+    expect(() => normalizeQuickActions([
+      { id: "invalid", label: "Invalid", prompt: "keep", enabled: true, clickMode: "unknown" },
+    ], [], "send")).toThrow(/不完整/u);
   });
 
   it("keeps only the newest ten valid pinned messages", () => {
@@ -108,18 +108,16 @@ describe("quick action contracts", () => {
     expect(normalizeQuickActionClickMode("send")).toBe("send");
   });
 
-  it("formats every quick action with numbering and preserved line breaks", () => {
+  it("formats exported prompts as JSON to preserve whitespace and line endings exactly", () => {
     expect(formatQuickActionsForClipboard([
       { id: "a", label: " 摘要 ", prompt: "第一行\r\n第二行", enabled: true, clickMode: "fill" },
       { id: "b", label: "停用", prompt: "", enabled: false, clickMode: "send" },
     ])).toBe([
-      "1. 快捷鈕名稱：摘要",
-      "   指令內容：",
-      "   第一行",
-      "   第二行",
+      '1. 快捷鈕名稱 JSON：" 摘要 "',
+      '   指令內容 JSON："第一行\\r\\n第二行"',
       "",
-      "2. 快捷鈕名稱：停用",
-      "   指令內容：（未填寫）",
+      '2. 快捷鈕名稱 JSON："停用"',
+      '   指令內容 JSON：""',
     ].join("\n"));
   });
 
@@ -127,8 +125,8 @@ describe("quick action contracts", () => {
     expect(formatQuickActionsForClipboard([])).toBe("");
   });
 
-  it("defaults both toolbar groups to expanded and normalizes invalid state", () => {
+  it("defaults a missing toolbar state and rejects invalid persisted state", () => {
     expect(normalizeQuickActionToolbarCollapse(undefined)).toEqual({ reply: false, composer: false });
-    expect(normalizeQuickActionToolbarCollapse({ reply: true, composer: "bad" })).toEqual({ reply: true, composer: false });
+    expect(() => normalizeQuickActionToolbarCollapse({ reply: true, composer: "bad" })).toThrow(/不完整/u);
   });
 });

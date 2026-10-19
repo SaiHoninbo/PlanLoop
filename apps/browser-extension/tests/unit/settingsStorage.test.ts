@@ -1,20 +1,26 @@
 import { describe, expect, it } from "vitest";
 import {
   loadSharedSettings,
-  saveSharedSettings,
+  loadSharedSettingsResult,
+  readRawExtensionStorage,
   SETTINGS_SNAPSHOT_KEY,
   type SettingsStorageAdapter,
 } from "../../src/shared/settingsStorage.js";
 
 class MemorySettingsStorage implements SettingsStorageAdapter {
   readonly values: Record<string, unknown> = {};
+  failRead = false;
+  reads: (readonly string[] | null)[] = [];
 
-  async get(keys: readonly string[]): Promise<Record<string, unknown>> {
+  async get(keys: readonly string[] | null): Promise<Record<string, unknown>> {
+    if (this.failRead) throw new Error("storage unavailable");
+    this.reads.push(keys);
+    if (keys === null) return structuredClone(this.values);
     return Object.fromEntries(keys.filter(key => key in this.values).map(key => [key, this.values[key]]));
   }
 
   async set(values: Record<string, unknown>): Promise<void> {
-    Object.assign(this.values, values);
+    Object.assign(this.values, structuredClone(values));
   }
 
   async remove(keys: readonly string[]): Promise<void> {
@@ -23,152 +29,52 @@ class MemorySettingsStorage implements SettingsStorageAdapter {
 }
 
 describe("settings storage", () => {
-  it("keeps legacy individual settings when upgrading from a pre-snapshot build", async () => {
+  it("distinguishes empty storage from read failures", async () => {
     const storage = new MemorySettingsStorage();
-    storage.values.quickActions = [{
-      id: "legacy-custom",
-      label: "舊版自訂",
-      prompt: "更新後仍要保留",
-      enabled: true,
-      clickMode: "fill",
-    }];
-
-    await expect(loadSharedSettings(storage)).resolves.toMatchObject({
-      quickActions: [{
-        id: "legacy-custom",
-        label: "舊版自訂",
-        prompt: "更新後仍要保留",
-      }],
-    });
+    await expect(loadSharedSettingsResult(storage)).resolves.toMatchObject({ status: "missing" });
+    storage.failRead = true;
+    await expect(loadSharedSettingsResult(storage)).resolves.toMatchObject({ status: "read_error" });
+    await expect(loadSharedSettings(storage)).rejects.toThrow(/無法讀取/u);
   });
 
-  it("migrates the toolbar label in legacy settings while retaining pins and usage", async () => {
+  it("fails closed on malformed persisted action records", async () => {
     const storage = new MemorySettingsStorage();
-    storage.values.quickActions = [{
-      id: "custom-effect",
-      label: "這改動的效果是？",
-      prompt: "原提示詞不可變更",
-      enabled: true,
-      clickMode: "fill",
-    }];
-    storage.values.quickActionPinnedIds = ["custom-effect"];
-    storage.values.quickActionUsage = { "custom-effect": 9 };
-
-    const loaded = await loadSharedSettings(storage);
-    expect(loaded.quickActions).toEqual([{
-      id: "custom-effect",
-      label: "這改動的效果是？",
-      displayLabel: "改動效果",
-      prompt: "原提示詞不可變更",
-      enabled: true,
-      clickMode: "fill",
-    }]);
-    expect(loaded.quickActionPinnedIds).toEqual(["custom-effect"]);
-    expect(loaded.quickActionUsage).toEqual({ "custom-effect": 9 });
-
-    await saveSharedSettings(storage, { diagnosticsEnabled: true });
-    expect(storage.values[SETTINGS_SNAPSHOT_KEY]).toMatchObject({
-      quickActions: [{ id: "custom-effect", displayLabel: "改動效果", prompt: "原提示詞不可變更" }],
-      quickActionPinnedIds: ["custom-effect"],
-      quickActionUsage: { "custom-effect": 9 },
-    });
+    storage.values.quickActions = [{ label: "缺少 ID", prompt: "保留", enabled: true }];
+    await expect(loadSharedSettingsResult(storage)).resolves.toMatchObject({ status: "invalid_data" });
+    await expect(loadSharedSettings(storage)).rejects.toThrow(/驗證失敗/u);
   });
 
-  it("round-trips custom quick actions through the versioned snapshot", async () => {
+  it("does not treat a partial saved settings record as an empty first install", async () => {
     const storage = new MemorySettingsStorage();
-    const quickActions = [{
-      id: "custom-repo",
-      label: "Repo 狀態",
-      prompt: "請整理目前 repo 狀態",
-      enabled: true,
-      clickMode: "fill" as const,
-    }];
-
-    await saveSharedSettings(storage, { quickActions });
-
-    expect(storage.values[SETTINGS_SNAPSHOT_KEY]).toMatchObject({ quickActions });
-    await expect(loadSharedSettings(storage)).resolves.toMatchObject({ quickActions });
+    storage.values.diagnosticsEnabled = true;
+    await expect(loadSharedSettingsResult(storage)).resolves.toMatchObject({ status: "invalid_data" });
   });
 
-  it("persists quick-action pins and usage beside the original action definitions", async () => {
+  it("reads the entire raw Extension storage without normalizing or omitting unrelated keys", async () => {
     const storage = new MemorySettingsStorage();
-    const quickActions = [{
-      id: "custom-repo",
-      label: "Repo 狀態",
-      prompt: "請整理目前 repo 狀態",
-      enabled: true,
-      clickMode: "fill" as const,
-    }];
+    const prompt = ` ${String.fromCharCode(13, 10)}原始提示詞  `;
+    storage.values.quickActions = [{ id: "legacy", label: " 名稱 ", prompt, enabled: true, clickMode: "fill" }];
+    storage.values.privateUnrelatedSetting = { preserved: true };
 
-    await saveSharedSettings(storage, {
-      quickActions,
-      quickActionPinnedIds: ["custom-repo"],
-      quickActionUsage: { "custom-repo": 7 },
-    });
-
-    expect(storage.values.quickActions).toEqual(quickActions.map(action => ({ ...action, displayLabel: action.label })));
-    expect(storage.values.quickActionPinnedIds).toEqual(["custom-repo"]);
-    expect(storage.values.quickActionUsage).toEqual({ "custom-repo": 7 });
-    await expect(loadSharedSettings(storage)).resolves.toMatchObject({
-      quickActions,
-      quickActionPinnedIds: ["custom-repo"],
-      quickActionUsage: { "custom-repo": 7 },
-    });
+    const raw = await readRawExtensionStorage(storage);
+    expect(storage.reads.at(-1)).toBeNull();
+    expect(raw.quickActions).toEqual(storage.values.quickActions);
+    expect((raw.quickActions as Array<{ prompt: string }>)[0]!.prompt).toBe(prompt);
+    expect(raw.privateUnrelatedSetting).toEqual({ preserved: true });
   });
 
-  it("uses the snapshot to recover a setting missing from legacy individual keys", async () => {
+  it("uses a versioned snapshot to recover a missing legacy individual key", async () => {
     const storage = new MemorySettingsStorage();
-    await saveSharedSettings(storage, {
-      quickActions: [{
-        id: "custom",
-        label: "自訂",
-        prompt: "保留這個設定",
-        enabled: true,
-        clickMode: "fill" as const,
-      }],
-    });
+    storage.values.quickActions = [{ id: "snapshot-action", label: "快照", prompt: "保留", enabled: true }];
+    storage.values[SETTINGS_SNAPSHOT_KEY] = {
+      quickActions: storage.values.quickActions,
+      quickActionPinnedIds: [],
+      quickActionUsage: {},
+    };
     delete storage.values.quickActions;
 
     await expect(loadSharedSettings(storage)).resolves.toMatchObject({
-      quickActions: [{ id: "custom", label: "自訂", prompt: "保留這個設定" }],
-    });
-  });
-
-  it("merges partial writes instead of replacing unrelated user settings", async () => {
-    const storage = new MemorySettingsStorage();
-    await saveSharedSettings(storage, {
-      quickActions: [{
-        id: "custom",
-        label: "自訂",
-        prompt: "保留",
-        enabled: true,
-        clickMode: "fill" as const,
-      }],
-      retainedMessages: 42,
-    });
-
-    await saveSharedSettings(storage, { diagnosticsEnabled: true });
-    await expect(loadSharedSettings(storage)).resolves.toMatchObject({
-      quickActions: [{ id: "custom" }],
-      retainedMessages: 42,
-      diagnosticsEnabled: true,
-    });
-  });
-
-  it("round-trips the legacy reply collapse value while updating composer collapse", async () => {
-    const storage = new MemorySettingsStorage();
-    await saveSharedSettings(storage, {
-      quickActionToolbarCollapse: { reply: true, composer: false },
-    });
-
-    // Side Panel writes the complete compatibility object returned by its
-    // controller. The obsolete reply value must survive that write unchanged.
-    await saveSharedSettings(storage, {
-      quickActionToolbarCollapse: { reply: true, composer: true },
-    });
-
-    await expect(loadSharedSettings(storage)).resolves.toMatchObject({
-      quickActionToolbarCollapse: { reply: true, composer: true },
+      quickActions: [{ id: "snapshot-action", label: "快照", prompt: "保留" }],
     });
   });
 });

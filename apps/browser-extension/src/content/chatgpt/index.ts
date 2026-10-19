@@ -25,8 +25,9 @@ import type {
 import {
   applyPinnedAssistantMessages,
   extensionSettings,
-  getQuickActionPriorityOrder,
+  extensionSettingsReady,
   loadExtensionSettings,
+  persistQuickActionOrder,
   persistQuickActionToolbarCollapse,
   recordQuickActionSuccess,
   toggleQuickActionPinned,
@@ -34,9 +35,8 @@ import {
 import {
   activeComposerMount,
   createQuickActionUi,
-  fillComposerWithResult,
+  fillAndSendQuickActionComposerWithResult,
   fillQuickActionComposerWithResult,
-  submitComposer,
   type ClipboardActivation,
   type ComposerSelection,
   type ExpectedComposer,
@@ -1030,9 +1030,7 @@ export function executeQuickAction(
         ? { status: "BLOCKED", reason: fillResult.reason }
         : { status: "FILLED" });
   }
-  const fillResult = fillComposerWithResult(document, action.prompt, selection, expectedComposer);
-  if (fillResult.status === "BLOCKED") return { status: "BLOCKED", reason: fillResult.reason };
-  return submitComposer(document, expectedComposer) ? { status: "SENT" } : { status: "BLOCKED", reason: "SEND_UNAVAILABLE" };
+  return fillAndSendQuickActionComposerWithResult(document, action.prompt, selection, expectedComposer);
 }
 
 function quickActionResultMessage(result: QuickActionCommandResult): { message: string; tone: "info" | "error" } | null {
@@ -1048,6 +1046,7 @@ function quickActionResultMessage(result: QuickActionCommandResult): { message: 
     case "INSERT_FAILED": return { message: "這次插入狀態無法確認，請先檢查輸入框再重試。", tone: "error" };
     case "PARTIAL_INSERT_ABORTED": return { message: "內容未完整插入，已停止以避免重複。", tone: "error" };
     case "HOST_COMMIT_NOT_PERSISTED": return { message: "ChatGPT 尚未保留這段提示詞；未送出，請檢查輸入框後再試。", tone: "error" };
+    case "COMPOSER_CHANGED_BEFORE_SEND": return { message: "送出前輸入框內容有變動；已保留內容，未送出。", tone: "error" };
     case "STREAMING": return { message: "回答串流中，暫時不能送出。", tone: "error" };
     case "SEND_UNAVAILABLE": return { message: "已插入，但目前無法自動送出。", tone: "error" };
     case "HOST_SEND_NOT_CONFIRMED": return { message: "ChatGPT 尚未確認已建立訊息；請先檢查對話，避免重複送出。", tone: "error" };
@@ -1066,11 +1065,7 @@ function quickActionResultMessage(result: QuickActionCommandResult): { message: 
 }
 
 function refreshQuickActionPrioritySnapshot(composerMount = activeComposerMount(document)): void {
-  quickActionPriorityOrderIds = getQuickActionPriorityOrder(
-    extensionSettings.quickActions,
-    extensionSettings.quickActionPinnedIds,
-    extensionSettings.quickActionUsage,
-  ).map(action => action.id);
+  quickActionPriorityOrderIds = extensionSettings.quickActions.map(action => action.id);
   quickActionPriorityActionsKey = JSON.stringify(extensionSettings.quickActions);
   quickActionPriorityPinnedKey = JSON.stringify(extensionSettings.quickActionPinnedIds);
   quickActionPriorityConversationKey = activeConversationIdentityKey;
@@ -1095,6 +1090,7 @@ function quickActionPriorityUiState(): QuickActionPriorityUiState {
     pinnedIds: [...extensionSettings.quickActionPinnedIds],
     usage: { ...extensionSettings.quickActionUsage },
     orderedActionIds: [...quickActionPriorityOrderIds],
+    orderRevision: JSON.stringify(quickActionPriorityOrderIds),
   };
 }
 
@@ -1108,7 +1104,9 @@ function renderQuickActionUi(root: HTMLElement, messages: readonly HTMLElement[]
   const latestAssistant = [...messages].reverse().find(message =>
     message.dataset.messageAuthorRole === "assistant" && message.dataset.messageStreaming !== "true",
   ) ?? null;
-  const enabledActions = extensionSettings.quickActions.filter(action => action.enabled && action.label.trim() && action.prompt.trim());
+  const enabledActions = extensionSettingsReady
+    ? extensionSettings.quickActions.filter(action => action.enabled && action.label.trim() && action.prompt.trim())
+    : [];
   ensureQuickActionPrioritySnapshot(composerMount);
   const pinnedIdList = [...pinnedIds].sort();
   const signature = JSON.stringify({
@@ -1137,7 +1135,7 @@ function renderQuickActionUi(root: HTMLElement, messages: readonly HTMLElement[]
     && !hasComposer
     && messages.every(message => message.dataset.messageAuthorRole !== "assistant")
   ) return;
-  quickActionUi = createQuickActionUi(document, root, latestAssistant, extensionSettings.quickActions, {
+  quickActionUi = createQuickActionUi(document, root, latestAssistant, extensionSettingsReady ? extensionSettings.quickActions : [], {
     composer: extensionSettings.quickActionToolbarCollapse.composer,
   }, streaming, {
     onCommand: (action, mode, selection, expectedComposer) => executeQuickAction(action, mode, selection, streaming, expectedComposer),
@@ -1152,6 +1150,11 @@ function renderQuickActionUi(root: HTMLElement, messages: readonly HTMLElement[]
       if (result !== "PINNED" && result !== "UNPINNED") return false;
       refreshQuickActionPrioritySnapshot(composerMount);
       return true;
+    },
+    onQuickActionReorder: async (actionIds, expectedRevision) => {
+      const accepted = await persistQuickActionOrder(actionIds, expectedRevision);
+      refreshQuickActionPrioritySnapshot(composerMount);
+      return accepted;
     },
     onQuickActionCommandResult: (actionId, result) => {
       if (result.status === "FILLED" || result.status === "SENT") {

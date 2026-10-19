@@ -4,6 +4,7 @@ import {
   activeComposerMount,
   captureComposerSelection,
   createQuickActionUi,
+  fillAndSendQuickActionComposerWithResult,
   fillComposer,
   fillComposerWithResult,
   fillQuickActionComposerWithResult,
@@ -1242,6 +1243,149 @@ describe("quick action composer insertion", () => {
     dom.window.close();
   });
 
+  it("waits for the filled prompt and native send readiness, then confirms one host message", async () => {
+    vi.useFakeTimers();
+    const dom = createDom(`
+      <main>
+        <form data-chatgpt-composer data-composer-placement="conversation">
+          <textarea id="prompt-textarea" aria-label="Message"></textarea>
+          <button type="button" data-testid="send-button" disabled>送出</button>
+        </form>
+      </main>
+    `);
+    const document = dom.window.document;
+    const composer = document.querySelector<HTMLTextAreaElement>("#prompt-textarea")!;
+    const send = document.querySelector<HTMLButtonElement>("[data-testid='send-button']")!;
+    let clicks = 0;
+    composer.addEventListener("input", () => {
+      dom.window.setTimeout(() => { send.disabled = false; }, 1_350);
+    }, { once: true });
+    send.addEventListener("click", () => {
+      clicks += 1;
+      const message = document.createElement("article");
+      message.dataset.messageAuthorRole = "user";
+      message.dataset.messageId = "synthetic-user-message-1";
+      message.textContent = "合成已接受訊息";
+      document.querySelector("main")!.append(message);
+    });
+
+    const pending = fillAndSendQuickActionComposerWithResult(
+      document,
+      "合成快捷提示詞",
+      null,
+      composer,
+      { sendReadyTimeoutMs: 1_000, hostAcceptanceTimeoutMs: 200 },
+    );
+    await vi.advanceTimersByTimeAsync(1_700);
+
+    await expect(pending).resolves.toEqual({ status: "SENT" });
+    expect(composer.value).toBe("合成快捷提示詞");
+    expect(clicks).toBe(1);
+    dom.window.close();
+  });
+
+  it("keeps the prompt without clicking when the native send control never becomes ready", async () => {
+    vi.useFakeTimers();
+    const dom = createDom(`
+      <main>
+        <form data-chatgpt-composer data-composer-placement="conversation">
+          <textarea id="prompt-textarea" aria-label="Message"></textarea>
+          <button type="button" data-testid="send-button" disabled>送出</button>
+        </form>
+      </main>
+    `);
+    const document = dom.window.document;
+    const composer = document.querySelector<HTMLTextAreaElement>("#prompt-textarea")!;
+    const send = document.querySelector<HTMLButtonElement>("[data-testid='send-button']")!;
+    const clicked = vi.fn();
+    send.addEventListener("click", clicked);
+
+    const pending = fillAndSendQuickActionComposerWithResult(
+      document,
+      "保留為草稿",
+      null,
+      composer,
+      { sendReadyTimeoutMs: 80, hostAcceptanceTimeoutMs: 80 },
+    );
+    await vi.advanceTimersByTimeAsync(1_500);
+
+    await expect(pending).resolves.toEqual({ status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
+    expect(composer.value).toBe("保留為草稿");
+    expect(clicked).not.toHaveBeenCalled();
+    dom.window.close();
+  });
+
+  it("reports an unconfirmed host result after one click and never retries", async () => {
+    vi.useFakeTimers();
+    const dom = createDom(`
+      <main>
+        <form data-chatgpt-composer data-composer-placement="conversation">
+          <textarea id="prompt-textarea" aria-label="Message"></textarea>
+          <button type="button" data-testid="send-button">送出</button>
+        </form>
+      </main>
+    `);
+    const document = dom.window.document;
+    const composer = document.querySelector<HTMLTextAreaElement>("#prompt-textarea")!;
+    const send = document.querySelector<HTMLButtonElement>("[data-testid='send-button']")!;
+    const clicked = vi.fn();
+    send.addEventListener("click", clicked);
+
+    const pending = fillAndSendQuickActionComposerWithResult(
+      document,
+      "等待主機接受",
+      null,
+      composer,
+      { sendReadyTimeoutMs: 200, hostAcceptanceTimeoutMs: 80 },
+    );
+    await vi.advanceTimersByTimeAsync(1_500);
+
+    await expect(pending).resolves.toEqual({ status: "BLOCKED", reason: "HOST_SEND_NOT_CONFIRMED" });
+    expect(clicked).toHaveBeenCalledTimes(1);
+    dom.window.close();
+  });
+
+  it("does not submit if a response becomes active while waiting for native readiness", async () => {
+    vi.useFakeTimers();
+    const dom = createDom(`
+      <main>
+        <form data-chatgpt-composer data-composer-placement="conversation">
+          <textarea id="prompt-textarea" aria-label="Message"></textarea>
+          <button type="button" data-testid="send-button" disabled>送出</button>
+        </form>
+      </main>
+    `);
+    const document = dom.window.document;
+    const composer = document.querySelector<HTMLTextAreaElement>("#prompt-textarea")!;
+    const send = document.querySelector<HTMLButtonElement>("[data-testid='send-button']")!;
+    const clicked = vi.fn();
+    send.addEventListener("click", clicked);
+    composer.addEventListener("input", () => {
+      dom.window.setTimeout(() => {
+        const assistant = document.createElement("article");
+        assistant.dataset.messageAuthorRole = "assistant";
+        assistant.dataset.messageStreaming = "true";
+        assistant.textContent = "正在生成";
+        document.querySelector("main")!.append(assistant);
+      }, 900);
+      dom.window.setTimeout(() => { send.disabled = false; }, 1_400);
+    }, { once: true });
+
+    const pending = fillAndSendQuickActionComposerWithResult(
+      document,
+      "保留草稿，不在回答期間送出",
+      null,
+      composer,
+      { sendReadyTimeoutMs: 200, hostAcceptanceTimeoutMs: 80 },
+    );
+    await vi.advanceTimersByTimeAsync(1_500);
+
+    await expect(pending).resolves.toEqual({ status: "BLOCKED", reason: "STREAMING" });
+    expect(composer.value).toBe("保留草稿，不在回答期間送出");
+    expect(clicked).not.toHaveBeenCalled();
+    dom.window.close();
+  });
+
   it("fails closed when the native send target is replaced before invocation", async () => {
     vi.useFakeTimers();
     const dom = createDom(`
@@ -1810,7 +1954,7 @@ describe("direct quick-action toolbar", () => {
     dom.window.close();
   });
 
-  it("keeps a single prioritized main row, a pinned management section, and the fixed clipboard group", () => {
+  it("keeps one manual-order main row, ordered overflow, and the fixed clipboard group", () => {
     const dom = createDom(`
       <main>
         <article data-message-author-role="assistant" data-message-id="assistant-1">reply</article>
@@ -1823,6 +1967,7 @@ describe("direct quick-action toolbar", () => {
       pinnedIds: ["f", "b"],
       usage: { g: 7, a: 6, c: 4 },
       orderedActionIds: ["f", "b", "g", "a", "c", "d", "e"],
+      orderRevision: JSON.stringify(["f", "b", "g", "a", "c", "d", "e"]),
     };
     const handle = createQuickActionUi(
       dom.window.document,
@@ -1857,12 +2002,71 @@ describe("direct quick-action toolbar", () => {
     panel.querySelector<HTMLButtonElement>(".planloop-quick-action-more-button")!.click();
     const menu = panel.querySelector<HTMLElement>(".planloop-quick-action-more-menu")!;
     expect(menu.hidden).toBe(false);
-    expect(menu.querySelector(".planloop-quick-action-menu-heading")?.textContent).toBe("📌 已釘選");
-    expect([...menu.querySelectorAll<HTMLElement>(".planloop-quick-action-pinned-row")]
-      .map(row => row.dataset.quickActionId)).toEqual(["f", "b"]);
     expect([...menu.querySelectorAll<HTMLElement>(".planloop-quick-action-more-action")]
       .map(group => group.dataset.quickActionId)).toEqual(["d", "e"]);
+    expect(menu.querySelector<HTMLButtonElement>(".planloop-quick-action-sort-toggle")?.textContent).toBe("調整順序");
 
+    handle.dispose();
+    dom.window.close();
+  });
+
+  it("sorts all actions, including disabled ones, through the canonical order revision", async () => {
+    const dom = createDom(`
+      <main>
+        <article data-message-author-role="assistant" data-message-id="assistant-1">reply</article>
+        <form><textarea aria-label="Message"></textarea></form>
+      </main>
+    `);
+    const root = dom.window.document.querySelector("main") as HTMLElement;
+    const actions = ["a", "b", "c", "d", "e", "f", "disabled"].map(id => ({
+      ...action(id, id, `prompt:${id}`),
+      enabled: id !== "disabled",
+    }));
+    let order = ["a", "b", "c", "d", "e", "f", "disabled"];
+    let priority = { pinnedIds: [] as string[], usage: {}, orderedActionIds: order, orderRevision: JSON.stringify(order) };
+    let received: { ids: string[]; revision: string } | null = null;
+    const handle = createQuickActionUi(
+      dom.window.document,
+      root,
+      root.querySelector("article"),
+      actions,
+      { composer: false },
+      false,
+      {
+        onCommand: () => ({ status: "FILLED" }),
+        onToolbarCollapseChange: vi.fn(),
+        getQuickActionPriorityState: () => priority,
+        onQuickActionReorder: async (ids, revision) => {
+          received = { ids, revision };
+          order = ids;
+          priority = { ...priority, orderedActionIds: ids, orderRevision: JSON.stringify(ids) };
+          return true;
+        },
+        canPin: () => false,
+        isPinned: () => false,
+        onTogglePin: vi.fn(),
+      },
+    );
+
+    const panel = root.querySelector<HTMLElement>("[data-planloop-quick-action-location='composer']")!;
+    panel.querySelector<HTMLButtonElement>(".planloop-quick-action-more-button")!.click();
+    const menu = panel.querySelector<HTMLElement>(".planloop-quick-action-more-menu")!;
+    menu.querySelector<HTMLButtonElement>(".planloop-quick-action-sort-toggle")!.click();
+    expect([...menu.querySelectorAll<HTMLElement>(".planloop-quick-action-sort-row")]
+      .map(row => row.dataset.actionId)).toEqual(order);
+    expect(menu.querySelector<HTMLElement>('[data-action-id="disabled"]')?.textContent).toContain("停用");
+    expect(menu.querySelector<HTMLElement>('[data-action-id="disabled"] [data-quick-action-main="true"]')).toBeNull();
+
+    menu.querySelector<HTMLButtonElement>('[data-action-id="d"] [data-quick-action-reorder="up"]')!.click();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(received).toEqual({
+      ids: ["a", "b", "d", "c", "e", "f", "disabled"],
+      revision: JSON.stringify(["a", "b", "c", "d", "e", "f", "disabled"]),
+    });
+    expect([...menu.querySelectorAll<HTMLElement>(".planloop-quick-action-sort-row")]
+      .map(row => row.dataset.actionId)).toEqual(["a", "b", "d", "c", "e", "f", "disabled"]);
     handle.dispose();
     dom.window.close();
   });
@@ -1877,7 +2081,7 @@ describe("direct quick-action toolbar", () => {
     const root = dom.window.document.querySelector("main") as HTMLElement;
     const actions = [action("a", "A", "prompt A"), action("b", "B", "prompt B")];
     const results: Array<{ actionId: string; status: string }> = [];
-    let priority = { pinnedIds: [] as string[], usage: {}, orderedActionIds: ["a", "b"] };
+    let priority = { pinnedIds: [] as string[], usage: {}, orderedActionIds: ["a", "b"], orderRevision: JSON.stringify(["a", "b"]) };
     const handle = createQuickActionUi(
       dom.window.document,
       root,
@@ -1892,7 +2096,7 @@ describe("direct quick-action toolbar", () => {
         onToolbarCollapseChange: vi.fn(),
         getQuickActionPriorityState: () => priority,
         onQuickActionPinToggle: async actionId => {
-          priority = { pinnedIds: [actionId], usage: {}, orderedActionIds: [actionId, ...actions.filter(item => item.id !== actionId).map(item => item.id)] };
+          priority = { pinnedIds: [actionId], usage: {}, orderedActionIds: ["a", "b"], orderRevision: JSON.stringify(["a", "b"]) };
           return true;
         },
         onQuickActionCommandResult: (actionId, result) => results.push({ actionId, status: result.status }),
@@ -1907,7 +2111,7 @@ describe("direct quick-action toolbar", () => {
     await Promise.resolve();
     await Promise.resolve();
     expect([...panel.querySelectorAll<HTMLElement>("[data-planloop-quick-action-ordinary-scroll] .planloop-quick-action-group")]
-      .map(group => group.dataset.quickActionId)).toEqual(["b", "a"]);
+      .map(group => group.dataset.quickActionId)).toEqual(["a", "b"]);
 
     panel.querySelector<HTMLButtonElement>("[data-quick-action-id='b'][data-quick-action-main='true']")!.click();
     panel.querySelector<HTMLButtonElement>("[data-quick-action-id='b'][data-quick-action-mode='send']")!.click();

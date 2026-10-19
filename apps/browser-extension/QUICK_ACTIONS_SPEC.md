@@ -4,7 +4,7 @@ This file records the accepted toolbar behavior so UI or settings changes can be
 
 ## Action definition
 
-Each quick action has a stable `id`, a short `displayLabel` for the toolbar, a complete `label` for its tooltip/settings, and an independent `prompt` payload. Editing either name must not rewrite the prompt. Existing stored actions without `displayLabel` are normalized on read; recognized legacy labels receive a migrated short label, while other actions use their current label. The next settings snapshot persists the normalized label together with existing pins and usage counts.
+Each quick action has a stable `id`, a short `displayLabel` for the toolbar, a complete `label` for its tooltip/settings, and an independent `prompt` payload. Editing either name must not rewrite the prompt. Existing stored actions without `displayLabel` may receive a virtual legacy label in the UI, but reads and unrelated writes preserve the original stored record; only an explicit edit to that field persists a new value. Prompts preserve their exact stored string, including leading or trailing whitespace and line endings.
 
 ## Two-part button semantics
 
@@ -18,9 +18,12 @@ Each quick action has a stable `id`, a short `displayLabel` for the toolbar, a c
 
 - Show up to five ordinary actions in one horizontal row; overflow scrolls horizontally.
 - Keep the clipboard action fixed and outside ordinary action sorting, pinning, and usage counts.
-- Sort ordinary actions by user pin order, then successful usage count descending, then configured order.
-- Pin/unpin applies immediately. Usage increments after successful fill/send and changes visible ordering only at the next toolbar lifecycle.
-- The More menu contains remaining actions and pin management, including controls for pinned actions.
+- The `quickActions` array is the sole persisted manual order. The Side Panel and the More menu's keyboard-accessible reorder mode update that same ID sequence.
+- Show the first five enabled, usable actions from the manual order in the main row; list remaining enabled, usable actions in the More menu in the same order.
+- Every action, including disabled actions, can be moved in the Side Panel and More reorder mode. Disabled actions are never executable.
+- Pin/unpin and usage metadata are preserved and updated independently; neither may change manual order.
+- A reorder request carries the current order revision. Stale or incomplete ID sets are rejected without writing.
+- The More menu contains remaining actions and pin controls without regrouping actions by pin or usage metadata.
 - Pin controls have their own reserved space. Revealing them on hover/focus must not cover the action label or send control, shift the layout, or change the main action's click target.
 
 ## Clipboard boundary
@@ -31,7 +34,10 @@ Quick Action display-name, pin, sort, or toolbar-style changes must not modify t
 
 ## Regression checks
 
-- Normalize old stored actions without discarding their definitions, pin order, or usage counts.
+- Normalize old stored actions without discarding their definitions, pin state, or usage counts.
+- Reject missing or duplicate action IDs and invalid persisted quick-action metadata; do not silently repair or replace user data.
+- Serialize edits, reorder, pin, usage, and toolbar setting writes through the background mutation authority, which rereads current storage before merging each intent.
+- Defer prompt autosave during IME composition. Use the same Unicode code-point limit in editor validation and storage, without truncating existing over-limit prompts.
 - Keep explicit display labels independent from complete names and prompts.
 - Preserve the five-item main-row cap, ordering semantics, one-row scroll behavior, and More menu pin controls.
 - Visually verify that ordinary action text, pin controls, and send controls do not overlap at normal and narrow widths.

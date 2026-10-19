@@ -10,12 +10,13 @@ import {
   type DiscussionProviderId,
 } from "../shared/discussionProtocol.js";
 import type { DiscussionState } from "../shared/discussionProtocol.js";
-import { createChromeLocalSettingsStorage, loadSharedSettings, saveSharedSettings } from "../shared/settingsStorage.js";
+import { createChromeLocalSettingsStorage, loadSharedSettingsResult } from "../shared/settingsStorage.js";
 import { createSettingsDefaults } from "../shared/settingsDefaults.js";
 import { applyPerformanceProfileToForm, markPerformanceProfileCustom, renderSettingsDrawer, readSettingsDrawer } from "../ui/settingsFormController.js";
-import { renderQuickActionEditors, readQuickActionEditors } from "../ui/settingsFormController.js";
+import { readQuickActionEditIntent, readQuickActionEditors, renderQuickActionEditors } from "../ui/settingsFormController.js";
 import { applyQuickActionTemplatePack, DEFAULT_QUICK_ACTION_TEMPLATE_PACK_ID, getQuickActionTemplatePack, QUICK_ACTION_TEMPLATE_PACKS } from "../shared/quickActionTemplatePacks.js";
-import { createQuickActionId, formatQuickActionsForClipboard } from "../shared/quickActions.js";
+import { DEFAULT_QUICK_ACTIONS, formatQuickActionsForClipboard, quickActionCharacterCount } from "../shared/quickActions.js";
+import { createQuickAction, quickActionDataRevision, quickActionOrderRevision, sendQuickActionMutation } from "../shared/quickActionMutations.js";
 import { MAX_PINNED_MESSAGES, normalizePinnedAssistantMessages } from "../shared/quickActions.js";
 import { listRecentDiscussionTemplates, rememberDiscussionTemplate } from "../shared/discussionCatalog.js";
 import { EXTENSION_SETTING_KEYS } from "../shared/settingsSchema.js";
@@ -106,10 +107,24 @@ let context: PanelContext | null = null;
 let state: SnapshotState = createEmptySnapshotState();
 let contextEpoch = 0;
 let settings: ExtensionSettings = createSettingsDefaults();
+let settingsWritable = false;
+let settingsReadInitialized = false;
 let settingsFormDirty = false;
 let settingsSaveTimer: number | null = null;
 let settingsSaveQueue: Promise<void> = Promise.resolve();
 let settingsSaveRequest = 0;
+const quickActionFieldTimers = new Map<string, number>();
+const quickActionFieldQueues = new Map<string, Promise<boolean>>();
+const quickActionFieldPending = new Map<string, {
+  control: HTMLInputElement | HTMLTextAreaElement;
+  expectedValue: string | boolean | undefined;
+  baselineLength: number;
+  rebaseAfterPrevious: boolean;
+}>();
+const quickActionFieldBaselines = new Map<string, number>();
+const quickActionFieldInFlight = new Map<string, number>();
+const composingQuickActionFields = new Set<EventTarget>();
+let refreshSettingsAfterQuickActionBlur = false;
 let latestPerformanceSnapshot: PerformanceSnapshot | null = null;
 let performanceAnimationFrame: number | null = null;
 let performanceAnimationGeneration = 0;
@@ -513,13 +528,86 @@ function renderNodes(): void {
   conversationList.replaceChildren(...buttons);
 }
 
+function setSettingsWritesEnabled(enabled: boolean): void {
+  settingsWritable = enabled;
+  for (const control of settingsForm.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement | HTMLButtonElement>("input, textarea, select, button")) {
+    control.disabled = !enabled;
+  }
+}
+
+function acceptSettingsLoadResult(result: Awaited<ReturnType<typeof loadSharedSettingsResult>>): boolean {
+  if (result.status === "missing" && settingsReadInitialized) {
+    setSettingsWritesEnabled(false);
+    settingsStatus.textContent = "已讀取過的 Extension 設定突然消失；保留最後確認資料並停用寫入。";
+    return false;
+  }
+  if (result.status !== "ready" && result.status !== "missing") {
+    setSettingsWritesEnabled(false);
+    settingsStatus.textContent = result.error.message;
+    return false;
+  }
+  settings = result.settings;
+  settingsReadInitialized = true;
+  settingsStatus.textContent = "";
+  setSettingsWritesEnabled(true);
+  initializeTemplatePacks();
+  renderSettingsSurface();
+  return true;
+}
+
+function hasFocusedQuickActionEditor(): boolean {
+  return Boolean(document.activeElement?.closest(".quick-action-editor"));
+}
+
+function updateQuickActionsSummary(): void {
+  quickActionsSummary.textContent = `目前共有 ${settings.quickActions.filter(action => action.enabled).length} / ${settings.quickActions.length} 顆啟用中的快速鈕。稍後查看最多保留 ${MAX_PINNED_MESSAGES} 則收藏。`;
+}
+
+function pendingQuickActionFields(): Set<string> {
+  return new Set([...quickActionFieldPending.keys(), ...quickActionFieldInFlight.keys()]);
+}
+
+function renderQuickActionEditorSurface(): void {
+  renderQuickActionEditors(settingsForm, settings.quickActions, { preserveFields: pendingQuickActionFields() });
+}
+
+function applyQuickActionMutationState(state: {
+  quickActions: ExtensionSettings["quickActions"];
+  quickActionPinnedIds: string[];
+  quickActionUsage: Record<string, number>;
+  quickActionToolbarCollapse: ExtensionSettings["quickActionToolbarCollapse"];
+}): void {
+  settings = {
+    ...settings,
+    quickActions: state.quickActions,
+    quickActionPinnedIds: state.quickActionPinnedIds,
+    quickActionUsage: state.quickActionUsage,
+    quickActionToolbarCollapse: state.quickActionToolbarCollapse,
+  };
+  updateQuickActionsSummary();
+  renderQuickActionEditorSurface();
+}
+
+async function refreshSettingsFromStorage(): Promise<boolean> {
+  const result = await loadSharedSettingsResult(createChromeLocalSettingsStorage(), settings);
+  const accepted = acceptSettingsLoadResult(result);
+  if (!accepted) renderSettingsSurface();
+  return accepted;
+}
+
 function renderSettingsSurface(): void {
   renderPinned();
-  quickActionsSummary.textContent = `目前共有 ${settings.quickActions.filter(action => action.enabled).length} / ${settings.quickActions.length} 顆啟用中的快速鈕。稍後查看最多保留 ${MAX_PINNED_MESSAGES} 則收藏。`;
-  if (!settingsFormDirty) renderSettingsDrawer(settingsForm, settings);
+  updateQuickActionsSummary();
+  if (!settingsFormDirty) {
+    renderSettingsDrawer(settingsForm, settings, {
+      preserveQuickActionEditors: hasFocusedQuickActionEditor(),
+      preserveQuickActionFields: pendingQuickActionFields(),
+    });
+  }
 }
 
 function queueSettingsAutoSave(): void {
+  if (!settingsWritable) return;
   settingsFormDirty = true;
   if (settingsSaveTimer !== null) window.clearTimeout(settingsSaveTimer);
   settingsSaveTimer = window.setTimeout(() => {
@@ -529,34 +617,169 @@ function queueSettingsAutoSave(): void {
 }
 
 function enqueueSettingsSave(statusMessage: string, renderAfterSave: boolean): void {
+  if (!settingsWritable) return;
   const request = ++settingsSaveRequest;
   settingsSaveQueue = settingsSaveQueue.then(async () => {
     let values: Record<string, unknown>;
     try {
       values = readSettingsDrawer(settingsForm, settings);
     } catch (error) {
-      if (request === settingsSaveRequest) {
-        settingsStatus.textContent = error instanceof Error ? error.message : "設定儲存失敗。";
-      }
+      if (request === settingsSaveRequest) settingsStatus.textContent = error instanceof Error ? error.message : "設定儲存失敗。";
       return;
     }
 
     try {
-      const storage = createChromeLocalSettingsStorage();
-      await saveSharedSettings(storage, values);
-      const next = await loadSharedSettings(storage, settings);
+      const mutation = await sendQuickActionMutation({ kind: "update-settings", values });
+      if (!mutation.ok) {
+        if (request === settingsSaveRequest) settingsStatus.textContent = mutation.message;
+        return;
+      }
+      const result = await loadSharedSettingsResult(createChromeLocalSettingsStorage(), settings);
       if (request !== settingsSaveRequest) return;
-      settings = next;
+      if (result.status !== "ready" && result.status !== "missing") {
+        setSettingsWritesEnabled(false);
+        settingsStatus.textContent = result.error.message;
+        return;
+      }
+      settings = result.settings;
       settingsFormDirty = false;
       settingsStatus.textContent = statusMessage;
-      quickActionsSummary.textContent = `目前共有 ${settings.quickActions.filter(action => action.enabled).length} / ${settings.quickActions.length} 顆啟用中的快速鈕。稍後查看最多保留 ${MAX_PINNED_MESSAGES} 則收藏。`;
+      updateQuickActionsSummary();
       if (renderAfterSave) renderSettingsSurface();
     } catch (error) {
-      if (request === settingsSaveRequest) {
-        settingsStatus.textContent = error instanceof Error ? error.message : "設定儲存失敗。";
-      }
+      if (request === settingsSaveRequest) settingsStatus.textContent = error instanceof Error ? error.message : "設定儲存失敗。";
     }
   });
+}
+
+function quickActionFieldKey(actionId: string, field: string): string {
+  return `${actionId}\u0000${field}`;
+}
+
+function quickActionControl(target: EventTarget | null): HTMLInputElement | HTMLTextAreaElement | null {
+  if (!(target instanceof document.defaultView!.Element)) return null;
+  return target.closest<HTMLInputElement | HTMLTextAreaElement>(".quick-action-editor [data-field]");
+}
+
+function savePendingQuickActionField(key: string): Promise<boolean> {
+  const pending = quickActionFieldPending.get(key);
+  if (!pending) return Promise.resolve(true);
+  if (composingQuickActionFields.has(pending.control) || !settingsWritable) return Promise.resolve(false);
+  quickActionFieldPending.delete(key);
+  const previousQueue = quickActionFieldQueues.get(key) ?? Promise.resolve(true);
+  quickActionFieldInFlight.set(key, (quickActionFieldInFlight.get(key) ?? 0) + 1);
+  let task: Promise<boolean>;
+  task = previousQueue.then(async () => {
+    if (!await previousQueue) return false;
+    if (!pending.control.isConnected) return false;
+    let intent;
+    try {
+      intent = readQuickActionEditIntent(settingsForm, pending.control, settings.quickActions);
+      if (!intent) return false;
+    } catch (error) {
+      settingsStatus.textContent = error instanceof Error ? error.message : "快速鈕欄位無法驗證；未寫入。";
+      return false;
+    }
+    const current = settings.quickActions.find(action => action.id === intent.actionId);
+    if (!current) {
+      settingsStatus.textContent = "找不到這顆快速鈕；未寫入欄位內容。";
+      return false;
+    }
+    const expectedValue = pending.rebaseAfterPrevious ? current[intent.field] : pending.expectedValue;
+    const baselineValue = typeof expectedValue === "string" ? expectedValue : "";
+    const result = await sendQuickActionMutation({
+      kind: "edit-field",
+      actionId: intent.actionId,
+      field: intent.field,
+      value: intent.value,
+      expectedValue,
+      baselineLength: pending.rebaseAfterPrevious
+        ? quickActionCharacterCount(baselineValue)
+        : pending.baselineLength,
+    });
+    if (result.state) {
+      applyQuickActionMutationState(result.state);
+      const savedAction = result.state.quickActions.find(action => action.id === intent.actionId);
+      if (savedAction) {
+        const savedValue = savedAction[intent.field];
+        quickActionFieldBaselines.set(key, typeof savedValue === "string" ? quickActionCharacterCount(savedValue) : 0);
+      }
+    }
+    settingsStatus.textContent = result.ok ? "快速鈕欄位已自動儲存。" : result.message;
+    return result.ok;
+  }).catch(error => {
+    settingsStatus.textContent = error instanceof Error ? error.message : "快速鈕欄位儲存失敗；未自動重試。";
+    return false;
+  }).finally(() => {
+    const remaining = (quickActionFieldInFlight.get(key) ?? 1) - 1;
+    if (remaining <= 0) quickActionFieldInFlight.delete(key);
+    else quickActionFieldInFlight.set(key, remaining);
+    if (quickActionFieldQueues.get(key) === task) quickActionFieldQueues.delete(key);
+  });
+  quickActionFieldQueues.set(key, task);
+  return task;
+}
+
+function queueQuickActionFieldSave(target: EventTarget | null): void {
+  if (!settingsWritable || !(target instanceof document.defaultView!.Element)) return;
+  if (target instanceof document.defaultView!.InputEvent && target.isComposing) return;
+  let intent;
+  try {
+    intent = readQuickActionEditIntent(settingsForm, target, settings.quickActions);
+  } catch (error) {
+    settingsStatus.textContent = error instanceof Error ? error.message : "快速鈕欄位無法驗證；未寫入。";
+    return;
+  }
+  if (!intent) return;
+  const control = target.closest<HTMLInputElement | HTMLTextAreaElement>("[data-field]");
+  if (!control) return;
+  const key = quickActionFieldKey(intent.actionId, intent.field);
+  const previousPending = quickActionFieldPending.get(key);
+  const baselineLength = previousPending?.baselineLength
+    ?? quickActionFieldBaselines.get(key)
+    ?? intent.baselineLength;
+  quickActionFieldBaselines.set(key, baselineLength);
+  quickActionFieldPending.set(key, {
+    control,
+    expectedValue: previousPending?.expectedValue ?? intent.expectedValue,
+    baselineLength,
+    rebaseAfterPrevious: previousPending?.rebaseAfterPrevious ?? quickActionFieldQueues.has(key),
+  });
+  const timer = quickActionFieldTimers.get(key);
+  if (timer !== undefined) window.clearTimeout(timer);
+  quickActionFieldTimers.set(key, window.setTimeout(() => {
+    quickActionFieldTimers.delete(key);
+    savePendingQuickActionField(key);
+  }, 350));
+}
+
+function flushQuickActionFieldSaves(): Promise<boolean> {
+  if (composingQuickActionFields.size > 0) {
+    settingsStatus.textContent = "請先完成中文輸入法組字，再執行快速鈕結構操作。";
+    return Promise.resolve(false);
+  }
+  for (const [key, timer] of quickActionFieldTimers) {
+    window.clearTimeout(timer);
+    quickActionFieldTimers.delete(key);
+    void savePendingQuickActionField(key);
+  }
+  for (const key of quickActionFieldPending.keys()) void savePendingQuickActionField(key);
+  const pendingTasks = [...new Set(quickActionFieldQueues.values())];
+  return Promise.all(pendingTasks).then(results => results.every(Boolean));
+}
+
+async function mutateQuickActions(
+  mutation: Parameters<typeof sendQuickActionMutation>[0],
+  successMessage: string,
+): Promise<boolean> {
+  if (!settingsWritable) {
+    settingsStatus.textContent = "設定尚未確認有效；目前已停用寫入。";
+    return false;
+  }
+  const result = await sendQuickActionMutation(mutation);
+  if (result.state) applyQuickActionMutationState(result.state);
+  settingsStatus.textContent = result.ok ? successMessage : result.message;
+  return result.ok;
 }
 
 function renderPerformanceSnapshot(snapshot: PerformanceSnapshot): void {
@@ -1057,7 +1280,9 @@ settingsForm.addEventListener("submit", event => {
     window.clearTimeout(settingsSaveTimer);
     settingsSaveTimer = null;
   }
-  enqueueSettingsSave("設定已儲存。", true);
+  void flushQuickActionFieldSaves().then(ready => {
+    if (ready) enqueueSettingsSave("設定已儲存。", true);
+  });
 });
 
 for (const radio of settingsForm.querySelectorAll<HTMLInputElement>('input[name="performanceProfile"]')) {
@@ -1065,7 +1290,6 @@ for (const radio of settingsForm.querySelectorAll<HTMLInputElement>('input[name=
     if (radio.value === "eco" || radio.value === "balanced" || radio.value === "responsive") {
       applyPerformanceProfileToForm(settingsForm, radio.value);
     }
-    queueSettingsAutoSave();
   });
 }
 for (const input of [
@@ -1076,7 +1300,6 @@ for (const input of [
 ]) {
   if (input instanceof HTMLElement) input.addEventListener("input", () => {
     markPerformanceProfileCustom(settingsForm);
-    queueSettingsAutoSave();
   });
 }
 
@@ -1096,17 +1319,34 @@ function initializeTemplatePacks(): void {
   select.value = DEFAULT_QUICK_ACTION_TEMPLATE_PACK_ID;
 }
 
-function applyTemplatePack(mode: "replace" | "append"): void {
+async function applyTemplatePack(mode: "replace" | "append"): Promise<void> {
   const select = document.querySelector<HTMLSelectElement>("#sidepanel-template-pack");
   const pack = select ? getQuickActionTemplatePack(select.value) : undefined;
   if (!pack) return;
-  const current = readQuickActionEditors(settingsForm);
+  if (!await flushQuickActionFieldSaves()) return;
+  const current = settings.quickActions;
   if (mode === "replace" && !window.confirm(`套用「${pack.label}」將取代目前 ${current.length} 顆快速鈕，是否繼續？`)) return;
   try {
     const next = applyQuickActionTemplatePack(current, pack.id, mode);
-    renderQuickActionEditors(settingsForm, next);
-    settingsStatus.textContent = `已載入 ${next.length} 顆快速鈕，將自動儲存。`;
-    queueSettingsAutoSave();
+    if (mode === "append") {
+      const additions = next.slice(current.length);
+      if (additions.length === 0) {
+        settingsStatus.textContent = "這組範本沒有新的快速鈕可加入。";
+        return;
+      }
+      await mutateQuickActions({
+        kind: "append-actions",
+        actions: additions,
+        expectedRevision: quickActionOrderRevision(current.map(action => action.id)),
+      }, `已加入 ${additions.length} 顆範本快速鈕。`);
+    } else {
+      await mutateQuickActions({
+        kind: "replace-actions",
+        actions: next,
+        expectedDataRevision: quickActionDataRevision(settings.quickActions),
+        confirmed: true,
+      }, `已套用「${pack.label}」範本。`);
+    }
   } catch (error) {
     settingsStatus.textContent = error instanceof Error ? error.message : "套用範本失敗。";
   }
@@ -1119,43 +1359,108 @@ settingsForm.addEventListener("click", event => {
     const card = commandButton.closest<HTMLElement>(".quick-action-editor");
     if (!card) return;
     const command = commandButton.dataset.quickActionCommand;
-    if (command === "remove") card.remove();
-    if (command === "move-up" && card.previousElementSibling) card.parentElement?.insertBefore(card, card.previousElementSibling);
-    if (command === "move-down" && card.nextElementSibling) card.parentElement?.insertBefore(card.nextElementSibling, card);
-    renderQuickActionEditors(settingsForm, readQuickActionEditors(settingsForm));
-    queueSettingsAutoSave();
+    const actionId = card.dataset.actionId;
+    if (!actionId) {
+      settingsStatus.textContent = "快速鈕識別碼缺失；已拒絕操作並保留設定。";
+      return;
+    }
+    if (command === "remove") {
+      const action = settings.quickActions.find(candidate => candidate.id === actionId);
+      if (!action || !window.confirm(`確定刪除「${action.label}」嗎？此操作會移除該項目的釘選與使用次數資料。`)) return;
+      void flushQuickActionFieldSaves().then(ready => ready && mutateQuickActions({
+        kind: "delete",
+        actionId,
+        expectedDataRevision: quickActionDataRevision(settings.quickActions),
+        confirmed: true,
+      }, "已刪除快速鈕。"));
+      return;
+    }
+    if (command === "move-up" || command === "move-down") {
+      const actionIds = settings.quickActions.map(candidate => candidate.id);
+      const index = actionIds.indexOf(actionId);
+      const targetIndex = command === "move-up" ? index - 1 : index + 1;
+      if (index < 0 || targetIndex < 0 || targetIndex >= actionIds.length) return;
+      [actionIds[index], actionIds[targetIndex]] = [actionIds[targetIndex]!, actionIds[index]!];
+      void mutateQuickActions({
+        kind: "reorder",
+        actionIds,
+        expectedRevision: quickActionOrderRevision(settings.quickActions.map(candidate => candidate.id)),
+      }, "快速鈕順序已更新。");
+    }
     return;
   }
   const action = target.closest<HTMLButtonElement>("button[data-sidepanel-action]")?.dataset.sidepanelAction;
   if (action === "add-quick-action") {
-    const next = [...readQuickActionEditors(settingsForm), {
-      id: createQuickActionId(),
-      label: "新快速鈕",
-      displayLabel: "新快速鈕",
-      prompt: "",
-      enabled: false,
-      clickMode: "fill" as const,
-    }];
-    renderQuickActionEditors(settingsForm, next);
-    queueSettingsAutoSave();
+    const added = createQuickAction();
+    void mutateQuickActions({ kind: "add", action: added }, "已新增快速鈕。").then(accepted => {
+      if (accepted) settingsForm.querySelector<HTMLTextAreaElement>(`.quick-action-editor[data-action-id="${CSS.escape(added.id)}"] [data-field="prompt"]`)?.focus();
+    });
   }
   if (action === "reset-quick-actions") {
-    renderQuickActionEditors(settingsForm, createSettingsDefaults().quickActions);
-    queueSettingsAutoSave();
+    if (!window.confirm("確定以預設範本取代目前所有快速鈕嗎？此操作會改變既有提示詞。")) return;
+    void flushQuickActionFieldSaves().then(ready => ready && mutateQuickActions({
+      kind: "replace-actions",
+      actions: [...DEFAULT_QUICK_ACTIONS],
+      expectedDataRevision: quickActionDataRevision(settings.quickActions),
+      confirmed: true,
+    }, "已恢復預設快速鈕。"));
   }
   if (action === "reset-all") {
-    settings = createSettingsDefaults();
-    settingsFormDirty = false;
-    render();
-    settingsStatus.textContent = "已恢復全部預設，將自動儲存。";
-    queueSettingsAutoSave();
+    if (!window.confirm("確定恢復全部 Extension 預設設定嗎？這會取代全部自訂設定與快速鈕範本。")) return;
+    void flushQuickActionFieldSaves().then(ready => ready && mutateQuickActions({
+      kind: "reset-all",
+      expectedDataRevision: quickActionDataRevision(settings.quickActions),
+      confirmed: true,
+    }, "已恢復全部預設設定。"));
   }
-  if (action === "template-replace") applyTemplatePack("replace");
-  if (action === "template-append") applyTemplatePack("append");
+  if (action === "template-replace") void applyTemplatePack("replace");
+  if (action === "template-append") void applyTemplatePack("append");
 });
 
-settingsForm.addEventListener("input", queueSettingsAutoSave);
-settingsForm.addEventListener("change", queueSettingsAutoSave);
+function handleSettingsValueChange(event: Event): void {
+  const target = event.target;
+  if (quickActionControl(target)) {
+    queueQuickActionFieldSave(target);
+    return;
+  }
+  if (target instanceof document.defaultView!.HTMLInputElement && target.name === "composerToolbarCollapsed") {
+    if (event.type === "change") {
+      void mutateQuickActions({ kind: "set-toolbar-collapse", collapsed: target.checked }, "工具列顯示設定已儲存。");
+    }
+    return;
+  }
+  queueSettingsAutoSave();
+}
+
+settingsForm.addEventListener("input", handleSettingsValueChange);
+settingsForm.addEventListener("change", handleSettingsValueChange);
+settingsForm.addEventListener("compositionstart", event => {
+  const control = quickActionControl(event.target);
+  if (!control) return;
+  composingQuickActionFields.add(control);
+  try {
+    const intent = readQuickActionEditIntent(settingsForm, control, settings.quickActions);
+    if (intent) {
+      const key = quickActionFieldKey(intent.actionId, intent.field);
+      const timer = quickActionFieldTimers.get(key);
+      if (timer !== undefined) window.clearTimeout(timer);
+      quickActionFieldTimers.delete(key);
+    }
+  } catch { /* the following input event reports invalid editor identity */ }
+});
+settingsForm.addEventListener("compositionend", event => {
+  const control = quickActionControl(event.target);
+  if (!control) return;
+  composingQuickActionFields.delete(control);
+  queueQuickActionFieldSave(control);
+});
+settingsForm.addEventListener("focusout", () => {
+  window.setTimeout(() => {
+    if (!refreshSettingsAfterQuickActionBlur || hasFocusedQuickActionEditor()) return;
+    refreshSettingsAfterQuickActionBlur = false;
+    void refreshSettingsFromStorage();
+  }, 0);
+});
 
 function handlePanelRuntimeMessage(message: RuntimeMessage): void {
   if (message.type === "PANEL_ACTION") {
@@ -1419,16 +1724,18 @@ if (chrome.storage?.onChanged) {
       EXTENSION_SETTING_KEYS.includes(key as (typeof EXTENSION_SETTING_KEYS)[number]),
     );
     if (!relevantSettingChanged) return;
-    void loadSharedSettings(createChromeLocalSettingsStorage(), settings).then(next => {
-      settings = next;
+    void loadSharedSettingsResult(createChromeLocalSettingsStorage(), settings).then(result => {
+      if (!acceptSettingsLoadResult(result)) return;
+      if (changes.quickActions && quickActionFieldPending.size === 0 && quickActionFieldInFlight.size === 0) {
+        quickActionFieldBaselines.clear();
+      }
+      if (hasFocusedQuickActionEditor()) refreshSettingsAfterQuickActionBlur = true;
       renderSettingsSurface();
     });
   });
 }
 
-void loadSharedSettings(createChromeLocalSettingsStorage()).then(next => {
-  settings = next;
-  initializeTemplatePacks();
+void refreshSettingsFromStorage().then(() => {
   render();
   return send({ type: "PANEL_READY" });
 }).then(response => {
