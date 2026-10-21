@@ -1292,6 +1292,55 @@ describe("quick action composer insertion", () => {
     dom.window.close();
   });
 
+  it("waits through a transient invalid composer render before resolving the same send target", async () => {
+    vi.useFakeTimers();
+    const dom = createDom(`
+      <main>
+        <form id="active-composer" data-chatgpt-composer data-composer-placement="conversation">
+          <textarea aria-label="Message"></textarea>
+          <button type="button" data-testid="send-button" disabled>送出</button>
+        </form>
+      </main>
+    `);
+    const document = dom.window.document;
+    const composer = document.querySelector<HTMLTextAreaElement>("#active-composer textarea")!;
+    const send = document.querySelector<HTMLButtonElement>("#active-composer [data-testid='send-button']")!;
+    const transientForm = document.createElement("form");
+    transientForm.dataset.chatgptComposer = "";
+    transientForm.dataset.composerPlacement = "conversation";
+    const transientComposer = document.createElement("textarea");
+    Object.defineProperty(transientForm, "getClientRects", {
+      configurable: true,
+      value: () => [{ width: 240, height: 48 }],
+    });
+    Object.defineProperty(transientComposer, "getClientRects", {
+      configurable: true,
+      value: () => [{ width: 240, height: 32 }],
+    });
+    transientForm.append(transientComposer);
+    document.querySelector("main")!.append(transientForm);
+    const statuses: string[] = [];
+    const clicks = vi.fn();
+    send.addEventListener("click", clicks);
+
+    const pending = waitForNativeComposerSendTarget(document, composer, 500, {
+      onStatus: status => statuses.push(status),
+    });
+    dom.window.setTimeout(() => {
+      transientForm.remove();
+      send.disabled = false;
+    }, 48);
+    await vi.advanceTimersByTimeAsync(120);
+
+    const target = await pending;
+    expect(target?.composer).toBe(composer);
+    expect(target?.button).toBe(send);
+    expect(statuses).toEqual(["INVALID_COMPOSER", "READY"]);
+    expect(submitNativeComposerTarget(document, target!)).toBe(true);
+    expect(clicks).toHaveBeenCalledTimes(1);
+    dom.window.close();
+  });
+
   it("waits beyond the old 500ms window for one stable native send target", async () => {
     vi.useFakeTimers();
     const dom = createDom(`<form><textarea aria-label="Message">已貼入</textarea></form>`);

@@ -2222,6 +2222,7 @@ export async function waitForNativeComposerSendTarget(
   const composerIsConnected = composer.isConnected && composer.ownerDocument === document;
   const composerIsUsable = Boolean(view
     && composerIsConnected
+    && composer.closest(CHATGPT_COMPOSER_ROOT_SELECTOR)
     && !composer.closest("[data-message-author-role]")
     && isUsableComposer(composer));
   // The caller supplies the ownership token.  Do not re-resolve the global
@@ -2231,10 +2232,13 @@ export async function waitForNativeComposerSendTarget(
     reportStatus(composerIsConnected ? "INVALID_COMPOSER" : "COMPOSER_REPLACED");
     return null;
   }
-  if (!composerIsUsable || initialInspection.status === "INVALID_COMPOSER") {
+  if (!composerIsUsable) {
     reportStatus("INVALID_COMPOSER");
     return null;
   }
+  // A transient zero/multiple-root state can occur during a React render while
+  // the caller's exact composer is still usable. Keep observing within the
+  // existing deadline; an actual composer replacement remains terminal.
   if (initialInspection.status === "COMPOSER_REPLACED") {
     reportStatus("COMPOSER_REPLACED");
     return null;
@@ -2275,15 +2279,16 @@ export async function waitForNativeComposerSendTarget(
         finish(null, "COMPOSER_REPLACED");
         return;
       }
-      if (composer.closest("[data-message-author-role]") || !isUsableComposer(composer)) {
+      if (!composer.closest(CHATGPT_COMPOSER_ROOT_SELECTOR)
+        || composer.closest("[data-message-author-role]")
+        || !isUsableComposer(composer)) {
         finish(null, "INVALID_COMPOSER");
         return;
       }
       const inspection = inspectChatGPTComposerIdentity(document, composer);
-      if (inspection.status === "INVALID_COMPOSER") {
-        finish(null, "INVALID_COMPOSER");
-        return;
-      }
+      // INVALID_COMPOSER is transient host state, not proof that this bound
+      // composer was replaced. The send target resolver stays fail-closed
+      // until the same composer becomes uniquely identifiable again.
       if (inspection.status === "COMPOSER_REPLACED") {
         finish(null, "COMPOSER_REPLACED");
         return;
