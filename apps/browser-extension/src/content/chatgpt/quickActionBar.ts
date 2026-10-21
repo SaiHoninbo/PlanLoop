@@ -1,7 +1,14 @@
 import type { QuickAction, QuickActionClickMode } from "../../shared/quickActions.js";
 import { QUICK_ACTION_PIN_LIMIT } from "../../shared/settingsSchema.js";
 import type { ClipboardContent, ClipboardDiagnosticsSink } from "./clipboardPayload.js";
-import { CHATGPT_COMPOSER_ROOT_SELECTOR, inspectSelectorHealth, resolveChatGPTComposerIdentity, SELECTORS } from "./selectorContract.js";
+import {
+  CHATGPT_COMPOSER_ROOT_SELECTOR,
+  inspectChatGPTComposerIdentity,
+  inspectSelectorHealth,
+  resolveChatGPTComposerIdentity,
+  SELECTORS,
+  type ChatGPTComposerIdentityStatus,
+} from "./selectorContract.js";
 import {
   calculateResponsiveToolbarBounds,
   calculateToolbarTranslateX,
@@ -15,6 +22,10 @@ export const CLIPBOARD_ACTION_ID = "planloop-clipboard";
 const SEND_DEDUPE_WINDOW_MS = 750;
 const QUICK_ACTION_SEND_READY_TIMEOUT_MS = 3_000;
 const QUICK_ACTION_HOST_ACCEPTANCE_TIMEOUT_MS = 8_000;
+const QUICK_ACTION_SEND_DIAGNOSTIC_PREFIX = "planloop.quick-action-send";
+const QUICK_ACTION_SEND_DIAGNOSTIC_RETENTION = 32;
+let quickActionSendDiagnosticSequence = 0;
+const quickActionSendDiagnosticNames: string[] = [];
 
 export interface ComposerSelection {
   composer: HTMLElement;
@@ -27,6 +38,8 @@ export interface NativeComposerSendTarget {
   composer: HTMLElement;
   button: HTMLButtonElement;
 }
+
+export type NativeComposerSendTargetStatus = ChatGPTComposerIdentityStatus | "TIMEOUT";
 
 export interface ComposerPasteReceipt {
   composer: HTMLElement;
@@ -1756,6 +1769,33 @@ interface QuickActionHostUserMessageSnapshot {
 
 type QuickActionHostSendAcceptance = "ACCEPTED" | "TIMEOUT" | "AMBIGUOUS" | "OBSERVER_UNAVAILABLE";
 
+type QuickActionSendDiagnosticPhase = "native_send_ready" | "submit" | "host_acceptance";
+
+function recordQuickActionSendDiagnostic(
+  document: Document,
+  phase: QuickActionSendDiagnosticPhase,
+  resultCode: string,
+): void {
+  const performance = document.defaultView?.performance;
+  if (!performance || typeof performance.measure !== "function") return;
+  const endedAt = performance.now();
+  const name = `${QUICK_ACTION_SEND_DIAGNOSTIC_PREFIX}.${++quickActionSendDiagnosticSequence}`;
+  try {
+    performance.measure(name, {
+      start: endedAt,
+      end: endedAt,
+      detail: { phase, result_code: resultCode, at: Date.now() },
+    });
+  } catch {
+    return;
+  }
+  quickActionSendDiagnosticNames.push(name);
+  if (quickActionSendDiagnosticNames.length > QUICK_ACTION_SEND_DIAGNOSTIC_RETENTION) {
+    const expired = quickActionSendDiagnosticNames.shift();
+    if (expired && typeof performance.clearMeasures === "function") performance.clearMeasures(expired);
+  }
+}
+
 function captureQuickActionHostUserMessageSnapshot(document: Document): QuickActionHostUserMessageSnapshot | null {
   const health = inspectSelectorHealth(document);
   if (health.health !== "HEALTHY") return null;
@@ -1830,17 +1870,31 @@ export async function fillAndSendQuickActionComposerWithResult(
   const fillResult = await fillQuickActionComposerAndResolve(document, prompt, savedSelection, expectedComposer);
   if (fillResult.status === "BLOCKED") return fillResult;
   const committed = fillResult.committed;
+  recordQuickActionSendDiagnostic(document, "native_send_ready", "WAIT_START");
   const view = document.defaultView;
   if (!view || typeof view.MutationObserver !== "function" || !document.documentElement) {
+    recordQuickActionSendDiagnostic(document, "native_send_ready", "OBSERVER_UNAVAILABLE");
     return { status: "BLOCKED", reason: "SEND_UNAVAILABLE" };
   }
 
+  let lastSendTargetStatus: NativeComposerSendTargetStatus | undefined;
   const target = await waitForNativeComposerSendTarget(
     document,
     committed.composer,
     options.sendReadyTimeoutMs ?? QUICK_ACTION_SEND_READY_TIMEOUT_MS,
+    {
+      onStatus: status => {
+        lastSendTargetStatus = status;
+        recordQuickActionSendDiagnostic(document, "native_send_ready", status);
+      },
+    },
   );
-  if (!target) return { status: "BLOCKED", reason: "SEND_UNAVAILABLE" };
+  if (!target) {
+    if (!lastSendTargetStatus) {
+      recordQuickActionSendDiagnostic(document, "native_send_ready", "TARGET_UNAVAILABLE");
+    }
+    return { status: "BLOCKED", reason: "SEND_UNAVAILABLE" };
+  }
   if (!committed.composer.isConnected
     || composerMountAnchor(committed.composer) !== committed.composerAnchor
     || documentRouteIdentity(document) !== committed.routeIdentity) {
@@ -1859,15 +1913,21 @@ export async function fillAndSendQuickActionComposerWithResult(
   if (!baseline) return { status: "BLOCKED", reason: "SELECTOR_UNHEALTHY" };
 
   try {
-    if (!submitNativeComposerTarget(document, target)) return { status: "BLOCKED", reason: "SEND_UNAVAILABLE" };
+    if (!submitNativeComposerTarget(document, target)) {
+      recordQuickActionSendDiagnostic(document, "submit", "TARGET_REVALIDATION_FAILED");
+      return { status: "BLOCKED", reason: "SEND_UNAVAILABLE" };
+    }
   } catch {
+    recordQuickActionSendDiagnostic(document, "submit", "TARGET_CLICK_THROWN");
     return { status: "BLOCKED", reason: "SEND_UNAVAILABLE" };
   }
+  recordQuickActionSendDiagnostic(document, "submit", "BUTTON_CLICK_DISPATCHED");
   const acceptance = await waitForQuickActionHostAcceptance(
     document,
     baseline,
     options.hostAcceptanceTimeoutMs ?? QUICK_ACTION_HOST_ACCEPTANCE_TIMEOUT_MS,
   );
+  recordQuickActionSendDiagnostic(document, "host_acceptance", acceptance);
   return acceptance === "ACCEPTED"
     ? { status: "SENT" }
     : { status: "BLOCKED", reason: "HOST_SEND_NOT_CONFIRMED" };
@@ -2092,6 +2152,8 @@ interface ComposerSubmitTargetOptions {
 export interface NativeComposerSendTargetOptions {
   /** Permit React to replace the host button between readiness and the click. */
   allowButtonReplacement?: boolean;
+  /** Receives deduplicated readiness observations without changing the wait result. */
+  onStatus?: (status: NativeComposerSendTargetStatus) => void;
 }
 
 function resolveComposerSubmitTarget(
@@ -2149,26 +2211,54 @@ export async function waitForNativeComposerSendTarget(
   options: NativeComposerSendTargetOptions = {},
 ): Promise<NativeComposerSendTarget | null> {
   const view = document.defaultView;
+  const initialInspection = inspectChatGPTComposerIdentity(document, composer);
+  const reportStatus = (status: NativeComposerSendTargetStatus): void => {
+    try {
+      options.onStatus?.(status);
+    } catch {
+      // Diagnostic observers cannot change send readiness or command behavior.
+    }
+  };
+  const composerIsConnected = composer.isConnected && composer.ownerDocument === document;
+  const composerIsUsable = Boolean(view
+    && composerIsConnected
+    && !composer.closest("[data-message-author-role]")
+    && isUsableComposer(composer));
   // The caller supplies the ownership token.  Do not re-resolve the global
   // active composer here: a focused history editor or an unrelated second
   // editor must not invalidate an otherwise exact toolbar binding.
-  if (!view
-    || !composer.isConnected
-    || composer.ownerDocument !== document
-    || composer.closest("[data-message-author-role]")
-    || !isUsableComposer(composer)) return null;
+  if (!view || !composerIsConnected) {
+    reportStatus(composerIsConnected ? "INVALID_COMPOSER" : "COMPOSER_REPLACED");
+    return null;
+  }
+  if (!composerIsUsable || initialInspection.status === "INVALID_COMPOSER") {
+    reportStatus("INVALID_COMPOSER");
+    return null;
+  }
+  if (initialInspection.status === "COMPOSER_REPLACED") {
+    reportStatus("COMPOSER_REPLACED");
+    return null;
+  }
 
   return new Promise(resolve => {
     let settled = false;
     let frame: number | null = null;
     let timeout: number | null = null;
     let previousButton: HTMLButtonElement | null = null;
+    let lastStatus: NativeComposerSendTargetStatus | null = null;
     const Observer = view.MutationObserver;
     const observer = typeof Observer === "function" ? new Observer(() => schedule()) : null;
 
-    const finish = (target: NativeComposerSendTarget | null): void => {
+    const reportChangedStatus = (status: NativeComposerSendTargetStatus): void => {
+      if (lastStatus === status) return;
+      lastStatus = status;
+      reportStatus(status);
+    };
+
+    const finish = (target: NativeComposerSendTarget | null, status: NativeComposerSendTargetStatus): void => {
       if (settled) return;
       settled = true;
+      reportChangedStatus(status);
       if (frame !== null) {
         if (view.cancelAnimationFrame) view.cancelAnimationFrame(frame);
         else view.clearTimeout(frame);
@@ -2181,11 +2271,31 @@ export async function waitForNativeComposerSendTarget(
     const check = (): void => {
       frame = null;
       if (settled) return;
-      const target = resolveNativeComposerSendTarget(document, composer, options);
-      if (target && (options.allowButtonReplacement || previousButton === target.button)) {
-        finish(target);
+      if (!composer.isConnected || composer.ownerDocument !== document) {
+        finish(null, "COMPOSER_REPLACED");
         return;
       }
+      if (composer.closest("[data-message-author-role]") || !isUsableComposer(composer)) {
+        finish(null, "INVALID_COMPOSER");
+        return;
+      }
+      const inspection = inspectChatGPTComposerIdentity(document, composer);
+      if (inspection.status === "INVALID_COMPOSER") {
+        finish(null, "INVALID_COMPOSER");
+        return;
+      }
+      if (inspection.status === "COMPOSER_REPLACED") {
+        finish(null, "COMPOSER_REPLACED");
+        return;
+      }
+      reportChangedStatus(inspection.status);
+      const target = resolveNativeComposerSendTarget(document, composer, options);
+      if (target && inspection.status === "READY"
+        && (options.allowButtonReplacement || previousButton === target.button)) {
+        finish(target, "READY");
+        return;
+      }
+      if (!target && inspection.status === "READY") reportChangedStatus("BUTTON_NOT_VISIBLE");
       previousButton = target?.button ?? null;
       schedule();
     };
@@ -2202,7 +2312,8 @@ export async function waitForNativeComposerSendTarget(
       attributes: true,
       attributeFilter: ["aria-disabled", "aria-hidden", "disabled", "style", "class"],
     });
-    timeout = view.setTimeout(() => finish(null), timeoutMs);
+    reportChangedStatus(initialInspection.status);
+    timeout = view.setTimeout(() => finish(null, "TIMEOUT"), timeoutMs);
     check();
   });
 }

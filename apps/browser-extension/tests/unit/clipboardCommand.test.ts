@@ -629,7 +629,7 @@ describe("one-click clipboard image command", () => {
       expect.objectContaining({ phase: "classification_complete", mimeCategory: "image", selectedImageMime: "image/png" }),
       expect.objectContaining({ phase: "native_probe", resultCode: "IMAGE_RECHECK_FOUND" }),
       expect.objectContaining({ phase: "host_mutation", resultCode: "NATIVE_IMAGE_EVIDENCE", mimeCategory: "image" }),
-      expect.objectContaining({ phase: "native_send_ready", resultCode: "ENABLED" }),
+      expect.objectContaining({ phase: "native_send_ready", resultCode: "READY" }),
       expect.objectContaining({ phase: "submit" }),
     ]));
     expect(events.some(event => event.resultCode === "FILE_FALLBACK_START")).toBe(false);
@@ -987,9 +987,40 @@ describe("one-click clipboard image command", () => {
       expect.objectContaining({ phase: "image_handoff", resultCode: "FILE_FALLBACK_START", fallbackStarted: true, mimeCategory: "image" }),
       expect.objectContaining({ phase: "image_handoff", mimeCategory: "image" }),
       expect.objectContaining({ phase: "attachment_ready", resultCode: "FILE_INPUT_ACCEPTED", mimeCategory: "image" }),
-      expect.objectContaining({ phase: "native_send_ready", resultCode: "ENABLED" }),
+      expect.objectContaining({ phase: "native_send_ready", resultCode: "READY" }),
       expect.objectContaining({ phase: "submit" }),
     ]));
+  });
+
+  it("records the first native-send failure before reporting the actual timeout", async () => {
+    const fixture = commandFixture();
+    const events: Array<Record<string, unknown>> = [];
+    fixture.input.addEventListener("change", () => {
+      const preview = fixture.dom.window.document.createElement("div");
+      preview.dataset.attachmentId = "synthetic-image-attachment";
+      preview.dataset.mimeType = "image/png";
+      preview.dataset.uploadState = "complete";
+      fixture.input.closest("form")?.append(preview);
+      // Keep the native send button disabled to exercise the failure boundary.
+    });
+
+    const pending = executeClipboardCommand(fixture.dom.window.document, "send", null, false, {
+      read: async () => [imageItem(fixture.dom)],
+    }, {
+      attachmentTimeoutMs: 300,
+      sendTimeoutMs: 80,
+      hostAcceptanceTimeoutMs: 80,
+      diagnostics: { record: event => events.push(event as unknown as Record<string, unknown>) },
+    });
+
+    await expect(pending).resolves.toEqual({ status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
+    expect(fixture.hostSend.clickCount).toBe(0);
+    expect(events).toEqual(expect.arrayContaining([
+      expect.objectContaining({ phase: "attachment_ready" }),
+      expect.objectContaining({ phase: "native_send_ready", resultCode: "BUTTON_DISABLED" }),
+      expect.objectContaining({ phase: "native_send_ready", resultCode: "TIMEOUT" }),
+    ]));
+    expect(JSON.stringify(events)).not.toContain("synthetic-image-attachment");
   });
 
   it("does not report an image send as SENT when ChatGPT creates no user message", async () => {

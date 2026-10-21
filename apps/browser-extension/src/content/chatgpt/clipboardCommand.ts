@@ -44,6 +44,7 @@ import {
   type QuickActionCommandResult,
   type ExpectedComposer,
   type NativeComposerSendTargetOptions,
+  type NativeComposerSendTargetStatus,
 } from "./quickActionBar.js";
 
 const CLIPBOARD_TRANSACTION_DEDUPE_MS = 750;
@@ -433,9 +434,24 @@ async function waitForSendTargetWithDiagnostics(
 ): Promise<Awaited<ReturnType<typeof waitForNativeComposerSendTarget>>> {
   const startedAt = Date.now();
   recordCommandDiagnostic(diagnostics, "native_send_ready", { resultCode: "WAIT_START" });
-  const sendTarget = await waitForNativeComposerSendTarget(document, composer, timeoutMs, targetOptions);
+  let lastStatus: NativeComposerSendTargetStatus | undefined;
+  const sendTarget = await waitForNativeComposerSendTarget(document, composer, timeoutMs, {
+    ...targetOptions,
+    onStatus: status => {
+      try {
+        targetOptions.onStatus?.(status);
+      } catch {
+        // External diagnostic observers cannot change the command transaction.
+      }
+      lastStatus = status;
+      recordCommandDiagnostic(diagnostics, "native_send_ready", {
+        resultCode: status,
+        durationMs: Math.max(0, Date.now() - startedAt),
+      });
+    },
+  });
   recordCommandDiagnostic(diagnostics, "native_send_ready", {
-    resultCode: sendTarget ? "ENABLED" : "TIMEOUT",
+    resultCode: sendTarget ? "READY" : lastStatus ?? "TIMEOUT",
     durationMs: Math.max(0, Date.now() - startedAt),
   });
   return sendTarget;

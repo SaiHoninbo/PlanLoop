@@ -31,6 +31,21 @@ export interface ChatGPTComposerIdentity {
   sendButton: HTMLButtonElement | null;
 }
 
+export type ChatGPTComposerIdentityStatus =
+  | "INVALID_COMPOSER"
+  | "COMPOSER_REPLACED"
+  | "BUTTON_NOT_FOUND"
+  | "BUTTON_AMBIGUOUS"
+  | "BUTTON_DISABLED"
+  | "BUTTON_NOT_VISIBLE"
+  | "BUTTON_OWNERSHIP_MISMATCH"
+  | "READY";
+
+export interface ChatGPTComposerIdentityInspection {
+  status: ChatGPTComposerIdentityStatus;
+  identity: ChatGPTComposerIdentity | null;
+}
+
 const excludedComposerSurfaceSelector = [
   "[data-message-author-role]",
   "aside",
@@ -63,34 +78,76 @@ function belongsToComposerForm(button: HTMLButtonElement, root: HTMLFormElement)
 }
 
 /**
+ * Diagnose the current ChatGPT composer and its associated native send
+ * control. The status is observational; callers must still validate the live
+ * target immediately before any host mutation.
+ */
+export function inspectChatGPTComposerIdentity(
+  document: Document,
+  expectedComposer?: HTMLElement,
+): ChatGPTComposerIdentityInspection {
+  const roots = [...document.querySelectorAll<HTMLFormElement>(CHATGPT_COMPOSER_ROOT_SELECTOR)]
+    .filter(isVisibleHostNode);
+  if (roots.length !== 1) return { status: "INVALID_COMPOSER", identity: null };
+  const root = roots[0];
+  if (!root) return { status: "INVALID_COMPOSER", identity: null };
+
+  const editableNodes = [...root.querySelectorAll<HTMLElement>("textarea, [contenteditable='true']")]
+    .filter(editor => editor.closest("form") === root)
+    .filter(isVisibleHostNode);
+  if (editableNodes.length !== 1) return { status: "INVALID_COMPOSER", identity: null };
+  const [editor] = editableNodes;
+  if (!editor) return { status: "INVALID_COMPOSER", identity: null };
+  if (editor.matches("[contenteditable='true']") && editor.getAttribute("role") !== "textbox") {
+    return { status: "INVALID_COMPOSER", identity: null };
+  }
+
+  if (expectedComposer && editor !== expectedComposer) {
+    return {
+      status: "COMPOSER_REPLACED",
+      identity: { root, editor, sendButton: null },
+    };
+  }
+
+  const selectorMatches = [...document.querySelectorAll<HTMLButtonElement>(CHATGPT_NATIVE_SEND_SELECTOR)];
+  if (selectorMatches.length === 0) {
+    return { status: "BUTTON_NOT_FOUND", identity: { root, editor, sendButton: null } };
+  }
+  const ownedButtons = selectorMatches.filter(button => belongsToComposerForm(button, root));
+  if (ownedButtons.length === 0) {
+    return { status: "BUTTON_OWNERSHIP_MISMATCH", identity: { root, editor, sendButton: null } };
+  }
+  const hostButtons = ownedButtons
+    .filter(button => !button.closest("[data-planloop-owned], [data-planloop-quick-actions='true']"));
+  const visibleButtons = hostButtons.filter(isVisibleHostNode);
+  if (visibleButtons.length === 0) {
+    return { status: "BUTTON_NOT_VISIBLE", identity: { root, editor, sendButton: null } };
+  }
+  const enabledButtons = visibleButtons
+    .filter(button => !button.disabled && button.getAttribute("aria-disabled") !== "true");
+  if (enabledButtons.length === 0) {
+    return { status: "BUTTON_DISABLED", identity: { root, editor, sendButton: null } };
+  }
+  if (enabledButtons.length > 1) {
+    return { status: "BUTTON_AMBIGUOUS", identity: { root, editor, sendButton: null } };
+  }
+  // Ambiguous send controls do not invalidate the composer identity itself:
+  // fill actions and toolbar placement remain safe, while send resolution
+  // fails closed because no unique host button is returned.
+  const sendButton = enabledButtons[0] ?? null;
+  return {
+    status: "READY",
+    identity: { root, editor, sendButton },
+  };
+}
+
+/**
  * Resolve exactly one visible ChatGPT composer and its associated native send
  * control. If ChatGPT changes this host contract or renders multiple candidate
  * composers/controls, callers receive null and must leave every editor alone.
  */
 export function resolveChatGPTComposerIdentity(document: Document): ChatGPTComposerIdentity | null {
-  const roots = [...document.querySelectorAll<HTMLFormElement>(CHATGPT_COMPOSER_ROOT_SELECTOR)]
-    .filter(isVisibleHostNode);
-  if (roots.length !== 1) return null;
-  const root = roots[0];
-  if (!root) return null;
-
-  const editableNodes = [...root.querySelectorAll<HTMLElement>("textarea, [contenteditable='true']")]
-    .filter(editor => editor.closest("form") === root)
-    .filter(isVisibleHostNode);
-  if (editableNodes.length !== 1) return null;
-  const [editor] = editableNodes;
-  if (!editor) return null;
-  if (editor.matches("[contenteditable='true']") && editor.getAttribute("role") !== "textbox") return null;
-
-  const sendButtons = [...document.querySelectorAll<HTMLButtonElement>(CHATGPT_NATIVE_SEND_SELECTOR)]
-    .filter(button => belongsToComposerForm(button, root))
-    .filter(isVisibleHostNode)
-    .filter(button => !button.disabled && button.getAttribute("aria-disabled") !== "true")
-    .filter(button => !button.closest("[data-planloop-owned], [data-planloop-quick-actions='true']"));
-  // Ambiguous send controls do not invalidate the composer identity itself:
-  // fill actions and toolbar placement remain safe, while send resolution
-  // fails closed because no unique host button is returned.
-  return { root, editor, sendButton: sendButtons.length === 1 ? sendButtons[0] ?? null : null };
+  return inspectChatGPTComposerIdentity(document).identity;
 }
 
 export const SELECTORS = {

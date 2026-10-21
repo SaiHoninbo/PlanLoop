@@ -188,6 +188,23 @@ function markRendered(button: HTMLButtonElement): void {
   });
 }
 
+function captureQuickActionSendDiagnostics(document: Document): Array<{ phase: string; result_code: string }> {
+  const diagnostics: Array<{ phase: string; result_code: string }> = [];
+  const performance = document.defaultView?.performance;
+  if (!performance) return diagnostics;
+  Object.defineProperty(performance, "measure", {
+    configurable: true,
+    value: (name: string, options?: PerformanceMeasureOptions) => {
+      if (!name.startsWith("planloop.quick-action-send.")) return;
+      const detail = options?.detail as { phase?: unknown; result_code?: unknown } | undefined;
+      if (typeof detail?.phase === "string" && typeof detail.result_code === "string") {
+        diagnostics.push({ phase: detail.phase, result_code: detail.result_code });
+      }
+    },
+  });
+  return diagnostics;
+}
+
 function installNativeContenteditableEditor(
   dom: JSDOM,
   composer: HTMLElement,
@@ -1212,6 +1229,69 @@ describe("quick action composer insertion", () => {
     dom.window.close();
   });
 
+  it("reports a button failure separately from a real wait timeout", async () => {
+    vi.useFakeTimers();
+    const dom = createDom(`
+      <main>
+        <form data-chatgpt-composer>
+          <textarea aria-label="Message"></textarea>
+          <button type="button" data-testid="send-button" disabled>送出</button>
+        </form>
+      </main>
+    `);
+    const composer = dom.window.document.querySelector<HTMLTextAreaElement>("textarea")!;
+    const statuses: string[] = [];
+    const pending = waitForNativeComposerSendTarget(dom.window.document, composer, 80, {
+      onStatus: status => statuses.push(status),
+    });
+    await vi.advanceTimersByTimeAsync(81);
+
+    expect(await pending).toBeNull();
+    expect(statuses).toEqual(["BUTTON_DISABLED", "TIMEOUT"]);
+    dom.window.close();
+  });
+
+  it("reports an invalid composer without classifying it as a timeout", async () => {
+    const dom = createDom(`<main><p>no composer</p></main>`);
+    const invalidComposer = dom.window.document.createElement("textarea");
+    dom.window.document.body.append(invalidComposer);
+    const statuses: string[] = [];
+
+    await expect(waitForNativeComposerSendTarget(dom.window.document, invalidComposer, 80, {
+      onStatus: status => statuses.push(status),
+    })).resolves.toBeNull();
+
+    expect(statuses).toEqual(["INVALID_COMPOSER"]);
+    dom.window.close();
+  });
+
+  it("reports a detached composer as replaced without waiting", async () => {
+    const dom = createDom();
+    const detachedComposer = dom.window.document.createElement("textarea");
+    const statuses: string[] = [];
+
+    await expect(waitForNativeComposerSendTarget(dom.window.document, detachedComposer, 80, {
+      onStatus: status => statuses.push(status),
+    })).resolves.toBeNull();
+
+    expect(statuses).toEqual(["COMPOSER_REPLACED"]);
+    dom.window.close();
+  });
+
+  it("reports a disabled composer as invalid rather than replaced", async () => {
+    const dom = createDom();
+    const composer = dom.window.document.querySelector<HTMLTextAreaElement>("textarea")!;
+    composer.disabled = true;
+    const statuses: string[] = [];
+
+    await expect(waitForNativeComposerSendTarget(dom.window.document, composer, 80, {
+      onStatus: status => statuses.push(status),
+    })).resolves.toBeNull();
+
+    expect(statuses).toEqual(["INVALID_COMPOSER"]);
+    dom.window.close();
+  });
+
   it("waits beyond the old 500ms window for one stable native send target", async () => {
     vi.useFakeTimers();
     const dom = createDom(`<form><textarea aria-label="Message">已貼入</textarea></form>`);
@@ -1256,6 +1336,7 @@ describe("quick action composer insertion", () => {
     const document = dom.window.document;
     const composer = document.querySelector<HTMLTextAreaElement>("#prompt-textarea")!;
     const send = document.querySelector<HTMLButtonElement>("[data-testid='send-button']")!;
+    const sendDiagnostics = captureQuickActionSendDiagnostics(document);
     let clicks = 0;
     composer.addEventListener("input", () => {
       dom.window.setTimeout(() => { send.disabled = false; }, 1_350);
@@ -1281,6 +1362,14 @@ describe("quick action composer insertion", () => {
     await expect(pending).resolves.toEqual({ status: "SENT" });
     expect(composer.value).toBe("合成快捷提示詞");
     expect(clicks).toBe(1);
+    expect(sendDiagnostics.map(entry => `${entry.phase}:${entry.result_code}`)).toEqual([
+      "native_send_ready:WAIT_START",
+      "native_send_ready:BUTTON_DISABLED",
+      "native_send_ready:READY",
+      "submit:BUTTON_CLICK_DISPATCHED",
+      "host_acceptance:ACCEPTED",
+    ]);
+    expect(JSON.stringify(sendDiagnostics)).not.toContain("合成快捷提示詞");
     dom.window.close();
   });
 
@@ -1297,6 +1386,7 @@ describe("quick action composer insertion", () => {
     const document = dom.window.document;
     const composer = document.querySelector<HTMLTextAreaElement>("#prompt-textarea")!;
     const send = document.querySelector<HTMLButtonElement>("[data-testid='send-button']")!;
+    const sendDiagnostics = captureQuickActionSendDiagnostics(document);
     const clicked = vi.fn();
     send.addEventListener("click", clicked);
 
@@ -1312,6 +1402,9 @@ describe("quick action composer insertion", () => {
     await expect(pending).resolves.toEqual({ status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
     expect(composer.value).toBe("保留為草稿");
     expect(clicked).not.toHaveBeenCalled();
+    expect(sendDiagnostics.map(entry => `${entry.phase}:${entry.result_code}`)).toContain("native_send_ready:BUTTON_DISABLED");
+    expect(sendDiagnostics.map(entry => `${entry.phase}:${entry.result_code}`)).toContain("native_send_ready:TIMEOUT");
+    expect(JSON.stringify(sendDiagnostics)).not.toContain("保留為草稿");
     dom.window.close();
   });
 
