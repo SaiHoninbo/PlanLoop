@@ -114,6 +114,9 @@ const ATTACHMENT_BUSY_SELECTOR = [
   "[data-state='uploading']",
   "[data-state='pending']",
   "[data-state='processing']",
+  "[data-upload-state='uploading']",
+  "[data-upload-state='pending']",
+  "[data-upload-state='processing']",
   "[data-testid*='upload-progress' i]",
   "[data-testid*='attachment' i][data-testid*='uploading' i]",
   "[class*='uploading' i]",
@@ -122,6 +125,8 @@ const ATTACHMENT_BUSY_SELECTOR = [
 const ATTACHMENT_ERROR_SELECTOR = [
   "[data-state='error']",
   "[data-state='failed']",
+  "[data-upload-state='error']",
+  "[data-upload-state='failed']",
   "[data-testid*='upload-error' i]",
   "[data-testid*='attachment' i][data-testid*='error' i]",
   "[aria-label*='upload failed' i]",
@@ -412,7 +417,7 @@ export async function waitForNativeComposerAttachmentReady(
       subtree: true,
       childList: true,
       attributes: true,
-      attributeFilter: ["aria-busy", "aria-hidden", "class", "data-state", "src", "style"],
+      attributeFilter: ["aria-busy", "aria-hidden", "class", "data-state", "data-upload-state", "src", "style"],
     });
     timeout = view.setTimeout(() => finish({ status: "TIMEOUT" }), Math.max(1, timeoutMs));
     check();
@@ -590,6 +595,13 @@ function hasEvidence(indicator: Element, selector: string): boolean {
     || Boolean(indicator.closest(selector));
 }
 
+function hasUploadedImageSource(root: Element): boolean {
+  const images = root.matches("img")
+    ? [root as HTMLImageElement]
+    : [...root.querySelectorAll<HTMLImageElement>("img")];
+  return images.some(image => /\/backend-api\/estuary\/content(?:[/?#]|$)/i.test(image.currentSrc || image.src || ""));
+}
+
 function rootsContainIndicator(roots: readonly Element[], indicator: Element): boolean {
   const root = roots[0];
   return roots.length === 1
@@ -699,16 +711,19 @@ function nativeImageAccepted(
     || hasNewNativeError(observation)) return false;
   const fileTile = indicator.closest(NATIVE_IMAGE_FILE_TILE_SELECTOR);
   if (fileTile && hostOwned(fileTile)) {
-    if (hasAttachmentError(fileTile)) return false;
+    if (hasAttachmentError(fileTile)
+      || fileTile.matches(ATTACHMENT_BUSY_SELECTOR)
+      || Boolean(fileTile.querySelector(ATTACHMENT_BUSY_SELECTOR))) return false;
     const tileImage = fileTile.querySelector<HTMLImageElement>("img");
     const tileSource = tileImage?.currentSrc || tileImage?.src || "";
     const hasNativeImageSource = tileSource.startsWith("blob:")
       || tileSource.startsWith("data:image/")
       || /\/backend-api\/estuary\/content(?:[/?#]|$)/i.test(tileSource);
+    const uploadComplete = indicatorIsReady(fileTile) || hasUploadedImageSource(fileTile);
     const currentTiles = nativeImageFileTiles(document, observation);
     return currentTiles.length === 1
       && currentTiles[0] === fileTile
-      && Boolean(tileImage && isRendered(tileImage) && hasNativeImageSource);
+      && Boolean(tileImage && isRendered(tileImage) && hasNativeImageSource && uploadComplete);
   }
   // Generic acceptance markers remain scoped to the captured composer shell.
   // ChatGPT's native file tile may be rendered in a sibling portal, so the
@@ -716,7 +731,13 @@ function nativeImageAccepted(
   // containment; every other marker still does.
   if (!observation.shell.contains(indicator)) return false;
   if (!hasEvidence(indicator, IMAGE_ACCEPTANCE_SELECTOR)) return false;
-  return rootsContainIndicator(positiveRoots(nativeAttachmentRoots(observation), IMAGE_ACCEPTANCE_SELECTOR), indicator);
+  if (hasNewMatch(observation.shell, ATTACHMENT_BUSY_SELECTOR, observation.baselineBusy)
+    || indicator.matches(ATTACHMENT_BUSY_SELECTOR)
+    || Boolean(indicator.querySelector(ATTACHMENT_BUSY_SELECTOR))) return false;
+  const roots = positiveRoots(nativeAttachmentRoots(observation), IMAGE_ACCEPTANCE_SELECTOR);
+  const root = roots[0];
+  return rootsContainIndicator(roots, indicator)
+    && Boolean(root && (indicatorIsReady(root) || hasUploadedImageSource(root)));
 }
 
 export function isNativeComposerImageAccepted(
@@ -819,7 +840,7 @@ export async function waitForNativeComposerImageIndicator(
       subtree: true,
       childList: true,
       attributes: true,
-      attributeFilter: ["aria-busy", "aria-hidden", "class", "data-state", "src", "style"],
+      attributeFilter: ["aria-busy", "aria-hidden", "class", "data-state", "data-upload-state", "src", "style"],
     });
     timeout = view.setTimeout(() => finish(null), Math.max(1, timeoutMs));
     check();
@@ -900,14 +921,19 @@ export function isComposerImageAccepted(
   receipt: ComposerAttachmentReceipt,
   indicator?: Element,
 ): boolean {
-  if (!isComposerAttachmentReceiptCurrent(document, receipt) || hasNewError(receipt)) return false;
+  if (!isComposerAttachmentReceiptCurrent(document, receipt)
+    || hasNewError(receipt)
+    || hasNewMatch(receipt.shell, ATTACHMENT_BUSY_SELECTOR, receipt.baselineBusy)) return false;
   const roots = positiveRoots(logicalAttachmentRoots(receipt), IMAGE_ACCEPTANCE_SELECTOR);
   if (roots.length !== 1) return false;
   const candidate = indicator ?? roots[0];
+  const root = roots[0];
   return Boolean(candidate
+    && root
     && isRendered(candidate)
     && hasEvidence(candidate, IMAGE_ACCEPTANCE_SELECTOR)
-    && rootsContainIndicator(roots, candidate));
+    && rootsContainIndicator(roots, candidate)
+    && (indicatorIsReady(root) || hasUploadedImageSource(root)));
 }
 
 function pastedTextCardStable(
@@ -974,10 +1000,7 @@ function standalonePastedTextCardStable(
   return logicalRoots.size === 1 && Boolean(root);
 }
 
-/**
- * Waits for positive image acceptance without waiting for upload completion.
- * ChatGPT can enable Send while an upload marker remains busy.
- */
+/** Waits for a positively identified image after any exposed upload-busy state clears. */
 export async function waitForNativeComposerImageAccepted(
   document: Document,
   observation: NativeAttachmentObservation,
@@ -1045,7 +1068,7 @@ export async function waitForNativeComposerImageAccepted(
       subtree: true,
       childList: true,
       attributes: true,
-      attributeFilter: ["aria-busy", "aria-hidden", "class", "data-state", "src", "style"],
+      attributeFilter: ["aria-busy", "aria-hidden", "class", "data-state", "data-upload-state", "src", "style"],
     });
     timeout = view.setTimeout(() => finish({ status: "TIMEOUT" }), Math.max(1, timeoutMs));
     check();
@@ -1125,7 +1148,7 @@ export async function waitForNativeComposerPastedTextCardReady(
       childList: true,
       characterData: true,
       attributes: true,
-      attributeFilter: ["aria-busy", "aria-hidden", "class", "data-state", "style"],
+      attributeFilter: ["aria-busy", "aria-hidden", "class", "data-state", "data-upload-state", "style"],
     });
     timeout = view.setTimeout(() => finish({ status: "TIMEOUT" }), Math.max(1, timeoutMs));
     check();
@@ -1186,7 +1209,7 @@ export async function waitForNativeComposerPastedTextCardStable(
       childList: true,
       characterData: true,
       attributes: true,
-      attributeFilter: ["aria-busy", "aria-hidden", "class", "data-state", "style"],
+      attributeFilter: ["aria-busy", "aria-hidden", "class", "data-state", "data-upload-state", "style"],
     });
     timeout = view.setTimeout(() => finish({ status: "TIMEOUT" }), Math.max(1, timeoutMs));
     check();
@@ -1250,7 +1273,7 @@ export async function waitForComposerImageAccepted(
       subtree: true,
       childList: true,
       attributes: true,
-      attributeFilter: ["aria-busy", "aria-hidden", "class", "data-state", "src", "style"],
+      attributeFilter: ["aria-busy", "aria-hidden", "class", "data-state", "data-upload-state", "src", "style"],
     });
     timeout = view.setTimeout(() => finish({ status: "TIMEOUT" }), Math.max(1, timeoutMs));
     check();
@@ -1333,7 +1356,7 @@ export async function waitForComposerAttachmentReady(
       subtree: true,
       childList: true,
       attributes: true,
-      attributeFilter: ["aria-busy", "aria-hidden", "class", "data-state", "disabled", "src", "style"],
+      attributeFilter: ["aria-busy", "aria-hidden", "class", "data-state", "data-upload-state", "disabled", "src", "style"],
     });
     timeout = view.setTimeout(() => finish({ status: "TIMEOUT" }), timeoutMs);
     check();

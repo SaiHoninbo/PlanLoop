@@ -484,11 +484,16 @@ describe("one-click clipboard image command", () => {
           tile.setAttribute("role", "group");
           tile.className = "group/file-tile";
           const image = fixture.dom.window.document.createElement("img");
-          image.src = "https://chatgpt.com/backend-api/estuary/content?id=fixture";
+          image.src = "blob:fixture-image-preview";
+          tile.dataset.uploadState = "uploading";
           tile.append(image);
           fixture.input.closest("form")?.append(tile);
+          fixture.dom.window.setTimeout(() => { fixture.send.disabled = false; }, 50);
+          fixture.dom.window.setTimeout(() => {
+            image.src = "https://chatgpt.com/backend-api/estuary/content?id=fixture";
+            tile.dataset.uploadState = "complete";
+          }, 150);
         }, 100);
-        fixture.dom.window.setTimeout(() => { fixture.send.disabled = false; }, 150);
         return true;
       }),
     });
@@ -497,7 +502,9 @@ describe("one-click clipboard image command", () => {
       attachmentTimeoutMs: 500,
       sendTimeoutMs: 500,
     });
-    await vi.advanceTimersByTimeAsync(8_000);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(submitCount).toBe(0);
+    await vi.advanceTimersByTimeAsync(2_000);
 
     await expect(pending).resolves.toEqual({ status: "SENT" });
     expect(read).not.toHaveBeenCalled();
@@ -563,6 +570,7 @@ describe("one-click clipboard image command", () => {
           const tile = fixture.dom.window.document.createElement("div");
           tile.setAttribute("role", "group");
           tile.className = "group/file-tile";
+          tile.dataset.uploadState = "complete";
           const image = fixture.dom.window.document.createElement("img");
           image.src = "blob:late-outside-shell";
           tile.append(image);
@@ -602,6 +610,7 @@ describe("one-click clipboard image command", () => {
           const tile = fixture.dom.window.document.createElement("div");
           tile.setAttribute("role", "group");
           tile.className = "group/file-tile";
+          tile.dataset.uploadState = "complete";
           const image = fixture.dom.window.document.createElement("img");
           image.src = "blob:late-nine-second-tile";
           tile.append(image);
@@ -670,6 +679,7 @@ describe("one-click clipboard image command", () => {
         const tile = fixture.dom.window.document.createElement("div");
         tile.setAttribute("role", "group");
         tile.className = "group/file-tile";
+        tile.dataset.uploadState = "complete";
         const image = fixture.dom.window.document.createElement("img");
         image.src = "blob:host-paste-event-image";
         tile.append(image);
@@ -1089,7 +1099,8 @@ describe("one-click clipboard image command", () => {
     expect(sendClick).toHaveBeenCalledTimes(1);
   });
 
-  it("sends a positively accepted image while upload is still busy", async () => {
+  it("waits for the image upload state to settle before sending once", async () => {
+    vi.useFakeTimers();
     const fixture = commandFixture();
     fixture.send.disabled = false;
     let uploadCompleted = false;
@@ -1097,23 +1108,27 @@ describe("one-click clipboard image command", () => {
       const preview = fixture.dom.window.document.createElement("div");
       preview.dataset.attachmentId = "busy-image";
       preview.dataset.mimeType = "image/png";
-      preview.setAttribute("aria-busy", "true");
+      preview.dataset.uploadState = "uploading";
       fixture.input.closest("form")!.append(preview);
       fixture.dom.window.setTimeout(() => {
         uploadCompleted = true;
-        preview.removeAttribute("aria-busy");
         preview.dataset.uploadState = "complete";
-      }, 500);
+      }, 100);
     });
     const sendClick = vi.fn();
     fixture.send.addEventListener("click", sendClick);
 
-    const result = await executeClipboardCommand(fixture.dom.window.document, "send", null, false, {
+    const pending = executeClipboardCommand(fixture.dom.window.document, "send", null, false, {
       read: async () => [imageItem(fixture.dom)],
     }, { attachmentTimeoutMs: 250, sendTimeoutMs: 250 });
 
-    expect(result).toEqual({ status: "SENT" });
+    await vi.advanceTimersByTimeAsync(50);
     expect(uploadCompleted).toBe(false);
+    expect(sendClick).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    await expect(pending).resolves.toEqual({ status: "SENT" });
+    expect(uploadCompleted).toBe(true);
     expect(sendClick).toHaveBeenCalledTimes(1);
     expect(fixture.assignedFiles).toHaveLength(1);
   });
@@ -1287,7 +1302,7 @@ describe("one-click clipboard image command", () => {
     expect(sendClick).toHaveBeenCalledTimes(1);
   });
 
-  it("uses the enabled native send control while the same pasted-text card still shows processing", async () => {
+  it("waits for the pasted-text card to finish processing even when native Send enables early", async () => {
     vi.useFakeTimers();
     const fixture = commandFixture();
     const read = vi.fn(async () => [textItem(fixture.dom, "fallback must not run")]);
@@ -1305,6 +1320,7 @@ describe("one-click clipboard image command", () => {
         pasteCalls += 1;
         fixture.input.closest("form")!.append(card);
         fixture.dom.window.setTimeout(() => { fixture.send.disabled = false; }, 80);
+        fixture.dom.window.setTimeout(() => { card.removeAttribute("aria-busy"); }, 180);
         return true;
       }),
     });
@@ -1312,10 +1328,12 @@ describe("one-click clipboard image command", () => {
     const pending = executeClipboardCommand(fixture.dom.window.document, "send", null, false, { read }, {
       nativePastedTextSendTimeoutMs: 400,
     });
-    await vi.advanceTimersByTimeAsync(250);
+    await vi.advanceTimersByTimeAsync(120);
+    expect(sendClick).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(500);
 
     await expect(pending).resolves.toEqual({ status: "SENT" });
-    expect(card.getAttribute("aria-busy")).toBe("true");
+    expect(card.getAttribute("aria-busy")).toBeNull();
     expect(pasteCalls).toBe(1);
     expect(read).not.toHaveBeenCalled();
     expect(sendClick).toHaveBeenCalledTimes(1);
@@ -1527,7 +1545,7 @@ describe("one-click clipboard image command", () => {
     },
   );
 
-  it("does not resume a timed-out custom image send as a second-click retry", async () => {
+  it("does not retry a custom image send when the upload never becomes ready", async () => {
     vi.useFakeTimers();
     const fixture = commandFixture();
     let attachChanges = 0;
@@ -1547,7 +1565,7 @@ describe("one-click clipboard image command", () => {
       sendTimeoutMs: 40,
     });
     await vi.advanceTimersByTimeAsync(100);
-    await expect(first).resolves.toEqual({ status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
+    await expect(first).resolves.toEqual({ status: "BLOCKED", reason: "ATTACHMENT_NOT_READY" });
     expect(attachChanges).toBe(1);
     fixture.send.disabled = false;
 

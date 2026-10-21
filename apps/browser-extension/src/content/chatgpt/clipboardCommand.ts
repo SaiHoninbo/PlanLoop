@@ -643,12 +643,37 @@ async function finishNativeMutation(
       || !isNativeComposerPastedTextCardCurrent(document, nativeAttachmentObservation, currentCard)) {
       return finishResult(options.diagnostics, { status: "BLOCKED", reason: "ATTACHMENT_NOT_READY" });
     }
-    // ChatGPT's native Send control is authoritative for submission readiness.
-    // Its pasted-text card can keep a busy/progress marker (or be re-rendered)
-    // after Send is enabled, so card stability must not veto a ready host send.
-    // Keep the exact route/composer, unique current card, semantic identity,
-    // and error checks below before submitting once.
-    effectivePastedTextCardIndicator = currentCard;
+    // A visible native Send control can become enabled before ChatGPT finishes
+    // processing the pasted-text attachment. Wait for the existing card
+    // readiness contract within this transaction's original deadline before
+    // looking for Send; a timeout or stale transaction preserves the draft.
+    const cardReadyTimeoutMs = remainingNativePastedTextSendMs(
+      transactionStartedAt ?? Date.now(),
+      options,
+    );
+    if (cardReadyTimeoutMs <= 0) {
+      return finishResult(options.diagnostics, { status: "BLOCKED", reason: "ATTACHMENT_NOT_READY" });
+    }
+    const cardReady = await waitForPastedTextCardReadyWithDiagnostics(
+      document,
+      nativeAttachmentObservation,
+      currentCard,
+      cardReadyTimeoutMs,
+      options.diagnostics,
+    );
+    if (cardReady.status !== "READY"
+      || !cardReady.indicator
+      || !isNativeComposerPastedTextCardStable(
+        document,
+        nativeAttachmentObservation,
+        cardReady.indicator,
+      )) {
+      const reason = isComposerActivationCurrent(document, binding)
+        ? "ATTACHMENT_NOT_READY"
+        : "SEND_UNAVAILABLE";
+      return finishResult(options.diagnostics, { status: "BLOCKED", reason });
+    }
+    effectivePastedTextCardIndicator = cardReady.indicator;
     const readyCardIdentity = nativePastedTextCardIdentity(effectivePastedTextCardIndicator) ?? undefined;
     if ((expectedPastedTextCardIdentity !== undefined
         && readyCardIdentity !== undefined
@@ -656,6 +681,7 @@ async function finishNativeMutation(
       || !isNativeComposerPastedTextCardCurrent(document, nativeAttachmentObservation, effectivePastedTextCardIndicator)) {
       return finishResult(options.diagnostics, { status: "BLOCKED", reason: "ATTACHMENT_NOT_READY" });
     }
+    pastedTextCard = { nativeAttachmentObservation, indicator: effectivePastedTextCardIndicator };
     recordCommandDiagnostic(options.diagnostics, "native_probe", { resultCode: "CARD_PRESENT" });
     expectedPastedTextCardIdentity = readyCardIdentity ?? expectedPastedTextCardIdentity;
   } else if (mode === "fill") {
@@ -716,6 +742,7 @@ async function finishNativeMutation(
       return finishResult(options.diagnostics, { status: "BLOCKED", reason: "SEND_UNAVAILABLE" });
     }
     effectivePastedTextCardIndicator = currentCard;
+    if (pastedTextCard) pastedTextCard = { ...pastedTextCard, indicator: currentCard };
   }
   if (pastedTextCard
     && !isComposerActivationCurrent(document, binding)) {

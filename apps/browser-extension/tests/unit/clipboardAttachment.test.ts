@@ -181,6 +181,23 @@ describe("clipboard attachment host seam", () => {
     expect(isNativeComposerImageAccepted(dom.window.document, observation, imageElement)).toBe(true);
   });
 
+  it("does not treat a local image preview as uploaded until the tile reports completion", () => {
+    const { dom } = fixture();
+    const binding = captureComposerActivationBinding(dom.window.document)!;
+    const observation = captureNativeAttachmentObservation(dom.window.document, binding)!;
+    const tile = dom.window.document.createElement("div");
+    tile.setAttribute("role", "group");
+    tile.className = "group/file-tile";
+    const imageElement = dom.window.document.createElement("img");
+    imageElement.src = "blob:https://chatgpt.com/local-preview";
+    tile.append(imageElement);
+    dom.window.document.querySelector("form")!.append(tile);
+
+    expect(isNativeComposerImageAccepted(dom.window.document, observation, imageElement)).toBe(false);
+    tile.dataset.uploadState = "complete";
+    expect(isNativeComposerImageAccepted(dom.window.document, observation, imageElement)).toBe(true);
+  });
+
   it("does not treat a new native file tile under chat history as the active image", () => {
     const { dom } = fixture();
     const binding = captureComposerActivationBinding(dom.window.document)!;
@@ -308,24 +325,38 @@ describe("clipboard attachment host seam", () => {
     expect((await waitForComposerAttachmentReady(dom.window.document, attempt.receipt, 250)).status).toBe("READY");
   });
 
-  it("accepts a positively identified image while upload remains busy", async () => {
+  it("waits for the image upload marker to clear before accepting its preview", async () => {
+    vi.useFakeTimers();
     const { dom, input } = fixture();
+    let uploadCompleted = false;
     input.addEventListener("change", () => {
       const preview = dom.window.document.createElement("div");
       preview.dataset.attachmentId = "accepted-before-upload-complete";
       preview.dataset.mimeType = "image/png";
-      preview.setAttribute("aria-busy", "true");
+      preview.dataset.uploadState = "uploading";
       input.closest("form")!.append(preview);
+      dom.window.setTimeout(() => {
+        uploadCompleted = true;
+        preview.dataset.uploadState = "complete";
+      }, 35);
     });
     const binding = captureComposerActivationBinding(dom.window.document)!;
     const attempt = attachClipboardImages(dom.window.document, binding, [image(dom)]);
     expect(attempt.status).toBe("ATTACHED");
     if (attempt.status !== "ATTACHED") throw new Error("expected attachment receipt");
 
-    const accepted = await waitForComposerImageAccepted(dom.window.document, attempt.receipt, 250);
+    let settled = false;
+    const acceptedPromise = waitForComposerImageAccepted(dom.window.document, attempt.receipt, 250)
+      .then(result => { settled = true; return result; });
+    await vi.advanceTimersByTimeAsync(25);
+    expect(settled).toBe(false);
+    expect(uploadCompleted).toBe(false);
+    await vi.advanceTimersByTimeAsync(100);
+    const accepted = await acceptedPromise;
     expect(accepted.status).toBe("READY");
+    expect(uploadCompleted).toBe(true);
     if (accepted.status === "READY") {
-      expect(accepted.indicator.getAttribute("aria-busy")).toBe("true");
+      expect(accepted.indicator.getAttribute("data-upload-state")).toBe("complete");
     }
   });
 
@@ -407,7 +438,7 @@ describe("clipboard attachment host seam", () => {
     const { dom, input } = fixture();
     input.addEventListener("change", () => {
       const error = dom.window.document.createElement("div");
-      error.dataset.state = "error";
+      error.dataset.uploadState = "error";
       input.closest("form")!.append(error);
     });
     const binding = captureComposerActivationBinding(dom.window.document)!;
