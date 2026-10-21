@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { createHash } from "node:crypto";
 
-const allowed = new Set(["content.js", "gemini.js", "background.js", "offscreen.js", "offscreen.html", "sidepanel.js", "sidepanel.css", "sidepanel.html", "shared-discussionProtocol.js", "manifest.json", "icon16.png", "icon48.png", "icon128.png"]);
+const allowed = new Set(["content.js", "gemini.js", "background.js", "offscreen.js", "offscreen.html", "sidepanel.js", "sidepanel.css", "sidepanel.html", "shared-quickActionMutations.js", "manifest.json", "icon16.png", "icon48.png", "icon128.png"]);
 const files = (await fs.readdir("dist")).sort();
 for (const file of files) if (!allowed.has(file)) throw new Error(`Unexpected build output: ${file}`);
 for (const expected of allowed) if (!files.includes(expected)) throw new Error(`Missing build output: ${expected}`);
