@@ -427,7 +427,7 @@ describe("GitHub Actions deployment custody producer", () => {
     expect(fixture.custodyStore.record).not.toHaveBeenCalled();
   });
 
-  it("accepts a scoped staging push token only with matching Railway and GitHub deployment evidence", async () => {
+  it("accepts a scoped staging push only when its commit and tree match the live Railway runtime", async () => {
     const fixture = await producerFixture();
     const producer = new GitHubActionsDeploymentCustodyProducer({
       trust: stagingTrust,
@@ -440,14 +440,9 @@ describe("GitHub Actions deployment custody producer", () => {
     });
     const token = await signedToken(fixture.privateKey, fixture.now, { event_name: "push" }, stagingTrust);
 
-    const record = await producer.recordFromOidcToken(token, deploymentEvidence);
+    const record = await producer.recordFromOidcToken(token);
 
-    expect(fixture.deploymentStatusResolver.verify).toHaveBeenCalledWith({
-      ...deploymentEvidence,
-      sourceCommit,
-      ref: stagingRef,
-      environment: "staging",
-    });
+    expect(fixture.deploymentStatusResolver.verify).not.toHaveBeenCalled();
     expect(fixture.custodyStore.record).toHaveBeenCalledWith(expect.objectContaining({
       organizationId: stagingTrust.organizationId,
       deploymentId: "railway-staging-deployment-id",
@@ -457,6 +452,48 @@ describe("GitHub Actions deployment custody producer", () => {
       sourceTree,
     }));
     expect(record.environment).toBe("staging");
+  });
+
+  it("rejects a deployment_status token under staging trust", async () => {
+    const fixture = await producerFixture();
+    const producer = new GitHubActionsDeploymentCustodyProducer({
+      trust: stagingTrust,
+      keyResolver: fixture.keyResolver,
+      sourceTreeResolver: fixture.sourceTreeResolver,
+      deploymentStatusResolver: fixture.deploymentStatusResolver,
+      runtimeDeploymentIdentity: stagingRuntimeIdentity,
+      custodyStore: fixture.custodyStore,
+      now: () => fixture.now,
+    });
+    const token = await signedToken(fixture.privateKey, fixture.now, { event_name: "deployment_status" }, stagingTrust);
+
+    await expect(producer.recordFromOidcToken(token)).rejects.toMatchObject({
+      code: "DEPLOYMENT_CUSTODY_OIDC_REJECTED",
+      httpStatus: 401,
+    });
+    expect(fixture.deploymentStatusResolver.verify).not.toHaveBeenCalled();
+    expect(fixture.custodyStore.record).not.toHaveBeenCalled();
+  });
+
+  it("rejects caller-supplied GitHub deployment IDs for staging", async () => {
+    const fixture = await producerFixture();
+    const producer = new GitHubActionsDeploymentCustodyProducer({
+      trust: stagingTrust,
+      keyResolver: fixture.keyResolver,
+      sourceTreeResolver: fixture.sourceTreeResolver,
+      deploymentStatusResolver: fixture.deploymentStatusResolver,
+      runtimeDeploymentIdentity: stagingRuntimeIdentity,
+      custodyStore: fixture.custodyStore,
+      now: () => fixture.now,
+    });
+    const token = await signedToken(fixture.privateKey, fixture.now, { event_name: "push" }, stagingTrust);
+
+    await expect(producer.recordFromOidcToken(token, deploymentEvidence)).rejects.toMatchObject({
+      code: "DEPLOYMENT_CUSTODY_GITHUB_STATUS_UNEXPECTED",
+      httpStatus: 400,
+    });
+    expect(fixture.deploymentStatusResolver.verify).not.toHaveBeenCalled();
+    expect(fixture.custodyStore.record).not.toHaveBeenCalled();
   });
 
   it("rejects a token whose signature is not from the GitHub Actions JWKS key", async () => {
@@ -550,7 +587,7 @@ describe("GitHub Actions deployment custody producer", () => {
     })).toBeNull();
   });
 
-  it("exposes no caller-supplied custody fields on the producer endpoint", async () => {
+  it("accepts status lookup IDs or an empty staging request, but no caller-supplied custody fields", async () => {
     const record = createDeploymentCustodyRecord(trust.organizationId, {
       deploymentId: "railway-deployment-id",
       environment: "production",
@@ -562,9 +599,9 @@ describe("GitHub Actions deployment custody producer", () => {
       imageDigest: null,
       runtimeManifestDigest: null,
     });
-    const recordFromOidcToken = vi.fn(async (token: string, evidence: typeof deploymentEvidence) => {
+    const recordFromOidcToken = vi.fn(async (token: string, evidence?: typeof deploymentEvidence) => {
       expect(token).toBe("signed-github-token");
-      expect(evidence).toEqual(deploymentEvidence);
+      if (evidence !== undefined) expect(evidence).toEqual(deploymentEvidence);
       return record;
     });
     const app = buildCloudApp({
@@ -584,13 +621,14 @@ describe("GitHub Actions deployment custody producer", () => {
     expect(recordFromOidcToken).toHaveBeenCalledTimes(1);
     expect(recordFromOidcToken).toHaveBeenCalledWith("signed-github-token", deploymentEvidence);
 
-    const missingDeploymentEvidence = await app.inject({
+    const stagingRequest = await app.inject({
       method: "POST",
       url: "/v1/runtime/deployment-custody/record",
       headers: { authorization: "Bearer signed-github-token" },
     });
-    expect(missingDeploymentEvidence.statusCode).toBe(400);
-    expect(recordFromOidcToken).toHaveBeenCalledTimes(1);
+    expect(stagingRequest.statusCode).toBe(201);
+    expect(recordFromOidcToken).toHaveBeenCalledTimes(2);
+    expect(recordFromOidcToken).toHaveBeenLastCalledWith("signed-github-token", undefined);
 
     const callerSuppliedEvidence = await app.inject({
       method: "POST",
@@ -599,6 +637,15 @@ describe("GitHub Actions deployment custody producer", () => {
       payload: { imageDigest: "sha256:caller-asserted" },
     });
     expect(callerSuppliedEvidence.statusCode).toBe(400);
-    expect(recordFromOidcToken).toHaveBeenCalledTimes(1);
+    expect(recordFromOidcToken).toHaveBeenCalledTimes(2);
+
+    const partialStatusLookup = await app.inject({
+      method: "POST",
+      url: "/v1/runtime/deployment-custody/record",
+      headers: { authorization: "Bearer signed-github-token", "content-type": "application/json" },
+      payload: { deploymentId: "987654321" },
+    });
+    expect(partialStatusLookup.statusCode).toBe(400);
+    expect(recordFromOidcToken).toHaveBeenCalledTimes(2);
   });
 });

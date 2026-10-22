@@ -48,7 +48,7 @@ export interface GitHubCommitTreeResolver {
 }
 
 export interface DeploymentCustodyProducer {
-  recordFromOidcToken(token: string, evidence: GitHubDeploymentStatusEvidence): Promise<DeploymentCustodyRecord>;
+  recordFromOidcToken(token: string, evidence?: GitHubDeploymentStatusEvidence): Promise<DeploymentCustodyRecord>;
 }
 
 export function githubActionsDeploymentCustodyTrustFromEnvironment(
@@ -113,8 +113,7 @@ function deploymentCustodyIdempotencyKey(input: {
   runId: string;
   runAttempt: string;
   deploymentId: string;
-  githubDeploymentId: string;
-  githubDeploymentStatusId: string;
+  githubDeploymentEvidence: GitHubDeploymentStatusEvidence | null;
   sourceCommit: string;
 }): string {
   const digest = createHash("sha256").update(JSON.stringify({ schemaVersion: 1, ...input })).digest("hex");
@@ -123,10 +122,13 @@ function deploymentCustodyIdempotencyKey(input: {
 
 /**
  * Records only evidence from a signature-verified GitHub Actions OIDC token,
- * a current matching Cloud runtime deployment, an independently read-back
- * successful GitHub deployment status, and a configured trusted source-tree
- * resolver. Build artifacts, image digests, diffs, and manifests stay absent
- * until authoritative producers for those values are connected.
+ * a current matching Cloud runtime deployment, and a configured trusted
+ * source-tree resolver. Production additionally requires independently
+ * read-back GitHub deployment status evidence. Staging binds the signed push
+ * directly to the live Railway runtime identity, because Railway does not
+ * publish GitHub deployment records for this service. Build artifacts, image
+ * digests, diffs, and manifests stay absent until authoritative producers for
+ * those values are connected.
  */
 export class GitHubActionsDeploymentCustodyProducer implements DeploymentCustodyProducer {
   constructor(private readonly options: {
@@ -139,7 +141,7 @@ export class GitHubActionsDeploymentCustodyProducer implements DeploymentCustody
     now?: () => number;
   }) {}
 
-  async recordFromOidcToken(token: string, evidence: GitHubDeploymentStatusEvidence): Promise<DeploymentCustodyRecord> {
+  async recordFromOidcToken(token: string, evidence?: GitHubDeploymentStatusEvidence): Promise<DeploymentCustodyRecord> {
     if (typeof token !== "string" || token.length === 0 || token.length > 16_384) {
       throw reject("DEPLOYMENT_CUSTODY_OIDC_REJECTED", "a bounded GitHub Actions OIDC token is required");
     }
@@ -196,12 +198,10 @@ export class GitHubActionsDeploymentCustodyProducer implements DeploymentCustody
       || boundedClaimText(payload.ref, 256) !== this.options.trust.ref
       || boundedClaimText(payload.workflow_ref, 512) !== this.options.trust.workflowRef
       || boundedClaimText(payload.environment, 128) !== this.options.trust.environment
-      // The staging workflow runs on push because GitHub only runs
-      // deployment_status workflows when their file exists on the default
-      // branch. Cloud still independently verifies the successful Railway
-      // GitHub deployment status and the live Railway runtime identity below.
-      || (boundedClaimText(payload.event_name, 128) !== "deployment_status"
-        && !(this.options.trust.environment === "staging" && boundedClaimText(payload.event_name, 128) === "push"))
+      // Staging uses a push workflow and binds it to the current Railway
+      // runtime identity. Production uses deployment_status and independently
+      // reads the successful GitHub deployment status below.
+      || boundedClaimText(payload.event_name, 128) !== (this.options.trust.environment === "staging" ? "push" : "deployment_status")
       || !sourceCommit
       || !/^[a-f0-9]{40}$/.test(sourceCommit)
       || !runId
@@ -241,19 +241,23 @@ export class GitHubActionsDeploymentCustodyProducer implements DeploymentCustody
       throw reject("DEPLOYMENT_CUSTODY_RUNTIME_IDENTITY_MISMATCH", "the running Cloud deployment does not match the verified GitHub Actions job", 409);
     }
 
-    try {
-      if (!this.options.deploymentStatusResolver) throw new Error("trusted GitHub deployment status resolver is not configured");
-      await this.options.deploymentStatusResolver.verify({
-        ...evidence,
-        sourceCommit,
-        ref: this.options.trust.ref,
-        environment: this.options.trust.environment,
-      });
-    } catch (error) {
-      if (error && typeof error === "object" && (error as { kind?: unknown }).kind === "MISMATCH") {
-        throw reject("DEPLOYMENT_CUSTODY_GITHUB_STATUS_MISMATCH", "the GitHub deployment status does not match the running Cloud deployment", 409);
+    if (this.options.trust.environment === "production") {
+      try {
+        if (!evidence || !this.options.deploymentStatusResolver) throw new Error("trusted GitHub deployment status resolver is not configured");
+        await this.options.deploymentStatusResolver.verify({
+          ...evidence,
+          sourceCommit,
+          ref: this.options.trust.ref,
+          environment: this.options.trust.environment,
+        });
+      } catch (error) {
+        if (error && typeof error === "object" && (error as { kind?: unknown }).kind === "MISMATCH") {
+          throw reject("DEPLOYMENT_CUSTODY_GITHUB_STATUS_MISMATCH", "the GitHub deployment status does not match the running Cloud deployment", 409);
+        }
+        throw reject("DEPLOYMENT_CUSTODY_GITHUB_STATUS_UNPROVEN", "the trusted GitHub deployment status is unavailable", 503);
       }
-      throw reject("DEPLOYMENT_CUSTODY_GITHUB_STATUS_UNPROVEN", "the trusted GitHub deployment status is unavailable", 503);
+    } else if (evidence) {
+      throw reject("DEPLOYMENT_CUSTODY_GITHUB_STATUS_UNEXPECTED", "staging deployment status is derived from the verified live Railway runtime", 400);
     }
 
     let sourceTree: string;
@@ -276,8 +280,7 @@ export class GitHubActionsDeploymentCustodyProducer implements DeploymentCustody
         runId,
         runAttempt,
         deploymentId: identity.deploymentId,
-        githubDeploymentId: evidence.deploymentId,
-        githubDeploymentStatusId: evidence.deploymentStatusId,
+        githubDeploymentEvidence: evidence ?? null,
         sourceCommit,
       }),
       deploymentId: identity.deploymentId,

@@ -161,9 +161,9 @@ export async function createProductionServer(
 ) {
   const config = loadRuntimeConfig(env);
   const prisma = createPrismaClient();
-  // The deployment execution owner writes custody through this existing
-  // append-only AuditEvent adapter; the HTTP app receives it only for redacted
-  // readback and never exposes a custody write route.
+  // This append-only AuditEvent adapter persists custody created by the
+  // server-wired GitHub Actions OIDC producer. The HTTP app also exposes a
+  // separate redacted readback route.
   const deploymentCustody = new PrismaDeploymentCustodyStore(prisma);
   const approvedDeploymentIdentity = new PrismaApprovedDeploymentIdentityStore(prisma);
   const runtimeBuildIdentity = await readRuntimeBuildIdentityArtifact(new URL("./runtime-build-identity.json", import.meta.url));

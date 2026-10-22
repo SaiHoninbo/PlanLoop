@@ -3933,21 +3933,24 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     }
   });
 
-  // Deployment custody is an evidence readback only.  The deployment/runtime
-  // producer route accepts only GitHub deployment/status lookup IDs plus a
-  // verified GitHub Actions OIDC token. Cloud reads the status back from
-  // GitHub and derives deployment identity from this runtime; caller-supplied
-  // custody evidence is never accepted.
+  // Deployment custody accepts a verified GitHub Actions OIDC token. For
+  // production, GitHub deployment/status IDs are lookup keys that Cloud reads
+  // back independently. Staging supplies no deployment IDs: Cloud binds the
+  // signed push to its current Railway runtime identity and resolves the Git
+  // tree itself. Caller-supplied custody fields are never accepted.
   app.post("/v1/runtime/deployment-custody/record", async (request, reply) => {
     reply.header("cache-control", "no-store");
     try {
       if (!dependencies.deploymentCustodyProducer) {
         throw new CloudDomainError("RUNTIME_NOT_READY", "trusted deployment custody production is not configured", 503);
       }
-      const evidence = z.object({
-        deploymentId: z.string().regex(/^[1-9][0-9]{0,15}$/),
-        deploymentStatusId: z.string().regex(/^[1-9][0-9]{0,15}$/),
-      }).strict().parse(request.body);
+      const evidenceInput = z.object({
+        deploymentId: z.string().regex(/^[1-9][0-9]{0,15}$/).optional(),
+        deploymentStatusId: z.string().regex(/^[1-9][0-9]{0,15}$/).optional(),
+      }).strict().refine(input => (input.deploymentId === undefined) === (input.deploymentStatusId === undefined)).parse(request.body ?? {});
+      const evidence = evidenceInput.deploymentId === undefined
+        ? undefined
+        : { deploymentId: evidenceInput.deploymentId, deploymentStatusId: evidenceInput.deploymentStatusId! };
       const record = await dependencies.deploymentCustodyProducer.recordFromOidcToken(bearer(request), evidence);
       return reply.code(201).send(record);
     } catch (error) {
