@@ -31,6 +31,7 @@ jobs:
           trap 'rm -f "${response_file}"' EXIT
           oidc_token=""
           oidc_token_issued_at=0
+          oidc_rejection_started_at=0
 
           for attempt in $(seq 1 150); do
             now="$(date +%s)"
@@ -65,6 +66,9 @@ jobs:
             if [[ ! "${error_code}" =~ ^[A-Z][A-Z0-9_]{0,95}$ ]]; then
               error_code="UNKNOWN"
             fi
+            if [[ "${status_code}:${error_code}" != "401:DEPLOYMENT_CUSTODY_OIDC_REJECTED" ]]; then
+              oidc_rejection_started_at=0
+            fi
             case "${status_code}:${error_code}" in
               404:*)
                 echo "The new custody route is not live yet; retrying." >&2
@@ -80,8 +84,14 @@ jobs:
                 exit 1
                 ;;
               401:DEPLOYMENT_CUSTODY_OIDC_REJECTED)
-                echo "Cloud rejected the GitHub Actions OIDC trust binding." >&2
-                exit 1
+                if [[ "${oidc_rejection_started_at}" == "0" ]]; then
+                  oidc_rejection_started_at="${now}"
+                fi
+                if (( now - oidc_rejection_started_at >= 300 )); then
+                  echo "Cloud continued rejecting the GitHub Actions OIDC trust binding after the 5-minute deployment handoff window." >&2
+                  exit 1
+                fi
+                echo "Cloud may still be serving the previous deployment; retrying OIDC for up to 5 minutes." >&2
                 ;;
               *)
                 echo "Cloud custody write returned HTTP ${status_code}${error_code:+ (${error_code})}." >&2
