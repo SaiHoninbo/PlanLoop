@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { Prisma, type PrismaClient } from "@prisma/client";
 import {
+  MAX_CLOUD_OBSERVED_EVENTS_PER_WORKSPACE_UTC_DAY,
   MAX_RUNTIME_REPORTED_EVENTS_PER_SESSION,
   PlatformCapabilityUsageAnalyticsService,
 } from "../src/platformCapabilityUsageAnalyticsService.js";
@@ -17,7 +18,7 @@ function knownRequestError(code: string): Error {
   return new Prisma.PrismaClientKnownRequestError("unique conflict", { code, clientVersion: "6.19.3" });
 }
 
-function createFakePrisma(groupResults: unknown[] = []) {
+function createFakePrisma(groupResults: unknown[] = [], workspaceEventCountOffset = 0) {
   const events: Array<Record<string, any>> = [];
   const groupByQueries: Array<Record<string, any>> = [];
   const advisoryLockTails = new Map<string, Promise<void>>();
@@ -55,10 +56,15 @@ function createFakePrisma(groupResults: unknown[] = []) {
         return data;
       },
       findUnique: async ({ where }: any) => events.find(event => event.sourceEventKey === where.sourceEventKey) ?? null,
-      count: async ({ where }: any) => events.filter(event => event.sessionId === where.sessionId
-        && event.organizationId === where.organizationId
-        && event.workspaceId === where.workspaceId
-        && event.occurredAt >= where.occurredAt.gte).length,
+      count: async ({ where }: any) => {
+        const matchingEvents = events.filter(event => event.organizationId === where.organizationId
+          && event.workspaceId === where.workspaceId
+          && (where.sessionId === undefined || event.sessionId === where.sessionId)
+          && (where.source?.in === undefined || where.source.in.includes(event.source))
+          && event.occurredAt >= where.occurredAt.gte
+          && (where.occurredAt.lt === undefined || event.occurredAt < where.occurredAt.lt));
+        return matchingEvents.length + (where.sessionId === undefined ? workspaceEventCountOffset : 0);
+      },
       groupBy: async (query: Record<string, any>) => {
         groupByQueries.push(query);
         return whereSourceFilter(query.where, groupResults);
@@ -361,5 +367,62 @@ describe("PlatformCapabilityUsageAnalyticsService", () => {
     expect(recommendationEvents).toHaveLength(2);
     expect(recommendationEvents.map(event => event.requestId)).toEqual([null, null]);
     expect(new Set(recommendationEvents.map(event => event.sourceEventKey)).size).toBe(2);
+  });
+
+  it("atomically bounds Cloud-observed events per workspace and UTC day while allowing retries at the limit", async () => {
+    const { prisma, events } = createFakePrisma([], MAX_CLOUD_OBSERVED_EVENTS_PER_WORKSPACE_UTC_DAY - 2);
+    const service = new PlatformCapabilityUsageAnalyticsService(prisma);
+    const firstInput = {
+      organizationId: ORGANIZATION_ID,
+      workspaceId: WORKSPACE_ID,
+      capabilityId: "CLOUD_SYNC",
+      operationId: "projects.project_create",
+      eventType: "USED" as const,
+      result: "SUCCEEDED" as const,
+      actorUserId: ACTOR_ID,
+      requestId: "cloud-quota-first-request",
+      now: NOW,
+    };
+    const first = await service.recordCloudRuntimeEvent(firstInput);
+    const writes = await Promise.allSettled(Array.from({ length: 20 }, (_, index) => service.recordCloudRuntimeEvent({
+      ...firstInput,
+      requestId: `cloud-quota-request-${index}`,
+    })));
+
+    expect(writes.filter(result => result.status === "fulfilled")).toHaveLength(1);
+    expect(writes.filter(result => result.status === "rejected")).toHaveLength(19);
+    expect(writes.filter(result => result.status === "rejected").every(result =>
+      result.status === "rejected" && (result.reason as { code?: string }).code === "CAPABILITY_USAGE_WORKSPACE_DAILY_QUOTA_EXCEEDED",
+    )).toBe(true);
+    await expect(service.recordCloudRuntimeEvent(firstInput)).resolves.toMatchObject({ eventId: first.eventId, idempotent: true });
+    await expect(service.recordCloudRuntimeEvent({ ...firstInput, requestId: "cloud-quota-over-limit" }))
+      .rejects.toMatchObject({ code: "CAPABILITY_USAGE_WORKSPACE_DAILY_QUOTA_EXCEEDED", httpStatus: 429 });
+    expect(events).toHaveLength(2);
+  });
+
+  it("returns recommendations when the workspace daily analytics ledger is full", async () => {
+    const { prisma, events } = createFakePrisma([{
+      source: "PLANLOOP_CLOUD_RUNTIME",
+      capabilityId: "LOCAL_REPO_READONLY",
+      _count: { _all: 2 },
+      _max: { occurredAt: new Date(NOW - 60_000) },
+    }], MAX_CLOUD_OBSERVED_EVENTS_PER_WORKSPACE_UTC_DAY);
+    const service = new PlatformCapabilityUsageAnalyticsService(prisma, async () => true);
+
+    const result = await service.recommendWorkspaceCapabilities({
+      organizationId: ORGANIZATION_ID,
+      workspaceId: WORKSPACE_ID,
+      actorUserId: ACTOR_ID,
+      requestId: "recommendation-ledger-full",
+      enabledCapabilityIds: [],
+      now: NOW,
+    });
+
+    expect(result.recommendations).toEqual([{
+      capabilityId: "LOCAL_REPO_READONLY",
+      unmetDemandCount: 2,
+      lastUnmetAt: new Date(NOW - 60_000).toISOString(),
+    }]);
+    expect(events).toEqual([]);
   });
 });

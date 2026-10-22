@@ -319,14 +319,33 @@ describe("platform capability runtime usage analytics API", () => {
   it("serves analytics and records recommendations only through workspace administration", async () => {
     const { app, humanToken, recommendationCalls } = await createApp();
     const analytics = await app.inject({ method: "GET", url: "/v1/workspaces/" + WORKSPACE_ID + "/capabilities/analytics?windowDays=7", headers: { authorization: `Bearer ${humanToken}` } });
-    const recommendations = await app.inject({ method: "POST", url: "/v1/workspaces/" + WORKSPACE_ID + "/capabilities/recommendations", headers: { authorization: `Bearer ${humanToken}` }, payload: {} });
-    const repeatedRecommendations = await app.inject({ method: "POST", url: "/v1/workspaces/" + WORKSPACE_ID + "/capabilities/recommendations", headers: { authorization: `Bearer ${humanToken}` }, payload: {} });
+    const recommendations = await app.inject({
+      method: "POST",
+      url: "/v1/workspaces/" + WORKSPACE_ID + "/capabilities/recommendations",
+      headers: { authorization: `Bearer ${humanToken}`, "request-id": "caller-controlled-request-id" },
+      payload: {},
+    });
+    const repeatedRecommendations = await app.inject({
+      method: "POST",
+      url: "/v1/workspaces/" + WORKSPACE_ID + "/capabilities/recommendations",
+      headers: { authorization: `Bearer ${humanToken}`, "request-id": "caller-controlled-request-id" },
+      payload: {},
+    });
+    const secondApp = await createApp();
+    const independentInstanceRecommendation = await secondApp.app.inject({
+      method: "POST",
+      url: "/v1/workspaces/" + WORKSPACE_ID + "/capabilities/recommendations",
+      headers: { authorization: `Bearer ${secondApp.humanToken}`, "request-id": "caller-controlled-request-id" },
+      payload: {},
+    });
 
     expect(analytics.statusCode).toBe(200);
     expect(analytics.json()).toMatchObject({ source: "CLOUD_APPEND_ONLY_USAGE_EVENTS", windowDays: 7 });
     expect(recommendations.statusCode).toBe(200);
     expect(repeatedRecommendations.statusCode).toBe(200);
+    expect(independentInstanceRecommendation.statusCode).toBe(200);
     expect(recommendationCalls).toHaveLength(2);
+    expect(secondApp.recommendationCalls).toHaveLength(1);
     expect(recommendationCalls[0]).toMatchObject({
       organizationId: ORGANIZATION_ID,
       workspaceId: WORKSPACE_ID,
@@ -343,6 +362,11 @@ describe("platform capability runtime usage analytics API", () => {
     });
     expect((recommendationCalls[0] as Record<string, unknown>).requestId)
       .not.toBe((recommendationCalls[1] as Record<string, unknown>).requestId);
+    expect((recommendationCalls[0] as Record<string, unknown>).requestId).not.toBe("caller-controlled-request-id");
+    expect((recommendationCalls[0] as Record<string, unknown>).requestId)
+      .toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu);
+    expect((secondApp.recommendationCalls[0] as Record<string, unknown>).requestId)
+      .not.toBe((recommendationCalls[0] as Record<string, unknown>).requestId);
   });
 
   it("rejects recommendations when the authoritative policy belongs to a different workspace", async () => {

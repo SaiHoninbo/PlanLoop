@@ -923,7 +923,13 @@ function validatedIdentityEmail(identity: ValidatedCloudIdentity): string | null
 }
 
 export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstance {
-  const app = Fastify({ logger: false });
+  const app = Fastify({
+    logger: false,
+    // Analytics idempotency keys must not depend on Fastify's process-local
+    // counter or a caller-provided request-id header.
+    requestIdHeader: false,
+    genReqId: () => randomUUID(),
+  });
   // OAuth token requests use the standards-defined URL-encoded form body. The
   // Cloud app otherwise has no form parser installed and Fastify would reject
   // the request with 415 before the bounded broker can validate it.

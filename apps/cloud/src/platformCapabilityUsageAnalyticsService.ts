@@ -7,6 +7,12 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-
 const CAPABILITY_ID = /^[A-Za-z][A-Za-z0-9._:-]{1,127}$/u;
 const DIGEST = /^[a-f0-9]{64}$/u;
 export const MAX_RUNTIME_REPORTED_EVENTS_PER_SESSION = 1_000;
+export const MAX_CLOUD_OBSERVED_EVENTS_PER_WORKSPACE_UTC_DAY = 10_000;
+
+const CLOUD_OBSERVED_EVENT_SOURCES = [
+  "PLANLOOP_CLOUD_RUNTIME",
+  "CLOUD_CAPABILITY_RECOMMENDATION",
+] as const;
 
 export type PlatformCapabilityUsageEventTypeV1 = "USED" | "UNMET_DEMAND" | "RECOMMENDED";
 export type PlatformCapabilityUsageResultV1 = "SUCCEEDED" | "FAILED" | "DENIED" | "SHOWN";
@@ -370,6 +376,7 @@ export class PlatformCapabilityUsageAnalyticsService {
       .filter(group => Number.isSafeInteger(group._count?._all) && group._count._all > 0 && group._max?.occurredAt instanceof Date && !enabled.has(group.capabilityId))
       .sort((left, right) => right._count._all - left._count._all || left.capabilityId.localeCompare(right.capabilityId));
     const recommendations: Array<{ capabilityId: string; unmetDemandCount: number; lastUnmetAt: string }> = [];
+    let recommendationLedgerFull = false;
     for (const candidate of candidates) {
       if (!this.isCapabilitySelectable || !await this.isCapabilitySelectable(candidate.capabilityId, now)) continue;
       const lastUnmetAt = candidate._max.occurredAt!.toISOString();
@@ -381,25 +388,35 @@ export class PlatformCapabilityUsageAnalyticsService {
         actorUserId: input.actorUserId,
         requestId: input.requestId,
       });
-      await this.writeEvent({
-        organizationId: input.organizationId,
-        workspaceId: input.workspaceId,
-        capabilityId: candidate.capabilityId,
-        runtimeId: "planloop-cloud",
-        operationId: "cloud.capability_recommendation",
-        eventType: "RECOMMENDED",
-        result: "SHOWN",
-        source: "CLOUD_CAPABILITY_RECOMMENDATION",
-        actorUserId: input.actorUserId,
-        sessionId: null,
-        repositoryId: null,
-        goalRef: null,
-        // Recommendation rows intentionally omit the raw request id; the
-        // request remains bound into sourceEventKey for retry idempotency.
-        requestId: null,
-        sourceEventKey,
-        occurredAt: new Date(now),
-      });
+      if (!recommendationLedgerFull) {
+        try {
+          await this.writeEvent({
+            organizationId: input.organizationId,
+            workspaceId: input.workspaceId,
+            capabilityId: candidate.capabilityId,
+            runtimeId: "planloop-cloud",
+            operationId: "cloud.capability_recommendation",
+            eventType: "RECOMMENDED",
+            result: "SHOWN",
+            source: "CLOUD_CAPABILITY_RECOMMENDATION",
+            actorUserId: input.actorUserId,
+            sessionId: null,
+            repositoryId: null,
+            goalRef: null,
+            // Recommendation rows intentionally omit the raw request id; the
+            // request remains bound into sourceEventKey for retry idempotency.
+            requestId: null,
+            sourceEventKey,
+            occurredAt: new Date(now),
+          });
+        } catch (error) {
+          if (!(error instanceof CloudDomainError)
+            || error.code !== "CAPABILITY_USAGE_WORKSPACE_DAILY_QUOTA_EXCEEDED") throw error;
+          // Recommendations remain available when their best-effort analytics
+          // ledger reaches its daily bound.
+          recommendationLedgerFull = true;
+        }
+      }
       recommendations.push({
         capabilityId: candidate.capabilityId,
         unmetDemandCount: candidate._count._all,
@@ -526,6 +543,55 @@ export class PlatformCapabilityUsageAnalyticsService {
           });
           if (sessionEventCount >= MAX_RUNTIME_REPORTED_EVENTS_PER_SESSION) {
             throw new CloudDomainError("CAPABILITY_USAGE_SESSION_QUOTA_EXCEEDED", "runtime event limit for this session has been reached", 429);
+          }
+
+          const created = await tx.platformCapabilityUsageEvent.create({ data: eventData, select: rowSelect });
+          return createdResult(created);
+        });
+      } catch (error) {
+        if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
+          const existing = await db.platformCapabilityUsageEvent.findUnique({
+            where: { sourceEventKey: input.sourceEventKey },
+            select: existingSelect,
+          });
+          if (sameEvent(existing)) return idempotentResult(existing);
+        }
+        throw error;
+      }
+    }
+
+    if (input.sessionId === null && CLOUD_OBSERVED_EVENT_SOURCES.includes(input.source as typeof CLOUD_OBSERVED_EVENT_SOURCES[number])) {
+      const dayStart = new Date(Date.UTC(
+        input.occurredAt.getUTCFullYear(),
+        input.occurredAt.getUTCMonth(),
+        input.occurredAt.getUTCDate(),
+      ));
+      const dayEnd = new Date(dayStart.getTime() + 24 * 60 * 60 * 1_000);
+      const quotaLockKey = `platform-capability-usage-cloud:${input.organizationId}:${input.workspaceId}:${dayStart.toISOString()}`;
+      try {
+        return await db.$transaction(async (tx: any) => {
+          // Serialize Cloud and recommendation appends for this workspace/day
+          // across Cloud instances, then check idempotency before the quota.
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${quotaLockKey}, 0))`;
+          const existing = await tx.platformCapabilityUsageEvent.findUnique({
+            where: { sourceEventKey: input.sourceEventKey },
+            select: existingSelect,
+          });
+          if (existing) {
+            if (sameEvent(existing)) return idempotentResult(existing);
+            throw new CloudDomainError("CAPABILITY_USAGE_EVENT_IDEMPOTENCY_CONFLICT", "Cloud event identity was reused with different content", 409);
+          }
+
+          const workspaceEventCount = await tx.platformCapabilityUsageEvent.count({
+            where: {
+              organizationId: input.organizationId,
+              workspaceId: input.workspaceId,
+              source: { in: CLOUD_OBSERVED_EVENT_SOURCES },
+              occurredAt: { gte: dayStart, lt: dayEnd },
+            },
+          });
+          if (workspaceEventCount >= MAX_CLOUD_OBSERVED_EVENTS_PER_WORKSPACE_UTC_DAY) {
+            throw new CloudDomainError("CAPABILITY_USAGE_WORKSPACE_DAILY_QUOTA_EXCEEDED", "Cloud analytics event limit for this workspace has been reached", 429);
           }
 
           const created = await tx.platformCapabilityUsageEvent.create({ data: eventData, select: rowSelect });
