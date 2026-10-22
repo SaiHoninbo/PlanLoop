@@ -454,6 +454,46 @@ struct CloudDeviceClientTests {
     }
 
     @Test
+    func companionUsageEventUsesSessionCapabilityAndReportsOnlyMappedOperation() async throws {
+        let capabilityToken = "OPAQUE_READONLY_CAPABILITY_CANARY_0123456789"
+        let event = try #require(DesktopCompanionSourceMutationUsageEvent(
+            requestId: "00000000-0000-4000-8000-000000000009",
+            result: .succeeded,
+        ))
+        TraceURLProtocol.reset(
+            statusCode: 201,
+            payload: try JSONSerialization.data(withJSONObject: [
+                "eventId": "00000000-0000-4000-8000-000000000010",
+                "eventDigest": String(repeating: "a", count: 64),
+                "occurredAt": "2026-10-22T00:00:00.000Z",
+                "idempotent": false,
+            ]),
+        )
+        let collector = LockedTraceCollector()
+        let client = traceClient(collector: collector)
+
+        try await client.recordCapabilityUsageEvent(capabilityToken: capabilityToken, event: event)
+
+        let request = try #require(TraceURLProtocol.lastRequest)
+        #expect(request.url?.path == "/v1/control-capabilities/usage-events")
+        #expect(request.httpMethod == "POST")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer \(capabilityToken)")
+        #expect(request.value(forHTTPHeaderField: "Cache-Control") == "no-store")
+        let requestBody = try #require(TraceURLProtocol.lastRequestBody)
+        let body = try #require(JSONSerialization.jsonObject(with: requestBody) as? [String: String])
+        #expect(body == [
+            "requestId": "00000000-0000-4000-8000-000000000009",
+            "capabilityId": "LOCAL_SOURCE_WRITE",
+            "operationId": "runtime.source_mutation",
+            "runtimeId": "codex-companion",
+            "eventType": "USED",
+            "result": "SUCCEEDED",
+        ])
+        let trace = collector.events.map(\.detail).joined(separator: "\n")
+        #expect(!trace.contains(capabilityToken))
+    }
+
+    @Test
     func writerLeaseAuthorityReadUsesExactRouteAndStrictCustodyProjection() async throws {
         let accessToken = "DESKTOP_OWNER_BEARER_CANARY_0123456789"
         TraceURLProtocol.reset(

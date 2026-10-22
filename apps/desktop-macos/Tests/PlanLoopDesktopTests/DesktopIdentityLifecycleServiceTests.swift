@@ -87,6 +87,24 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(grant.token == "opaque.readonly-capability-token")
         #expect(FileManager.default.fileExists(atPath: ownerSocketPath.path) == false)
 
+        await identityService.reportCompanionSourceMutationUsage(
+            requestId: "00000000-0000-4000-8000-000000000009",
+            sessionId: "00000000-0000-4000-8000-000000000099",
+            result: .succeeded,
+        )
+        #expect(cloud.readonlyCapabilityUsageEvents.isEmpty)
+        await identityService.reportCompanionSourceMutationUsage(
+            requestId: "00000000-0000-4000-8000-000000000009",
+            sessionId: grant.sessionId,
+            result: .succeeded,
+        )
+        #expect(cloud.readonlyCapabilityUsageEvents == [DesktopCompanionSourceMutationUsageEvent(
+            requestId: "00000000-0000-4000-8000-000000000009",
+            result: .succeeded,
+        )!])
+        #expect(cloud.lastReadonlyCapabilityUsageToken == grant.token)
+        #expect(identityService.traceEvents.allSatisfy { !$0.detail.contains(grant.token) })
+
         let authority = try #require(identityService.currentAuthority)
         let binding = try makeOwnerBinding(authority: authority)
         store.recordCompanionOwnerBindingDelivery(binding, succeeded: false)
@@ -4453,7 +4471,7 @@ private final class UnusedOwnerCapabilityAuthorityFetcher: AuthoritySnapshotFetc
     }
 }
 
-private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI, DesktopRepoDiscoveryCloudAPI, DesktopRepositoryDeclarationCloudAPI, DesktopRepositoryBindingCloudAPI, DesktopGenesisAdmissionCloudAPI, DesktopFreshSessionWorkContextDiscoveryCloudAPI, DesktopReadonlyCapabilityIssuanceCloudAPI, DesktopMaterialAuthorizationCloudAPI, DesktopAuthoritativeEngineeringWorkStatusCloudAPI, DesktopWriterLeaseAuthorityCloudAPI, CloudDeviceClientTraceConfigurable, @unchecked Sendable {
+private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI, DesktopRepoDiscoveryCloudAPI, DesktopRepositoryDeclarationCloudAPI, DesktopRepositoryBindingCloudAPI, DesktopGenesisAdmissionCloudAPI, DesktopFreshSessionWorkContextDiscoveryCloudAPI, DesktopReadonlyCapabilityIssuanceCloudAPI, DesktopCapabilityUsageEventReportingCloudAPI, DesktopMaterialAuthorizationCloudAPI, DesktopAuthoritativeEngineeringWorkStatusCloudAPI, DesktopWriterLeaseAuthorityCloudAPI, CloudDeviceClientTraceConfigurable, @unchecked Sendable {
     struct DeclarationCall: Equatable {
         let repositoryId: String?
         let canonicalAlias: String
@@ -4533,6 +4551,8 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
     var readonlyCapabilityIssueFailures: Set<Int> = []
     var readonlyCapabilityIssueDelaysNanoseconds: [Int: UInt64] = [:]
     var readonlyCapabilityIssueCompletedCount = 0
+    var readonlyCapabilityUsageEvents: [DesktopCompanionSourceMutationUsageEvent] = []
+    var lastReadonlyCapabilityUsageToken: String?
     var engineeringWorkStatusReadback: EngineeringWorkStatusCloudReadback?
     var requireCompleteEngineeringWorkStatusObservation = false
     var lastEngineeringWorkStatusBranch: String?
@@ -4617,6 +4637,14 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
             scope: .readonlyFilesystem,
             expiresAt: Date().addingTimeInterval(expiryOffset),
         )
+    }
+
+    func recordCapabilityUsageEvent(
+        capabilityToken: String,
+        event: DesktopCompanionSourceMutationUsageEvent,
+    ) async throws {
+        lastReadonlyCapabilityUsageToken = capabilityToken
+        readonlyCapabilityUsageEvents.append(event)
     }
 
     func fetchEngineeringWorkStatus(

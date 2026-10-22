@@ -602,6 +602,34 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         return grant
     }
 
+    /// Reports only client-side Companion usage telemetry. The short-lived
+    /// capability remains inside this lifecycle owner and is never sent to
+    /// the Companion child or written to trace data.
+    func reportCompanionSourceMutationUsage(
+        requestId: String,
+        sessionId: String,
+        result: DesktopCompanionSourceMutationUsageResult,
+    ) async {
+        guard let event = DesktopCompanionSourceMutationUsageEvent(requestId: requestId, result: result) else {
+            trace("capabilityUsageEvent.skipped", detail: "invalid request identity")
+            return
+        }
+        guard let grant = currentReadonlyCapabilityGrant(),
+              grant.sessionId == sessionId,
+              grant.scope == .readonlyFilesystem,
+              let reporter = activeCloud as? any DesktopCapabilityUsageEventReportingCloudAPI else {
+            trace("capabilityUsageEvent.skipped", detail: "active session-bound capability or Cloud reporter unavailable")
+            return
+        }
+
+        do {
+            try await reporter.recordCapabilityUsageEvent(capabilityToken: grant.token, event: event)
+            trace("capabilityUsageEvent.recorded", detail: "runtime=codex-companion operation=runtime.source_mutation")
+        } catch {
+            trace("capabilityUsageEvent.failed", detail: "errorType=\(String(reflecting: type(of: error)))")
+        }
+    }
+
     /// Exposes the existing Cloud adapter through its narrow material
     /// authorization interface, without exposing OAuth credential state.
     func currentMaterialAuthorizationCloudAPI() -> (any DesktopMaterialAuthorizationCloudAPI)? {

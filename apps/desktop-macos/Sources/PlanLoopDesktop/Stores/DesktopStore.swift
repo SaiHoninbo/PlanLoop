@@ -61,6 +61,8 @@ final class DesktopStore: ObservableObject {
     /// Legacy `desktop_control` bindings are retired; persisted records are
     /// removed by `loadConfiguration(from:)` without touching their folders.
     static let requiredRepositoryAliases = ["planloop", "idin_pm"]
+    private static let maximumPendingCompanionUsageEventContexts = 64
+    private static let pendingCompanionUsageEventRetention: TimeInterval = 360
 
     enum RepositoryIdentityError: LocalizedError, Equatable {
         case pathIsNotDirectory(String)
@@ -180,6 +182,8 @@ final class DesktopStore: ObservableObject {
     /// Cloud-authenticated projection is process-memory only. It is not yet
     /// sent to the construction-only child or treated as an executed directive.
     private var trustedExecutionIntent: DesktopTrustedExecutionIntentReadback?
+    /// Bounded process-memory correlation for unverified usage telemetry only.
+    private var pendingCompanionUsageEventContexts: [String: DesktopCompanionUsageEventContext] = [:]
     private var executionAdmissionExpiryTask: Task<Void, Never>?
     private var pendingGoalGitCustodyReadbacks: [DesktopPendingGoalGitCustodyReadback] = []
     private let goalGitCustodyPushAuthorityConsumption = GoalGitCustodyPushAuthorityConsumptionV1()
@@ -1365,7 +1369,18 @@ final class DesktopStore: ObservableObject {
             if let automaticJobId {
                 automaticallyDispatchedExecutionJobIds.insert(automaticJobId)
             }
+            let usageContext = DesktopCompanionUsageEventContext(
+                requestId: directive.messageId,
+                correlationId: directive.correlationId,
+                executionRunId: directive.executionRunId,
+                sessionId: directive.sessionId,
+                expiresAt: Date().addingTimeInterval(Self.pendingCompanionUsageEventRetention),
+            )
+            let retainedUsageContext = retainPendingCompanionUsageEventContext(usageContext)
             guard runtimeService.sendCompanionDirectiveRequestV2(directive.bridgeEnvelope) else {
+                if retainedUsageContext {
+                    pendingCompanionUsageEventContexts.removeValue(forKey: usageContext.requestId)
+                }
                 trustedExecutionIntent = nil
                 trustedExecutionIntentStatus = "V2 Execute transport 未確認寫入；同一 Job 不會重送以免重複執行。"
                 return false
@@ -2944,10 +2959,47 @@ final class DesktopStore: ObservableObject {
         clearOwnerCapabilityProductPath(clearPendingBinding: true)
     }
 
+    private func retainPendingCompanionUsageEventContext(_ context: DesktopCompanionUsageEventContext) -> Bool {
+        let now = Date()
+        pendingCompanionUsageEventContexts = pendingCompanionUsageEventContexts.filter { $0.value.expiresAt > now }
+        guard pendingCompanionUsageEventContexts[context.requestId] == nil,
+              pendingCompanionUsageEventContexts.count < Self.maximumPendingCompanionUsageEventContexts else {
+            return false
+        }
+        pendingCompanionUsageEventContexts[context.requestId] = context
+        return true
+    }
+
+    private func recordCompanionUsageEventIfMatched(_ object: [String: Any]) {
+        let now = Date()
+        pendingCompanionUsageEventContexts = pendingCompanionUsageEventContexts.filter { $0.value.expiresAt > now }
+        guard let requestId = object["parentRequestId"] as? String,
+              let context = pendingCompanionUsageEventContexts[requestId] else {
+            return
+        }
+
+        switch DesktopCompanionUsageEventProjection.project(object, matching: context) {
+        case .unrelated, .nonterminal:
+            return
+        case .terminal(let event):
+            pendingCompanionUsageEventContexts.removeValue(forKey: requestId)
+            guard let event else { return }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.identityLifecycleService.reportCompanionSourceMutationUsage(
+                    requestId: event.requestId,
+                    sessionId: event.sessionId,
+                    result: event.result,
+                )
+            }
+        }
+    }
+
     private func clearOwnerCapabilityProductPath(clearPendingBinding: Bool) {
         stopOwnerCapabilitySocket()
         activeCompanionOwnerBinding = nil
         trustedExecutionIntent = nil
+        pendingCompanionUsageEventContexts.removeAll()
         selectedTrustedExecutionPaths = []
         executionAdmissionExpiryTask?.cancel()
         executionAdmissionExpiryTask = nil
@@ -3498,6 +3550,7 @@ final class DesktopStore: ObservableObject {
                             case "execution.admission.binding.accepted":
                                 self.receiveCompanionExecutionAdmissionAccepted(data)
                             case "execution.event":
+                                self.recordCompanionUsageEventIfMatched(value)
                                 switch value["status"] as? String {
                                 case "SUCCEEDED":
                                     self.trustedExecutionIntentStatus = "Companion 回報 V2 Execute 終止成功；Repo containment／Evidence 尚須獨立驗證。"
