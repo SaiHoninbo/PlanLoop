@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   GITHUB_COMMIT_TREE_READ_TOKEN_ENV,
   GitHubApiCommitTreeResolver,
+  GitHubCommitTreeResolutionError,
   githubCommitTreeResolverFromEnvironment,
 } from "../src/githubCommitTreeResolver.js";
 import { TRUSTED_GITHUB_REPOSITORY } from "../src/githubActionsDeploymentCustodyProducer.js";
@@ -32,7 +33,9 @@ describe("GitHubApiCommitTreeResolver", () => {
     const fetchImpl = vi.fn();
     const resolver = new GitHubApiCommitTreeResolver("approved-read-token", fetchImpl);
 
-    await expect(resolver.resolve(commitSha.slice(0, 12))).rejects.toThrow(/full commit SHA/);
+    await expect(resolver.resolve(commitSha.slice(0, 12))).rejects.toMatchObject({
+      diagnosticCode: "GITHUB_IDENTITY_MISMATCH",
+    });
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
@@ -43,21 +46,54 @@ describe("GitHubApiCommitTreeResolver", () => {
     }), { status: 200 }));
     const resolver = new GitHubApiCommitTreeResolver("approved-read-token", fetchImpl);
 
-    await expect(resolver.resolve(commitSha)).rejects.toThrow(/does not match/);
+    await expect(resolver.resolve(commitSha)).rejects.toMatchObject({
+      diagnosticCode: "GITHUB_IDENTITY_MISMATCH",
+    });
   });
 
-  it("fails closed on GitHub API errors", async () => {
-    const fetchImpl = vi.fn(async () => new Response("not found", { status: 404 }));
+  it.each([
+    [401, "GITHUB_AUTH_FAILED"],
+    [403, "GITHUB_AUTH_FAILED"],
+    [404, "GITHUB_NOT_FOUND"],
+    [429, "GITHUB_HTTP_FAILED"],
+    [503, "GITHUB_HTTP_FAILED"],
+  ] as const)("classifies GitHub HTTP %i without exposing its response body", async (status, diagnosticCode) => {
+    const responseBody = "sensitive upstream response detail";
+    const fetchImpl = vi.fn(async () => new Response(responseBody, { status }));
     const resolver = new GitHubApiCommitTreeResolver("approved-read-token", fetchImpl);
 
-    await expect(resolver.resolve(commitSha)).rejects.toThrow("GitHub commit tree lookup failed");
+    const error = await resolver.resolve(commitSha).catch(value => value);
+    expect(error).toBeInstanceOf(GitHubCommitTreeResolutionError);
+    expect(error).toMatchObject({ diagnosticCode, upstreamStatus: status });
+    expect((error as Error).message).not.toContain(responseBody);
+  });
+
+  it("classifies connection failures without retaining upstream error text", async () => {
+    const fetchImpl = vi.fn(async () => { throw new Error("Bearer do-not-retain-this-value"); });
+    const resolver = new GitHubApiCommitTreeResolver("approved-read-token", fetchImpl);
+
+    const error = await resolver.resolve(commitSha).catch(value => value);
+    expect(error).toBeInstanceOf(GitHubCommitTreeResolutionError);
+    expect(error).toMatchObject({ diagnosticCode: "GITHUB_NETWORK_FAILED", upstreamStatus: undefined });
+    expect((error as Error).message).not.toContain("do-not-retain-this-value");
+  });
+
+  it.each(["not-json", "null", "{}"])("classifies malformed GitHub response bodies", async responseBody => {
+    const fetchImpl = vi.fn(async () => new Response(responseBody, { status: 200 }));
+    const resolver = new GitHubApiCommitTreeResolver("approved-read-token", fetchImpl);
+
+    await expect(resolver.resolve(commitSha)).rejects.toMatchObject({
+      diagnosticCode: "GITHUB_RESPONSE_INVALID",
+    });
   });
 
   it("rejects oversized API responses while streaming", async () => {
     const fetchImpl = vi.fn(async () => new Response("x".repeat(65 * 1024), { status: 200 }));
     const resolver = new GitHubApiCommitTreeResolver("approved-read-token", fetchImpl);
 
-    await expect(resolver.resolve(commitSha)).rejects.toThrow(/exceeds its size limit/);
+    await expect(resolver.resolve(commitSha)).rejects.toMatchObject({
+      diagnosticCode: "GITHUB_RESPONSE_INVALID",
+    });
   });
 
   it("only enables production wiring when a separate read token is present", () => {

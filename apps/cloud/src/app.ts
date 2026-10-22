@@ -2,6 +2,7 @@ import Fastify, { type FastifyInstance } from "fastify";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { CloudDomainError } from "./errors.js";
+import { DeploymentCustodySourceTreeFailure } from "./githubActionsDeploymentCustodyProducer.js";
 import { admitGenesis } from "./genesisService.js";
 import type { PrismaClient } from "@prisma/client";
 import { bindGoalRepository, createGoalVersion, getAuthoritativeGoalRepoBindingReadback, getCurrentGoalRepositoryBinding, transitionGoalVersion } from "./goalBindingService.js";
@@ -3960,6 +3961,16 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       const record = await dependencies.deploymentCustodyProducer.recordFromOidcToken(bearer(request), evidence);
       return reply.code(201).send(record);
     } catch (error) {
+      if (error instanceof DeploymentCustodySourceTreeFailure) {
+        // Fastify's application logger is disabled; emit only this fixed,
+        // redacted diagnostic and a request correlation ID to Railway stdout.
+        console.warn(JSON.stringify({
+          event: "deploymentCustody.sourceTreeResolutionFailed",
+          requestId: request.id,
+          classification: error.diagnosticCode,
+          ...(error.upstreamStatus === undefined ? {} : { upstreamStatus: error.upstreamStatus }),
+        }));
+      }
       const domain = asCloudError(error, "DEPLOYMENT_CUSTODY_WRITE_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }

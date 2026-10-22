@@ -1,6 +1,7 @@
 import {
   TRUSTED_GITHUB_REPOSITORY,
   type GitHubCommitTreeResolver,
+  type GitHubCommitTreeResolutionDiagnosticCode,
 } from "./githubActionsDeploymentCustodyProducer.js";
 
 export const GITHUB_COMMIT_TREE_READ_TOKEN_ENV = "PLANLOOP_GITHUB_READ_TOKEN" as const;
@@ -16,9 +17,23 @@ interface GitHubCommitResponse {
   tree?: { sha?: unknown };
 }
 
+export class GitHubCommitTreeResolutionError extends Error {
+  constructor(
+    readonly diagnosticCode: GitHubCommitTreeResolutionDiagnosticCode,
+    readonly upstreamStatus?: number,
+  ) {
+    super("GitHub commit tree resolution failed");
+    this.name = "GitHubCommitTreeResolutionError";
+  }
+}
+
+function responseInvalid(): GitHubCommitTreeResolutionError {
+  return new GitHubCommitTreeResolutionError("GITHUB_RESPONSE_INVALID");
+}
+
 async function readBoundedResponseText(response: Response): Promise<string> {
   const reader = response.body?.getReader();
-  if (!reader) throw new Error("GitHub commit tree response is empty");
+  if (!reader) throw responseInvalid();
 
   const chunks: Uint8Array[] = [];
   let byteLength = 0;
@@ -29,7 +44,7 @@ async function readBoundedResponseText(response: Response): Promise<string> {
       byteLength += value.byteLength;
       if (byteLength > MAX_RESPONSE_BYTES) {
         await reader.cancel().catch(() => undefined);
-        throw new Error("GitHub commit tree response exceeds its size limit");
+        throw responseInvalid();
       }
       chunks.push(value);
     }
@@ -46,7 +61,7 @@ async function readBoundedResponseText(response: Response): Promise<string> {
   try {
     return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
   } catch {
-    throw new Error("GitHub commit tree response is not valid UTF-8");
+    throw responseInvalid();
   }
 }
 
@@ -73,47 +88,69 @@ export class GitHubApiCommitTreeResolver implements GitHubCommitTreeResolver {
   async resolve(commitSha: string): Promise<{ commitSha: string; treeSha: string }> {
     const normalizedCommitSha = typeof commitSha === "string" ? commitSha.toLowerCase() : "";
     if (!/^[a-f0-9]{40}$/.test(normalizedCommitSha)) {
-      throw new Error("GitHub commit tree lookup requires a full commit SHA");
+      throw new GitHubCommitTreeResolutionError("GITHUB_IDENTITY_MISMATCH");
     }
 
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
     try {
-      const response = await this.fetchImpl(
-        `${GITHUB_API_URL}/repos/${TRUSTED_GITHUB_REPOSITORY}/git/commits/${normalizedCommitSha}`,
-        {
-          method: "GET",
-          headers: {
-            Accept: "application/vnd.github+json",
-            Authorization: `Bearer ${this.readToken}`,
-            "User-Agent": "PlanLoop-Cloud-Capability-Custody",
-            "X-GitHub-Api-Version": GITHUB_API_VERSION,
+      let response: Response;
+      try {
+        response = await this.fetchImpl(
+          `${GITHUB_API_URL}/repos/${TRUSTED_GITHUB_REPOSITORY}/git/commits/${normalizedCommitSha}`,
+          {
+            method: "GET",
+            headers: {
+              Accept: "application/vnd.github+json",
+              Authorization: `Bearer ${this.readToken}`,
+              "User-Agent": "PlanLoop-Cloud-Capability-Custody",
+              "X-GitHub-Api-Version": GITHUB_API_VERSION,
+            },
+            signal: controller.signal,
           },
-          signal: controller.signal,
-        },
-      );
-      if (!response.ok) throw new Error("GitHub commit tree lookup failed");
+        );
+      } catch {
+        throw new GitHubCommitTreeResolutionError("GITHUB_NETWORK_FAILED");
+      }
+      if (!response.ok) {
+        const diagnosticCode = response.status === 401 || response.status === 403
+          ? "GITHUB_AUTH_FAILED"
+          : response.status === 404
+            ? "GITHUB_NOT_FOUND"
+            : "GITHUB_HTTP_FAILED";
+        throw new GitHubCommitTreeResolutionError(diagnosticCode, response.status);
+      }
 
       const contentLength = response.headers.get("content-length");
       if (contentLength && Number(contentLength) > MAX_RESPONSE_BYTES) {
-        throw new Error("GitHub commit tree response exceeds its size limit");
+        throw responseInvalid();
       }
-      const body = await readBoundedResponseText(response);
+      let body: string;
+      try {
+        body = await readBoundedResponseText(response);
+      } catch (error) {
+        if (error instanceof GitHubCommitTreeResolutionError) throw error;
+        throw new GitHubCommitTreeResolutionError("GITHUB_NETWORK_FAILED");
+      }
 
       let payload: GitHubCommitResponse;
       try {
         payload = JSON.parse(body) as GitHubCommitResponse;
       } catch {
-        throw new Error("GitHub commit tree response is invalid");
+        throw responseInvalid();
       }
 
+      if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+        throw responseInvalid();
+      }
       const resolvedCommitSha = typeof payload.sha === "string" ? payload.sha.toLowerCase() : "";
+      if (!resolvedCommitSha) throw responseInvalid();
+      if (resolvedCommitSha !== normalizedCommitSha) {
+        throw new GitHubCommitTreeResolutionError("GITHUB_IDENTITY_MISMATCH");
+      }
       const treeSha = typeof payload.tree?.sha === "string" ? payload.tree.sha.toLowerCase() : "";
-      if (
-        resolvedCommitSha !== normalizedCommitSha
-        || !/^[a-f0-9]{40}$/.test(treeSha)
-      ) {
-        throw new Error("GitHub commit tree response does not match the requested commit");
+      if (!/^[a-f0-9]{40}$/.test(treeSha)) {
+        throw responseInvalid();
       }
 
       return { commitSha: resolvedCommitSha, treeSha };

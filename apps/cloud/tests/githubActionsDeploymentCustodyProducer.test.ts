@@ -2,7 +2,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { exportJWK, generateKeyPair, SignJWT, type JWK } from "jose";
 import { createDeploymentCustodyRecord, createRuntimeDeploymentIdentityV1 } from "@planloop/shared-contracts";
 import { buildCloudApp } from "../src/app.js";
-import { GitHubActionsDeploymentCustodyProducer, githubActionsDeploymentCustodyTrustFromEnvironment, GITHUB_ACTIONS_OIDC_ISSUER, type GitHubCommitTreeResolver } from "../src/githubActionsDeploymentCustodyProducer.js";
+import {
+  DeploymentCustodySourceTreeFailure,
+  GitHubActionsDeploymentCustodyProducer,
+  githubActionsDeploymentCustodyTrustFromEnvironment,
+  GITHUB_ACTIONS_OIDC_ISSUER,
+  type GitHubCommitTreeResolver,
+} from "../src/githubActionsDeploymentCustodyProducer.js";
 import { GitHubApiCommitTreeResolver } from "../src/githubCommitTreeResolver.js";
 import { GitHubApiDeploymentStatusResolver, githubDeploymentStatusResolverFromEnvironment } from "../src/githubDeploymentStatusResolver.js";
 import { PrismaDeploymentCustodyStore, type DeploymentCustodyStore, type RecordDeploymentCustodyInput } from "../src/deploymentCustodyService.js";
@@ -338,6 +344,33 @@ describe("GitHub Actions deployment custody producer", () => {
     await expect(producer.recordFromOidcToken(token, deploymentEvidence)).rejects.toMatchObject({
       code: "DEPLOYMENT_CUSTODY_SOURCE_TREE_UNPROVEN",
       httpStatus: 503,
+      diagnosticCode: "GITHUB_LOOKUP_FAILED",
+    });
+    expect(fixture.custodyStore.record).not.toHaveBeenCalled();
+  });
+
+  it("preserves only the safe GitHub status classification inside the producer", async () => {
+    const fixture = await producerFixture();
+    const sourceTreeResolver = new GitHubApiCommitTreeResolver(
+      "approved-read-token",
+      vi.fn(async () => new Response("private upstream detail", { status: 403 })),
+    );
+    const producer = new GitHubActionsDeploymentCustodyProducer({
+      trust,
+      keyResolver: fixture.keyResolver,
+      sourceTreeResolver,
+      deploymentStatusResolver: fixture.deploymentStatusResolver,
+      runtimeDeploymentIdentity: runtimeIdentity,
+      custodyStore: fixture.custodyStore as unknown as DeploymentCustodyStore,
+      now: () => fixture.now,
+    });
+    const token = await signedToken(fixture.privateKey, fixture.now);
+
+    await expect(producer.recordFromOidcToken(token, deploymentEvidence)).rejects.toMatchObject({
+      code: "DEPLOYMENT_CUSTODY_SOURCE_TREE_UNPROVEN",
+      httpStatus: 503,
+      diagnosticCode: "GITHUB_AUTH_FAILED",
+      upstreamStatus: 403,
     });
     expect(fixture.custodyStore.record).not.toHaveBeenCalled();
   });
@@ -357,6 +390,7 @@ describe("GitHub Actions deployment custody producer", () => {
     await expect(producer.recordFromOidcToken(token, deploymentEvidence)).rejects.toMatchObject({
       code: "DEPLOYMENT_CUSTODY_SOURCE_TREE_UNPROVEN",
       httpStatus: 503,
+      diagnosticCode: "TOKEN_NOT_CONFIGURED",
     });
     expect(fixture.custodyStore.record).not.toHaveBeenCalled();
   });
@@ -380,6 +414,7 @@ describe("GitHub Actions deployment custody producer", () => {
     await expect(producer.recordFromOidcToken(token, deploymentEvidence)).rejects.toMatchObject({
       code: "DEPLOYMENT_CUSTODY_SOURCE_TREE_UNPROVEN",
       httpStatus: 503,
+      diagnosticCode: "GITHUB_RESPONSE_INVALID",
     });
     expect(fixture.custodyStore.record).not.toHaveBeenCalled();
   });
@@ -403,6 +438,7 @@ describe("GitHub Actions deployment custody producer", () => {
     await expect(producer.recordFromOidcToken(token, deploymentEvidence)).rejects.toMatchObject({
       code: "DEPLOYMENT_CUSTODY_SOURCE_TREE_UNPROVEN",
       httpStatus: 503,
+      diagnosticCode: "GITHUB_IDENTITY_MISMATCH",
     });
     expect(fixture.custodyStore.record).not.toHaveBeenCalled();
   });
@@ -672,5 +708,43 @@ describe("GitHub Actions deployment custody producer", () => {
     });
     expect(partialStatusLookup.statusCode).toBe(400);
     expect(recordFromOidcToken).toHaveBeenCalledTimes(2);
+  });
+
+  it("logs only a safe source-tree classification while keeping the public 503 generic", async () => {
+    const bearerSecret = "do-not-log-this-bearer-value";
+    const app = buildCloudApp({
+      providerStore: {} as never,
+      deviceStore: {} as never,
+      deploymentCustodyProducer: {
+        recordFromOidcToken: vi.fn(async () => {
+          throw new DeploymentCustodySourceTreeFailure("GITHUB_AUTH_FAILED", 403);
+        }),
+      },
+    } as never);
+    apps.push(app);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: "/v1/runtime/deployment-custody/record",
+        headers: { authorization: `Bearer ${bearerSecret}` },
+      });
+
+      expect(response.statusCode).toBe(503);
+      expect(response.json()).toEqual({ error: "DEPLOYMENT_CUSTODY_SOURCE_TREE_UNPROVEN" });
+      expect(warn).toHaveBeenCalledTimes(1);
+      const logLine = String(warn.mock.calls[0]?.[0] ?? "");
+      expect(JSON.parse(logLine)).toEqual({
+        event: "deploymentCustody.sourceTreeResolutionFailed",
+        requestId: expect.stringMatching(/^[0-9a-f-]{36}$/i),
+        classification: "GITHUB_AUTH_FAILED",
+        upstreamStatus: 403,
+      });
+      expect(logLine).not.toContain(bearerSecret);
+      expect(logLine).not.toContain("Bearer");
+    } finally {
+      warn.mockRestore();
+    }
   });
 });

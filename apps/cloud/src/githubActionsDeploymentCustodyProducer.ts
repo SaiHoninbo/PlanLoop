@@ -52,6 +52,34 @@ export interface GitHubCommitTreeResolver {
   resolve(commitSha: string): Promise<{ commitSha: string; treeSha: string }>;
 }
 
+export type GitHubCommitTreeResolutionDiagnosticCode =
+  | "GITHUB_AUTH_FAILED"
+  | "GITHUB_NOT_FOUND"
+  | "GITHUB_HTTP_FAILED"
+  | "GITHUB_NETWORK_FAILED"
+  | "GITHUB_RESPONSE_INVALID"
+  | "GITHUB_IDENTITY_MISMATCH";
+
+export type DeploymentCustodySourceTreeDiagnosticCode =
+  | "TOKEN_NOT_CONFIGURED"
+  | GitHubCommitTreeResolutionDiagnosticCode
+  | "GITHUB_LOOKUP_FAILED";
+
+export class DeploymentCustodySourceTreeFailure extends CloudDomainError {
+  readonly upstreamStatus: number | undefined;
+
+  constructor(
+    readonly diagnosticCode: DeploymentCustodySourceTreeDiagnosticCode,
+    upstreamStatus?: number,
+  ) {
+    super("DEPLOYMENT_CUSTODY_SOURCE_TREE_UNPROVEN", "the verified GitHub commit tree is unavailable", 503);
+    this.name = "DeploymentCustodySourceTreeFailure";
+    this.upstreamStatus = Number.isInteger(upstreamStatus) && upstreamStatus! >= 100 && upstreamStatus! <= 599
+      ? upstreamStatus
+      : undefined;
+  }
+}
+
 export interface DeploymentCustodyProducer {
   recordFromOidcToken(token: string, evidence?: GitHubDeploymentStatusEvidence): Promise<DeploymentCustodyRecord>;
 }
@@ -99,6 +127,31 @@ export function githubActionsDeploymentCustodyTrustFromEnvironment(
 
 function reject(code: string, message: string, status = 401): CloudDomainError {
   return new CloudDomainError(code, message, status);
+}
+
+const GITHUB_COMMIT_TREE_DIAGNOSTIC_CODES: readonly GitHubCommitTreeResolutionDiagnosticCode[] = [
+  "GITHUB_AUTH_FAILED",
+  "GITHUB_NOT_FOUND",
+  "GITHUB_HTTP_FAILED",
+  "GITHUB_NETWORK_FAILED",
+  "GITHUB_RESPONSE_INVALID",
+  "GITHUB_IDENTITY_MISMATCH",
+];
+
+function sourceTreeFailureFromResolverError(error: unknown): DeploymentCustodySourceTreeFailure {
+  if (!error || typeof error !== "object") return new DeploymentCustodySourceTreeFailure("GITHUB_LOOKUP_FAILED");
+  const diagnostic = error as { name?: unknown; diagnosticCode?: unknown; upstreamStatus?: unknown };
+  if (
+    diagnostic.name !== "GitHubCommitTreeResolutionError"
+    || typeof diagnostic.diagnosticCode !== "string"
+    || !GITHUB_COMMIT_TREE_DIAGNOSTIC_CODES.includes(diagnostic.diagnosticCode as GitHubCommitTreeResolutionDiagnosticCode)
+  ) {
+    return new DeploymentCustodySourceTreeFailure("GITHUB_LOOKUP_FAILED");
+  }
+  return new DeploymentCustodySourceTreeFailure(
+    diagnostic.diagnosticCode as GitHubCommitTreeResolutionDiagnosticCode,
+    typeof diagnostic.upstreamStatus === "number" ? diagnostic.upstreamStatus : undefined,
+  );
 }
 
 function boundedClaimText(value: unknown, maxLength: number): string | null {
@@ -268,14 +321,29 @@ export class GitHubActionsDeploymentCustodyProducer implements DeploymentCustody
     }
 
     let sourceTree: string;
+    if (!this.options.sourceTreeResolver) {
+      throw new DeploymentCustodySourceTreeFailure("TOKEN_NOT_CONFIGURED");
+    }
     try {
-      if (!this.options.sourceTreeResolver) throw new Error("trusted GitHub commit tree resolver is not configured");
       const resolvedSource = await this.options.sourceTreeResolver.resolve(sourceCommit);
-      if (resolvedSource.commitSha.toLowerCase() !== sourceCommit) throw new Error("trusted GitHub commit tree resolved a different commit");
+      if (
+        !resolvedSource
+        || typeof resolvedSource !== "object"
+        || typeof resolvedSource.commitSha !== "string"
+        || typeof resolvedSource.treeSha !== "string"
+      ) {
+        throw new DeploymentCustodySourceTreeFailure("GITHUB_RESPONSE_INVALID");
+      }
+      if (resolvedSource.commitSha.toLowerCase() !== sourceCommit) {
+        throw new DeploymentCustodySourceTreeFailure("GITHUB_IDENTITY_MISMATCH");
+      }
       sourceTree = resolvedSource.treeSha.toLowerCase();
-      if (!/^[a-f0-9]{40}$/.test(sourceTree)) throw new Error("trusted GitHub commit tree is invalid");
-    } catch {
-      throw reject("DEPLOYMENT_CUSTODY_SOURCE_TREE_UNPROVEN", "the verified GitHub commit tree is unavailable", 503);
+      if (!/^[a-f0-9]{40}$/.test(sourceTree)) {
+        throw new DeploymentCustodySourceTreeFailure("GITHUB_RESPONSE_INVALID");
+      }
+    } catch (error) {
+      if (error instanceof DeploymentCustodySourceTreeFailure) throw error;
+      throw sourceTreeFailureFromResolverError(error);
     }
 
     const input: RecordDeploymentCustodyInput = {
