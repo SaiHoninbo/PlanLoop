@@ -105,65 +105,6 @@ struct DesktopIdentityLifecycleServiceTests {
     }
 
     @Test
-    func forwardsOnlyAllowlistedTestBuildUsageThroughTheActiveReadonlyGrant() async throws {
-        let cloud = MockLifecycleCloud()
-        let configuration = Self.configuration()
-        let tokenStore = BoundMemoryOAuthTokenStore()
-        let tokens = OAuthTokens(
-            accessToken: "stored-owner-access-token",
-            tokenType: "Bearer",
-            expiresIn: 3_600,
-            refreshToken: "stored-owner-refresh-token",
-        )
-        tokenStore.boundValue = try StoredOAuthCredential(
-            tokens: tokens,
-            savedAt: Date(),
-            providerBindingId: "provider-binding-01",
-            normalizedIssuer: "https://idp.example",
-            canonicalAudience: "https://api.planloop.example",
-            clientId: "desktop-client",
-            redirectURI: "com.planloop.desktop://oauth/callback",
-            organizationId: configuration.organizationId,
-        )
-
-        let service = DesktopIdentityLifecycleService(
-            identity: FixedLifecycleIdentity(),
-            tokenStore: tokenStore,
-            cloudFactory: { _, _ in cloud },
-            oauthFactory: { _ in MockLifecycleOAuth() },
-            heartbeatIntervalNanoseconds: 30_000_000_000,
-        )
-        service.start(configuration: configuration)
-        defer { service.stop() }
-        try await waitUntil {
-            service.snapshot.state == .active
-                && service.currentReadonlyCapabilityGrant() != nil
-        }
-
-        let event = DesktopPlatformCapabilityUsageEventV1(
-            requestId: "00000000-0000-4000-8000-000000000008",
-            capabilityId: "TEST_BUILD",
-            operationId: "runtime.test_build",
-            runtimeId: "codex-companion",
-            eventType: .used,
-            result: .failed,
-        )
-        #expect(await service.recordPlatformCapabilityUsageEvent(event))
-        #expect(cloud.platformCapabilityUsageEvents == [event])
-
-        let mismapped = DesktopPlatformCapabilityUsageEventV1(
-            requestId: "00000000-0000-4000-8000-000000000009",
-            capabilityId: "TEST_BUILD",
-            operationId: "runtime.source_mutation",
-            runtimeId: "codex-companion",
-            eventType: .used,
-            result: .succeeded,
-        )
-        #expect(await service.recordPlatformCapabilityUsageEvent(mismapped) == false)
-        #expect(cloud.platformCapabilityUsageEvents == [event])
-    }
-
-    @Test
     func writerLeaseCustodyReadbackUsesDesktopCredentialAndFailsClosedOnDriftOrExpiry() async throws {
         let cloud = MockLifecycleCloud()
         cloud.requireCompleteEngineeringWorkStatusObservation = true
@@ -4512,7 +4453,7 @@ private final class UnusedOwnerCapabilityAuthorityFetcher: AuthoritySnapshotFetc
     }
 }
 
-private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI, DesktopRepoDiscoveryCloudAPI, DesktopRepositoryDeclarationCloudAPI, DesktopRepositoryBindingCloudAPI, DesktopGenesisAdmissionCloudAPI, DesktopFreshSessionWorkContextDiscoveryCloudAPI, DesktopReadonlyCapabilityIssuanceCloudAPI, DesktopPlatformCapabilityUsageCloudAPI, DesktopMaterialAuthorizationCloudAPI, DesktopAuthoritativeEngineeringWorkStatusCloudAPI, DesktopWriterLeaseAuthorityCloudAPI, CloudDeviceClientTraceConfigurable, @unchecked Sendable {
+private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI, DesktopRepoDiscoveryCloudAPI, DesktopRepositoryDeclarationCloudAPI, DesktopRepositoryBindingCloudAPI, DesktopGenesisAdmissionCloudAPI, DesktopFreshSessionWorkContextDiscoveryCloudAPI, DesktopReadonlyCapabilityIssuanceCloudAPI, DesktopMaterialAuthorizationCloudAPI, DesktopAuthoritativeEngineeringWorkStatusCloudAPI, DesktopWriterLeaseAuthorityCloudAPI, CloudDeviceClientTraceConfigurable, @unchecked Sendable {
     struct DeclarationCall: Equatable {
         let repositoryId: String?
         let canonicalAlias: String
@@ -4592,7 +4533,6 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
     var readonlyCapabilityIssueFailures: Set<Int> = []
     var readonlyCapabilityIssueDelaysNanoseconds: [Int: UInt64] = [:]
     var readonlyCapabilityIssueCompletedCount = 0
-    var platformCapabilityUsageEvents: [DesktopPlatformCapabilityUsageEventV1] = []
     var engineeringWorkStatusReadback: EngineeringWorkStatusCloudReadback?
     var requireCompleteEngineeringWorkStatusObservation = false
     var lastEngineeringWorkStatusBranch: String?
@@ -4677,13 +4617,6 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
             scope: .readonlyFilesystem,
             expiresAt: Date().addingTimeInterval(expiryOffset),
         )
-    }
-
-    func recordCapabilityUsageEvent(
-        capability: DesktopReadonlyCapabilityGrant,
-        event: DesktopPlatformCapabilityUsageEventV1,
-    ) async throws {
-        platformCapabilityUsageEvents.append(event)
     }
 
     func fetchEngineeringWorkStatus(

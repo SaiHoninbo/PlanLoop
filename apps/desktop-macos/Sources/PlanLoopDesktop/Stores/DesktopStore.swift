@@ -30,11 +30,6 @@ struct DesktopBuildIdentity: Equatable, Sendable {
 
 @MainActor
 final class DesktopStore: ObservableObject {
-    private struct PendingCompanionCapabilityUsageEvent: Sendable {
-        let binding: DesktopCompanionCapabilityUsageEventBindingV1
-        let expiresAt: Date
-    }
-
     private struct ValidatedExternalDurableCustodyComposition: Sendable {
         let terminalContext: DesktopVerifiedTerminalExecutionContext
         let acceptedAuthority: AcceptedCandidateEscrowAuthorityReadback
@@ -145,7 +140,6 @@ final class DesktopStore: ObservableObject {
     @Published private(set) var acceptedExecutionAdmission: DesktopExecutionAdmissionBinding? {
         didSet {
             guard oldValue != acceptedExecutionAdmission else { return }
-            pendingCompanionCapabilityUsageEvent = nil
             trustedExecutionIntent = nil
             selectedTrustedExecutionPaths = []
             trustedExecutionIntentStatus = "Admission 已改變或清除；等待目前有效的 Cloud admission。"
@@ -179,7 +173,6 @@ final class DesktopStore: ObservableObject {
     private var pendingCompanionOwnerBinding: DesktopCompanionOwnerBinding?
     private(set) var activeCompanionOwnerBinding: DesktopCompanionOwnerBinding?
     private var pendingCompanionExecutionAdmission: DesktopExecutionAdmissionBinding?
-    private var pendingCompanionCapabilityUsageEvent: PendingCompanionCapabilityUsageEvent?
     private var automaticExecutionDispatchInProgress = false
     private var automaticExecutionJobId: String?
     private var automaticExecutionRequestedPaths: [String]?
@@ -1104,7 +1097,6 @@ final class DesktopStore: ObservableObject {
             && hasLiveAcceptedExecutionAdmission
             && (activeCompanionOwnerBinding?.expiresAt ?? .distantPast) > Date()
             && runtimeService.isCompanionRunning
-            && (pendingCompanionCapabilityUsageEvent?.expiresAt ?? .distantPast) <= Date()
             && selectedTrustedExecutionPathsForRequest != nil
     }
 
@@ -1254,9 +1246,6 @@ final class DesktopStore: ObservableObject {
     }
 
     private func executeTrustedDirectiveForActiveCompanion(automaticJobId: String?) async -> Bool {
-        if let pending = pendingCompanionCapabilityUsageEvent, pending.expiresAt <= Date() {
-            pendingCompanionCapabilityUsageEvent = nil
-        }
         let executionAllowed: Bool
         if automaticJobId == nil {
             executionAllowed = canExecuteTrustedDirective
@@ -1267,7 +1256,6 @@ final class DesktopStore: ObservableObject {
                 && hasLiveAcceptedExecutionAdmission
                 && (activeCompanionOwnerBinding?.expiresAt ?? .distantPast) > Date()
                 && runtimeService.isCompanionRunning
-                && pendingCompanionCapabilityUsageEvent == nil
         }
         guard executionAllowed,
               let ownerBinding = activeCompanionOwnerBinding,
@@ -1336,22 +1324,10 @@ final class DesktopStore: ObservableObject {
                     ownerBinding: ownerBinding,
                     admission: admission,
                     requestedPaths: requestedPaths,
-                ) else {
+                ),
+                  readback.allowsSourceMutation(now: Date()) else {
                 trustedExecutionIntent = nil
                 trustedExecutionIntentStatus = "Execute 前 Owner、admission、lease custody、能力政策或 Repo 已改變；fail closed，未送出。"
-                return false
-            }
-
-            guard readback.allowsSourceMutation(now: Date()) else {
-                enqueueCapabilityUsageEvent(DesktopPlatformCapabilityUsageEventV1(
-                    requestId: readback.requestId,
-                    capabilityId: "LOCAL_SOURCE_WRITE",
-                    operationId: "runtime.source_mutation",
-                    runtimeId: "codex-companion",
-                    eventType: .unmetDemand,
-                    result: .denied,
-                ))
-                trustedExecutionIntentStatus = "目前 Workspace policy 拒絕 LOCAL_SOURCE_WRITE；未送出 Execute，已回報未滿足能力需求。"
                 return false
             }
 
@@ -1373,6 +1349,7 @@ final class DesktopStore: ObservableObject {
                   selectedTrustedExecutionPathsForRequest == requestedPaths,
                   runtimeService.isCompanionRunning,
                   leaseExpiry > Date(),
+                  readback.allowsSourceMutation(now: Date()),
                   automaticJobId == nil || (
                     automaticExecutionJobId == automaticJobId
                         && automaticExecutionRequestedPaths == requestedPaths
@@ -1383,46 +1360,12 @@ final class DesktopStore: ObservableObject {
                 return false
             }
 
-            guard readback.allowsSourceMutation(now: Date()) else {
-                trustedExecutionIntent = nil
-                enqueueCapabilityUsageEvent(DesktopPlatformCapabilityUsageEventV1(
-                    requestId: readback.requestId,
-                    capabilityId: "LOCAL_SOURCE_WRITE",
-                    operationId: "runtime.source_mutation",
-                    runtimeId: "codex-companion",
-                    eventType: .unmetDemand,
-                    result: .denied,
-                ))
-                trustedExecutionIntentStatus = "傳送前 Workspace policy 已撤銷 LOCAL_SOURCE_WRITE；未送出 Execute，已回報未滿足能力需求。"
-                return false
-            }
-
-            guard let usageEventExpiry = Self.parseExecutionAdmissionExpiry(directive.expiresAt) else {
-                throw DesktopDirectiveRequestV2Error.requestWindowInvalid
-            }
-            pendingCompanionCapabilityUsageEvent = PendingCompanionCapabilityUsageEvent(
-                binding: DesktopCompanionCapabilityUsageEventBindingV1(
-                    requestId: directive.messageId,
-                    correlationId: directive.correlationId,
-                    executionRunId: directive.executionRunId,
-                    leaseId: lease.leaseId,
-                    fencingToken: lease.fencingToken,
-                    idempotencyKey: directive.idempotencyKey,
-                    expiresAt: directive.expiresAt,
-                ),
-                expiresAt: max(
-                    usageEventExpiry,
-                    Date().addingTimeInterval(Double(directive.timeoutMs) / 1_000 + 60),
-                ),
-            )
-
             // Record the exact Job before writing. If the transport result is
             // ambiguous, do not risk sending the same Job twice on retry.
             if let automaticJobId {
                 automaticallyDispatchedExecutionJobIds.insert(automaticJobId)
             }
             guard runtimeService.sendCompanionDirectiveRequestV2(directive.bridgeEnvelope) else {
-                pendingCompanionCapabilityUsageEvent = nil
                 trustedExecutionIntent = nil
                 trustedExecutionIntentStatus = "V2 Execute transport 未確認寫入；同一 Job 不會重送以免重複執行。"
                 return false
@@ -2887,31 +2830,6 @@ final class DesktopStore: ObservableObject {
         return fractional.date(from: value) ?? ISO8601DateFormatter().date(from: value)
     }
 
-    private func consumeCompanionCapabilityUsageEvent(_ message: [String: Any]) {
-        guard let pending = pendingCompanionCapabilityUsageEvent else { return }
-        let events = DesktopCompanionCapabilityUsageEventV1.project(message, binding: pending.binding)
-        guard let event = events.first(where: { $0.capabilityId == "LOCAL_SOURCE_WRITE" }) else { return }
-        pendingCompanionCapabilityUsageEvent = nil
-        switch event.result {
-        case .succeeded:
-            trustedExecutionIntentStatus = "Companion 回報 V2 Execute 終止成功；使用分析已送交 Cloud，Repo containment／Evidence 仍須獨立驗證。"
-        case .failed:
-            trustedExecutionIntentStatus = "Companion 回報 V2 Execute 失敗；使用分析已送交 Cloud，未將結果升格為 Goal 證據。"
-        case .denied:
-            trustedExecutionIntentStatus = "Companion 使用需求遭拒；使用分析已送交 Cloud，未將結果升格為 Goal 證據。"
-        }
-        for event in events {
-            enqueueCapabilityUsageEvent(event)
-        }
-    }
-
-    private func enqueueCapabilityUsageEvent(_ event: DesktopPlatformCapabilityUsageEventV1) {
-        let lifecycleService = identityLifecycleService
-        Task { @MainActor in
-            _ = await lifecycleService.recordPlatformCapabilityUsageEvent(event)
-        }
-    }
-
     private func scheduleExecutionAdmissionExpiry(for binding: DesktopExecutionAdmissionBinding, at expiry: Date) {
         executionAdmissionExpiryTask?.cancel()
         let delay = max(0, expiry.timeIntervalSinceNow)
@@ -3030,7 +2948,6 @@ final class DesktopStore: ObservableObject {
         stopOwnerCapabilitySocket()
         activeCompanionOwnerBinding = nil
         trustedExecutionIntent = nil
-        pendingCompanionCapabilityUsageEvent = nil
         selectedTrustedExecutionPaths = []
         executionAdmissionExpiryTask?.cancel()
         executionAdmissionExpiryTask = nil
@@ -3581,7 +3498,16 @@ final class DesktopStore: ObservableObject {
                             case "execution.admission.binding.accepted":
                                 self.receiveCompanionExecutionAdmissionAccepted(data)
                             case "execution.event":
-                                self.consumeCompanionCapabilityUsageEvent(value)
+                                switch value["status"] as? String {
+                                case "SUCCEEDED":
+                                    self.trustedExecutionIntentStatus = "Companion 回報 V2 Execute 終止成功；Repo containment／Evidence 尚須獨立驗證。"
+                                case "FAILED":
+                                    self.trustedExecutionIntentStatus = "Companion 回報 V2 Execute 失敗；未將失敗回報升格為 Goal 證據。"
+                                case "PAUSED":
+                                    self.trustedExecutionIntentStatus = "Companion 回報 V2 Execute 暫停；需要重新檢視目前權限與工作狀態。"
+                                default:
+                                    self.trustedExecutionIntentStatus = "收到 Companion execution event；等待終止結果。"
+                                }
                             default:
                                 break
                             }

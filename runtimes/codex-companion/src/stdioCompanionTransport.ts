@@ -259,47 +259,15 @@ function eventForV2(
   };
 }
 
-const MAX_TERMINAL_COMMAND_SUMMARY_COUNT = 64;
-
-function safeTerminalCommandSummary(value: string | undefined, expectedKind: "test" | "build"): string | undefined {
-  if (!value || value.length > 180) return undefined;
-  const match = /^Observed (at least )?([1-9]\d?) (test|build) command completion\(s\): (0|[1-9]\d?) exit 0, (0|[1-9]\d?) non-zero or failed, (0|[1-9]\d?) without an exit code\.$/u.exec(value);
-  if (!match || match[3] !== expectedKind) return undefined;
-  const total = Number(match[2]);
-  const succeeded = Number(match[4]);
-  const failed = Number(match[5]);
-  const unknown = Number(match[6]);
-  const truncated = match[1] !== undefined;
-  if (total > MAX_TERMINAL_COMMAND_SUMMARY_COUNT
-    || succeeded > MAX_TERMINAL_COMMAND_SUMMARY_COUNT
-    || failed > MAX_TERMINAL_COMMAND_SUMMARY_COUNT
-    || unknown > MAX_TERMINAL_COMMAND_SUMMARY_COUNT
-    || succeeded + failed + unknown !== total
-    || (truncated && total !== MAX_TERMINAL_COMMAND_SUMMARY_COUNT)) return undefined;
-  return value;
-}
-
-function terminalProofSummary(proof: TurnTerminalProof, base: string): string {
-  const commandSummaries = [
-    safeTerminalCommandSummary(proof.testSummary, "test"),
-    safeTerminalCommandSummary(proof.buildSummary, "build"),
-  ].filter((summary): summary is string => summary !== undefined);
-  return commandSummaries.length > 0 ? `${base} | ${commandSummaries.join(" | ")}` : base;
-}
-
 function terminalProofOutcome(proof: TurnTerminalProof): CompanionDirectiveExecutionOutcome {
   switch (proof.status) {
     case "completed":
-      return {
-        eventType: "COMPLETED",
-        status: "SUCCEEDED",
-        summary: terminalProofSummary(proof, "Codex turn reached a completed terminal state."),
-      };
+      return { eventType: "COMPLETED", status: "SUCCEEDED", summary: "Codex turn reached a completed terminal state." };
     case "failed":
       return {
         eventType: "FAILED",
         status: "FAILED",
-        summary: terminalProofSummary(proof, "Codex turn failed and requires reconciliation."),
+        summary: "Codex turn failed and requires reconciliation.",
         safeError: safeError("INTERNAL_RETRYABLE", "Codex turn failed and requires reconciliation.", false),
       };
     case "interrupted":
@@ -307,7 +275,7 @@ function terminalProofOutcome(proof: TurnTerminalProof): CompanionDirectiveExecu
       return {
         eventType: "FAILED",
         status: "PAUSED",
-        summary: terminalProofSummary(proof, "Codex turn ended without a successful terminal result."),
+        summary: "Codex turn ended without a successful terminal result.",
         safeError: safeError("EXTERNAL_DEPENDENCY", "Codex turn ended before successful completion.", true),
       };
   }
