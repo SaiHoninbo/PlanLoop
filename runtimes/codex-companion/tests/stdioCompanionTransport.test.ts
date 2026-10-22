@@ -309,8 +309,18 @@ function successfulDirectiveRuntime(observed: {
   releaseCount: number;
   releaseProof?: unknown;
   writerScopeVerifiedCount?: number;
-}, options: { candidateSnapshot?: CandidateBytesSnapshotV1 } = {}): ManagedCompanionRuntime {
-  const proof = { threadId: "thread-1", turnId: "turn-1", status: "completed" as const };
+}, options: {
+  candidateSnapshot?: CandidateBytesSnapshotV1;
+  testSummary?: string;
+  buildSummary?: string;
+} = {}): ManagedCompanionRuntime {
+  const proof = {
+    threadId: "thread-1",
+    turnId: "turn-1",
+    status: "completed" as const,
+    ...(options.testSummary !== undefined ? { testSummary: options.testSummary } : {}),
+    ...(options.buildSummary !== undefined ? { buildSummary: options.buildSummary } : {}),
+  };
   const host = {
     start: async () => undefined,
     startTurn: async () => undefined,
@@ -482,7 +492,11 @@ test("V2 dispatch validates owner-held authority before lazy runtime constructio
   const value = createCompanionStdioSession({
     createSourceMutationRuntime: async () => {
       constructions += 1;
-      const runtime = successfulDirectiveRuntime(observed, { candidateSnapshot: bytes });
+      const runtime = successfulDirectiveRuntime(observed, {
+        candidateSnapshot: bytes,
+        testSummary: "Observed 2 test command completion(s): 2 exit 0, 0 non-zero or failed, 0 without an exit code.",
+        buildSummary: "Observed 1 build command completion(s): 1 exit 0, 0 non-zero or failed, 0 without an exit code.\nsecret command output must not cross the event bridge",
+      });
       return { ingress: runtime.ingress };
     },
     authority,
@@ -523,6 +537,11 @@ test("V2 dispatch validates owner-held authority before lazy runtime constructio
   assert.equal(event.parentRequestId, directiveV2.messageId);
   assert.equal(event.eventType, "COMPLETED");
   assert.equal(event.status, "SUCCEEDED");
+  assert.equal(
+    event.summary,
+    "Codex turn reached a completed terminal state. | Observed 2 test command completion(s): 2 exit 0, 0 non-zero or failed, 0 without an exit code.",
+  );
+  assert.equal(event.summary.includes("secret command output"), false);
   rmSync(candidateTempRoot, { recursive: true, force: true });
 });
 

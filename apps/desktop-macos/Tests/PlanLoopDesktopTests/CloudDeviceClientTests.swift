@@ -2051,6 +2051,131 @@ struct CloudDeviceClientTests {
     }
 
     @Test
+    func recordCapabilityUsageEventUsesTheShortLivedReadonlyGrantAndExactRuntimeProjection() async throws {
+        let token = "ReadonlyCapabilityToken_0123456789"
+        let grant = DesktopReadonlyCapabilityGrant(
+            capabilityId: "capability-usage-test",
+            sessionId: "00000000-0000-0000-0000-000000000007",
+            token: token,
+            scope: .readonlyFilesystem,
+            expiresAt: Date().addingTimeInterval(60),
+        )
+        let event = DesktopPlatformCapabilityUsageEventV1(
+            requestId: "00000000-0000-0000-0000-000000000008",
+            capabilityId: "LOCAL_SOURCE_WRITE",
+            operationId: "runtime.source_mutation",
+            runtimeId: "codex-companion",
+            eventType: .used,
+            result: .succeeded,
+        )
+        TraceURLProtocol.reset(
+            statusCode: 201,
+            payload: try JSONSerialization.data(withJSONObject: [
+                "eventId": "00000000-0000-0000-0000-000000000009",
+                "eventDigest": String(repeating: "a", count: 64),
+                "occurredAt": "2026-10-21T12:00:00.000Z",
+                "idempotent": false,
+            ]),
+        )
+        let collector = LockedTraceCollector()
+        let client = traceClient(collector: collector)
+
+        try await client.recordCapabilityUsageEvent(capability: grant, event: event)
+
+        let request = try #require(TraceURLProtocol.lastRequest)
+        #expect(request.httpMethod == "POST")
+        #expect(request.url?.path == "/v1/control-capabilities/usage-events")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer \(token)")
+        #expect(request.value(forHTTPHeaderField: "Cache-Control") == "no-store")
+        let body = try #require(TraceURLProtocol.lastRequestBody)
+        let object = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        #expect(object["requestId"] as? String == event.requestId)
+        #expect(object["capabilityId"] as? String == "LOCAL_SOURCE_WRITE")
+        #expect(object["operationId"] as? String == "runtime.source_mutation")
+        #expect(object["runtimeId"] as? String == "codex-companion")
+        #expect(object["eventType"] as? String == "USED")
+        #expect(object["result"] as? String == "SUCCEEDED")
+        #expect(collector.events.map(\.detail).joined().contains(token) == false)
+    }
+
+    @Test
+    func recordCapabilityUsageEventAcceptsOnlyTheMappedCompanionTestBuildProjection() async throws {
+        let grant = DesktopReadonlyCapabilityGrant(
+            capabilityId: "capability-usage-test",
+            sessionId: "00000000-0000-0000-0000-000000000007",
+            token: "ReadonlyCapabilityToken_0123456789",
+            scope: .readonlyFilesystem,
+            expiresAt: Date().addingTimeInterval(60),
+        )
+        let event = DesktopPlatformCapabilityUsageEventV1(
+            requestId: "00000000-0000-0000-0000-000000000010",
+            capabilityId: "TEST_BUILD",
+            operationId: "runtime.test_build",
+            runtimeId: "codex-companion",
+            eventType: .used,
+            result: .failed,
+        )
+        TraceURLProtocol.reset(
+            statusCode: 201,
+            payload: try JSONSerialization.data(withJSONObject: [
+                "eventId": "00000000-0000-0000-0000-000000000011",
+                "eventDigest": String(repeating: "b", count: 64),
+                "occurredAt": "2026-10-21T12:00:00.000Z",
+                "idempotent": false,
+            ]),
+        )
+        let client = traceClient(collector: LockedTraceCollector())
+
+        try await client.recordCapabilityUsageEvent(capability: grant, event: event)
+
+        let body = try #require(TraceURLProtocol.lastRequestBody)
+        let object = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        #expect(object["capabilityId"] as? String == "TEST_BUILD")
+        #expect(object["operationId"] as? String == "runtime.test_build")
+        #expect(object["runtimeId"] as? String == "codex-companion")
+        #expect(object["eventType"] as? String == "USED")
+        #expect(object["result"] as? String == "FAILED")
+    }
+
+    @Test
+    func recordCapabilityUsageEventRejectsUnmappedProjectionBeforeNetwork() async throws {
+        let grant = DesktopReadonlyCapabilityGrant(
+            capabilityId: "capability-usage-test",
+            sessionId: "00000000-0000-0000-0000-000000000007",
+            token: "ReadonlyCapabilityToken_0123456789",
+            scope: .readonlyFilesystem,
+            expiresAt: Date().addingTimeInterval(60),
+        )
+        let event = DesktopPlatformCapabilityUsageEventV1(
+            requestId: "00000000-0000-0000-0000-000000000008",
+            capabilityId: "LOCAL_REPO_READONLY",
+            operationId: "mcp.read_file",
+            runtimeId: "codex-companion",
+            eventType: .used,
+            result: .succeeded,
+        )
+        TraceURLProtocol.reset(statusCode: 201, payload: Data())
+        let client = traceClient(collector: LockedTraceCollector())
+
+        await expectInvalidResponse {
+            try await client.recordCapabilityUsageEvent(capability: grant, event: event)
+        }
+
+        let unmetTestBuild = DesktopPlatformCapabilityUsageEventV1(
+            requestId: "00000000-0000-0000-0000-000000000009",
+            capabilityId: "TEST_BUILD",
+            operationId: "runtime.test_build",
+            runtimeId: "codex-companion",
+            eventType: .unmetDemand,
+            result: .denied,
+        )
+        await expectInvalidResponse {
+            try await client.recordCapabilityUsageEvent(capability: grant, event: unmetTestBuild)
+        }
+        #expect(TraceURLProtocol.requestCount == 0)
+    }
+
+    @Test
     func issueReadonlyCapabilityRejectsMalformedOrOutOfBoundsCloudGrants() async throws {
         let sessionId = "00000000-0000-0000-0000-000000000007"
         let token = String(repeating: "opaque-token-", count: 5)

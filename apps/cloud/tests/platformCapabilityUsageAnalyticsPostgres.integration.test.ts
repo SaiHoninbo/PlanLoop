@@ -11,6 +11,7 @@ const integrationDescribe = enabled ? describe : describe.skip;
 const prisma = new PrismaClient();
 
 type UsageEvent = {
+  capabilityId?: string;
   runtimeId: string;
   operationId: string;
   eventType: string;
@@ -44,7 +45,7 @@ async function insertUsageEvent(
     ) VALUES (
       ${input.organizationId}::uuid,
       ${input.workspaceId}::uuid,
-      ${input.capabilityId},
+      ${input.event.capabilityId ?? input.capabilityId},
       ${input.event.runtimeId},
       ${input.event.operationId},
       ${input.event.eventType},
@@ -92,6 +93,7 @@ integrationDescribe("Platform capability analytics PostgreSQL constraints", () =
       { runtimeId: "planloop-mcp", operationId: "runtime.auto_repair", eventType: "UNMET_DEMAND", result: "DENIED", source: "PLANLOOP_MCP_RUNTIME", actorUserId, sessionId, requestId: "mcp-unmet" },
       { runtimeId: "codex-companion", operationId: "runtime.source_mutation", eventType: "USED", result: "FAILED", source: "PLANLOOP_DESKTOP_COMPANION_BRIDGE", actorUserId, sessionId, requestId: "desktop-used" },
       { runtimeId: "codex-companion", operationId: "runtime.source_mutation", eventType: "UNMET_DEMAND", result: "DENIED", source: "PLANLOOP_DESKTOP_COMPANION_BRIDGE", actorUserId, sessionId, requestId: "desktop-unmet" },
+      { capabilityId: "TEST_BUILD", runtimeId: "codex-companion", operationId: "runtime.test_build", eventType: "USED", result: "FAILED", source: "PLANLOOP_DESKTOP_COMPANION_BRIDGE", actorUserId, sessionId, requestId: "desktop-test-build" },
       { runtimeId: "cloud-capability-recommendation", operationId: "runtime.auto_repair", eventType: "RECOMMENDED", result: "SHOWN", source: "CLOUD_CAPABILITY_RECOMMENDATION", actorUserId: null, sessionId: null, requestId: null },
     ];
 
@@ -113,6 +115,7 @@ integrationDescribe("Platform capability analytics PostgreSQL constraints", () =
         { ...accepted[2], actorUserId: null, requestId: "cloud-actor-rejected" },
         { ...accepted[2], result: "FAILED", requestId: "cloud-result-rejected" },
         { ...accepted[0], runtimeId: "unmapped-runtime", requestId: "cloud-runtime-rejected" },
+        { ...accepted[7], eventType: "UNMET_DEMAND", result: "DENIED", requestId: "desktop-test-build-unmet-rejected" },
       ];
       for (let index = 0; index < rejected.length; index += 1) {
         await expectCheckViolation(tx, `cloud_rejection_${index}`, {
@@ -128,7 +131,7 @@ integrationDescribe("Platform capability analytics PostgreSQL constraints", () =
       const rows = await tx.$queryRaw<Array<{ source: string; eventType: string; count: bigint }>>(Prisma.sql`
         SELECT "source", "eventType", COUNT(*) AS count
         FROM "PlatformCapabilityUsageEvent"
-        WHERE "capabilityId" = ${capabilityId}
+        WHERE "organizationId" = ${organizationId}::uuid AND "workspaceId" = ${workspaceId}::uuid
         GROUP BY "source", "eventType"
       `);
       expect(rows.reduce((count, row) => count + Number(row.count), 0)).toBe(accepted.length);
@@ -136,6 +139,7 @@ integrationDescribe("Platform capability analytics PostgreSQL constraints", () =
         expect.objectContaining({ source: "PLANLOOP_CLOUD_RUNTIME", eventType: "USED", count: 2n }),
         expect.objectContaining({ source: "PLANLOOP_CLOUD_RUNTIME", eventType: "UNMET_DEMAND", count: 1n }),
         expect.objectContaining({ source: "PLANLOOP_MCP_RUNTIME", eventType: "USED", count: 1n }),
+        expect.objectContaining({ source: "PLANLOOP_DESKTOP_COMPANION_BRIDGE", eventType: "USED", count: 2n }),
         expect.objectContaining({ source: "PLANLOOP_DESKTOP_COMPANION_BRIDGE", eventType: "UNMET_DEMAND", count: 1n }),
         expect.objectContaining({ source: "CLOUD_CAPABILITY_RECOMMENDATION", eventType: "RECOMMENDED", count: 1n }),
       ]));

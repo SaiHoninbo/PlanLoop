@@ -602,6 +602,32 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         return grant
     }
 
+    /// Forwards one allowlisted, terminal Companion usage event through the
+    /// existing Cloud-issued readonly capability. The bearer remains inside
+    /// this lifecycle owner and is never passed to the Companion process.
+    @discardableResult
+    func recordPlatformCapabilityUsageEvent(_ event: DesktopPlatformCapabilityUsageEventV1) async -> Bool {
+        guard UUID(uuidString: event.requestId) != nil,
+              event.isAllowlistedRuntimeProjection,
+              let authority = activeAuthority,
+              let grant = currentReadonlyCapabilityGrant(),
+              grant.sessionId == authority.sessionId,
+              grant.scope == .readonlyFilesystem,
+              let reporter = activeCloud as? any DesktopPlatformCapabilityUsageCloudAPI else {
+            trace("capabilityUsage.unavailable", detail: "active readonly grant or Companion usage reporter missing")
+            return false
+        }
+
+        do {
+            try await reporter.recordCapabilityUsageEvent(capability: grant, event: event)
+            trace("capabilityUsage.recorded", detail: "runtime=codex-companion operation=allowlisted")
+            return true
+        } catch {
+            trace("capabilityUsage.rejected", detail: "errorType=\(String(reflecting: type(of: error)))")
+            return false
+        }
+    }
+
     /// Exposes the existing Cloud adapter through its narrow material
     /// authorization interface, without exposing OAuth credential state.
     func currentMaterialAuthorizationCloudAPI() -> (any DesktopMaterialAuthorizationCloudAPI)? {

@@ -168,6 +168,38 @@ describe("PlatformCapabilityUsageAnalyticsService", () => {
     });
   });
 
+  it("records mapped Companion test/build usage as unverified Desktop telemetry", async () => {
+    const { prisma, events } = createFakePrisma();
+    const service = new PlatformCapabilityUsageAnalyticsService(prisma);
+    const outcome = await service.recordRuntimeEvent({
+      organizationId: ORGANIZATION_ID,
+      workspaceId: WORKSPACE_ID,
+      capabilityId: "TEST_BUILD",
+      runtimeId: "codex-companion",
+      operationId: "runtime.test_build",
+      eventType: "USED",
+      result: "FAILED",
+      sessionId: SESSION_ID,
+      repositoryId: REPOSITORY_ID,
+      goalRef: "goal-123",
+      requestId: REQUEST_ID,
+      now: NOW,
+    });
+
+    expect(outcome.idempotent).toBe(false);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      capabilityId: "TEST_BUILD",
+      runtimeId: "codex-companion",
+      operationId: "runtime.test_build",
+      eventType: "USED",
+      result: "FAILED",
+      source: "PLANLOOP_DESKTOP_COMPANION_BRIDGE",
+      sessionId: SESSION_ID,
+      requestId: REQUEST_ID,
+    });
+  });
+
   it("atomically bounds runtime-reported rows per session while preserving idempotent retries at the limit", async () => {
     const { prisma, events } = createFakePrisma();
     const service = new PlatformCapabilityUsageAnalyticsService(prisma);

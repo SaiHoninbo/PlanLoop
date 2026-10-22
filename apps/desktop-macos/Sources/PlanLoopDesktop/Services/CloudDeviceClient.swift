@@ -1625,6 +1625,7 @@ private enum CloudRequestOperation {
     case enrollmentApproval
     case controlSession
     case capabilityIssuance
+    case platformCapabilityUsageEvent
     case materialAuthorizationRead
     case materialAuthorizationConsume
     case executionAdmission
@@ -1664,6 +1665,7 @@ private enum CloudRequestOperation {
         case .enrollmentApproval: return "enrollmentApproval"
         case .controlSession: return "controlSession"
         case .capabilityIssuance: return "capabilityIssuance"
+        case .platformCapabilityUsageEvent: return "platformCapabilityUsageEvent"
         case .materialAuthorizationRead: return "materialAuthorizationRead"
         case .materialAuthorizationConsume: return "materialAuthorizationConsume"
         case .executionAdmission: return "executionAdmission"
@@ -1704,6 +1706,7 @@ private enum CloudRequestOperation {
         case .enrollmentStatus, .enrollmentApproval: return "/v1/devices/enrollment-requests/:requestId"
         case .controlSession: return "/v1/control-sessions"
         case .capabilityIssuance: return "/v1/control-sessions/:sessionId/capabilities"
+        case .platformCapabilityUsageEvent: return "/v1/control-capabilities/usage-events"
         case .materialAuthorizationRead: return "/v1/control-capabilities/material-authorizations/:approvalRef"
         case .materialAuthorizationConsume: return "/v1/control-capabilities/material-authorizations/:approvalRef/consume"
         case .executionAdmission: return "/v1/execution-admissions"
@@ -1810,7 +1813,7 @@ private struct AcceptedCandidateEscrowAuthorityComposeBody: Encodable {
     let idempotencyKey: String
 }
 
-final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadonlyCapabilityIssuanceCloudAPI, DesktopMaterialAuthorizationCloudAPI, DesktopWriterLeaseAuthorityCloudAPI, DesktopEngineeringExecutionJobCloudAPI, DesktopCandidateVerifierCloudAPI, DesktopCandidateIntegrityEvidenceCloudAPI, @unchecked Sendable {
+final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadonlyCapabilityIssuanceCloudAPI, DesktopPlatformCapabilityUsageCloudAPI, DesktopMaterialAuthorizationCloudAPI, DesktopWriterLeaseAuthorityCloudAPI, DesktopEngineeringExecutionJobCloudAPI, DesktopCandidateVerifierCloudAPI, DesktopCandidateIntegrityEvidenceCloudAPI, @unchecked Sendable {
     private static let desktopOAuthRedirectURI = "com.planloop.desktop://oauth/callback"
     private let baseURL: URL
     private let session: URLSession
@@ -2005,6 +2008,56 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
             scope: .readonlyFilesystem,
             expiresAt: expiresAt,
         )
+    }
+
+    func recordCapabilityUsageEvent(
+        capability: DesktopReadonlyCapabilityGrant,
+        event: DesktopPlatformCapabilityUsageEventV1,
+    ) async throws {
+        guard capability.scope == .readonlyFilesystem,
+              UUID(uuidString: capability.sessionId) != nil,
+              capability.expiresAt > Date(),
+              isBoundedOpaqueValue(capability.capabilityId, maximumUTF8Length: 256),
+              isBoundedOpaqueValue(capability.token, maximumUTF8Length: 4_096),
+              UUID(uuidString: event.requestId) != nil,
+              event.isAllowlistedRuntimeProjection else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+
+        var request = URLRequest(url: baseURL.appendingPathComponent("v1/control-capabilities/usage-events"))
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(capability.token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        request.httpBody = try JSONEncoder().encode(event)
+        for attempt in 1...3 {
+            do {
+                let _: CloudCapabilityUsageEventResponse = try await execute(
+                    request,
+                    operation: .platformCapabilityUsageEvent,
+                    redactingCredential: capability.token,
+                )
+                return
+            } catch {
+                guard attempt < 3, Self.isRetryableCapabilityUsageFailure(error) else { throw error }
+                try await Task.sleep(nanoseconds: UInt64(attempt) * 50_000_000)
+            }
+        }
+    }
+
+    private static func isRetryableCapabilityUsageFailure(_ error: Error) -> Bool {
+        if let cloudError = error as? CloudDeviceClientError {
+            return (cloudError.statusCode ?? 0) >= 500
+        }
+        guard let urlError = error as? URLError else { return false }
+        return [
+            .timedOut,
+            .cannotFindHost,
+            .cannotConnectToHost,
+            .networkConnectionLost,
+            .notConnectedToInternet,
+            .dnsLookupFailed,
+        ].contains(urlError.code)
     }
 
     func read(
@@ -4718,6 +4771,13 @@ private struct ReadonlyCapabilityIssueResponse: Decodable {
     let token: String
     let scope: [String]
     let expiresAt: String
+}
+
+private struct CloudCapabilityUsageEventResponse: Decodable {
+    let eventId: String
+    let eventDigest: String
+    let occurredAt: String
+    let idempotent: Bool
 }
 
 private struct CloudMaterialAuthorizationGrantDTO: Decodable {
