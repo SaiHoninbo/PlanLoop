@@ -199,7 +199,10 @@ async function assertFormalGoalFilesystemAuthority(
 }
 
 export class PrismaControlPlaneStore implements ControlPlaneStore {
-  constructor(private readonly prisma: PrismaClient) {}
+  constructor(
+    private readonly prisma: PrismaClient,
+    private readonly isCapabilitySelectable?: (capabilityId: string, now: number) => Promise<boolean>,
+  ) {}
 
   async getRepository(id: string): Promise<LogicalRepositoryRecord | null> {
     const row = await this.prisma.logicalRepository.findUnique({ where: { id } });
@@ -473,8 +476,14 @@ export class PrismaControlPlaneStore implements ControlPlaneStore {
       where: { workspaceId_organizationId: { workspaceId: session.workspaceId, organizationId: session.organizationId } },
       include: { overrides: { select: { capabilityId: true, effect: true } } },
     });
+    const currentOverrides = policy?.overrides.map(override => ({ capabilityId: override.capabilityId, effect: override.effect })) ?? [];
+    const selectableOverrides = this.isCapabilitySelectable
+      ? await Promise.all(currentOverrides.map(async override =>
+        override.effect !== "ALLOW" || await this.isCapabilitySelectable!(override.capabilityId, now) ? override : null,
+      )).then(overrides => overrides.filter((override): override is NonNullable<typeof override> => override !== null))
+      : currentOverrides.filter(override => override.effect !== "ALLOW");
     const projection: WorkspaceCapabilityPolicyProjection = policy
-      ? { revision: policy.revision, overrides: policy.overrides.map(override => ({ capabilityId: override.capabilityId, effect: override.effect })) }
+      ? { revision: policy.revision, overrides: selectableOverrides }
       : { revision: 1, overrides: [] };
     return projectCapabilityPolicyV2(base, projection, now);
   }
@@ -496,6 +505,12 @@ export class PrismaControlPlaneStore implements ControlPlaneStore {
     const overrides = normalizeWorkspaceCapabilityOverrides(input.overrides);
     if (!Number.isInteger(input.expectedRevision) || input.expectedRevision < 0) {
       throw new CloudDomainError("CAPABILITY_POLICY_REVISION_INVALID", "expected capability policy revision is invalid", 400);
+    }
+    const now = Date.now();
+    for (const override of overrides) {
+      if (override.effect === "ALLOW" && (!this.isCapabilitySelectable || !await this.isCapabilitySelectable(override.capabilityId, now))) {
+        throw new CloudDomainError("CAPABILITY_NOT_SELECTABLE", "only currently published capabilities with valid runtime evidence can be enabled", 409);
+      }
     }
     return this.prisma.$transaction(async tx => {
       await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`workspace-capability-policy:${input.organizationId}:${input.workspaceId}`}))`;

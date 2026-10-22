@@ -5,6 +5,7 @@ import {
   parseControlAuthoritySnapshotV2,
   REGISTERED_CAPABILITY_IDS,
 } from "../src/capabilityPolicy.js";
+import { parseControlAccessExchangeResponse } from "../src/controlPlane.js";
 
 const base = {
   snapshotVersion: 2,
@@ -44,6 +45,22 @@ const request = {
 } as const;
 
 describe("control authority capability-list V2", () => {
+  it("carries a bounded session policy in the control-access exchange response", () => {
+    const response = parseControlAccessExchangeResponse({
+      exchangeVersion: 1,
+      capabilityToken: "capability_token_123456",
+      expiresAt: "2026-09-18T02:00:00.000Z",
+      capabilityPolicyV2: base,
+    });
+    expect(response.capabilityPolicyV2).toEqual(parseControlAuthoritySnapshotV2(base));
+    expect(() => parseControlAccessExchangeResponse({
+      exchangeVersion: 1,
+      capabilityToken: "capability_token_123456",
+      expiresAt: "2026-09-18T00:30:00.000Z",
+      capabilityPolicyV2: base,
+    })).toThrow(/outlive/);
+  });
+
   it("adds a registered, bound capability list without changing V1", () => {
     const snapshot = parseControlAuthoritySnapshotV2(base);
     expect(snapshot.snapshotVersion).toBe(2);

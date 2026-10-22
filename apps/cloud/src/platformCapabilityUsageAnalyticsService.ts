@@ -1,0 +1,422 @@
+import { createHash, randomUUID } from "node:crypto";
+import { Prisma, type PrismaClient } from "@prisma/client";
+import { CAPABILITY_OPERATION_RUNTIME_IDS, requiredCapabilitiesForOperation } from "@planloop/shared-contracts";
+import { CloudDomainError } from "./errors.js";
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
+const CAPABILITY_ID = /^[A-Za-z][A-Za-z0-9._:-]{1,127}$/u;
+const DIGEST = /^[a-f0-9]{64}$/u;
+
+export type PlatformCapabilityUsageEventTypeV1 = "USED" | "UNMET_DEMAND" | "RECOMMENDED";
+export type PlatformCapabilityUsageResultV1 = "SUCCEEDED" | "FAILED" | "DENIED" | "SHOWN";
+
+export interface RecordPlatformCapabilityRuntimeEventInput {
+  organizationId: string;
+  workspaceId: string;
+  capabilityId: string;
+  runtimeId: string;
+  operationId: string;
+  eventType: "USED" | "UNMET_DEMAND";
+  result: "SUCCEEDED" | "FAILED" | "DENIED";
+  sessionId: string;
+  repositoryId: string;
+  goalRef: string;
+  requestId: string;
+  now?: number;
+}
+
+export interface RecordPlatformCapabilityCloudRuntimeEventInput {
+  organizationId: string;
+  workspaceId: string;
+  capabilityId: string;
+  operationId: string;
+  eventType: "USED" | "UNMET_DEMAND";
+  result: "SUCCEEDED" | "FAILED" | "DENIED";
+  actorUserId: string;
+  requestId: string;
+  now?: number;
+}
+
+export interface WorkspaceCapabilityAnalyticsV1 {
+  contractVersion: 1;
+  source: "CLOUD_APPEND_ONLY_USAGE_EVENTS";
+  organizationId: string;
+  workspaceId: string;
+  windowDays: 7 | 30 | 90;
+  from: string;
+  asOf: string;
+  totals: {
+    used: number;
+    succeeded: number;
+    failed: number;
+    unmetDemand: number;
+    recommended: number;
+  };
+  capabilities: readonly {
+    capabilityId: string;
+    used: number;
+    succeeded: number;
+    failed: number;
+    unmetDemand: number;
+    recommended: number;
+  }[];
+}
+
+function digest(value: unknown): string {
+  return createHash("sha256").update(JSON.stringify(value), "utf8").digest("hex");
+}
+
+function assertScope(organizationId: string, workspaceId: string): void {
+  if (!UUID.test(organizationId) || !UUID.test(workspaceId)) {
+    throw new CloudDomainError("CAPABILITY_USAGE_SCOPE_INVALID", "capability analytics scope is invalid", 400);
+  }
+}
+
+function assertEventInput(input: RecordPlatformCapabilityRuntimeEventInput): void {
+  assertScope(input.organizationId, input.workspaceId);
+  if (!CAPABILITY_ID.test(input.capabilityId)
+    || !/^[A-Za-z][A-Za-z0-9._:-]{2,159}$/u.test(input.operationId)
+    || !/^[A-Za-z][A-Za-z0-9._:-]{1,127}$/u.test(input.runtimeId)
+    || !UUID.test(input.sessionId)
+    || !UUID.test(input.repositoryId)
+    || !UUID.test(input.requestId)
+    || input.goalRef.length < 1 || input.goalRef.length > 256) {
+    throw new CloudDomainError("CAPABILITY_USAGE_EVENT_INVALID", "capability runtime event identity is invalid", 400);
+  }
+  const required = requiredCapabilitiesForOperation(input.operationId);
+  if (!required?.includes(input.capabilityId as never)) {
+    throw new CloudDomainError("CAPABILITY_OPERATION_UNMAPPED", "runtime usage operation does not map to the reported capability", 409);
+  }
+  const mappedRuntimes: readonly string[] = CAPABILITY_OPERATION_RUNTIME_IDS[input.operationId as keyof typeof CAPABILITY_OPERATION_RUNTIME_IDS];
+  if (!mappedRuntimes?.includes(input.runtimeId)) {
+    throw new CloudDomainError("CAPABILITY_RUNTIME_OPERATION_UNMAPPED", "runtime usage operation is not mapped to the reported runtime", 409);
+  }
+  if (input.runtimeId !== "planloop-mcp" && input.runtimeId !== "codex-companion") {
+    throw new CloudDomainError("CAPABILITY_RUNTIME_REPORTER_UNSUPPORTED", "runtime usage events must be reported by a supported authenticated runtime bridge", 409);
+  }
+  if ((input.eventType === "USED" && input.result !== "SUCCEEDED" && input.result !== "FAILED")
+    || (input.eventType === "UNMET_DEMAND" && input.result !== "DENIED")) {
+    throw new CloudDomainError("CAPABILITY_USAGE_RESULT_INVALID", "capability event type and result do not match", 400);
+  }
+}
+
+export class PlatformCapabilityUsageAnalyticsService {
+  constructor(
+    private readonly prisma: PrismaClient,
+    private readonly isCapabilitySelectable?: (capabilityId: string, now: number) => Promise<boolean>,
+  ) {}
+
+  async recordRuntimeEvent(input: RecordPlatformCapabilityRuntimeEventInput): Promise<{
+    eventId: string;
+    eventDigest: string;
+    occurredAt: string;
+    idempotent: boolean;
+  }> {
+    assertEventInput(input);
+    const now = input.now ?? Date.now();
+    if (!Number.isFinite(now)) throw new CloudDomainError("CAPABILITY_USAGE_TIME_INVALID", "capability event time is invalid", 400);
+    const occurredAt = new Date(now);
+    const source = input.runtimeId === "codex-companion"
+      ? "PLANLOOP_DESKTOP_COMPANION_BRIDGE"
+      : "PLANLOOP_MCP_RUNTIME";
+    const sourceEventKey = digest({
+      source,
+      organizationId: input.organizationId,
+      workspaceId: input.workspaceId,
+      sessionId: input.sessionId,
+      requestId: input.requestId,
+      capabilityId: input.capabilityId,
+      eventType: input.eventType,
+    });
+    return this.writeEvent({
+      organizationId: input.organizationId,
+      workspaceId: input.workspaceId,
+      capabilityId: input.capabilityId,
+      runtimeId: input.runtimeId,
+      operationId: input.operationId,
+      eventType: input.eventType,
+      result: input.result,
+      source,
+      actorUserId: null,
+      sessionId: input.sessionId,
+      repositoryId: input.repositoryId,
+      goalRef: input.goalRef,
+      requestId: input.requestId,
+      sourceEventKey,
+      occurredAt,
+    });
+  }
+
+  /** Records outcomes at the Cloud operation boundary, where the result is observed by the service. */
+  async recordCloudRuntimeEvent(input: RecordPlatformCapabilityCloudRuntimeEventInput): Promise<{
+    eventId: string;
+    eventDigest: string;
+    occurredAt: string;
+    idempotent: boolean;
+  }> {
+    assertScope(input.organizationId, input.workspaceId);
+    if (!UUID.test(input.actorUserId)
+      || !input.requestId || input.requestId.length > 256
+      || !CAPABILITY_ID.test(input.capabilityId)
+      || !/^[A-Za-z][A-Za-z0-9._:-]{2,159}$/u.test(input.operationId)) {
+      throw new CloudDomainError("CAPABILITY_USAGE_EVENT_INVALID", "Cloud capability event identity is invalid", 400);
+    }
+    const required = requiredCapabilitiesForOperation(input.operationId);
+    if (!required?.includes(input.capabilityId as never)) {
+      throw new CloudDomainError("CAPABILITY_OPERATION_UNMAPPED", "Cloud usage operation does not map to the reported capability", 409);
+    }
+    const runtimeId = "planloop-cloud";
+    const mappedRuntimes: readonly string[] = CAPABILITY_OPERATION_RUNTIME_IDS[input.operationId as keyof typeof CAPABILITY_OPERATION_RUNTIME_IDS];
+    if (!mappedRuntimes?.includes(runtimeId)) {
+      throw new CloudDomainError("CAPABILITY_RUNTIME_OPERATION_UNMAPPED", "Cloud does not implement the reported capability operation", 409);
+    }
+    if ((input.eventType === "USED" && input.result !== "SUCCEEDED" && input.result !== "FAILED")
+      || (input.eventType === "UNMET_DEMAND" && input.result !== "DENIED")) {
+      throw new CloudDomainError("CAPABILITY_USAGE_RESULT_INVALID", "capability event type and result do not match", 400);
+    }
+    const now = input.now ?? Date.now();
+    if (!Number.isFinite(now)) throw new CloudDomainError("CAPABILITY_USAGE_TIME_INVALID", "capability event time is invalid", 400);
+    const occurredAt = new Date(now);
+    const source = "PLANLOOP_CLOUD_RUNTIME";
+    const sourceEventKey = digest({
+      source,
+      organizationId: input.organizationId,
+      workspaceId: input.workspaceId,
+      actorUserId: input.actorUserId,
+      requestId: input.requestId,
+      capabilityId: input.capabilityId,
+      operationId: input.operationId,
+      eventType: input.eventType,
+    });
+    return this.writeEvent({
+      organizationId: input.organizationId,
+      workspaceId: input.workspaceId,
+      capabilityId: input.capabilityId,
+      runtimeId,
+      operationId: input.operationId,
+      eventType: input.eventType,
+      result: input.result,
+      source,
+      actorUserId: input.actorUserId,
+      sessionId: null,
+      repositoryId: null,
+      goalRef: null,
+      requestId: input.requestId,
+      sourceEventKey,
+      occurredAt,
+    });
+  }
+
+  async readWorkspaceAnalytics(input: {
+    organizationId: string;
+    workspaceId: string;
+    windowDays?: 7 | 30 | 90;
+    now?: number;
+  }): Promise<WorkspaceCapabilityAnalyticsV1> {
+    assertScope(input.organizationId, input.workspaceId);
+    const windowDays = input.windowDays ?? 30;
+    if (windowDays !== 7 && windowDays !== 30 && windowDays !== 90) {
+      throw new CloudDomainError("CAPABILITY_ANALYTICS_WINDOW_INVALID", "analytics window must be 7, 30, or 90 days", 400);
+    }
+    const now = input.now ?? Date.now();
+    if (!Number.isFinite(now)) throw new CloudDomainError("CAPABILITY_ANALYTICS_TIME_INVALID", "analytics time is invalid", 400);
+    const fromMs = now - windowDays * 24 * 60 * 60 * 1_000;
+    const db = this.prisma as any;
+    const groups = await db.platformCapabilityUsageEvent.groupBy({
+      by: ["capabilityId", "eventType", "result"],
+      where: {
+        organizationId: input.organizationId,
+        workspaceId: input.workspaceId,
+        occurredAt: { gte: new Date(fromMs), lte: new Date(now) },
+      },
+      _count: { _all: true },
+    }) as Array<{ capabilityId: string; eventType: string; result: string; _count: { _all: number } }>;
+    const rows = new Map<string, { used: number; succeeded: number; failed: number; unmetDemand: number; recommended: number }>();
+    const totals = { used: 0, succeeded: 0, failed: 0, unmetDemand: 0, recommended: 0 };
+    for (const group of groups) {
+      const count = Number(group._count?._all);
+      if (!Number.isSafeInteger(count) || count < 0 || !CAPABILITY_ID.test(group.capabilityId)) continue;
+      const current = rows.get(group.capabilityId) ?? { used: 0, succeeded: 0, failed: 0, unmetDemand: 0, recommended: 0 };
+      if (group.eventType === "USED" && group.result === "SUCCEEDED") {
+        current.used += count;
+        current.succeeded += count;
+        totals.used += count;
+        totals.succeeded += count;
+      } else if (group.eventType === "USED" && group.result === "FAILED") {
+        current.used += count;
+        current.failed += count;
+        totals.used += count;
+        totals.failed += count;
+      } else if (group.eventType === "UNMET_DEMAND" && group.result === "DENIED") {
+        current.unmetDemand += count;
+        totals.unmetDemand += count;
+      } else if (group.eventType === "RECOMMENDED" && group.result === "SHOWN") {
+        current.recommended += count;
+        totals.recommended += count;
+      }
+      rows.set(group.capabilityId, current);
+    }
+    const capabilities = [...rows.entries()]
+      .map(([capabilityId, counts]) => ({ capabilityId, ...counts }))
+      .sort((left, right) => right.used - left.used || right.unmetDemand - left.unmetDemand || left.capabilityId.localeCompare(right.capabilityId));
+    return {
+      contractVersion: 1,
+      source: "CLOUD_APPEND_ONLY_USAGE_EVENTS",
+      organizationId: input.organizationId,
+      workspaceId: input.workspaceId,
+      windowDays,
+      from: new Date(fromMs).toISOString(),
+      asOf: new Date(now).toISOString(),
+      totals,
+      capabilities,
+    };
+  }
+
+  async recommendWorkspaceCapabilities(input: {
+    organizationId: string;
+    workspaceId: string;
+    actorUserId: string;
+    requestId: string;
+    enabledCapabilityIds: readonly string[];
+    now?: number;
+  }): Promise<{
+    contractVersion: 1;
+    source: "CLOUD_UNMET_DEMAND";
+    windowDays: 30;
+    recommendations: readonly { capabilityId: string; unmetDemandCount: number; lastUnmetAt: string }[];
+  }> {
+    assertScope(input.organizationId, input.workspaceId);
+    if (!UUID.test(input.actorUserId)) throw new CloudDomainError("CAPABILITY_RECOMMENDATION_ACTOR_INVALID", "recommendation actor is invalid", 400);
+    if (typeof input.requestId !== "string" || input.requestId.length === 0 || input.requestId.length > 256) {
+      throw new CloudDomainError("CAPABILITY_RECOMMENDATION_REQUEST_INVALID", "recommendation request identity is invalid", 400);
+    }
+    const now = input.now ?? Date.now();
+    if (!Number.isFinite(now)) throw new CloudDomainError("CAPABILITY_ANALYTICS_TIME_INVALID", "analytics time is invalid", 400);
+    const from = new Date(now - 30 * 24 * 60 * 60 * 1_000);
+    const db = this.prisma as any;
+    const groups = await db.platformCapabilityUsageEvent.groupBy({
+      by: ["capabilityId"],
+      where: {
+        organizationId: input.organizationId,
+        workspaceId: input.workspaceId,
+        eventType: "UNMET_DEMAND",
+        result: "DENIED",
+        occurredAt: { gte: from, lte: new Date(now) },
+      },
+      _count: { _all: true },
+      _max: { occurredAt: true },
+    }) as Array<{ capabilityId: string; _count: { _all: number }; _max: { occurredAt: Date | null } }>;
+    const enabled = new Set(input.enabledCapabilityIds);
+    const candidates = groups
+      .filter(group => Number.isSafeInteger(group._count?._all) && group._count._all > 0 && group._max?.occurredAt instanceof Date && !enabled.has(group.capabilityId))
+      .sort((left, right) => right._count._all - left._count._all || left.capabilityId.localeCompare(right.capabilityId));
+    const recommendations: Array<{ capabilityId: string; unmetDemandCount: number; lastUnmetAt: string }> = [];
+    for (const candidate of candidates) {
+      if (!this.isCapabilitySelectable || !await this.isCapabilitySelectable(candidate.capabilityId, now)) continue;
+      const lastUnmetAt = candidate._max.occurredAt!.toISOString();
+      const sourceEventKey = digest({
+        source: "CLOUD_CAPABILITY_RECOMMENDATION",
+        organizationId: input.organizationId,
+        workspaceId: input.workspaceId,
+        capabilityId: candidate.capabilityId,
+        actorUserId: input.actorUserId,
+        requestId: input.requestId,
+      });
+      await this.writeEvent({
+        organizationId: input.organizationId,
+        workspaceId: input.workspaceId,
+        capabilityId: candidate.capabilityId,
+        runtimeId: "planloop-cloud",
+        operationId: "cloud.capability_recommendation",
+        eventType: "RECOMMENDED",
+        result: "SHOWN",
+        source: "CLOUD_CAPABILITY_RECOMMENDATION",
+        actorUserId: input.actorUserId,
+        sessionId: null,
+        repositoryId: null,
+        goalRef: null,
+        requestId: input.requestId,
+        sourceEventKey,
+        occurredAt: new Date(now),
+      });
+      recommendations.push({
+        capabilityId: candidate.capabilityId,
+        unmetDemandCount: candidate._count._all,
+        lastUnmetAt,
+      });
+    }
+    return { contractVersion: 1, source: "CLOUD_UNMET_DEMAND", windowDays: 30, recommendations };
+  }
+
+  private async writeEvent(input: {
+    organizationId: string;
+    workspaceId: string;
+    capabilityId: string;
+    runtimeId: string;
+    operationId: string;
+    eventType: PlatformCapabilityUsageEventTypeV1;
+    result: PlatformCapabilityUsageResultV1;
+    source: "PLANLOOP_MCP_RUNTIME" | "PLANLOOP_DESKTOP_COMPANION_BRIDGE" | "PLANLOOP_CLOUD_RUNTIME" | "CLOUD_CAPABILITY_RECOMMENDATION";
+    actorUserId: string | null;
+    sessionId: string | null;
+    repositoryId: string | null;
+    goalRef: string | null;
+    requestId: string | null;
+    sourceEventKey: string;
+    occurredAt: Date;
+  }): Promise<{ eventId: string; eventDigest: string; occurredAt: string; idempotent: boolean }> {
+    if (!DIGEST.test(input.sourceEventKey)) throw new CloudDomainError("CAPABILITY_USAGE_EVENT_INVALID", "capability source key is invalid", 400);
+    const eventDigest = digest({
+      organizationId: input.organizationId,
+      workspaceId: input.workspaceId,
+      capabilityId: input.capabilityId,
+      runtimeId: input.runtimeId,
+      operationId: input.operationId,
+      eventType: input.eventType,
+      result: input.result,
+      source: input.source,
+      actorUserId: input.actorUserId,
+      sessionId: input.sessionId,
+      repositoryId: input.repositoryId,
+      goalRef: input.goalRef,
+      requestId: input.requestId,
+      sourceEventKey: input.sourceEventKey,
+      occurredAt: input.occurredAt.toISOString(),
+    });
+    const db = this.prisma as any;
+    try {
+      const created = await db.platformCapabilityUsageEvent.create({
+        data: {
+          id: randomUUID(),
+          ...input,
+          eventDigest,
+        },
+        select: { id: true, eventDigest: true, occurredAt: true },
+      });
+      return { eventId: created.id, eventDigest: created.eventDigest, occurredAt: created.occurredAt.toISOString(), idempotent: false };
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
+        const existing = await db.platformCapabilityUsageEvent.findUnique({
+          where: { sourceEventKey: input.sourceEventKey },
+          select: { id: true, eventDigest: true, occurredAt: true, organizationId: true, workspaceId: true, capabilityId: true, runtimeId: true, operationId: true, eventType: true, result: true, source: true, actorUserId: true, sessionId: true, repositoryId: true, goalRef: true, requestId: true },
+        });
+        const sameEvent = existing
+          && existing.organizationId === input.organizationId
+          && existing.workspaceId === input.workspaceId
+          && existing.capabilityId === input.capabilityId
+          && existing.runtimeId === input.runtimeId
+          && existing.operationId === input.operationId
+          && existing.eventType === input.eventType
+          && existing.result === input.result
+          && existing.source === input.source
+          && existing.actorUserId === input.actorUserId
+          && existing.sessionId === input.sessionId
+          && existing.repositoryId === input.repositoryId
+          && existing.goalRef === input.goalRef
+          && existing.requestId === input.requestId;
+        if (sameEvent) return { eventId: existing.id, eventDigest: existing.eventDigest, occurredAt: existing.occurredAt.toISOString(), idempotent: true };
+      }
+      throw error;
+    }
+  }
+}

@@ -20,6 +20,8 @@ RUN npm ci --prefix packages/shared-contracts \
 
 FROM dependencies AS build
 
+ARG RAILWAY_GIT_COMMIT_SHA
+ARG RAILWAY_GIT_BRANCH
 ARG ZEABUR_GIT_COMMIT_SHA
 ARG ZEABUR_GIT_BRANCH
 

@@ -88,11 +88,55 @@ import {
 } from "./nativeHumanAuthService.js";
 import { createOrReplacePlanLoopPasswordCredential } from "./passwordAuthService.js";
 import { readDeploymentCustody, type DeploymentCustodyStore } from "./deploymentCustodyService.js";
+import type { DeploymentCustodyProducer } from "./githubActionsDeploymentCustodyProducer.js";
+import {
+  isCloudRuntimeDeploymentEnvironmentName,
+  isPlanLoopCloudRuntimeDeploymentIdentity,
+} from "./runtimeDeploymentIdentity.js";
 import type { NativeIdentityStateReader } from "./nativeIdentityStateService.js";
 import type { FirstUserEligibilityReader } from "./firstUserEligibilityService.js";
 import { parseRuntimeBuildIdentityArtifact } from "./runtimeBuildIdentity.js";
+import { createRuntimeDeploymentIdentityV1, parseDeploymentIdentityV1, parseRuntimeDeploymentIdentityV1 } from "@planloop/shared-contracts";
+import { CAPABILITY_OPERATION_RUNTIME_IDS, evaluateCapabilityPolicyV2, requiredCapabilitiesForOperation } from "@planloop/shared-contracts";
+import type { ApprovedDeploymentIdentityStore } from "./approvedDeploymentIdentityService.js";
+import { PlatformCapabilityLifecycleService, type PlatformCapabilityDraftV1 } from "./platformCapabilityLifecycleService.js";
+import { PlatformCapabilityUsageAnalyticsService } from "./platformCapabilityUsageAnalyticsService.js";
 
 const uuid = z.string().uuid();
+const capabilityIdentifier = z.string().min(2).max(128).regex(/^[A-Za-z][A-Za-z0-9._:-]{1,127}$/u);
+const capabilityDraftUpdateSchema = z.object({
+  expectedRevision: z.number().int().min(0),
+  parentCapabilityId: capabilityIdentifier.nullable(),
+  categoryId: capabilityIdentifier,
+  displayName: z.string().min(1).max(256),
+  summary: z.string().min(1).max(4_096),
+  supportedRuntimeIds: z.array(capabilityIdentifier).max(128),
+  integrations: z.array(z.object({
+    runtimeId: capabilityIdentifier,
+    sourceCommit: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u),
+    integrationDigest: z.string().regex(/^[a-f0-9]{64}$/u),
+  }).strict()).max(128),
+}).strict();
+const capabilityRevisionSchema = z.object({ expectedRevision: z.number().int().min(1) }).strict();
+const capabilityRuntimeEvidenceRefreshSchema = z.object({
+  workspaceId: uuid,
+  jobId: uuid,
+  executionRunId: uuid,
+}).strict();
+const capabilityRuntimeUsageEventSchema = z.object({
+  requestId: uuid,
+  capabilityId: capabilityIdentifier,
+  operationId: z.string().min(3).max(160).regex(/^[A-Za-z][A-Za-z0-9._:-]+$/u),
+  runtimeId: z.enum(["planloop-mcp", "codex-companion"]).default("planloop-mcp"),
+  eventType: z.enum(["USED", "UNMET_DEMAND"]),
+  result: z.enum(["SUCCEEDED", "FAILED", "DENIED"]),
+}).strict().superRefine((value, context) => {
+  if ((value.eventType === "USED" && value.result === "DENIED")
+    || (value.eventType === "UNMET_DEMAND" && value.result !== "DENIED")) {
+    context.addIssue({ code: "custom", message: "event type and result do not match" });
+  }
+});
+const capabilityAnalyticsQuerySchema = z.object({ windowDays: z.enum(["7", "30", "90"]).optional() }).strict();
 const enrollmentSchema = z.object({
   deviceId: uuid,
   organizationId: uuid,
@@ -675,16 +719,25 @@ export interface CloudAppDependencies {
   providerStore: ProviderCandidateStore;
   deviceStore: DeviceStore;
   controlPlaneStore?: ControlPlaneStore;
+  /** Cloud-owned catalog lifecycle; runtime evidence is written by verifier integrations only. */
+  platformCapabilityLifecycle?: PlatformCapabilityLifecycleService;
+  platformCapabilityUsageAnalytics?: PlatformCapabilityUsageAnalyticsService;
   goalBindingPrisma?: PrismaClient;
   engineeringIntentPrisma?: PrismaClient;
   materialAuthorizationPrisma?: PrismaClient;
   projectsPrisma?: PrismaClient;
   /** Existing identity/authority models used by the Cloud administration product surface. */
   cloudAdministrationPrisma?: PrismaClient;
-  /** Read-only deployment provenance projection; writes stay in deployment-owned integration code. */
+  /** Durable append-only deployment provenance ledger used by the OIDC producer and admin readback. */
   deploymentCustody?: DeploymentCustodyStore;
+  /** Verified GitHub Actions deployment producer; accepts no caller-supplied custody fields. */
+  deploymentCustodyProducer?: DeploymentCustodyProducer;
   /** Read-only build identity loaded from the immutable runtime image artifact. */
   runtimeBuildIdentity?: unknown;
+  /** Provider-neutral actual deployment identity projected from build artifact plus runtime platform metadata. */
+  runtimeDeploymentIdentity?: unknown;
+  /** Human-admin approved deployment identity, stored separately from runtime self-report and custody evidence. */
+  approvedDeploymentIdentity?: ApprovedDeploymentIdentityStore;
   /** Fixed-scope, redacted native identity readback behind the existing operator trust root. */
   nativeIdentityState?: NativeIdentityStateReader;
   /** Fixed-scope, redacted first-user graph eligibility readback. */
@@ -732,6 +785,116 @@ async function validateHumanBearer(
     throw new CloudDomainError("HUMAN_AUTH_NATIVE_REQUIRED", "PlanLoop native human authentication is required", 503);
   }
   return validateNativePlanLoopHumanBearer(token, dependencies.nativeHumanAuth);
+}
+
+async function requirePlatformOwner(
+  identity: ValidatedCloudIdentity,
+  dependencies: Pick<CloudAppDependencies, "cloudAdministrationPrisma" | "resolveFreshSessionWorkspaces">,
+): Promise<string> {
+  if (!dependencies.cloudAdministrationPrisma || !dependencies.resolveFreshSessionWorkspaces) {
+    throw new CloudDomainError("RUNTIME_NOT_READY", "platform-owner authority is not configured", 503);
+  }
+  const resolution = await dependencies.resolveFreshSessionWorkspaces(identity);
+  if (
+    !["NEW_ONLY", "OLD_ONLY"].includes(resolution.identityResolution)
+    || resolution.truncated
+    || !resolution.userId
+    || identity.organizationId.length === 0
+  ) {
+    throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an exact active platform-owner identity is required", 403);
+  }
+  const user = await (dependencies.cloudAdministrationPrisma as any).user.findUnique({
+    where: { id: resolution.userId },
+    select: { id: true, active: true },
+  });
+  if (!user?.active || user.id !== resolution.userId) {
+    throw new CloudDomainError("HUMAN_AUTH_IDENTITY_NOT_PROVISIONED", "the identity is not provisioned for PlanLoop Cloud", 403);
+  }
+  const isPlatformOwner = resolution.workspaces.some(workspace =>
+    workspace.organizationId === identity.organizationId
+    && workspace.status === "ACTIVE"
+    && workspace.role === "platform_operator",
+  );
+  if (!isPlatformOwner) {
+    throw new CloudDomainError("PLATFORM_OWNER_REQUIRED", "an active platform-operator membership is required", 403);
+  }
+  return user.id;
+}
+
+type CapabilityOperationId = keyof typeof CAPABILITY_OPERATION_RUNTIME_IDS;
+
+async function runCloudCapabilityOperation<T>(input: {
+  dependencies: CloudAppDependencies;
+  identity: ValidatedCloudIdentity;
+  workspaceId: string;
+  actorUserId: string;
+  operationId: CapabilityOperationId;
+  requestId: string;
+  reportAnalyticsFailure: (errorCode: string) => void;
+  execute: () => Promise<T>;
+}): Promise<T> {
+  const store = input.dependencies.controlPlaneStore;
+  const lifecycle = input.dependencies.platformCapabilityLifecycle;
+  const analytics = input.dependencies.platformCapabilityUsageAnalytics;
+  if (!store?.readWorkspaceCapabilityPolicy || !lifecycle || !analytics) {
+    throw new CloudDomainError("RUNTIME_NOT_READY", "Cloud capability selection and analytics are not configured", 503);
+  }
+
+  const required = requiredCapabilitiesForOperation(input.operationId);
+  const operationRuntimes: readonly string[] = CAPABILITY_OPERATION_RUNTIME_IDS[input.operationId];
+  if (!required || required.length === 0 || !operationRuntimes.includes("planloop-cloud")) {
+    throw new CloudDomainError("CAPABILITY_RUNTIME_OPERATION_UNMAPPED", "Cloud does not implement the requested capability operation", 409);
+  }
+
+  const [policy, selectable] = await Promise.all([
+    store.readWorkspaceCapabilityPolicy(input.identity.organizationId, input.workspaceId),
+    Promise.all(required.map(capabilityId => lifecycle.isSelectable(capabilityId))),
+  ]);
+  if (policy.organizationId !== input.identity.organizationId || policy.workspaceId !== input.workspaceId) {
+    throw new CloudDomainError("CAPABILITY_POLICY_SCOPE_MISMATCH", "the authoritative capability policy does not match the requested workspace", 409);
+  }
+  const selected = required.map(capabilityId => {
+    const matching = policy.overrides.filter(override => override.capabilityId === capabilityId);
+    return matching.length === 1 && matching[0].effect === "ALLOW";
+  });
+  const deniedCapabilityIds = required.filter((capabilityId, index) =>
+    !selected[index] || !selectable[index],
+  );
+
+  const recordEvent = async (capabilityId: string, eventType: "USED" | "UNMET_DEMAND", result: "SUCCEEDED" | "FAILED" | "DENIED") => {
+    try {
+      await analytics.recordCloudRuntimeEvent({
+        organizationId: input.identity.organizationId,
+        workspaceId: input.workspaceId,
+        capabilityId,
+        operationId: input.operationId,
+        eventType,
+        result,
+        actorUserId: input.actorUserId,
+        requestId: input.requestId,
+      });
+    } catch (error) {
+      input.reportAnalyticsFailure(error instanceof CloudDomainError ? error.code : "CAPABILITY_USAGE_EVENT_WRITE_FAILED");
+    }
+  };
+
+  if (deniedCapabilityIds.length > 0) {
+    for (const capabilityId of deniedCapabilityIds) await recordEvent(capabilityId, "UNMET_DEMAND", "DENIED");
+    if (deniedCapabilityIds.some(capabilityId => !selected[required.indexOf(capabilityId)])) {
+      throw new CloudDomainError("CAPABILITY_NOT_SELECTED", "the workspace has not enabled this capability", 403);
+    }
+    throw new CloudDomainError("CAPABILITY_NOT_SELECTABLE", "the capability is not currently published with valid runtime evidence", 409);
+  }
+
+  let result: T;
+  try {
+    result = await input.execute();
+  } catch (error) {
+    for (const capabilityId of required) await recordEvent(capabilityId, "USED", "FAILED");
+    throw error;
+  }
+  for (const capabilityId of required) await recordEvent(capabilityId, "USED", "SUCCEEDED");
+  return result;
 }
 
 function assertCloudAdministrationMutationOrigin(request: { headers: Record<string, unknown>; protocol?: string }): void {
@@ -786,7 +949,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       if (!dependencies.cloudAdministrationPrisma || !dependencies.resolveFreshSessionWorkspaces) {
         throw new CloudDomainError("RUNTIME_NOT_READY", "runtime identity readback is not configured", 503);
       }
-      z.object({}).strict().parse(request.query);
+      const query = z.object({ workspaceId: uuid }).strict().parse(request.query);
       const identity = await validateHumanBearer(request, dependencies);
       const resolution = await dependencies.resolveFreshSessionWorkspaces(identity);
       if (
@@ -805,6 +968,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       }
       const candidate = resolution.workspaces.find((workspace) =>
         workspace.organizationId === identity.organizationId
+        && workspace.workspaceId === query.workspaceId
         && workspace.status === "ACTIVE"
         && ["workspace_owner", "workspace_admin"].includes(workspace.role),
       );
@@ -821,14 +985,123 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
       }
       const buildIdentity = parseRuntimeBuildIdentityArtifact(dependencies.runtimeBuildIdentity);
+      const runtimeDeploymentIdentity = dependencies.runtimeDeploymentIdentity === undefined
+        ? createRuntimeDeploymentIdentityV1(null)
+        : parseRuntimeDeploymentIdentityV1(dependencies.runtimeDeploymentIdentity);
+      const approvedDeploymentIdentity = dependencies.approvedDeploymentIdentity
+        && runtimeDeploymentIdentity.status === "PROVEN"
+        && runtimeDeploymentIdentity.identity
+        && isCloudRuntimeDeploymentEnvironmentName(runtimeDeploymentIdentity.identity.environmentName)
+        ? await dependencies.approvedDeploymentIdentity.read(identity.organizationId, query.workspaceId, runtimeDeploymentIdentity.identity.environmentName)
+        : null;
+      const identityMatchStatus = runtimeDeploymentIdentity?.status !== "PROVEN"
+        ? "ACTUAL_UNPROVEN"
+        : approvedDeploymentIdentity?.status !== "APPROVED"
+          ? "NOT_APPROVED"
+          : runtimeDeploymentIdentity.identityDigest === approvedDeploymentIdentity.identityDigest
+            ? "MATCH"
+            : "MISMATCH";
       return reply.send({
         service: "planloop-cloud",
         commitSha: buildIdentity.commitSha,
         branch: buildIdentity.branch,
         buildIdentityStatus: buildIdentity.status,
+        actualIdentity: runtimeDeploymentIdentity,
+        approvedDeploymentIdentity,
+        identityMatchStatus,
       });
     } catch (error) {
       const domain = asCloudError(error, "RUNTIME_IDENTITY_READBACK_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post("/v1/admin/runtime/approved-deployment-identity", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      assertCloudAdministrationMutationOrigin(request);
+      if (!dependencies.approvedDeploymentIdentity || !dependencies.deploymentCustody || !dependencies.cloudAdministrationPrisma || !dependencies.resolveFreshSessionWorkspaces) {
+        throw new CloudDomainError("RUNTIME_NOT_READY", "approved deployment identity authority is not configured", 503);
+      }
+      const body = z.object({ workspaceId: uuid, identity: z.unknown() }).strict().parse(request.body);
+      const identity = await validateHumanBearer(request, dependencies);
+      const resolution = await dependencies.resolveFreshSessionWorkspaces(identity);
+      if (
+        !["NEW_ONLY", "OLD_ONLY"].includes(resolution.identityResolution)
+        || resolution.truncated
+        || !resolution.userId
+        || identity.organizationId.length === 0
+      ) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an exact active workspace administrator identity is required", 403);
+      }
+      const user = await (dependencies.cloudAdministrationPrisma as any).user.findUnique({
+        where: { id: resolution.userId },
+        select: { id: true, active: true },
+      });
+      if (!user?.active || user.id !== resolution.userId) {
+        throw new CloudDomainError("HUMAN_AUTH_IDENTITY_NOT_PROVISIONED", "the identity is not provisioned for PlanLoop Cloud", 403);
+      }
+      const candidate = resolution.workspaces.find((workspace) =>
+        workspace.organizationId === identity.organizationId
+        && workspace.workspaceId === body.workspaceId
+        && workspace.status === "ACTIVE"
+        && ["workspace_owner", "workspace_admin"].includes(workspace.role),
+      );
+      if (!candidate) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (
+        !membership.membershipActive
+        || !membership.membershipId
+        || !membership.userId
+        || membership.membershipId !== candidate.membershipId
+        || membership.userId !== user.id
+        || !["workspace_owner", "workspace_admin"].includes(membership.role)
+      ) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      }
+
+      const deploymentIdentity = parseDeploymentIdentityV1(body.identity);
+      const runtimeDeploymentIdentity = dependencies.runtimeDeploymentIdentity === undefined
+        ? createRuntimeDeploymentIdentityV1(null)
+        : parseRuntimeDeploymentIdentityV1(dependencies.runtimeDeploymentIdentity);
+      if (runtimeDeploymentIdentity.status !== "PROVEN" || !runtimeDeploymentIdentity.identity
+        || runtimeDeploymentIdentity.identity.environmentName !== deploymentIdentity.environmentName) {
+        throw new CloudDomainError("APPROVED_DEPLOYMENT_IDENTITY_ENVIRONMENT_MISMATCH", "deployment approvals must be submitted to the matching running Cloud environment", 409);
+      }
+      if (
+        deploymentIdentity.providerId !== "RAILWAY"
+        || deploymentIdentity.projectName !== "PlanLoop-Cloud"
+        || !isCloudRuntimeDeploymentEnvironmentName(deploymentIdentity.environmentName)
+        || !isPlanLoopCloudRuntimeDeploymentIdentity(deploymentIdentity)
+      ) {
+        throw new CloudDomainError("APPROVED_DEPLOYMENT_IDENTITY_SCOPE_REJECTED", "only canonical Railway production or staging Cloud deployments may be approved", 400);
+      }
+      const custody = await readDeploymentCustody(dependencies.deploymentCustody, {
+        organizationId: identity.organizationId,
+        deploymentId: deploymentIdentity.deploymentId,
+        sourceCommit: deploymentIdentity.commitSha,
+      });
+      if (
+        !custody
+        || custody.classification !== "COMPLETE"
+        || custody.deploymentId !== deploymentIdentity.deploymentId
+        || custody.environment !== deploymentIdentity.environmentName
+        || custody.service !== deploymentIdentity.serviceName
+        || custody.sourceCommit !== deploymentIdentity.commitSha
+        || !custody.sourceTree
+      ) {
+        throw new CloudDomainError("DEPLOYMENT_CUSTODY_NOT_APPROVABLE", "complete matching deployment custody evidence is required", 409);
+      }
+      const approved = await dependencies.approvedDeploymentIdentity.approve({
+        organizationId: identity.organizationId,
+        workspaceId: body.workspaceId,
+        approvedByUserId: user.id,
+        identity: deploymentIdentity,
+        sourceCustodyRecordDigest: custody.recordDigest,
+      });
+      return reply.code(201).send(approved);
+    } catch (error) {
+      const domain = asCloudError(error, "APPROVED_DEPLOYMENT_IDENTITY_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });
@@ -1653,6 +1926,232 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     }
   });
 
+  app.get<{ Params: { workspaceId: string } }>("/v1/workspaces/:workspaceId/capabilities", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.platformCapabilityLifecycle) throw new CloudDomainError("RUNTIME_NOT_READY", "capability catalog is not configured", 503);
+      const params = z.object({ workspaceId: uuid }).strict().parse(request.params);
+      const identity = await validateHumanBearer(request, dependencies);
+      const member = await dependencies.resolveMembership(identity, params.workspaceId);
+      if (!member.membershipActive || !member.userId || !member.membershipId) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace membership is required", 403);
+      }
+      const { graph, entries } = await dependencies.platformCapabilityLifecycle.readCatalogGraph();
+      const canManageWorkspace = ["workspace_owner", "workspace_admin"].includes(member.role);
+      if (!canManageWorkspace) {
+        if (!dependencies.controlPlaneStore?.readWorkspaceCapabilityPolicy) {
+          throw new CloudDomainError("RUNTIME_NOT_READY", "workspace capability access is not configured", 503);
+        }
+        const policy = await dependencies.controlPlaneStore.readWorkspaceCapabilityPolicy(identity.organizationId, params.workspaceId);
+        if (policy.organizationId !== identity.organizationId || policy.workspaceId !== params.workspaceId) {
+          throw new CloudDomainError("CAPABILITY_POLICY_SCOPE_MISMATCH", "the authoritative capability policy does not match the requested workspace", 409);
+        }
+        const enabledCapabilityIds = new Set(
+          policy.overrides.filter(override => override.effect === "ALLOW").map(override => override.capabilityId),
+        );
+        const accessibleEntries = entries.filter(entry =>
+          entry.capability.status === "PUBLISHED"
+          && entry.selectable
+          && enabledCapabilityIds.has(entry.capability.capabilityId),
+        );
+        return reply.send({
+          ...graph,
+          capabilities: accessibleEntries.map(entry => ({
+            ...entry.capability,
+            selectable: true,
+            workspaceEnabled: true,
+          })),
+        });
+      }
+      return reply.send({
+        ...graph,
+        capabilities: entries.map(entry => ({
+          ...entry.capability,
+          selectable: entry.selectable,
+          publicationReadiness: entry.publicationReadiness,
+        })),
+      });
+    } catch (error) {
+      const domain = asCloudError(error, "CAPABILITY_CATALOG_READ_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.get<{ Params: { workspaceId: string } }>("/v1/workspaces/:workspaceId/capabilities/analytics", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.platformCapabilityUsageAnalytics) throw new CloudDomainError("RUNTIME_NOT_READY", "capability analytics is not configured", 503);
+      const params = z.object({ workspaceId: uuid }).strict().parse(request.params);
+      const query = capabilityAnalyticsQuerySchema.parse(request.query);
+      const identity = await validateHumanBearer(request, dependencies);
+      const member = await dependencies.resolveMembership(identity, params.workspaceId);
+      if (!member.membershipActive || !member.userId || !["workspace_owner", "workspace_admin"].includes(member.role)) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      }
+      return reply.send(await dependencies.platformCapabilityUsageAnalytics.readWorkspaceAnalytics({
+        organizationId: identity.organizationId,
+        workspaceId: params.workspaceId,
+        windowDays: query.windowDays ? Number(query.windowDays) as 7 | 30 | 90 : 30,
+      }));
+    } catch (error) {
+      const domain = asCloudError(error, "CAPABILITY_ANALYTICS_READ_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post<{ Params: { workspaceId: string } }>("/v1/workspaces/:workspaceId/capabilities/recommendations", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.platformCapabilityUsageAnalytics || !dependencies.controlPlaneStore?.readWorkspaceCapabilityPolicy) {
+        throw new CloudDomainError("RUNTIME_NOT_READY", "capability recommendations are not configured", 503);
+      }
+      assertCloudAdministrationMutationOrigin(request);
+      const params = z.object({ workspaceId: uuid }).strict().parse(request.params);
+      z.object({}).strict().parse(request.body ?? {});
+      const identity = await validateHumanBearer(request, dependencies);
+      const member = await dependencies.resolveMembership(identity, params.workspaceId);
+      if (!member.membershipActive || !member.userId || !["workspace_owner", "workspace_admin"].includes(member.role)) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      }
+      const policy = await dependencies.controlPlaneStore.readWorkspaceCapabilityPolicy(identity.organizationId, params.workspaceId);
+      if (policy.organizationId !== identity.organizationId || policy.workspaceId !== params.workspaceId) {
+        throw new CloudDomainError("CAPABILITY_POLICY_SCOPE_MISMATCH", "the authoritative capability policy does not match the requested workspace", 409);
+      }
+      return reply.send(await dependencies.platformCapabilityUsageAnalytics.recommendWorkspaceCapabilities({
+        organizationId: identity.organizationId,
+        workspaceId: params.workspaceId,
+        actorUserId: member.userId,
+        requestId: request.id,
+        enabledCapabilityIds: policy.overrides.filter(override => override.effect === "ALLOW").map(override => override.capabilityId),
+      }));
+    } catch (error) {
+      const domain = asCloudError(error, "CAPABILITY_RECOMMENDATIONS_READ_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.get("/v1/platform/capabilities", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.platformCapabilityLifecycle) throw new CloudDomainError("RUNTIME_NOT_READY", "capability lifecycle is not configured", 503);
+      const identity = await validateHumanBearer(request, dependencies);
+      await requirePlatformOwner(identity, dependencies);
+      const { graph, entries } = await dependencies.platformCapabilityLifecycle.readCatalogGraph();
+      return reply.send({
+        ...graph,
+        capabilities: entries.map(entry => ({
+          ...entry.capability,
+          selectable: entry.selectable,
+          publicationReadiness: entry.publicationReadiness,
+        })),
+      });
+    } catch (error) {
+      const domain = asCloudError(error, "PLATFORM_CAPABILITY_CATALOG_READ_REJECTED", 403);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.put<{ Params: { capabilityId: string } }>("/v1/platform/capabilities/:capabilityId", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.platformCapabilityLifecycle) throw new CloudDomainError("RUNTIME_NOT_READY", "capability lifecycle is not configured", 503);
+      assertCloudAdministrationMutationOrigin(request);
+      const params = z.object({ capabilityId: capabilityIdentifier }).strict().parse(request.params);
+      const body = capabilityDraftUpdateSchema.parse(request.body);
+      const identity = await validateHumanBearer(request, dependencies);
+      const actorUserId = await requirePlatformOwner(identity, dependencies);
+      const draft: PlatformCapabilityDraftV1 = { capabilityId: params.capabilityId, ...body };
+      const capability = await dependencies.platformCapabilityLifecycle.upsertCandidate({
+        draft,
+        expectedRevision: body.expectedRevision,
+        actorUserId,
+      });
+      return reply.code(body.expectedRevision === 0 ? 201 : 200).send(capability);
+    } catch (error) {
+      const domain = asCloudError(error, "PLATFORM_CAPABILITY_CANDIDATE_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post<{ Params: { capabilityId: string } }>("/v1/platform/capabilities/:capabilityId/runtime-evidence/refresh", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.platformCapabilityLifecycle) throw new CloudDomainError("RUNTIME_NOT_READY", "capability lifecycle is not configured", 503);
+      assertCloudAdministrationMutationOrigin(request);
+      const params = z.object({ capabilityId: capabilityIdentifier }).strict().parse(request.params);
+      const body = capabilityRuntimeEvidenceRefreshSchema.parse(request.body);
+      const identity = await validateHumanBearer(request, dependencies);
+      await requirePlatformOwner(identity, dependencies);
+      const evidence = await dependencies.platformCapabilityLifecycle.refreshRuntimeEvidenceFromTrustedSources({
+        organizationId: identity.organizationId,
+        workspaceId: body.workspaceId,
+        capabilityId: params.capabilityId,
+        jobId: body.jobId,
+        executionRunId: body.executionRunId,
+      });
+      return reply.code(201).send(evidence);
+    } catch (error) {
+      const domain = asCloudError(error, "CAPABILITY_RUNTIME_EVIDENCE_REFRESH_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.get<{ Params: { capabilityId: string } }>("/v1/platform/capabilities/:capabilityId/readiness", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.platformCapabilityLifecycle) throw new CloudDomainError("RUNTIME_NOT_READY", "capability lifecycle is not configured", 503);
+      const params = z.object({ capabilityId: capabilityIdentifier }).strict().parse(request.params);
+      const identity = await validateHumanBearer(request, dependencies);
+      await requirePlatformOwner(identity, dependencies);
+      return reply.send(await dependencies.platformCapabilityLifecycle.readPublicationReadiness(params.capabilityId));
+    } catch (error) {
+      const domain = asCloudError(error, "CAPABILITY_PUBLICATION_READINESS_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post<{ Params: { capabilityId: string } }>("/v1/platform/capabilities/:capabilityId/publish", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.platformCapabilityLifecycle) throw new CloudDomainError("RUNTIME_NOT_READY", "capability lifecycle is not configured", 503);
+      assertCloudAdministrationMutationOrigin(request);
+      const params = z.object({ capabilityId: capabilityIdentifier }).strict().parse(request.params);
+      const body = capabilityRevisionSchema.parse(request.body);
+      const identity = await validateHumanBearer(request, dependencies);
+      const actorUserId = await requirePlatformOwner(identity, dependencies);
+      const result = await dependencies.platformCapabilityLifecycle.publish({
+        capabilityId: params.capabilityId,
+        expectedRevision: body.expectedRevision,
+        actorUserId,
+      });
+      if (!result.capability) return reply.code(409).send({ error: "CAPABILITY_PUBLICATION_NOT_READY", readiness: result.readiness });
+      return reply.code(201).send(result);
+    } catch (error) {
+      const domain = asCloudError(error, "CAPABILITY_PUBLICATION_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post<{ Params: { capabilityId: string } }>("/v1/platform/capabilities/:capabilityId/withdraw", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.platformCapabilityLifecycle) throw new CloudDomainError("RUNTIME_NOT_READY", "capability lifecycle is not configured", 503);
+      assertCloudAdministrationMutationOrigin(request);
+      const params = z.object({ capabilityId: capabilityIdentifier }).strict().parse(request.params);
+      const body = capabilityRevisionSchema.parse(request.body);
+      const identity = await validateHumanBearer(request, dependencies);
+      const actorUserId = await requirePlatformOwner(identity, dependencies);
+      return reply.send(await dependencies.platformCapabilityLifecycle.withdraw({
+        capabilityId: params.capabilityId,
+        expectedRevision: body.expectedRevision,
+        actorUserId,
+      }));
+    } catch (error) {
+      const domain = asCloudError(error, "CAPABILITY_WITHDRAWAL_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
   app.get<{ Params: { workspaceId: string }; Querystring: { organizationId: string } }>("/v1/workspaces/:workspaceId/capability-policy", async (request, reply) => {
     try {
       if (!dependencies.controlPlaneStore?.readWorkspaceCapabilityPolicy) throw new CloudDomainError("RUNTIME_NOT_READY", "capability policy authoring is not configured", 503);
@@ -2161,6 +2660,72 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     }
   });
 
+  app.post("/v1/control-capabilities/usage-events", async (request, reply) => {
+    try {
+      if (!dependencies.platformCapabilityUsageAnalytics || !dependencies.controlPlaneStore?.readCapabilityPolicyV2ForSession) {
+        throw new CloudDomainError("RUNTIME_NOT_READY", "capability usage analytics authority is not configured", 503);
+      }
+      const body = capabilityRuntimeUsageEventSchema.parse(request.body);
+      const capability = await introspectReadonlyCapability(capabilityBearer(request), dependencies.controlPlaneStore);
+      if (capability.scope.length !== 1 || capability.scope[0] !== "readonly_filesystem") {
+        throw new CloudDomainError("CAPABILITY_SCOPE_INVALID", "an exact runtime capability scope is required", 403);
+      }
+      const [session, policy] = await Promise.all([
+        dependencies.controlPlaneStore.getSession(capability.sessionId),
+        dependencies.controlPlaneStore.readCapabilityPolicyV2ForSession(capability.sessionId, Date.now()),
+      ]);
+      if (!session || session.status !== "ACTIVE" || session.closedAt !== null
+        || session.workspaceId !== capability.workspaceId || session.deviceId !== capability.deviceId
+        || session.repositoryId !== capability.repositoryId || session.activeGoalRef !== capability.activeGoalRef
+        || session.authorityRevision !== capability.authorityRevision
+        || policy.sessionId !== capability.sessionId || policy.workspaceId !== capability.workspaceId
+        || policy.deviceId !== capability.deviceId || policy.repositoryId !== capability.repositoryId
+        || policy.activeGoalRef !== capability.activeGoalRef || policy.authorityRevision !== capability.authorityRevision) {
+        throw new CloudDomainError("CAPABILITY_STALE", "runtime usage event is outside the active capability authority", 401);
+      }
+      const required = requiredCapabilitiesForOperation(body.operationId);
+      if (!required || !required.includes(body.capabilityId as never)) {
+        throw new CloudDomainError("CAPABILITY_OPERATION_UNMAPPED", "runtime usage operation is not mapped to the reported capability", 409);
+      }
+      const mappedRuntimes: readonly string[] = CAPABILITY_OPERATION_RUNTIME_IDS[body.operationId as CapabilityOperationId];
+      if (!mappedRuntimes?.includes(body.runtimeId)) {
+        throw new CloudDomainError("CAPABILITY_RUNTIME_OPERATION_UNMAPPED", "runtime usage operation is not mapped to the reported runtime", 409);
+      }
+      const decision = evaluateCapabilityPolicyV2(policy, {
+        capabilityId: body.capabilityId as never,
+        workspaceId: capability.workspaceId,
+        sessionId: capability.sessionId,
+        deviceId: capability.deviceId,
+        repositoryId: capability.repositoryId,
+        goalRef: capability.activeGoalRef,
+        authorityRevision: capability.authorityRevision,
+      });
+      if (body.eventType === "UNMET_DEMAND" && decision.allowed) {
+        throw new CloudDomainError("CAPABILITY_UNMET_DEMAND_NOT_PROVEN", "the current workspace policy does not deny this capability", 409);
+      }
+      if (body.eventType === "USED" && !decision.allowed) {
+        throw new CloudDomainError("CAPABILITY_USAGE_NOT_AUTHORIZED", "the current workspace policy does not authorize this capability use", 409);
+      }
+      const event = await dependencies.platformCapabilityUsageAnalytics.recordRuntimeEvent({
+        organizationId: session.organizationId,
+        workspaceId: session.workspaceId,
+        capabilityId: body.capabilityId,
+        runtimeId: body.runtimeId,
+        operationId: body.operationId,
+        eventType: body.eventType,
+        result: body.result,
+        sessionId: session.id,
+        repositoryId: capability.repositoryId,
+        goalRef: capability.activeGoalRef,
+        requestId: body.requestId,
+      });
+      return reply.code(event.idempotent ? 200 : 201).send(event);
+    } catch (error) {
+      const domain = asCloudError(error, "CAPABILITY_USAGE_EVENT_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
   // Request-scoped capability adapter for the authoritative engineering
   // work-status composition. The user-facing human-bearer route remains a
   // separate boundary; MCP must present the short-lived readonly capability
@@ -2418,7 +2983,16 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       if (identity.organizationId !== body.organizationId) throw new CloudDomainError("ORGANIZATION_MISMATCH", "human identity is not in the requested organization", 403);
       const membership = await dependencies.resolveMembership(identity, body.workspaceId);
       if (!membership.membershipActive || !membership.userId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active workspace membership is required", 403);
-      const result = await createEngineeringIntent(dependencies.engineeringIntentPrisma, membership.userId, body);
+      const result = await runCloudCapabilityOperation({
+        dependencies,
+        identity,
+        workspaceId: body.workspaceId,
+        actorUserId: membership.userId,
+        operationId: "pm.planloop_engineering_intent_create",
+        requestId: request.id,
+        reportAnalyticsFailure: errorCode => request.log.error({ errorCode }, "failed to record Cloud capability usage event"),
+        execute: () => createEngineeringIntent(dependencies.engineeringIntentPrisma!, membership.userId!, body),
+      });
       return reply.code(201).send(result);
     } catch (error) {
       const domain = asCloudError(error, "ENGINEERING_INTENT_CREATE_REJECTED", 400);
@@ -2451,7 +3025,17 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       if (identity.organizationId !== body.organizationId) throw new CloudDomainError("ORGANIZATION_MISMATCH", "human identity is not in the requested organization", 403);
       const membership = await dependencies.resolveMembership(identity, body.workspaceId);
       if (!membership.membershipActive || !membership.userId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active workspace membership is required", 403);
-      return reply.code(201).send(await appendEngineeringIntentRevision(dependencies.engineeringIntentPrisma, membership.userId, { ...body, intentId: params.intentId }));
+      const revision = await runCloudCapabilityOperation({
+        dependencies,
+        identity,
+        workspaceId: body.workspaceId,
+        actorUserId: membership.userId,
+        operationId: "pm.planloop_engineering_intent_revision_append",
+        requestId: request.id,
+        reportAnalyticsFailure: errorCode => request.log.error({ errorCode }, "failed to record Cloud capability usage event"),
+        execute: () => appendEngineeringIntentRevision(dependencies.engineeringIntentPrisma!, membership.userId!, { ...body, intentId: params.intentId }),
+      });
+      return reply.code(201).send(revision);
     } catch (error) {
       const domain = asCloudError(error, "ENGINEERING_INTENT_REVISION_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });
@@ -2531,8 +3115,23 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       const query = pmBootstrapQuerySchema.parse(request.query);
       const identity = await validateHumanBearer(request, dependencies);
       const membership = await dependencies.resolveMembership(identity, query.workspaceId);
-      if (!membership.membershipActive) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active workspace membership is required", 403);
-      return reply.send(projectPmBootstrap(await readEngineeringIntent(dependencies.engineeringIntentPrisma, query.intentId, identity.organizationId, query.workspaceId)));
+      if (!membership.membershipActive || !membership.userId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active workspace membership is required", 403);
+      const bootstrap = await runCloudCapabilityOperation({
+        dependencies,
+        identity,
+        workspaceId: query.workspaceId,
+        actorUserId: membership.userId,
+        operationId: "pm.planloop_pm_context_get",
+        requestId: request.id,
+        reportAnalyticsFailure: errorCode => request.log.error({ errorCode }, "failed to record Cloud capability usage event"),
+        execute: async () => projectPmBootstrap(await readEngineeringIntent(
+          dependencies.engineeringIntentPrisma!,
+          query.intentId,
+          identity.organizationId,
+          query.workspaceId,
+        )),
+      });
+      return reply.send(bootstrap);
     } catch (error) {
       const domain = asCloudError(error, "PM_BOOTSTRAP_READ_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });
@@ -3333,9 +3932,30 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
   });
 
   // Deployment custody is an evidence readback only.  The deployment/runtime
-  // owner records provenance through the durable service seam; this public
-  // boundary never accepts a custody write or infers missing build/runtime
-  // identities from a source commit.
+  // producer route accepts only GitHub deployment/status lookup IDs plus a
+  // verified GitHub Actions OIDC token. Cloud reads the status back from
+  // GitHub and derives deployment identity from this runtime; caller-supplied
+  // custody evidence is never accepted.
+  app.post("/v1/runtime/deployment-custody/record", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.deploymentCustodyProducer) {
+        throw new CloudDomainError("RUNTIME_NOT_READY", "trusted deployment custody production is not configured", 503);
+      }
+      const evidence = z.object({
+        deploymentId: z.string().regex(/^[1-9][0-9]{0,15}$/),
+        deploymentStatusId: z.string().regex(/^[1-9][0-9]{0,15}$/),
+      }).strict().parse(request.body);
+      const record = await dependencies.deploymentCustodyProducer.recordFromOidcToken(bearer(request), evidence);
+      return reply.code(201).send(record);
+    } catch (error) {
+      const domain = asCloudError(error, "DEPLOYMENT_CUSTODY_WRITE_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  // Human-admin evidence readback remains separate from the deployment-owned
+  // write path and never infers missing build/runtime identities.
   app.get("/v1/runtime/deployment-custody", async (request, reply) => {
     reply.header("cache-control", "no-store");
     try {
@@ -3813,7 +4433,16 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       const identity = await validateHumanBearer(request, dependencies);
       const membership = await dependencies.resolveMembership(identity, body.workspaceId);
       if (!membership.membershipActive || !membership.userId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active workspace membership is required", 403);
-      const project = await createProject(dependencies.projectsPrisma, { organizationId: identity.organizationId, workspaceId: body.workspaceId, actorUserId: membership.userId, name: body.name });
+      const project = await runCloudCapabilityOperation({
+        dependencies,
+        identity,
+        workspaceId: body.workspaceId,
+        actorUserId: membership.userId,
+        operationId: "projects.project_create",
+        requestId: request.id,
+        reportAnalyticsFailure: errorCode => request.log.error({ errorCode }, "failed to record Cloud capability usage event"),
+        execute: () => createProject(dependencies.projectsPrisma!, { organizationId: identity.organizationId, workspaceId: body.workspaceId, actorUserId: membership.userId!, name: body.name }),
+      });
       return reply.code(201).send(project);
     } catch (error) {
       const domain = asCloudError(error, "PROJECT_CREATE_REJECTED", 400);
@@ -3829,7 +4458,17 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       const identity = await validateHumanBearer(request, dependencies);
       const membership = await dependencies.resolveMembership(identity, query.workspaceId);
       if (!membership.membershipActive || !membership.userId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active workspace membership is required", 403);
-      return reply.send({ projects: await listProjects(dependencies.projectsPrisma, { organizationId: identity.organizationId, workspaceId: query.workspaceId, actorUserId: membership.userId, limit: query.limit }) });
+      const projects = await runCloudCapabilityOperation({
+        dependencies,
+        identity,
+        workspaceId: query.workspaceId,
+        actorUserId: membership.userId,
+        operationId: "projects.projects_list",
+        requestId: request.id,
+        reportAnalyticsFailure: errorCode => request.log.error({ errorCode }, "failed to record Cloud capability usage event"),
+        execute: () => listProjects(dependencies.projectsPrisma!, { organizationId: identity.organizationId, workspaceId: query.workspaceId, actorUserId: membership.userId!, limit: query.limit }),
+      });
+      return reply.send({ projects });
     } catch (error) {
       const domain = asCloudError(error, "PROJECT_LIST_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });
@@ -3844,7 +4483,16 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       const identity = await validateHumanBearer(request, dependencies);
       const membership = await dependencies.resolveMembership(identity, body.workspaceId);
       if (!membership.membershipActive || !membership.userId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active workspace membership is required", 403);
-      const card = await createProjectCard(dependencies.projectsPrisma, { organizationId: identity.organizationId, workspaceId: body.workspaceId, actorUserId: membership.userId, projectId: params.projectId, title: body.title });
+      const card = await runCloudCapabilityOperation({
+        dependencies,
+        identity,
+        workspaceId: body.workspaceId,
+        actorUserId: membership.userId,
+        operationId: "projects.project_card_create",
+        requestId: request.id,
+        reportAnalyticsFailure: errorCode => request.log.error({ errorCode }, "failed to record Cloud capability usage event"),
+        execute: () => createProjectCard(dependencies.projectsPrisma!, { organizationId: identity.organizationId, workspaceId: body.workspaceId, actorUserId: membership.userId!, projectId: params.projectId, title: body.title }),
+      });
       return reply.code(201).send(card);
     } catch (error) {
       const domain = asCloudError(error, "PROJECT_CARD_CREATE_REJECTED", 400);
@@ -3861,7 +4509,17 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       const identity = await validateHumanBearer(request, dependencies);
       const membership = await dependencies.resolveMembership(identity, query.workspaceId);
       if (!membership.membershipActive || !membership.userId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active workspace membership is required", 403);
-      return reply.send({ cards: await listProjectCards(dependencies.projectsPrisma, { organizationId: identity.organizationId, workspaceId: query.workspaceId, actorUserId: membership.userId, projectId: params.projectId, limit: query.limit }) });
+      const cards = await runCloudCapabilityOperation({
+        dependencies,
+        identity,
+        workspaceId: query.workspaceId,
+        actorUserId: membership.userId,
+        operationId: "projects.project_cards_list",
+        requestId: request.id,
+        reportAnalyticsFailure: errorCode => request.log.error({ errorCode }, "failed to record Cloud capability usage event"),
+        execute: () => listProjectCards(dependencies.projectsPrisma!, { organizationId: identity.organizationId, workspaceId: query.workspaceId, actorUserId: membership.userId!, projectId: params.projectId, limit: query.limit }),
+      });
+      return reply.send({ cards });
     } catch (error) {
       const domain = asCloudError(error, "PROJECT_CARD_LIST_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });
@@ -3876,7 +4534,17 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       const identity = await validateHumanBearer(request, dependencies);
       const membership = await dependencies.resolveMembership(identity, body.workspaceId);
       if (!membership.membershipActive || !membership.userId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active workspace membership is required", 403);
-      return reply.send(await batchDeleteProjectCards(dependencies.projectsPrisma, { organizationId: identity.organizationId, workspaceId: body.workspaceId, actorUserId: membership.userId, projectId: params.projectId, cardIds: body.cardIds }));
+      const result = await runCloudCapabilityOperation({
+        dependencies,
+        identity,
+        workspaceId: body.workspaceId,
+        actorUserId: membership.userId,
+        operationId: "projects.project_cards_batch_delete",
+        requestId: request.id,
+        reportAnalyticsFailure: errorCode => request.log.error({ errorCode }, "failed to record Cloud capability usage event"),
+        execute: () => batchDeleteProjectCards(dependencies.projectsPrisma!, { organizationId: identity.organizationId, workspaceId: body.workspaceId, actorUserId: membership.userId!, projectId: params.projectId, cardIds: body.cardIds }),
+      });
+      return reply.send(result);
     } catch (error) {
       const domain = asCloudError(error, "PROJECT_CARD_BATCH_DELETE_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });

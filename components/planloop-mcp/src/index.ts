@@ -8,7 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
-import { evaluateCapabilityPolicyV2, requiredCapabilitiesForOperation, type ControlAuthoritySnapshot, type FormalRuntimeObservation } from "@planloop/shared-contracts";
+import { evaluateCapabilityPolicyV2, requiredCapabilitiesForOperation, type ControlAccessExchangeResponse, type ControlAuthoritySnapshot, type FormalRuntimeObservation } from "@planloop/shared-contracts";
 import { LEGACY_LOCAL_PORT, MANAGED_RUNTIME_PORT, parseConfig, type AppConfig } from "./config.js";
 import {
   buildSafeDeviceRepoMappingsOverview,
@@ -146,6 +146,39 @@ function extractPmBootstrapRequest(body: unknown): { intentId: string; workspace
 }
 
 export type RequestPolicyContext = Awaited<ReturnType<typeof createPolicyContext>>;
+
+function configWithExchangedCapabilityPolicy(config: AppConfig, exchange: ControlAccessExchangeResponse): AppConfig {
+  const requestConfig = { ...config };
+  delete requestConfig.capabilityPolicyV2;
+  if (exchange.capabilityPolicyV2) requestConfig.capabilityPolicyV2 = exchange.capabilityPolicyV2;
+  return requestConfig;
+}
+
+export function buildPlatformCapabilityUsageEventsV1(input: {
+  operationId: string;
+  unmetCapabilityIds: readonly string[];
+  observedResultKind?: "success" | "error";
+  responseStatus: number;
+}): Array<{
+  capabilityId: string;
+  eventType: "USED" | "UNMET_DEMAND";
+  result: "SUCCEEDED" | "FAILED" | "DENIED";
+}> {
+  const required = requiredCapabilitiesForOperation(input.operationId);
+  if (!required) return [];
+  if (input.unmetCapabilityIds.length > 0) {
+    const unmet = new Set(input.unmetCapabilityIds);
+    return required.filter(capabilityId => unmet.has(capabilityId))
+      .map(capabilityId => ({ capabilityId, eventType: "UNMET_DEMAND" as const, result: "DENIED" as const }));
+  }
+  const resultKind = input.observedResultKind ?? (input.responseStatus >= 400 ? "error" : undefined);
+  if (!resultKind) return [];
+  return required.map(capabilityId => ({
+    capabilityId,
+    eventType: "USED" as const,
+    result: resultKind === "error" ? "FAILED" as const : "SUCCEEDED" as const,
+  }));
+}
 
 /**
  * Enforce the Cloud-issued V2 policy at the formal managed request boundary.
@@ -1011,6 +1044,7 @@ export function createReadonlyApp(
     let requestPolicyContext = policyContext;
     const requestId = randomUUID();
     const toolCallTrace = extractToolCallTraceContext(req.body);
+    let unmetCapabilityIds: string[] = [];
     const pmBootstrapRequest = extractPmBootstrapRequest(req.body);
     const traceContextChannel = {
       write: (event: Parameters<typeof traceChannel.write>[0]) => traceChannel.write({
@@ -1022,6 +1056,30 @@ export function createReadonlyApp(
       close: traceChannel.close.bind(traceChannel),
     };
     const traceContext = { requestId, channel: traceContextChannel, ...toolCallTrace };
+    const enforcePolicyAndCaptureDemand = (): void => {
+      try {
+        enforceFormalCapabilityPolicy(req.body, requestPolicyContext, toolCallTrace.toolName);
+      } catch (error) {
+        const authority = requestPolicyContext.authority;
+        const policy = requestPolicyContext.capabilityPolicyV2;
+        const operation = toolCallTrace.toolName ? `mcp.${toolCallTrace.toolName}` : undefined;
+        const required = operation ? requiredCapabilitiesForOperation(operation) : null;
+        if (error instanceof PolicyError && error.code === "CAPABILITY_POLICY_DENIED" && authority && policy && required) {
+          const identity = {
+            workspaceId: authority.workspaceId,
+            sessionId: authority.sessionId,
+            deviceId: authority.deviceId,
+            repositoryId: authority.repositoryId,
+            goalRef: authority.activeGoalRef,
+            authorityRevision: authority.authorityRevision,
+          };
+          unmetCapabilityIds = required.filter(capabilityId =>
+            !evaluateCapabilityPolicyV2(policy, { capabilityId, ...identity }).allowed,
+          );
+        }
+        throw error;
+      }
+    };
     let observedToolResultKind: "success" | "error" | undefined;
     const observeToolResultChunk = (chunk: unknown): void => {
       if (!toolCallTrace.callId || chunk === undefined || chunk === null) return;
@@ -1085,6 +1143,25 @@ export function createReadonlyApp(
           response_status: res.statusCode,
         });
       }
+      const usageClient = controlPlaneClient?.recordCapabilityUsageEvent;
+      const token = requestPolicyContext.capabilityToken;
+      const operationId = toolCallTrace.toolName ? `mcp.${toolCallTrace.toolName}` : undefined;
+      if (config.port === MANAGED_RUNTIME_PORT && config.pluginMcpOAuth
+        && toolCallTrace.callId && operationId && token && usageClient) {
+        const events = buildPlatformCapabilityUsageEventsV1({
+          operationId,
+          unmetCapabilityIds,
+          observedResultKind: observedToolResultKind,
+          responseStatus: res.statusCode,
+        });
+        for (const event of events) {
+          void usageClient.call(controlPlaneClient, token, {
+            requestId,
+            operationId,
+            ...event,
+          }, traceContext).catch(() => undefined);
+        }
+      }
     });
 
     try {
@@ -1116,7 +1193,11 @@ export function createReadonlyApp(
         );
         const authority = await controlPlaneClient.introspectCapability(exchange.capabilityToken, traceContext);
         try {
-          requestPolicyContext = await createControlledPolicyContext(config, authority, policyContext.searchEngine);
+          requestPolicyContext = await createControlledPolicyContext(
+            configWithExchangedCapabilityPolicy(config, exchange),
+            authority,
+            policyContext.searchEngine,
+          );
           requestPolicyContext = { ...requestPolicyContext, capabilityToken: exchange.capabilityToken };
           requestPolicyContext = await attachAuthoritativeGoalReadback(
             requestPolicyContext,
@@ -1172,7 +1253,7 @@ export function createReadonlyApp(
           const authority = await controlPlaneClient.introspectCapability(exchange.capabilityToken, traceContext);
           try {
             requestPolicyContext = await createControlledPolicyContext(
-              config,
+              configWithExchangedCapabilityPolicy(config, exchange),
               authority,
               policyContext.searchEngine,
             );
@@ -1329,7 +1410,7 @@ export function createReadonlyApp(
           return;
         }
 
-        enforceFormalCapabilityPolicy(req.body, requestPolicyContext, toolCallTrace.toolName);
+        enforcePolicyAndCaptureDemand();
 
         const modernHandler = createModernProtocolHandler(
           requestPolicyContext,
@@ -1339,7 +1420,7 @@ export function createReadonlyApp(
         return;
       }
 
-      enforceFormalCapabilityPolicy(req.body, requestPolicyContext, toolCallTrace.toolName);
+      enforcePolicyAndCaptureDemand();
       const server = buildMcpServer(requestPolicyContext, controlPlaneClient, traceContext);
       const protocolAdapter = createLegacyProtocolAdapter();
       const protocolHeader = req.headers["mcp-protocol-version"];

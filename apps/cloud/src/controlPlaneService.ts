@@ -132,6 +132,7 @@ export interface ControlAccessExchangeResult {
   exchangeVersion: typeof CONTROL_ACCESS_EXCHANGE_VERSION;
   capabilityToken: string;
   expiresAt: string;
+  capabilityPolicyV2?: ControlAuthoritySnapshotV2;
 }
 
 export interface DeclaredRepositorySelection {
@@ -460,11 +461,15 @@ export async function exchangeValidatedHumanIdentityForCapability(
     throw new CloudDomainError("REPOSITORY_ASSIGNMENT_REQUIRED", "repository is not assigned to the authenticated membership", 403);
   }
 
+  const capabilityPolicyV2 = store.readCapabilityPolicyV2ForSession
+    ? await store.readCapabilityPolicyV2ForSession(session.id, now)
+    : undefined;
   const issued = await issueReadonlyCapability(session.id, { ttlSeconds: 300 }, store, now);
   return {
     exchangeVersion: CONTROL_ACCESS_EXCHANGE_VERSION,
     capabilityToken: issued.token,
     expiresAt: issued.expiresAt,
+    ...(capabilityPolicyV2 ? { capabilityPolicyV2 } : {}),
   };
 }
 

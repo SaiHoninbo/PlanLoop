@@ -34,11 +34,27 @@ function canonicalBranch(value: unknown): string | null {
 }
 
 export function runtimeBuildIdentityFromBuildEnvironment(env: {
+  PLANLOOP_BUILD_COMMIT_SHA?: string;
+  PLANLOOP_BUILD_BRANCH?: string;
+  RAILWAY_GIT_COMMIT_SHA?: string;
+  RAILWAY_GIT_BRANCH?: string;
   ZEABUR_GIT_COMMIT_SHA?: string;
   ZEABUR_GIT_BRANCH?: string;
 }): RuntimeBuildIdentity {
-  const commitSha = canonicalCommitSha(env.ZEABUR_GIT_COMMIT_SHA);
-  const branch = canonicalBranch(env.ZEABUR_GIT_BRANCH);
+  // Provider values are available to the image build, while PLANLOOP_* remains
+  // the normalized input used by existing callers. If more than one source is
+  // present, require them to agree instead of silently preferring one.
+  const commitValues = [env.PLANLOOP_BUILD_COMMIT_SHA, env.RAILWAY_GIT_COMMIT_SHA, env.ZEABUR_GIT_COMMIT_SHA]
+    .filter((value): value is string => value !== undefined);
+  const branchValues = [env.PLANLOOP_BUILD_BRANCH, env.RAILWAY_GIT_BRANCH, env.ZEABUR_GIT_BRANCH]
+    .filter((value): value is string => value !== undefined);
+  const commits = commitValues.map(canonicalCommitSha);
+  const branches = branchValues.map(canonicalBranch);
+  if (commits.some(value => value === null) || branches.some(value => value === null)) return unprovenRuntimeBuildIdentity();
+  const uniqueCommits = new Set(commits);
+  const uniqueBranches = new Set(branches);
+  const commitSha = uniqueCommits.size === 1 ? commits[0] : null;
+  const branch = uniqueBranches.size === 1 ? branches[0] : null;
   if (!commitSha || !branch) return unprovenRuntimeBuildIdentity();
   return {
     schema: RUNTIME_BUILD_IDENTITY_SCHEMA,

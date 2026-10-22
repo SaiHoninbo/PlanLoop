@@ -39,6 +39,17 @@ import { PrismaDeploymentCustodyStore } from "./deploymentCustodyService.js";
 import { PrismaNativeIdentityStateReader, type NativeIdentityStateReader } from "./nativeIdentityStateService.js";
 import { createFirstUserEligibilityReader, type FirstUserEligibilityReader } from "./firstUserEligibilityService.js";
 import { readRuntimeBuildIdentityArtifact } from "./runtimeBuildIdentity.js";
+import { runtimeDeploymentIdentityFromEnvironment } from "./runtimeDeploymentIdentity.js";
+import { PrismaApprovedDeploymentIdentityStore } from "./approvedDeploymentIdentityService.js";
+import { PlatformCapabilityLifecycleService } from "./platformCapabilityLifecycleService.js";
+import { PlatformCapabilityUsageAnalyticsService } from "./platformCapabilityUsageAnalyticsService.js";
+import {
+  githubActionsDeploymentCustodyTrustFromEnvironment,
+  GitHubActionsDeploymentCustodyProducer,
+  type GitHubCommitTreeResolver,
+} from "./githubActionsDeploymentCustodyProducer.js";
+import { githubCommitTreeResolverFromEnvironment } from "./githubCommitTreeResolver.js";
+import { githubDeploymentStatusResolverFromEnvironment } from "./githubDeploymentStatusResolver.js";
 
 /**
  * Resolve the port supplied by the deployment runtime.
@@ -66,6 +77,8 @@ export function resolveCloudListenPort(env: { PORT?: string } = process.env): nu
 
 export interface ProductionServerOptions {
   candidateIntegrityApprovedRuntime?: CandidateIntegrityApprovedRuntimeV1;
+  /** Trusted, fixed-repository GitHub readback supplied by the deployment owner. */
+  deploymentCustodySourceTreeResolver?: GitHubCommitTreeResolver;
   /** Provider-specific secret/API implementation; never constructed from UI input. */
   managedTransportProvider?: ManagedTransportBootstrapProvider;
   /** Durable replay implementation supplied by the deployment/runtime owner. */
@@ -152,11 +165,35 @@ export async function createProductionServer(
   // append-only AuditEvent adapter; the HTTP app receives it only for redacted
   // readback and never exposes a custody write route.
   const deploymentCustody = new PrismaDeploymentCustodyStore(prisma);
+  const approvedDeploymentIdentity = new PrismaApprovedDeploymentIdentityStore(prisma);
+  const runtimeBuildIdentity = await readRuntimeBuildIdentityArtifact(new URL("./runtime-build-identity.json", import.meta.url));
+  const runtimeDeploymentIdentity = runtimeDeploymentIdentityFromEnvironment(runtimeBuildIdentity, env);
+  const platformCapabilityLifecycle = new PlatformCapabilityLifecycleService(prisma, {
+    runtimeDeploymentIdentity,
+    approvedDeploymentIdentity,
+    deploymentCustody,
+  });
+  const platformCapabilityUsageAnalytics = new PlatformCapabilityUsageAnalyticsService(
+    prisma,
+    (capabilityId, now) => platformCapabilityLifecycle.isSelectable(capabilityId, now),
+  );
+  const controlPlaneStore = new PrismaControlPlaneStore(prisma, (capabilityId, now) => platformCapabilityLifecycle.isSelectable(capabilityId, now));
   const jwks = new JwksResolver({
     cacheTtlMs: config.jwksCacheTtlSeconds * 1_000,
     timeoutMs: config.jwksTimeoutMs,
     maxResponseBytes: config.jwksMaxResponseBytes,
   });
+  const deploymentCustodyTrust = githubActionsDeploymentCustodyTrustFromEnvironment(env);
+  const deploymentCustodyProducer = deploymentCustodyTrust
+    ? new GitHubActionsDeploymentCustodyProducer({
+      trust: deploymentCustodyTrust,
+      keyResolver: jwks,
+      sourceTreeResolver: options.deploymentCustodySourceTreeResolver ?? githubCommitTreeResolverFromEnvironment(env),
+      deploymentStatusResolver: githubDeploymentStatusResolverFromEnvironment(env),
+      runtimeDeploymentIdentity,
+      custodyStore: deploymentCustody,
+    })
+    : undefined;
   const providerStore = new PrismaProviderCandidateStore(prisma, jwks);
   // Previous-secret compatibility remains read-only unless an explicit runtime
   // gate is enabled. The production wiring only rehydrates authority from the
@@ -264,14 +301,19 @@ export async function createProductionServer(
     candidateIntegrityApprovedRuntime: options.candidateIntegrityApprovedRuntime ?? config.candidateIntegrityApprovedRuntime,
     providerStore,
     deviceStore: new PrismaDeviceStore(prisma),
-    controlPlaneStore: new PrismaControlPlaneStore(prisma),
+    controlPlaneStore,
+    platformCapabilityLifecycle,
+    platformCapabilityUsageAnalytics,
     goalBindingPrisma: prisma,
     engineeringIntentPrisma: prisma,
     materialAuthorizationPrisma: prisma,
     projectsPrisma: prisma,
     cloudAdministrationPrisma: prisma,
     deploymentCustody,
-    runtimeBuildIdentity: await readRuntimeBuildIdentityArtifact(new URL("./runtime-build-identity.json", import.meta.url)),
+    deploymentCustodyProducer,
+    approvedDeploymentIdentity,
+    runtimeBuildIdentity,
+    runtimeDeploymentIdentity,
     nativeIdentityState,
     firstUserEligibility,
     repoLocalAuthorityPrisma: prisma,
@@ -306,6 +348,10 @@ export async function createProductionServer(
     providerBindingReconciliation,
     providerBindingReconciliationOperator,
     deploymentCustody,
+    approvedDeploymentIdentity,
+    platformCapabilityLifecycle,
+    platformCapabilityUsageAnalytics,
+    controlPlaneStore,
   };
 }
 

@@ -1,3 +1,5 @@
+import { parseControlAuthoritySnapshotV2, type ControlAuthoritySnapshotV2 } from "./capabilityPolicy.js";
+
 export const CONTROL_PLANE_CONTRACT_VERSION = 1 as const;
 export const CONTROL_ACCESS_EXCHANGE_VERSION = 1 as const;
 export const READONLY_CAPABILITY_SCOPE = "readonly_filesystem" as const;
@@ -17,6 +19,8 @@ export interface ControlAccessExchangeResponse {
   exchangeVersion: typeof CONTROL_ACCESS_EXCHANGE_VERSION;
   capabilityToken: string;
   expiresAt: string;
+  /** Fresh workspace policy bound to the session that issued this capability. */
+  capabilityPolicyV2?: ControlAuthoritySnapshotV2;
 }
 
 export interface ControlAuthoritySnapshot {
@@ -108,7 +112,7 @@ function assertStrictKeys(input: Record<string, unknown>, keys: ReadonlySet<stri
 }
 
 const EXCHANGE_REQUEST_KEYS = new Set(["exchangeVersion", "endpointIdentity", "repositoryAlias"]);
-const EXCHANGE_RESPONSE_KEYS = new Set(["exchangeVersion", "capabilityToken", "expiresAt"]);
+const EXCHANGE_RESPONSE_KEYS = new Set(["exchangeVersion", "capabilityToken", "expiresAt", "capabilityPolicyV2"]);
 
 export function parseControlAccessExchangeRequest(input: unknown): ControlAccessExchangeRequest {
   if (!isRecord(input)) throw new Error("Invalid control access exchange request");
@@ -134,10 +138,17 @@ export function parseControlAccessExchangeResponse(input: unknown): ControlAcces
   const capabilityToken = requiredOpaqueString(input.capabilityToken, "capabilityToken");
   const expiresAt = requiredString(input.expiresAt, "expiresAt");
   if (!Number.isFinite(Date.parse(expiresAt))) throw new Error("Invalid control access exchange expiry");
+  const capabilityPolicyV2 = input.capabilityPolicyV2 === undefined
+    ? undefined
+    : parseControlAuthoritySnapshotV2(input.capabilityPolicyV2);
+  if (capabilityPolicyV2 && Date.parse(capabilityPolicyV2.expiresAt) > Date.parse(expiresAt)) {
+    throw new Error("Capability policy must not outlive the exchanged capability");
+  }
   return {
     exchangeVersion: CONTROL_ACCESS_EXCHANGE_VERSION,
     capabilityToken,
     expiresAt,
+    ...(capabilityPolicyV2 ? { capabilityPolicyV2 } : {}),
   };
 }
 

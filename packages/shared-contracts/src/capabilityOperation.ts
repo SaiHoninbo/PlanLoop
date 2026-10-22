@@ -51,6 +51,47 @@ export const CAPABILITY_OPERATION_REQUIREMENTS = Object.freeze({
 
 export type CapabilityOperation = keyof typeof CAPABILITY_OPERATION_REQUIREMENTS;
 
+/** Runtime services that implement each protected operation. */
+export const CAPABILITY_OPERATION_RUNTIME_IDS = Object.freeze({
+  "mcp.list_dir": ["planloop-mcp"],
+  "mcp.list_repositories": ["planloop-mcp"],
+  "mcp.planloop_context_get": ["planloop-mcp"],
+  "mcp.planloop_engineering_work_status_get": ["planloop-mcp"],
+  "mcp.planloop_genesis_admission_intent_prepare": ["planloop-mcp"],
+  "mcp.planloop_goal_state_get": ["planloop-mcp"],
+  "mcp.planloop_implementation_gap_get": ["planloop-mcp"],
+  "mcp.planloop_project_state_get": ["planloop-mcp"],
+  "mcp.planloop_review_packet_get": ["planloop-mcp"],
+  "mcp.planloop_run_get": ["planloop-mcp"],
+  "mcp.planloop_runs_list": ["planloop-mcp"],
+  "mcp.planloop_source_change_summary_get": ["planloop-mcp"],
+  "mcp.read_file": ["planloop-mcp"],
+  "mcp.read_files": ["planloop-mcp"],
+  "mcp.repo_git_snapshot_get": ["planloop-mcp"],
+  "mcp.resolve_repository": ["planloop-mcp"],
+  "mcp.review_skills_list": ["planloop-mcp"],
+  "mcp.review_skills_resolve": ["planloop-mcp"],
+  "mcp.review_skills_validate": ["planloop-mcp"],
+  "mcp.search_text": ["planloop-mcp"],
+  "projects.projects_list": ["planloop-cloud-native-mcp", "planloop-cloud"],
+  "projects.project_cards_list": ["planloop-cloud-native-mcp", "planloop-cloud"],
+  "projects.project_create": ["planloop-cloud-native-mcp", "planloop-cloud"],
+  "projects.project_card_create": ["planloop-cloud-native-mcp", "planloop-cloud"],
+  "projects.project_cards_batch_delete": ["planloop-cloud-native-mcp", "planloop-cloud"],
+  "pm.planloop_pm_context_get": ["planloop-mcp", "planloop-cloud"],
+  "pm.planloop_engineering_intent_create": ["planloop-mcp", "planloop-cloud"],
+  "pm.planloop_engineering_intent_revision_append": ["planloop-mcp", "planloop-cloud"],
+  "runtime.source_mutation": ["codex-companion"],
+  "runtime.test_build": ["codex-companion"],
+  "runtime.auto_repair": ["codex-companion"],
+  "runtime.independent_verifier": ["codex-companion"],
+  "runtime.git_lifecycle": ["codex-companion"],
+  "runtime.cloud_sync": ["planloop-cloud"],
+  "runtime.plugin_sync": ["codex-companion"],
+  "runtime.multi_agent": ["codex-companion"],
+  "runtime.external_mcp_connector": ["planloop-mcp"],
+} as const satisfies Readonly<Record<CapabilityOperation, readonly string[]>>);
+
 export function requiredCapabilitiesForOperation(operation: string): CapabilityOperationRequirement | null {
   const requirement = CAPABILITY_OPERATION_REQUIREMENTS[operation as CapabilityOperation];
   if (!requirement) return null;

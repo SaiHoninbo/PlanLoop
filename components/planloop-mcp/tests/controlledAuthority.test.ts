@@ -894,9 +894,9 @@ test("formal planloop_context_get consumes only validated Cloud runtime binding 
       issuedAt: "2026-09-18T00:00:00.000Z",
       expiresAt: "2099-01-01T00:00:00.000Z",
     };
-    const app = createReadonlyApp(await createPolicyContext({ ...config, pluginMcpOAuth, capabilityPolicyV2 }), {
+    const app = createReadonlyApp(await createPolicyContext({ ...config, pluginMcpOAuth }), {
       controlPlaneClient: {
-        exchangePluginHumanBearer: async () => ({ exchangeVersion: 1, capabilityToken: VALID_TOKEN, expiresAt: "2099-01-01T00:00:00.000Z" }),
+        exchangePluginHumanBearer: async () => ({ exchangeVersion: 1, capabilityToken: VALID_TOKEN, expiresAt: "2099-01-01T00:00:00.000Z", capabilityPolicyV2 }),
         introspectCapability: async () => authority,
         getAuthoritativeGoalRepoBindingReadback: async () => authoritativeGoalReadback(),
       } as never,
@@ -926,6 +926,131 @@ test("formal planloop_context_get consumes only validated Cloud runtime binding 
       };
       assert.equal(payload.result?.structuredContent?.data?.engineering_goal_state_delivery?.runtimeSelection?.formal?.classification, "FORMAL_DESKTOP_PLUGIN");
       assert.equal(payload.result?.structuredContent?.data?.engineering_goal_state_delivery?.runtimeSelection?.formal?.formalEligible, true);
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+});
+
+test("formal managed MCP records capability usage after an authorized tool result", async () => {
+  await withTempDir(async tempDir => {
+    const root = path.join(tempDir, "repo");
+    const mappings = path.join(tempDir, "mappings.json");
+    await fs.mkdir(root);
+    await fs.writeFile(path.join(root, "README.md"), "capability use\n", "utf8");
+    const workspaceId = "22222222-2222-4222-8222-222222222222";
+    const repositoryId = "66666666-6666-4666-8666-666666666666";
+    const sessionId = "77777777-7777-4777-8777-777777777777";
+    await writeMappings(mappings, [mapping(root, { workspaceId, logicalRepoId: repositoryId })]);
+    const authority = makeAuthority({
+      canonicalRepoPathHash: pathDigest(root),
+      workspaceId,
+      repositoryId,
+      sessionId,
+      activeGoalRef: "codex-goal-1",
+      authorityRevision: 7,
+    });
+    const config = parseConfig([
+      "--root", root,
+      "--port", "8888",
+      "--controlled",
+      "--device-repo-mappings-file", mappings,
+      ...approvalArgs(mappings),
+      "--control-plane-url", "https://cloud.example",
+      "--endpoint-identity", "endpoint_identity_123456",
+    ]);
+    const pluginMcpOAuth = resolvePluginMcpOAuth(
+      { host: config.host, port: config.port },
+      {
+        MCP_PLUGIN_AUTH_MODE: "human_bearer",
+        MCP_PUBLIC_ORIGIN: "https://mcp.example.test",
+        MCP_PLUGIN_OAUTH_ISSUER: "https://login.example.test",
+        MCP_PLUGIN_OAUTH_SCOPES: "openid profile",
+      },
+    );
+    assert.ok(pluginMcpOAuth);
+    const capabilityPolicyV2 = {
+      snapshotVersion: 2 as const,
+      sessionId,
+      workspaceId,
+      deviceId: authority.deviceId,
+      repositoryId,
+      canonicalAlias: "planloop",
+      canonicalRepoPathHash: pathDigest(root),
+      locationRevision: 1,
+      registryRevision: 1,
+      activeGoalRef: authority.activeGoalRef,
+      authorityRevision: authority.authorityRevision,
+      defaultEffect: "DENY" as const,
+      capabilities: [{
+        capabilityId: "LOCAL_REPO_READONLY" as const,
+        effect: "ALLOW" as const,
+        binding: { workspaceId, sessionId, deviceId: authority.deviceId, repositoryId, goalRef: authority.activeGoalRef },
+        authorityRevision: authority.authorityRevision,
+        issuedAt: "2026-09-18T00:00:00.000Z",
+        expiresAt: "2099-01-01T00:00:00.000Z",
+      }],
+      issuedAt: "2026-09-18T00:00:00.000Z",
+      expiresAt: "2099-01-01T00:00:00.000Z",
+    };
+    type UsageReport = {
+      token: string;
+      event: {
+        requestId: string;
+        capabilityId: string;
+        operationId: string;
+        eventType: "USED" | "UNMET_DEMAND";
+        result: "SUCCEEDED" | "FAILED" | "DENIED";
+      };
+    };
+    let resolveUsageReport!: (report: UsageReport) => void;
+    const usageReported = new Promise<UsageReport>(resolve => { resolveUsageReport = resolve; });
+    const staleConfiguredPolicy = { ...capabilityPolicyV2, capabilities: [] };
+    const app = createReadonlyApp(await createPolicyContext({ ...config, pluginMcpOAuth, capabilityPolicyV2: staleConfiguredPolicy }), {
+      controlPlaneClient: {
+        exchangePluginHumanBearer: async () => ({ exchangeVersion: 1, capabilityToken: VALID_TOKEN, expiresAt: "2099-01-01T00:00:00.000Z", capabilityPolicyV2 }),
+        introspectCapability: async () => authority,
+        getAuthoritativeGoalRepoBindingReadback: async () => authoritativeGoalReadback(),
+        recordCapabilityUsageEvent: async (token: string, event: UsageReport["event"]) => {
+          resolveUsageReport({ token, event });
+        },
+      } as never,
+    });
+    const server = await new Promise<import("node:http").Server>(resolve => {
+      const listener = app.listen(0, "127.0.0.1", () => resolve(listener));
+    });
+    try {
+      const address = server.address();
+      assert.ok(address && typeof address !== "string");
+      const response = await fetch(`http://127.0.0.1:${address.port}/mcp`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${VALID_TOKEN}`, accept: "application/json, text/event-stream", "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "usage-read",
+          method: "tools/call",
+          params: { name: "list_dir", arguments: { repository_alias: "planloop", relative_path: "." } },
+        }),
+      });
+      const responseBody = await response.text();
+      assert.equal(response.status, 200, responseBody);
+      assert.match(responseBody, /README\.md/u);
+      let timer: NodeJS.Timeout | undefined;
+      const report = await Promise.race([
+        usageReported,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error("MCP runtime did not report the observed capability use")), 2_000);
+        }),
+      ]).finally(() => { if (timer) clearTimeout(timer); });
+      assert.equal(report.token, VALID_TOKEN);
+      assert.match(report.event.requestId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu);
+      assert.deepEqual(report.event, {
+        requestId: report.event.requestId,
+        capabilityId: "LOCAL_REPO_READONLY",
+        operationId: "mcp.list_dir",
+        eventType: "USED",
+        result: "SUCCEEDED",
+      });
     } finally {
       await new Promise<void>(resolve => server.close(() => resolve()));
     }

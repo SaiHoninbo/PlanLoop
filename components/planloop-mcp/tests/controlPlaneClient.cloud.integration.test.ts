@@ -3,9 +3,15 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
 import { buildCloudApp } from "../../../apps/cloud/src/app.js";
+import { PlatformCapabilityUsageAnalyticsService } from "../../../apps/cloud/src/platformCapabilityUsageAnalyticsService.js";
+import {
+  createNativeApiTestRuntime,
+  issueNativeApiTestBearer,
+  NATIVE_API_TEST_USER_ID,
+} from "../../../apps/cloud/tests/helpers/nativeApiAuthFixture.js";
 import {
   bindRepository,
   createControlSession,
@@ -20,6 +26,7 @@ import { parseConfig } from "../src/config.js";
 import { createPolicyContext } from "../src/policy.js";
 import { createReadonlyApp } from "../src/index.js";
 import { computeMappingFingerprint } from "../src/localRootApprovals.js";
+import { resolvePluginMcpOAuth } from "../src/pluginAuth.js";
 
 test("real Cloud HTTP introspection reaches HttpControlPlaneClient", async () => {
   const membershipId = "membership-1";
@@ -160,5 +167,250 @@ test("real Cloud authority reaches a valid controlled MCP request", async () => 
     }
   } finally {
     await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("real Managed Runtime tool calls reach Cloud analytics and unmet demand drives recommendations", async () => {
+  const organizationId = "8f5d2d15-2b6d-4d7a-9a57-4a430f815861";
+  const workspaceId = "4f4e8ee4-14f4-4cb5-a11d-7ffcb28aa7a2";
+  const deviceId = "35c3322c-f240-4a9e-8564-12d0f16cb61c";
+  const repositoryId = "c1322f6c-a117-47f4-8ab3-35deec787ed4";
+  const actorUserId = "aaf88420-46ba-4bb7-a335-15b0519024b9";
+  const membershipId = "membership-usage-1";
+  const workspaceOwnerBearer = await issueNativeApiTestBearer(organizationId);
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-capability-usage-runtime-"));
+  const root = path.join(tempDir, "repo");
+  const mappingsFile = path.join(tempDir, "mappings.json");
+  const approvalsFile = path.join(tempDir, "approvals.json");
+  await fs.mkdir(root);
+  await fs.writeFile(path.join(root, "README.md"), "runtime usage fixture\n", "utf8");
+  const canonicalRoot = await fs.realpath(root);
+  const pathHash = createHash("sha256").update(canonicalRoot).digest("hex");
+  const rootStats = statSync(canonicalRoot, { bigint: true });
+  const mapping = {
+    deviceId,
+    workspaceId,
+    logicalRepoId: repositoryId,
+    alias: "planloop",
+    absolutePath: root,
+    canonicalRepoPathHash: pathHash,
+    locationRevision: 1,
+    registryRevision: 1,
+    filesystemDeviceId: rootStats.dev.toString(),
+    filesystemInode: rootStats.ino.toString(),
+    status: "ACTIVE",
+    updatedAt: "2026-07-19T00:00:00.000Z",
+  };
+  await fs.writeFile(mappingsFile, JSON.stringify({ schemaVersion: 1, mappings: [mapping] }), "utf8");
+  await fs.writeFile(approvalsFile, JSON.stringify({ schemaVersion: 1, approvals: [{
+    deviceId,
+    workspaceId,
+    logicalRepoId: repositoryId,
+    alias: mapping.alias,
+    mappingFingerprint: computeMappingFingerprint(mapping),
+    mappingUpdatedAt: mapping.updatedAt,
+    approvedAt: "2026-07-19T00:00:01.000Z",
+    approvalSource: "DEVICE_LOCAL_STARTUP_DECLARATION",
+    approvalStatus: "APPROVED",
+  }] }), "utf8");
+  const devices = new InMemoryDeviceStore();
+  await devices.saveDevice({ id: deviceId, organizationId, workspaceId, membershipId, publicKeyPem: "pem", status: "ACTIVE", lastHeartbeatAt: null });
+  const store = new InMemoryControlPlaneStore();
+  store.addMembership(membershipId);
+  store.addRepository({ id: repositoryId, organizationId, workspaceId, logicalKey: "planloop", displayName: "PlanLoop", normalizedRemoteIdentity: null, status: "ACTIVE" });
+  store.addMembershipRepositoryAssignment(membershipId, repositoryId);
+  store.addDeviceRepositoryDeclaration(membershipId, repositoryId, workspaceId, deviceId, {
+    canonicalAlias: mapping.alias,
+    canonicalRepoPathHash: pathHash,
+    locationRevision: mapping.locationRevision,
+    registryRevision: mapping.registryRevision,
+  });
+  const human = { subject: actorUserId, normalizedIssuer: "https://idp.example", organizationId, membershipId, membershipActive: true, providerBindingId: "binding-usage-1", tenantClaimValue: null, claims: {} };
+  const session = await createControlSession(human, { workspaceId, deviceId, membershipId, projectRef: "project_ref-usage-1" }, store, devices);
+  await bindRepository(session.id, repositoryId, store);
+  await setActiveGoal(session.id, "goal-usage-1", store);
+  const issued = await issueReadonlyCapability(session.id, {}, store);
+
+  const persistedEvents: Array<Record<string, unknown>> = [];
+  const usagePrisma = {
+    platformCapabilityUsageEvent: {
+      create: async ({ data }: { data: Record<string, unknown> }) => {
+        persistedEvents.push({ ...data });
+        return { id: data.id, eventDigest: data.eventDigest, occurredAt: data.occurredAt };
+      },
+      groupBy: async ({ by, where }: { by: string[]; where: Record<string, unknown> }) => {
+        const occurredAt = where.occurredAt as { gte?: Date; lte?: Date } | undefined;
+        const matching = persistedEvents.filter(row => {
+          if (row.organizationId !== where.organizationId || row.workspaceId !== where.workspaceId) return false;
+          if (where.eventType !== undefined && row.eventType !== where.eventType) return false;
+          if (where.result !== undefined && row.result !== where.result) return false;
+          const time = (row.occurredAt as Date).getTime();
+          return time >= (occurredAt?.gte?.getTime() ?? Number.NEGATIVE_INFINITY)
+            && time <= (occurredAt?.lte?.getTime() ?? Number.POSITIVE_INFINITY);
+        });
+        const groups = new Map<string, { row: Record<string, unknown>; count: number; latest: Date }>();
+        for (const row of matching) {
+          const key = by.map(field => String(row[field])).join("\u0000");
+          const current = groups.get(key);
+          const time = row.occurredAt as Date;
+          if (current) {
+            current.count += 1;
+            if (time > current.latest) current.latest = time;
+          } else {
+            groups.set(key, { row, count: 1, latest: time });
+          }
+        }
+        return [...groups.values()].map(group => ({
+          ...Object.fromEntries(by.map(field => [field, group.row[field]])),
+          _count: { _all: group.count },
+          _max: { occurredAt: group.latest },
+        }));
+      },
+    },
+  };
+  const analytics = new PlatformCapabilityUsageAnalyticsService(usagePrisma as never, async () => true);
+  const cloud = buildCloudApp({
+    providerStore: new InMemoryProviderCandidateStore([]),
+    deviceStore: devices,
+    controlPlaneStore: store,
+    platformCapabilityUsageAnalytics: analytics,
+    nativeHumanAuth: createNativeApiTestRuntime(organizationId),
+    resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner", userId: NATIVE_API_TEST_USER_ID }),
+  });
+  const address = await cloud.listen({ host: "127.0.0.1", port: 0 });
+  let mcpServer: import("node:http").Server | undefined;
+  try {
+    const url = typeof address === "string" ? address : `http://127.0.0.1:${address.port}`;
+    const enablePolicyResponse = await fetch(`${url}/v1/workspaces/${workspaceId}/capability-policy`, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${workspaceOwnerBearer}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        organizationId,
+        expectedRevision: 0,
+        overrides: [{ capabilityId: "LOCAL_REPO_READONLY", effect: "ALLOW" }],
+      }),
+    });
+    assert.equal(enablePolicyResponse.status, 200);
+    assert.equal((await enablePolicyResponse.json()).revision, 1);
+
+    const runtimeConfig = parseConfig([
+      "--root", root,
+      "--port", "8888",
+      "--controlled",
+      "--device-repo-mappings-file", mappingsFile,
+      "--local-root-approvals-file", approvalsFile,
+      "--control-plane-url", url,
+      "--endpoint-identity", "endpoint_identity_usage_test",
+    ]);
+    const pluginMcpOAuth = resolvePluginMcpOAuth(
+      { host: runtimeConfig.host, port: runtimeConfig.port },
+      {
+        MCP_PLUGIN_AUTH_MODE: "human_bearer",
+        MCP_PUBLIC_ORIGIN: "https://mcp.example.test",
+        MCP_PLUGIN_OAUTH_ISSUER: "https://login.example.test",
+        MCP_PLUGIN_OAUTH_SCOPES: "openid profile",
+      },
+    );
+    assert.ok(pluginMcpOAuth);
+    const runtimeClient = new HttpControlPlaneClient(url, 10_000);
+    let exchangeCalls = 0;
+    runtimeClient.exchangePluginHumanBearer = async (_bearer, endpointIdentity, repositoryAlias) => {
+      exchangeCalls += 1;
+      assert.equal(endpointIdentity, "endpoint_identity_usage_test");
+      assert.equal(repositoryAlias, "planloop");
+      const capabilityPolicyV2 = await store.readCapabilityPolicyV2ForSession(session.id, Date.now());
+      return {
+        exchangeVersion: 1,
+        capabilityToken: issued.token,
+        expiresAt: capabilityPolicyV2.expiresAt,
+        capabilityPolicyV2,
+      };
+    };
+    const mcp = createReadonlyApp(await createPolicyContext({ ...runtimeConfig, pluginMcpOAuth }), {
+      controlPlaneClient: runtimeClient,
+    });
+    mcpServer = await new Promise<import("node:http").Server>(resolve => {
+      const server = mcp.listen(0, "127.0.0.1", () => resolve(server));
+    });
+    const mcpAddress = mcpServer.address();
+    assert.ok(mcpAddress && typeof mcpAddress !== "string");
+    const callReadFile = async (relativePath = "README.md") => await fetch(`http://127.0.0.1:${mcpAddress.port}/mcp`, {
+      method: "POST",
+      headers: {
+        authorization: "Bearer runtime-usage-test-human-bearer",
+        "x-planloop-repository-alias": "planloop",
+        accept: "application/json, text/event-stream",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: randomUUID(),
+        method: "tools/call",
+        params: { name: "read_file", arguments: { repository_alias: "planloop", relative_path: relativePath } },
+      }),
+    });
+    const waitForPersistedEventCount = async (count: number): Promise<void> => {
+      const deadline = Date.now() + 2_000;
+      while (persistedEvents.length < count && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      assert.equal(persistedEvents.length, count, `expected ${count} persisted usage events, received ${persistedEvents.length}`);
+    };
+
+    const usedResponse = await callReadFile();
+    assert.equal(usedResponse.status, 200);
+    assert.match(await usedResponse.text(), /runtime usage fixture/);
+    await waitForPersistedEventCount(1);
+    assert.equal(exchangeCalls, 1);
+
+    const failedResponse = await callReadFile("missing-runtime-usage-fixture.md");
+    assert.equal(failedResponse.status, 200);
+    assert.match(await failedResponse.text(), /"isError":true/);
+    await waitForPersistedEventCount(2);
+    assert.equal(exchangeCalls, 2);
+
+    const restrictPolicyResponse = await fetch(`${url}/v1/workspaces/${workspaceId}/capability-policy`, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${workspaceOwnerBearer}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        organizationId,
+        expectedRevision: 1,
+        overrides: [{ capabilityId: "LOCAL_REPO_READONLY", effect: "RESTRICT" }],
+      }),
+    });
+    assert.equal(restrictPolicyResponse.status, 200);
+    assert.equal((await restrictPolicyResponse.json()).revision, 2);
+    const deniedResponse = await callReadFile();
+    assert.equal(deniedResponse.status, 403);
+    assert.deepEqual(await deniedResponse.json(), { error: "CAPABILITY_POLICY_DENIED" });
+    await waitForPersistedEventCount(3);
+    assert.equal(exchangeCalls, 3);
+
+    const recommendations = await analytics.recommendWorkspaceCapabilities({
+      organizationId,
+      workspaceId,
+      actorUserId,
+      requestId: randomUUID(),
+      enabledCapabilityIds: [],
+    });
+    assert.deepEqual(recommendations.recommendations.map(item => item.capabilityId), ["LOCAL_REPO_READONLY"]);
+
+    const report = await analytics.readWorkspaceAnalytics({
+      organizationId,
+      workspaceId,
+      windowDays: 7,
+      now: Date.now() + 2_000,
+    });
+    assert.deepEqual(report.totals, { used: 2, succeeded: 1, failed: 1, unmetDemand: 1, recommended: 1 });
+    assert.deepEqual(persistedEvents.map(row => [row.eventType, row.result, row.source]), [
+      ["USED", "SUCCEEDED", "PLANLOOP_MCP_RUNTIME"],
+      ["USED", "FAILED", "PLANLOOP_MCP_RUNTIME"],
+      ["UNMET_DEMAND", "DENIED", "PLANLOOP_MCP_RUNTIME"],
+      ["RECOMMENDED", "SHOWN", "CLOUD_CAPABILITY_RECOMMENDATION"],
+    ]);
+  } finally {
+    if (mcpServer) await new Promise<void>(resolve => mcpServer?.close(() => resolve()));
+    await cloud.close();
+    await fs.rm(tempDir, { recursive: true, force: true });
   }
 });

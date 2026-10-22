@@ -94,6 +94,8 @@ const TRACE_STAGES = new Set([
   "engineering.work-status.result",
   "work-context.resolution.attempted",
   "work-context.resolution.result",
+  "capability.usage.attempted",
+  "capability.usage.result",
   "tool.call.result",
 ]);
 

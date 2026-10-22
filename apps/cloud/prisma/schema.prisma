@@ -114,6 +114,8 @@ model User {
   nativeHumanAuthChallenges HumanAuthChallenge[] @relation("NativeHumanAuthChallengeUsers")
   passwordCredential PasswordCredential?
   engineeringExecutionPmAcceptances EngineeringExecutionPmAcceptance[] @relation("EngineeringExecutionPmAcceptanceActors")
+  approvedDeploymentIdentities ApprovedDeploymentIdentity[] @relation("ApprovedDeploymentIdentityApprover")
+  platformCapabilityAuditEvents PlatformCapabilityAuditEvent[] @relation("PlatformCapabilityAuditActors")
 }
 
 /// Versioned, one-to-one PlanLoop password factor. Raw passwords are never
@@ -159,6 +161,7 @@ model Organization {
   engineeringExecutionJobs EngineeringExecutionJob[]
   engineeringExecutionPmAcceptances EngineeringExecutionPmAcceptance[]
   acceptedCandidateEscrowAuthorities AcceptedCandidateEscrowAuthority[]
+  approvedDeploymentIdentities ApprovedDeploymentIdentity[]
   repositoryAliases RepositoryAlias[]
   deviceRepositoryLocations DeviceRepositoryLocation[]
   goalLifecycleDispositions GoalLifecycleDisposition[]
@@ -309,6 +312,7 @@ model Workspace {
   engineeringExecutionJobs EngineeringExecutionJob[]
   engineeringExecutionPmAcceptances EngineeringExecutionPmAcceptance[]
   acceptedCandidateEscrowAuthorities AcceptedCandidateEscrowAuthority[]
+  approvedDeploymentIdentities ApprovedDeploymentIdentity[]
   capabilityPolicy WorkspaceCapabilityPolicy?
   capabilityPolicyOverrides WorkspaceCapabilityPolicyOverride[]
   claims Claim[]
@@ -359,6 +363,101 @@ model WorkspaceCapabilityPolicyOverride {
   @@unique([policyId, capabilityId], map: "WorkspaceCapabilityPolicyOverride_policy_capability_key")
   @@unique([id, organizationId, workspaceId], map: "WorkspaceCapabilityPolicyOverride_id_scope_key")
   @@index([organizationId, workspaceId, capabilityId], map: "WorkspaceCapabilityPolicyOverride_scope_capability_idx")
+}
+
+/// Cloud-authoritative capability catalog. Candidate visibility is separate
+/// from workspace policy and from execution authorization.
+model PlatformCapability {
+  id                  String                            @id @default(uuid()) @db.Uuid
+  capabilityId        String                            @unique(map: "PlatformCapability_capability_id_key")
+  parentCapabilityId  String?
+  categoryId          String
+  displayName         String
+  summary             String
+  status              PlatformCapabilityLifecycleStatus @default(CANDIDATE)
+  revision            Int                               @default(1)
+  publicationRevision Int                               @default(0)
+  supportedRuntimeIds Json                              @default("[]")
+  integrations        Json                              @default("[]")
+  publication         Json?
+  createdAt           DateTime                          @default(now())
+  updatedAt           DateTime                          @updatedAt
+  parent              PlatformCapability?               @relation("PlatformCapabilityTree", fields: [parentCapabilityId], references: [capabilityId], onDelete: Restrict, onUpdate: Restrict, map: "PlatformCapability_parent_fk")
+  children            PlatformCapability[]              @relation("PlatformCapabilityTree")
+  runtimeEvidence     PlatformCapabilityRuntimeEvidence[]
+  auditEvents         PlatformCapabilityAuditEvent[]
+
+  @@index([status, categoryId, displayName], map: "PlatformCapability_catalog_idx")
+  @@index([parentCapabilityId], map: "PlatformCapability_parent_idx")
+}
+
+/// Immutable readback from a trusted runtime verifier/deployment evidence
+/// source. Owner and workspace API payloads never write this table.
+model PlatformCapabilityRuntimeEvidence {
+  id            String            @id @default(uuid()) @db.Uuid
+  capabilityId  String
+  runtimeId     String
+  recordDigest  String
+  readAt        DateTime
+  validUntil    DateTime
+  readback      Json
+  createdAt     DateTime          @default(now())
+  capability    PlatformCapability @relation(fields: [capabilityId], references: [capabilityId], onDelete: Restrict, onUpdate: Restrict, map: "PlatformCapabilityRuntimeEvidence_capability_fk")
+
+  @@unique([capabilityId, runtimeId, recordDigest], map: "PlatformCapabilityRuntimeEvidence_record_key")
+  @@index([capabilityId, runtimeId, validUntil, readAt], map: "PlatformCapabilityRuntimeEvidence_lookup_idx")
+}
+
+/// Append-only platform-owner and evidence lifecycle audit trail.
+model PlatformCapabilityAuditEvent {
+  id            String            @id @default(uuid()) @db.Uuid
+  actorUserId   String            @db.Uuid
+  capabilityId  String
+  action        String
+  revision      Int
+  eventDigest   String
+  metadata      Json
+  createdAt     DateTime          @default(now())
+  actor         User              @relation("PlatformCapabilityAuditActors", fields: [actorUserId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "PlatformCapabilityAuditEvent_actor_fk")
+  capability    PlatformCapability @relation(fields: [capabilityId], references: [capabilityId], onDelete: Restrict, onUpdate: Restrict, map: "PlatformCapabilityAuditEvent_capability_fk")
+
+  @@unique([eventDigest], map: "PlatformCapabilityAuditEvent_digest_key")
+  @@index([capabilityId, createdAt], map: "PlatformCapabilityAuditEvent_capability_time_idx")
+  @@index([actorUserId, createdAt], map: "PlatformCapabilityAuditEvent_actor_time_idx")
+}
+
+/// Actual operation outcomes reported by an authenticated PlanLoop runtime,
+/// unmet capability demand observed at the runtime policy boundary, and
+/// recommendations actually surfaced by Cloud. Rows are append-only.
+model PlatformCapabilityUsageEvent {
+  id             String   @id @default(uuid()) @db.Uuid
+  organizationId String   @db.Uuid
+  workspaceId    String   @db.Uuid
+  capabilityId   String
+  runtimeId      String
+  operationId    String
+  eventType      String
+  result         String
+  source         String
+  actorUserId    String?  @db.Uuid
+  sessionId      String?  @db.Uuid
+  repositoryId   String?  @db.Uuid
+  goalRef        String?
+  requestId      String?
+  sourceEventKey String   @unique(map: "PlatformCapabilityUsageEvent_source_key")
+  eventDigest    String   @unique(map: "PlatformCapabilityUsageEvent_digest_key")
+  occurredAt     DateTime @default(now())
+  createdAt      DateTime @default(now())
+
+  @@index([organizationId, workspaceId, occurredAt], map: "PlatformCapabilityUsageEvent_workspace_time_idx")
+  @@index([organizationId, workspaceId, capabilityId, eventType, occurredAt], map: "PlatformCapabilityUsageEvent_capability_type_time_idx")
+}
+
+enum PlatformCapabilityLifecycleStatus {
+  CANDIDATE
+  INTEGRATION_IN_PROGRESS
+  PUBLISHED
+  WITHDRAWN
 }
 
 model Membership {
@@ -1703,7 +1802,41 @@ model AuditEvent {
   acceptedCandidateEscrowAuthority AcceptedCandidateEscrowAuthority? @relation("AcceptedCandidateEscrowAuthorityAudit")
   externalDurableEscrowAdmission ExternalDurableEscrowAdmission? @relation("ExternalDurableEscrowAdmissionAudit")
   expectedCommitTreeAuthority ExpectedCommitTreeAuthority? @relation("ExpectedCommitTreeAuthorityAudit")
+  approvedDeploymentIdentity ApprovedDeploymentIdentity? @relation("ApprovedDeploymentIdentityAudit")
   @@index([organizationId, createdAt])
+}
+
+/// Immutable, human-admin approved production deployment identity. Runtime
+/// self-report and Deployment Custody remain separate evidence inputs; this
+/// table records the independent approval that Desktop compares with runtime.
+model ApprovedDeploymentIdentity {
+  id                        String   @id @default(uuid()) @db.Uuid
+  schemaVersion             Int      @default(1)
+  organizationId            String   @db.Uuid
+  workspaceId               String   @db.Uuid
+  approvedByUserId          String   @db.Uuid
+  providerId                String
+  projectId                 String
+  projectName               String
+  environmentId             String
+  environmentName           String
+  serviceId                 String
+  serviceName               String
+  deploymentId              String
+  commitSha                 String
+  branch                    String
+  identityDigest            String
+  sourceCustodyRecordDigest String
+  recordDigest              String
+  auditEventId              String   @unique(map: "ApprovedDeploymentIdentity_audit_event_key") @db.Uuid
+  approvedAt                DateTime
+  createdAt                 DateTime @default(now())
+  organization              Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "ApprovedDeploymentIdentity_organization_fk")
+  workspace                 Workspace @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict, onUpdate: Restrict, map: "ApprovedDeploymentIdentity_workspace_fk")
+  approvedByUser            User @relation("ApprovedDeploymentIdentityApprover", fields: [approvedByUserId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "ApprovedDeploymentIdentity_approver_fk")
+  auditEvent                AuditEvent @relation("ApprovedDeploymentIdentityAudit", fields: [auditEventId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "ApprovedDeploymentIdentity_audit_event_fk")
+  @@unique([organizationId, workspaceId, identityDigest, sourceCustodyRecordDigest], map: "ApprovedDeploymentIdentity_idempotency_key")
+  @@index([organizationId, workspaceId, providerId, environmentName, serviceName, createdAt], map: "ApprovedDeploymentIdentity_scope_time_idx")
 }
 
 /// Platform-level one-time guard. It intentionally has no foreign keys to the
