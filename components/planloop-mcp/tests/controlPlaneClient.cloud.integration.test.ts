@@ -170,7 +170,7 @@ test("real Cloud authority reaches a valid controlled MCP request", async () => 
   }
 });
 
-test("real Managed Runtime tool calls reach Cloud analytics and unmet demand drives recommendations", async () => {
+test("real Managed Runtime telemetry stays unverified and cannot drive Cloud recommendations", async () => {
   const organizationId = "8f5d2d15-2b6d-4d7a-9a57-4a430f815861";
   const workspaceId = "4f4e8ee4-14f4-4cb5-a11d-7ffcb28aa7a2";
   const deviceId = "35c3322c-f240-4a9e-8564-12d0f16cb61c";
@@ -232,16 +232,40 @@ test("real Managed Runtime tool calls reach Cloud analytics and unmet demand dri
   const issued = await issueReadonlyCapability(session.id, {}, store);
 
   const persistedEvents: Array<Record<string, unknown>> = [];
+  // This sequential HTTP fixture models Prisma's query surface; it does not
+  // claim to emulate PostgreSQL transaction locking or constraint behavior.
+  const sessionCreatedAt = new Date(0);
   const usagePrisma = {
+    $transaction: async (work: (tx: unknown) => Promise<unknown>) => await work(usagePrisma),
+    $executeRaw: async (_query: TemplateStringsArray, ..._values: unknown[]) => 1,
+    controlSession: {
+      findUnique: async ({ where }: { where: { id: string } }) => where.id === session.id
+        ? { createdAt: sessionCreatedAt }
+        : null,
+    },
     platformCapabilityUsageEvent: {
       create: async ({ data }: { data: Record<string, unknown> }) => {
         persistedEvents.push({ ...data });
         return { id: data.id, eventDigest: data.eventDigest, occurredAt: data.occurredAt };
       },
+      findUnique: async ({ where }: { where: Record<string, unknown> }) => persistedEvents.find(row =>
+        Object.entries(where).every(([field, value]) => row[field] === value),
+      ) ?? null,
+      count: async ({ where }: { where: Record<string, unknown> }) => {
+        const occurredAt = where.occurredAt as { gte?: Date; lte?: Date } | undefined;
+        return persistedEvents.filter(row => {
+          if (row.organizationId !== where.organizationId || row.workspaceId !== where.workspaceId
+            || row.sessionId !== where.sessionId) return false;
+          const time = (row.occurredAt as Date).getTime();
+          return time >= (occurredAt?.gte?.getTime() ?? Number.NEGATIVE_INFINITY)
+            && time <= (occurredAt?.lte?.getTime() ?? Number.POSITIVE_INFINITY);
+        }).length;
+      },
       groupBy: async ({ by, where }: { by: string[]; where: Record<string, unknown> }) => {
         const occurredAt = where.occurredAt as { gte?: Date; lte?: Date } | undefined;
         const matching = persistedEvents.filter(row => {
           if (row.organizationId !== where.organizationId || row.workspaceId !== where.workspaceId) return false;
+          if (where.source !== undefined && row.source !== where.source) return false;
           if (where.eventType !== undefined && row.eventType !== where.eventType) return false;
           if (where.result !== undefined && row.result !== where.result) return false;
           const time = (row.occurredAt as Date).getTime();
@@ -313,6 +337,12 @@ test("real Managed Runtime tool calls reach Cloud analytics and unmet demand dri
     );
     assert.ok(pluginMcpOAuth);
     const runtimeClient = new HttpControlPlaneClient(url, 10_000);
+    const runtimeTraceEvents: Array<{ stage?: string; [key: string]: unknown }> = [];
+    const runtimeTraceChannel = {
+      write: (event: { stage?: string; [key: string]: unknown }) => { runtimeTraceEvents.push(event); },
+      flush: async () => {},
+      close: async () => {},
+    };
     let exchangeCalls = 0;
     runtimeClient.exchangePluginHumanBearer = async (_bearer, endpointIdentity, repositoryAlias) => {
       exchangeCalls += 1;
@@ -328,6 +358,7 @@ test("real Managed Runtime tool calls reach Cloud analytics and unmet demand dri
     };
     const mcp = createReadonlyApp(await createPolicyContext({ ...runtimeConfig, pluginMcpOAuth }), {
       controlPlaneClient: runtimeClient,
+      traceChannel: runtimeTraceChannel,
     });
     mcpServer = await new Promise<import("node:http").Server>(resolve => {
       const server = mcp.listen(0, "127.0.0.1", () => resolve(server));
@@ -354,7 +385,11 @@ test("real Managed Runtime tool calls reach Cloud analytics and unmet demand dri
       while (persistedEvents.length < count && Date.now() < deadline) {
         await new Promise(resolve => setTimeout(resolve, 10));
       }
-      assert.equal(persistedEvents.length, count, `expected ${count} persisted usage events, received ${persistedEvents.length}`);
+      assert.equal(
+        persistedEvents.length,
+        count,
+        `expected ${count} persisted usage events, received ${persistedEvents.length}; trace=${JSON.stringify(runtimeTraceEvents.filter(event => String(event.stage ?? "").startsWith("capability.usage") || event.stage === "tool.call.result"))}`,
+      );
     };
 
     const usedResponse = await callReadFile();
@@ -393,7 +428,7 @@ test("real Managed Runtime tool calls reach Cloud analytics and unmet demand dri
       requestId: randomUUID(),
       enabledCapabilityIds: [],
     });
-    assert.deepEqual(recommendations.recommendations.map(item => item.capabilityId), ["LOCAL_REPO_READONLY"]);
+    assert.deepEqual(recommendations.recommendations, []);
 
     const report = await analytics.readWorkspaceAnalytics({
       organizationId,
@@ -401,12 +436,19 @@ test("real Managed Runtime tool calls reach Cloud analytics and unmet demand dri
       windowDays: 7,
       now: Date.now() + 2_000,
     });
-    assert.deepEqual(report.totals, { used: 2, succeeded: 1, failed: 1, unmetDemand: 1, recommended: 1 });
+    assert.deepEqual(report.totals, { used: 0, succeeded: 0, failed: 0, unmetDemand: 0, recommended: 0 });
+    assert.deepEqual(report.runtimeReportedUnverified.totals, { used: 2, succeeded: 1, failed: 1, unmetDemand: 1 });
+    assert.deepEqual(runtimeTraceEvents
+      .filter(event => event.stage === "capability.usage.result")
+      .map(event => ({ status: event.http_status, error: event.error_code })), [
+      { status: 201, error: null },
+      { status: 201, error: null },
+      { status: 201, error: null },
+    ]);
     assert.deepEqual(persistedEvents.map(row => [row.eventType, row.result, row.source]), [
       ["USED", "SUCCEEDED", "PLANLOOP_MCP_RUNTIME"],
       ["USED", "FAILED", "PLANLOOP_MCP_RUNTIME"],
       ["UNMET_DEMAND", "DENIED", "PLANLOOP_MCP_RUNTIME"],
-      ["RECOMMENDED", "SHOWN", "CLOUD_CAPABILITY_RECOMMENDATION"],
     ]);
   } finally {
     if (mcpServer) await new Promise<void>(resolve => mcpServer?.close(() => resolve()));
