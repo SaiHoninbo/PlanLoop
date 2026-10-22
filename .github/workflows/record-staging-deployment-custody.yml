@@ -1,0 +1,126 @@
+name: Record Staging deployment custody
+
+on:
+  push:
+    branches:
+      - codex/planloop-capability-staging-20261022
+
+permissions:
+  contents: read
+
+concurrency:
+  group: planloop-staging-deployment-custody
+  cancel-in-progress: false
+
+jobs:
+  record:
+    if: github.ref == 'refs/heads/codex/planloop-capability-staging-20261022'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: staging
+    permissions:
+      contents: read
+      deployments: read
+      id-token: write
+    env:
+      API_ROOT: https://api.github.com/repos/SaiHoninbo/PlanLoop
+      EXPECTED_ENVIRONMENT: staging
+      EXPECTED_REF: codex/planloop-capability-staging-20261022
+      EXPECTED_RAILWAY_CREATOR_ID: "84626049"
+      CLOUD_STAGING_URL: https://planloop-staging.up.railway.app
+      OIDC_AUDIENCE: planloop-deployment-custody-staging
+    steps:
+      - name: Wait for the matching successful Railway deployment
+        id: deployment
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          api_url="${API_ROOT}/deployments?environment=staging&ref=codex%2Fplanloop-capability-staging-20261022&sha=${GH_SHA}&per_page=20"
+          found_deployment=""
+          found_status=""
+
+          for attempt in $(seq 1 150); do
+            deployments="$(curl --fail --silent --show-error \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "${api_url}")"
+
+            while IFS= read -r deployment_id; do
+              [[ "${deployment_id}" =~ ^[1-9][0-9]{0,15}$ ]] || continue
+              status_url="${API_ROOT}/deployments/${deployment_id}/statuses?sort=created&direction=desc&per_page=1"
+              statuses="$(curl --fail --silent --show-error \
+                -H "Accept: application/vnd.github+json" \
+                -H "Authorization: Bearer ${GH_TOKEN}" \
+                -H "X-GitHub-Api-Version: 2022-11-28" \
+                "${status_url}")"
+              status_id="$(jq -r \
+                --arg environment "${EXPECTED_ENVIRONMENT}" \
+                --arg creator "${EXPECTED_RAILWAY_CREATOR_ID}" \
+                --arg deployment_url "${API_ROOT}/deployments/${deployment_id}" \
+                '[.[] | select(.state == "success" and .environment == $environment and (.creator.id | tostring) == $creator and .deployment_url == $deployment_url and ((.id | tostring) | test("^[1-9][0-9]{0,15}$")))][0].id // empty | tostring' \
+                <<< "${statuses}")"
+              if [[ "${status_id}" =~ ^[1-9][0-9]{0,15}$ ]]; then
+                found_deployment="${deployment_id}"
+                found_status="${status_id}"
+                break
+              fi
+            done < <(jq -r \
+              --arg sha "${GH_SHA}" \
+              --arg ref "${EXPECTED_REF}" \
+              --arg environment "${EXPECTED_ENVIRONMENT}" \
+              --arg creator "${EXPECTED_RAILWAY_CREATOR_ID}" \
+              '.[] | select(.sha == $sha and .ref == $ref and .environment == $environment and (.creator.id | tostring) == $creator and ((.id | tostring) | test("^[1-9][0-9]{0,15}$"))) | .id | tostring' \
+              <<< "${deployments}")
+
+            if [[ -n "${found_deployment}" && -n "${found_status}" ]]; then
+              break
+            fi
+            sleep 10
+          done
+
+          if [[ -z "${found_deployment}" || -z "${found_status}" ]]; then
+            echo "No successful Railway staging deployment matched ${GH_SHA} within 25 minutes." >&2
+            exit 1
+          fi
+
+          {
+            echo "deployment_id=${found_deployment}"
+            echo "deployment_status_id=${found_status}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Submit verified deployment identity to PlanLoop Cloud
+        shell: bash
+        env:
+          DEPLOYMENT_ID: ${{ steps.deployment.outputs.deployment_id }}
+          DEPLOYMENT_STATUS_ID: ${{ steps.deployment.outputs.deployment_status_id }}
+        run: |
+          set -euo pipefail
+
+          oidc_response="$(curl --fail --silent --show-error \
+            -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            -H "Accept: application/json" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${OIDC_AUDIENCE}")"
+          oidc_token="$(jq -er '.value | strings | select(length > 0)' <<< "${oidc_response}")"
+          response_file="$(mktemp)"
+          trap 'rm -f "${response_file}"' EXIT
+          status_code="$(curl --silent --show-error \
+            --output "${response_file}" \
+            --write-out '%{http_code}' \
+            --request POST \
+            -H "Authorization: Bearer ${oidc_token}" \
+            -H "Content-Type: application/json" \
+            --data "{\"deploymentId\":\"${DEPLOYMENT_ID}\",\"deploymentStatusId\":\"${DEPLOYMENT_STATUS_ID}\"}" \
+            "${CLOUD_STAGING_URL}/v1/runtime/deployment-custody/record")"
+
+          if [[ "${status_code}" != "201" ]]; then
+            echo "Cloud custody write returned HTTP ${status_code}." >&2
+            jq -c 'if type == "object" and has("error") then {error: .error} else {error: "unexpected response"} end' "${response_file}" >&2 || true
+            exit 1
+          fi
+
+          echo "PlanLoop Cloud accepted the verified Staging deployment custody record."

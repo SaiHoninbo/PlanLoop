@@ -196,7 +196,12 @@ export class GitHubActionsDeploymentCustodyProducer implements DeploymentCustody
       || boundedClaimText(payload.ref, 256) !== this.options.trust.ref
       || boundedClaimText(payload.workflow_ref, 512) !== this.options.trust.workflowRef
       || boundedClaimText(payload.environment, 128) !== this.options.trust.environment
-      || boundedClaimText(payload.event_name, 128) !== "deployment_status"
+      // The staging workflow runs on push because GitHub only runs
+      // deployment_status workflows when their file exists on the default
+      // branch. Cloud still independently verifies the successful Railway
+      // GitHub deployment status and the live Railway runtime identity below.
+      || (boundedClaimText(payload.event_name, 128) !== "deployment_status"
+        && !(this.options.trust.environment === "staging" && boundedClaimText(payload.event_name, 128) === "push"))
       || !sourceCommit
       || !/^[a-f0-9]{40}$/.test(sourceCommit)
       || !runId

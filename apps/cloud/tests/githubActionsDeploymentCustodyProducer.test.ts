@@ -6,6 +6,7 @@ import { GitHubActionsDeploymentCustodyProducer, githubActionsDeploymentCustodyT
 import { GitHubApiCommitTreeResolver } from "../src/githubCommitTreeResolver.js";
 import { GitHubApiDeploymentStatusResolver, githubDeploymentStatusResolverFromEnvironment } from "../src/githubDeploymentStatusResolver.js";
 import { PrismaDeploymentCustodyStore, type DeploymentCustodyStore, type RecordDeploymentCustodyInput } from "../src/deploymentCustodyService.js";
+import { PLANLOOP_CLOUD_STAGING_BRANCH, PLANLOOP_CLOUD_STAGING_SERVICE_NAME } from "../src/runtimeDeploymentIdentity.js";
 
 const trust = {
   audience: "https://cloud.planloop.ai/deployment-custody",
@@ -32,6 +33,27 @@ const runtimeIdentity = createRuntimeDeploymentIdentityV1({
   branch: "main",
 });
 
+const stagingRef = `refs/heads/${PLANLOOP_CLOUD_STAGING_BRANCH}`;
+const stagingTrust = {
+  ...trust,
+  audience: "planloop-deployment-custody-staging",
+  ref: stagingRef,
+  workflowRef: `SaiHoninbo/PlanLoop/.github/workflows/record-staging-deployment-custody.yml@${stagingRef}`,
+  environment: "staging" as const,
+};
+const stagingRuntimeIdentity = createRuntimeDeploymentIdentityV1({
+  providerId: "RAILWAY",
+  projectId: stagingTrust.railwayProjectId,
+  projectName: "PlanLoop-Cloud",
+  environmentId: stagingTrust.railwayEnvironmentId,
+  environmentName: "staging",
+  serviceId: stagingTrust.railwayServiceId,
+  serviceName: PLANLOOP_CLOUD_STAGING_SERVICE_NAME,
+  deploymentId: "railway-staging-deployment-id",
+  commitSha: "0123456789abcdef0123456789abcdef01234567",
+  branch: PLANLOOP_CLOUD_STAGING_BRANCH,
+});
+
 const sourceCommit = "0123456789abcdef0123456789abcdef01234567";
 const sourceTree = "fedcba9876543210fedcba9876543210fedcba98";
 const deploymentEvidence = { deploymentId: "987654321", deploymentStatusId: "987654322" } as const;
@@ -40,13 +62,20 @@ async function signedToken(
   privateKey: Awaited<ReturnType<typeof generateKeyPair>>["privateKey"],
   now: number,
   overrides: Record<string, unknown> = {},
+  tokenTrust: {
+    audience: string;
+    repository: string;
+    ref: string;
+    workflowRef: string;
+    environment: "production" | "staging";
+  } = trust,
 ): Promise<string> {
   const unixNow = Math.floor(now / 1_000);
   return new SignJWT({
-    repository: trust.repository,
-    ref: trust.ref,
-    workflow_ref: trust.workflowRef,
-    environment: trust.environment,
+    repository: tokenTrust.repository,
+    ref: tokenTrust.ref,
+    workflow_ref: tokenTrust.workflowRef,
+    environment: tokenTrust.environment,
     event_name: "deployment_status",
     sha: "0123456789abcdef0123456789abcdef01234567",
     run_id: "81234567",
@@ -56,8 +85,8 @@ async function signedToken(
   })
     .setProtectedHeader({ alg: "RS256", kid: "github-test-key" })
     .setIssuer(GITHUB_ACTIONS_OIDC_ISSUER)
-    .setSubject(`repo:${trust.repository}:environment:${trust.environment}`)
-    .setAudience(trust.audience)
+    .setSubject(`repo:${tokenTrust.repository}:environment:${tokenTrust.environment}`)
+    .setAudience(tokenTrust.audience)
     .setIssuedAt(unixNow)
     .setExpirationTime(unixNow + 300)
     .sign(privateKey);
@@ -387,7 +416,7 @@ describe("GitHub Actions deployment custody producer", () => {
     expect(fixture.custodyStore.record).not.toHaveBeenCalled();
   });
 
-  it("rejects trusted workflow tokens from events other than a deployment status", async () => {
+  it("rejects push tokens under production trust", async () => {
     const fixture = await producerFixture();
     const token = await signedToken(fixture.privateKey, fixture.now, { event_name: "push" });
 
@@ -396,6 +425,38 @@ describe("GitHub Actions deployment custody producer", () => {
       httpStatus: 401,
     });
     expect(fixture.custodyStore.record).not.toHaveBeenCalled();
+  });
+
+  it("accepts a scoped staging push token only with matching Railway and GitHub deployment evidence", async () => {
+    const fixture = await producerFixture();
+    const producer = new GitHubActionsDeploymentCustodyProducer({
+      trust: stagingTrust,
+      keyResolver: fixture.keyResolver,
+      sourceTreeResolver: fixture.sourceTreeResolver,
+      deploymentStatusResolver: fixture.deploymentStatusResolver,
+      runtimeDeploymentIdentity: stagingRuntimeIdentity,
+      custodyStore: fixture.custodyStore,
+      now: () => fixture.now,
+    });
+    const token = await signedToken(fixture.privateKey, fixture.now, { event_name: "push" }, stagingTrust);
+
+    const record = await producer.recordFromOidcToken(token, deploymentEvidence);
+
+    expect(fixture.deploymentStatusResolver.verify).toHaveBeenCalledWith({
+      ...deploymentEvidence,
+      sourceCommit,
+      ref: stagingRef,
+      environment: "staging",
+    });
+    expect(fixture.custodyStore.record).toHaveBeenCalledWith(expect.objectContaining({
+      organizationId: stagingTrust.organizationId,
+      deploymentId: "railway-staging-deployment-id",
+      environment: "staging",
+      service: PLANLOOP_CLOUD_STAGING_SERVICE_NAME,
+      sourceCommit,
+      sourceTree,
+    }));
+    expect(record.environment).toBe("staging");
   });
 
   it("rejects a token whose signature is not from the GitHub Actions JWKS key", async () => {
