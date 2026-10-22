@@ -1,6 +1,7 @@
 import { Prisma, PrismaClient } from "@prisma/client";
 import { createHash, randomUUID } from "node:crypto";
 import { afterAll, describe, expect, it } from "vitest";
+import { PlatformCapabilityUsageAnalyticsService } from "../src/platformCapabilityUsageAnalyticsService.js";
 
 const enabled = process.env.PLANLOOP_TEST_POSTGRES === "1";
 if (enabled && !process.env.DATABASE_URL) {
@@ -139,6 +140,78 @@ integrationDescribe("Platform capability analytics PostgreSQL constraints", () =
         expect.objectContaining({ source: "PLANLOOP_DESKTOP_COMPANION_BRIDGE", eventType: "UNMET_DEMAND", count: 1n }),
         expect.objectContaining({ source: "CLOUD_CAPABILITY_RECOMMENDATION", eventType: "RECOMMENDED", count: 1n }),
       ]));
+
+      throw rollback;
+    })).rejects.toBe(rollback);
+  });
+
+  it("persists Cloud use, unmet demand, recommendation, and analytics through the PostgreSQL contract", async () => {
+    const organizationId = randomUUID();
+    const workspaceId = randomUUID();
+    const actorUserId = randomUUID();
+    const now = Date.now();
+    const rollback = new Error("rollback PostgreSQL analytics service probe");
+
+    await expect(prisma.$transaction(async tx => {
+      const service = new PlatformCapabilityUsageAnalyticsService(
+        tx as unknown as PrismaClient,
+        async capabilityId => capabilityId === "CLOUD_SYNC",
+      );
+
+      await service.recordCloudRuntimeEvent({
+        organizationId,
+        workspaceId,
+        actorUserId,
+        capabilityId: "CLOUD_SYNC",
+        operationId: "projects.projects_list",
+        eventType: "USED",
+        result: "SUCCEEDED",
+        requestId: "postgres-cloud-used",
+        now: now - 1_000,
+      });
+      await service.recordCloudRuntimeEvent({
+        organizationId,
+        workspaceId,
+        actorUserId,
+        capabilityId: "CLOUD_SYNC",
+        operationId: "projects.projects_list",
+        eventType: "UNMET_DEMAND",
+        result: "DENIED",
+        requestId: "postgres-cloud-unmet",
+        now: now - 500,
+      });
+
+      const recommendations = await service.recommendWorkspaceCapabilities({
+        organizationId,
+        workspaceId,
+        actorUserId,
+        requestId: "postgres-recommendation-request",
+        enabledCapabilityIds: [],
+        now,
+      });
+      expect(recommendations.recommendations).toEqual([{
+        capabilityId: "CLOUD_SYNC",
+        unmetDemandCount: 1,
+        lastUnmetAt: new Date(now - 500).toISOString(),
+      }]);
+
+      const analytics = await service.readWorkspaceAnalytics({
+        organizationId,
+        workspaceId,
+        windowDays: 30,
+        now: now + 1,
+      });
+      expect(analytics.totalsTrust).toBe("CLOUD_OBSERVED");
+      expect(analytics.totals).toEqual({ used: 1, succeeded: 1, failed: 0, unmetDemand: 1, recommended: 1 });
+      expect(analytics.capabilities).toEqual([{
+        capabilityId: "CLOUD_SYNC",
+        used: 1,
+        succeeded: 1,
+        failed: 0,
+        unmetDemand: 1,
+        recommended: 1,
+      }]);
+      expect(analytics.runtimeReportedUnverified.totals.used).toBe(0);
 
       throw rollback;
     })).rejects.toBe(rollback);

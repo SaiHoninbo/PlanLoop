@@ -359,9 +359,7 @@ describe("PlatformCapabilityUsageAnalyticsService", () => {
     expect(nextShownResponse.recommendations).toEqual(recommendations.recommendations);
     const recommendationEvents = events.filter(event => event.eventType === "RECOMMENDED");
     expect(recommendationEvents).toHaveLength(2);
-    expect(recommendationEvents.map(event => event.requestId)).toEqual([
-      "recommendation-request-1",
-      "recommendation-request-2",
-    ]);
+    expect(recommendationEvents.map(event => event.requestId)).toEqual([null, null]);
+    expect(new Set(recommendationEvents.map(event => event.sourceEventKey)).size).toBe(2);
   });
 });

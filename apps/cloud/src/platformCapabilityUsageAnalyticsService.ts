@@ -394,7 +394,9 @@ export class PlatformCapabilityUsageAnalyticsService {
         sessionId: null,
         repositoryId: null,
         goalRef: null,
-        requestId: input.requestId,
+        // Recommendation rows intentionally omit the raw request id; the
+        // request remains bound into sourceEventKey for retry idempotency.
+        requestId: null,
         sourceEventKey,
         occurredAt: new Date(now),
       });
