@@ -73,6 +73,8 @@ async function signedToken(
   const unixNow = Math.floor(now / 1_000);
   return new SignJWT({
     repository: tokenTrust.repository,
+    repository_id: "1302331945",
+    repository_owner_id: "240328136",
     ref: tokenTrust.ref,
     workflow_ref: tokenTrust.workflowRef,
     environment: tokenTrust.environment,
@@ -85,7 +87,9 @@ async function signedToken(
   })
     .setProtectedHeader({ alg: "RS256", kid: "github-test-key" })
     .setIssuer(GITHUB_ACTIONS_OIDC_ISSUER)
-    .setSubject(`repo:${tokenTrust.repository}:environment:${tokenTrust.environment}`)
+    .setSubject(typeof overrides.sub === "string"
+      ? overrides.sub
+      : `repo:SaiHoninbo@240328136/PlanLoop@1302331945:environment:${tokenTrust.environment}`)
     .setAudience(tokenTrust.audience)
     .setIssuedAt(unixNow)
     .setExpirationTime(unixNow + 300)
@@ -413,6 +417,27 @@ describe("GitHub Actions deployment custody producer", () => {
       code: "DEPLOYMENT_CUSTODY_OIDC_REJECTED",
       httpStatus: 401,
     });
+    expect(fixture.custodyStore.record).not.toHaveBeenCalled();
+  });
+
+  it("requires GitHub's immutable repository and owner IDs in the OIDC subject and claims", async () => {
+    const fixture = await producerFixture();
+    const legacyNameOnlyToken = await signedToken(fixture.privateKey, fixture.now, {
+      sub: `repo:${trust.repository}:environment:${trust.environment}`,
+    });
+    const wrongRepositoryIdToken = await signedToken(fixture.privateKey, fixture.now, {
+      repository_id: "1302331946",
+    });
+    const wrongOwnerIdToken = await signedToken(fixture.privateKey, fixture.now, {
+      repository_owner_id: "240328137",
+    });
+
+    for (const token of [legacyNameOnlyToken, wrongRepositoryIdToken, wrongOwnerIdToken]) {
+      await expect(fixture.producer.recordFromOidcToken(token, deploymentEvidence)).rejects.toMatchObject({
+        code: "DEPLOYMENT_CUSTODY_OIDC_REJECTED",
+        httpStatus: 401,
+      });
+    }
     expect(fixture.custodyStore.record).not.toHaveBeenCalled();
   });
 

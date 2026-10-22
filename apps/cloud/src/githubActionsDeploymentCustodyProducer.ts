@@ -24,6 +24,11 @@ const TRUST_CONFIG_ENV = {
 } as const;
 
 export const TRUSTED_GITHUB_REPOSITORY = "SaiHoninbo/PlanLoop" as const;
+// This repository was created after GitHub's immutable OIDC subject rollout.
+// Pin its stable owner/repository IDs so a renamed or transferred repository
+// cannot inherit this deployment trust by name alone.
+const TRUSTED_GITHUB_OWNER_ID = "240328136" as const;
+const TRUSTED_GITHUB_REPOSITORY_ID = "1302331945" as const;
 const TRUSTED_PRODUCTION_GITHUB_REF = "refs/heads/main" as const;
 const TRUSTED_STAGING_GITHUB_REF = `refs/heads/${PLANLOOP_CLOUD_STAGING_BRANCH}` as const;
 
@@ -188,13 +193,15 @@ export class GitHubActionsDeploymentCustodyProducer implements DeploymentCustody
       throw reject("DEPLOYMENT_CUSTODY_OIDC_REJECTED", "the deployment token signature or standard claims are invalid");
     }
 
-    const expectedSubject = `repo:${this.options.trust.repository}:environment:${this.options.trust.environment}`;
+    const expectedSubject = `repo:SaiHoninbo@${TRUSTED_GITHUB_OWNER_ID}/PlanLoop@${TRUSTED_GITHUB_REPOSITORY_ID}:environment:${this.options.trust.environment}`;
     const runId = positiveRunNumber(payload.run_id);
     const runAttempt = positiveRunNumber(payload.run_attempt);
     const sourceCommit = boundedClaimText(payload.sha, 64)?.toLowerCase() ?? null;
     if (
       boundedClaimText(payload.sub, 512) !== expectedSubject
       || boundedClaimText(payload.repository, 200) !== this.options.trust.repository
+      || boundedClaimText(payload.repository_id, 32) !== TRUSTED_GITHUB_REPOSITORY_ID
+      || boundedClaimText(payload.repository_owner_id, 32) !== TRUSTED_GITHUB_OWNER_ID
       || boundedClaimText(payload.ref, 256) !== this.options.trust.ref
       || boundedClaimText(payload.workflow_ref, 512) !== this.options.trust.workflowRef
       || boundedClaimText(payload.environment, 128) !== this.options.trust.environment

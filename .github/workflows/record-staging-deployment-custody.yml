@@ -41,43 +41,6 @@ jobs:
                 "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${OIDC_AUDIENCE}")"
               oidc_token="$(jq -er '.value | strings | select(length > 0)' <<< "${oidc_response}")"
               oidc_token_issued_at="${now}"
-              OIDC_TOKEN_FOR_DIAGNOSTICS="${oidc_token}" python3 - <<'PY'
-          import base64
-          import json
-          import os
-
-          token = os.environ["OIDC_TOKEN_FOR_DIAGNOSTICS"]
-          parts = token.split(".")
-          if len(parts) != 3:
-              print("OIDC diagnostic: token shape mismatch")
-          else:
-              def decode(part):
-                  return json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
-
-              header = decode(parts[0])
-              claims = decode(parts[1])
-              repository = os.environ["GITHUB_REPOSITORY"]
-              environment = "staging"
-              expected = {
-                  "issuer": (claims.get("iss"), "https://token.actions.githubusercontent.com"),
-                  "audience": (claims.get("aud"), os.environ["OIDC_AUDIENCE"]),
-                  "subject": (claims.get("sub"), f"repo:{repository}:environment:{environment}"),
-                  "repository": (claims.get("repository"), repository),
-                  "ref": (claims.get("ref"), os.environ["GITHUB_REF"]),
-                  "workflow_ref": (claims.get("workflow_ref"), os.environ["GITHUB_WORKFLOW_REF"]),
-                  "environment": (claims.get("environment"), environment),
-                  "event_name": (claims.get("event_name"), os.environ["GITHUB_EVENT_NAME"]),
-                  "sha": (claims.get("sha"), os.environ["GITHUB_SHA"]),
-                  "run_id": (str(claims.get("run_id", "")), os.environ["GITHUB_RUN_ID"]),
-                  "run_attempt": (str(claims.get("run_attempt", "")), os.environ["GITHUB_RUN_ATTEMPT"]),
-              }
-              for name, (actual, wanted) in expected.items():
-                  matched = wanted in actual if isinstance(actual, list) else actual == wanted
-                  print(f"OIDC claim {name}: {'match' if matched else 'mismatch'}")
-              print(f"OIDC claim jti: {'present' if isinstance(claims.get('jti'), str) and bool(claims['jti']) else 'missing'}")
-              print(f"OIDC claim iat/exp: {'present' if isinstance(claims.get('iat'), (int, float)) and isinstance(claims.get('exp'), (int, float)) else 'missing'}")
-              print(f"OIDC header: {'supported' if header.get('alg') == 'RS256' and isinstance(header.get('kid'), str) and bool(header['kid']) else 'unsupported'}")
-          PY
             fi
 
             if ! status_code="$(curl --silent --show-error \
