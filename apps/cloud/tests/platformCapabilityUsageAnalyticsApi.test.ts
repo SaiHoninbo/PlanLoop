@@ -38,7 +38,11 @@ function authoritySnapshot() {
   } as any;
 }
 
-function authorityPolicy(effect: "ALLOW" | "DENY", capabilityId = "LOCAL_REPO_READONLY") {
+function authorityPolicy(
+  effect: "ALLOW" | "DENY",
+  capabilityId = "LOCAL_REPO_READONLY",
+  additionalCapabilities: Record<string, "ALLOW" | "DENY"> = {},
+) {
   return {
     snapshotVersion: 2,
     sessionId: SESSION_ID,
@@ -52,14 +56,14 @@ function authorityPolicy(effect: "ALLOW" | "DENY", capabilityId = "LOCAL_REPO_RE
     activeGoalRef: GOAL_REF,
     authorityRevision: 3,
     defaultEffect: "DENY",
-    capabilities: [{
-      capabilityId,
-      effect,
+    capabilities: Object.entries({ [capabilityId]: effect, ...additionalCapabilities }).map(([requiredCapabilityId, capabilityEffect]) => ({
+      capabilityId: requiredCapabilityId,
+      effect: capabilityEffect,
       binding: { workspaceId: WORKSPACE_ID, sessionId: SESSION_ID, deviceId: DEVICE_ID, repositoryId: REPOSITORY_ID, goalRef: GOAL_REF },
       authorityRevision: 3,
       issuedAt: ISSUED_AT,
       expiresAt: EXPIRES_AT,
-    }],
+    })),
     issuedAt: ISSUED_AT,
     expiresAt: EXPIRES_AT,
   } as any;
@@ -75,6 +79,7 @@ describe("platform capability runtime usage analytics API", () => {
     effect: "ALLOW" | "DENY" = "ALLOW",
     policyCapabilityId = "LOCAL_REPO_READONLY",
     policyScope: { organizationId?: string; workspaceId?: string } = {},
+    additionalPolicyCapabilities: Record<string, "ALLOW" | "DENY"> = {},
   ) {
     const humanToken = await issueNativeApiTestBearer(ORGANIZATION_ID);
     const runtimeEvents: unknown[] = [];
@@ -93,7 +98,7 @@ describe("platform capability runtime usage analytics API", () => {
         status: "ACTIVE",
         closedAt: null,
       }),
-      readCapabilityPolicyV2ForSession: async () => authorityPolicy(effect, policyCapabilityId),
+      readCapabilityPolicyV2ForSession: async () => authorityPolicy(effect, policyCapabilityId, additionalPolicyCapabilities),
       readWorkspaceCapabilityPolicy: async () => ({
         organizationId: policyScope.organizationId ?? ORGANIZATION_ID,
         workspaceId: policyScope.workspaceId ?? WORKSPACE_ID,
@@ -285,6 +290,30 @@ describe("platform capability runtime usage analytics API", () => {
 
     expect(forgedOperation.statusCode).toBe(409);
     expect(falseDemand.statusCode).toBe(409);
+  });
+
+  it("rejects a successful composite runtime claim unless every required capability is allowed", async () => {
+    const { app, runtimeEvents } = await createApp("ALLOW", "AUTO_REPAIR", {}, {
+      LOCAL_SOURCE_WRITE: "DENY",
+      TEST_BUILD: "ALLOW",
+    });
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/control-capabilities/usage-events",
+      headers: { authorization: `Bearer ${CAPABILITY_TOKEN}` },
+      payload: {
+        requestId: REQUEST_ID,
+        capabilityId: "AUTO_REPAIR",
+        operationId: "runtime.auto_repair",
+        runtimeId: "codex-companion",
+        eventType: "USED",
+        result: "SUCCEEDED",
+      },
+    });
+
+    expect(response.statusCode).toBe(409);
+    expect(response.json()).toEqual({ error: "CAPABILITY_USAGE_NOT_AUTHORIZED" });
+    expect(runtimeEvents).toEqual([]);
   });
 
   it("serves analytics and records recommendations only through workspace administration", async () => {

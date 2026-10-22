@@ -6,6 +6,7 @@ import { CloudDomainError } from "./errors.js";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
 const CAPABILITY_ID = /^[A-Za-z][A-Za-z0-9._:-]{1,127}$/u;
 const DIGEST = /^[a-f0-9]{64}$/u;
+export const MAX_RUNTIME_REPORTED_EVENTS_PER_SESSION = 1_000;
 
 export type PlatformCapabilityUsageEventTypeV1 = "USED" | "UNMET_DEMAND" | "RECOMMENDED";
 export type PlatformCapabilityUsageResultV1 = "SUCCEEDED" | "FAILED" | "DENIED" | "SHOWN";
@@ -40,6 +41,7 @@ export interface RecordPlatformCapabilityCloudRuntimeEventInput {
 export interface WorkspaceCapabilityAnalyticsV1 {
   contractVersion: 1;
   source: "CLOUD_APPEND_ONLY_USAGE_EVENTS";
+  totalsTrust: "CLOUD_OBSERVED";
   organizationId: string;
   workspaceId: string;
   windowDays: 7 | 30 | 90;
@@ -60,6 +62,22 @@ export interface WorkspaceCapabilityAnalyticsV1 {
     unmetDemand: number;
     recommended: number;
   }[];
+  runtimeReportedUnverified: {
+    trust: "UNVERIFIED_RUNTIME_REPORTS";
+    totals: {
+      used: number;
+      succeeded: number;
+      failed: number;
+      unmetDemand: number;
+    };
+    capabilities: readonly {
+      capabilityId: string;
+      used: number;
+      succeeded: number;
+      failed: number;
+      unmetDemand: number;
+    }[];
+  };
 }
 
 function digest(value: unknown): string {
@@ -92,7 +110,7 @@ function assertEventInput(input: RecordPlatformCapabilityRuntimeEventInput): voi
     throw new CloudDomainError("CAPABILITY_RUNTIME_OPERATION_UNMAPPED", "runtime usage operation is not mapped to the reported runtime", 409);
   }
   if (input.runtimeId !== "planloop-mcp" && input.runtimeId !== "codex-companion") {
-    throw new CloudDomainError("CAPABILITY_RUNTIME_REPORTER_UNSUPPORTED", "runtime usage events must be reported by a supported authenticated runtime bridge", 409);
+    throw new CloudDomainError("CAPABILITY_RUNTIME_REPORTER_UNSUPPORTED", "runtime usage event reporter is unsupported", 409);
   }
   if ((input.eventType === "USED" && input.result !== "SUCCEEDED" && input.result !== "FAILED")
     || (input.eventType === "UNMET_DEMAND" && input.result !== "DENIED")) {
@@ -223,38 +241,70 @@ export class PlatformCapabilityUsageAnalyticsService {
     const fromMs = now - windowDays * 24 * 60 * 60 * 1_000;
     const db = this.prisma as any;
     const groups = await db.platformCapabilityUsageEvent.groupBy({
-      by: ["capabilityId", "eventType", "result"],
+      by: ["source", "capabilityId", "eventType", "result"],
       where: {
         organizationId: input.organizationId,
         workspaceId: input.workspaceId,
         occurredAt: { gte: new Date(fromMs), lte: new Date(now) },
       },
       _count: { _all: true },
-    }) as Array<{ capabilityId: string; eventType: string; result: string; _count: { _all: number } }>;
+    }) as Array<{ source: string; capabilityId: string; eventType: string; result: string; _count: { _all: number } }>;
     const rows = new Map<string, { used: number; succeeded: number; failed: number; unmetDemand: number; recommended: number }>();
     const totals = { used: 0, succeeded: 0, failed: 0, unmetDemand: 0, recommended: 0 };
+    const runtimeRows = new Map<string, { used: number; succeeded: number; failed: number; unmetDemand: number }>();
+    const runtimeTotals = { used: 0, succeeded: 0, failed: 0, unmetDemand: 0 };
     for (const group of groups) {
       const count = Number(group._count?._all);
       if (!Number.isSafeInteger(count) || count < 0 || !CAPABILITY_ID.test(group.capabilityId)) continue;
-      const current = rows.get(group.capabilityId) ?? { used: 0, succeeded: 0, failed: 0, unmetDemand: 0, recommended: 0 };
+      const authoritative = group.source === "PLANLOOP_CLOUD_RUNTIME"
+        || group.source === "CLOUD_CAPABILITY_RECOMMENDATION";
+      const runtimeReported = group.source === "PLANLOOP_MCP_RUNTIME"
+        || group.source === "PLANLOOP_DESKTOP_COMPANION_BRIDGE";
+      if (!authoritative && !runtimeReported) continue;
+
+      if (authoritative) {
+        const current = rows.get(group.capabilityId) ?? { used: 0, succeeded: 0, failed: 0, unmetDemand: 0, recommended: 0 };
+        if (group.eventType === "USED" && group.result === "SUCCEEDED") {
+          current.used += count;
+          current.succeeded += count;
+          totals.used += count;
+          totals.succeeded += count;
+        } else if (group.eventType === "USED" && group.result === "FAILED") {
+          current.used += count;
+          current.failed += count;
+          totals.used += count;
+          totals.failed += count;
+        } else if (group.eventType === "UNMET_DEMAND" && group.result === "DENIED") {
+          current.unmetDemand += count;
+          totals.unmetDemand += count;
+        } else if (group.eventType === "RECOMMENDED" && group.result === "SHOWN") {
+          current.recommended += count;
+          totals.recommended += count;
+        }
+        rows.set(group.capabilityId, current);
+        continue;
+      }
+
+      // Readonly-bearer runtime submissions are useful telemetry, but their
+      // event outcome and runtime label are caller-reported. Keep them visible
+      // in a separately marked projection; never blend them into authoritative
+      // usage or recommendation inputs.
+      const current = runtimeRows.get(group.capabilityId) ?? { used: 0, succeeded: 0, failed: 0, unmetDemand: 0 };
       if (group.eventType === "USED" && group.result === "SUCCEEDED") {
         current.used += count;
         current.succeeded += count;
-        totals.used += count;
-        totals.succeeded += count;
+        runtimeTotals.used += count;
+        runtimeTotals.succeeded += count;
       } else if (group.eventType === "USED" && group.result === "FAILED") {
         current.used += count;
         current.failed += count;
-        totals.used += count;
-        totals.failed += count;
+        runtimeTotals.used += count;
+        runtimeTotals.failed += count;
       } else if (group.eventType === "UNMET_DEMAND" && group.result === "DENIED") {
         current.unmetDemand += count;
-        totals.unmetDemand += count;
-      } else if (group.eventType === "RECOMMENDED" && group.result === "SHOWN") {
-        current.recommended += count;
-        totals.recommended += count;
+        runtimeTotals.unmetDemand += count;
       }
-      rows.set(group.capabilityId, current);
+      runtimeRows.set(group.capabilityId, current);
     }
     const capabilities = [...rows.entries()]
       .map(([capabilityId, counts]) => ({ capabilityId, ...counts }))
@@ -262,6 +312,7 @@ export class PlatformCapabilityUsageAnalyticsService {
     return {
       contractVersion: 1,
       source: "CLOUD_APPEND_ONLY_USAGE_EVENTS",
+      totalsTrust: "CLOUD_OBSERVED",
       organizationId: input.organizationId,
       workspaceId: input.workspaceId,
       windowDays,
@@ -269,6 +320,13 @@ export class PlatformCapabilityUsageAnalyticsService {
       asOf: new Date(now).toISOString(),
       totals,
       capabilities,
+      runtimeReportedUnverified: {
+        trust: "UNVERIFIED_RUNTIME_REPORTS",
+        totals: runtimeTotals,
+        capabilities: [...runtimeRows.entries()]
+          .map(([capabilityId, counts]) => ({ capabilityId, ...counts }))
+          .sort((left, right) => right.used - left.used || right.unmetDemand - left.unmetDemand || left.capabilityId.localeCompare(right.capabilityId)),
+      },
     };
   }
 
@@ -299,6 +357,7 @@ export class PlatformCapabilityUsageAnalyticsService {
       where: {
         organizationId: input.organizationId,
         workspaceId: input.workspaceId,
+        source: "PLANLOOP_CLOUD_RUNTIME",
         eventType: "UNMET_DEMAND",
         result: "DENIED",
         occurredAt: { gte: from, lte: new Date(now) },
@@ -384,37 +443,117 @@ export class PlatformCapabilityUsageAnalyticsService {
       occurredAt: input.occurredAt.toISOString(),
     });
     const db = this.prisma as any;
+    const eventData = {
+      id: randomUUID(),
+      ...input,
+      eventDigest,
+    };
+    const rowSelect = { id: true, eventDigest: true, occurredAt: true };
+    const existingSelect = {
+      ...rowSelect,
+      organizationId: true,
+      workspaceId: true,
+      capabilityId: true,
+      runtimeId: true,
+      operationId: true,
+      eventType: true,
+      result: true,
+      source: true,
+      actorUserId: true,
+      sessionId: true,
+      repositoryId: true,
+      goalRef: true,
+      requestId: true,
+    };
+    const sameEvent = (existing: any) => existing
+      && existing.organizationId === input.organizationId
+      && existing.workspaceId === input.workspaceId
+      && existing.capabilityId === input.capabilityId
+      && existing.runtimeId === input.runtimeId
+      && existing.operationId === input.operationId
+      && existing.eventType === input.eventType
+      && existing.result === input.result
+      && existing.source === input.source
+      && existing.actorUserId === input.actorUserId
+      && existing.sessionId === input.sessionId
+      && existing.repositoryId === input.repositoryId
+      && existing.goalRef === input.goalRef
+      && existing.requestId === input.requestId;
+    const idempotentResult = (existing: any) => ({
+      eventId: existing.id,
+      eventDigest: existing.eventDigest,
+      occurredAt: existing.occurredAt.toISOString(),
+      idempotent: true,
+    });
+    const createdResult = (created: any) => ({
+      eventId: created.id,
+      eventDigest: created.eventDigest,
+      occurredAt: created.occurredAt.toISOString(),
+      idempotent: false,
+    });
+
+    if (input.sessionId !== null) {
+      try {
+        return await db.$transaction(async (tx: any) => {
+          // Serialize per-session writers across Cloud instances so concurrent
+          // requests cannot all observe a count below the bound and overrun it.
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`platform-capability-usage:${input.organizationId}:${input.workspaceId}:${input.sessionId}`}, 0))`;
+          const existing = await tx.platformCapabilityUsageEvent.findUnique({
+            where: { sourceEventKey: input.sourceEventKey },
+            select: existingSelect,
+          });
+          if (existing) {
+            if (sameEvent(existing)) return idempotentResult(existing);
+            throw new CloudDomainError("CAPABILITY_USAGE_EVENT_IDEMPOTENCY_CONFLICT", "runtime event identity was reused with different content", 409);
+          }
+
+          const session = await tx.controlSession.findUnique({
+            where: { id: input.sessionId },
+            select: { createdAt: true },
+          });
+          if (!session?.createdAt || Number.isNaN(new Date(session.createdAt).getTime())) {
+            throw new CloudDomainError("CAPABILITY_USAGE_SESSION_NOT_FOUND", "runtime event session is unavailable", 409);
+          }
+          const sessionEventCount = await tx.platformCapabilityUsageEvent.count({
+            where: {
+              organizationId: input.organizationId,
+              workspaceId: input.workspaceId,
+              sessionId: input.sessionId,
+              occurredAt: { gte: session.createdAt },
+            },
+          });
+          if (sessionEventCount >= MAX_RUNTIME_REPORTED_EVENTS_PER_SESSION) {
+            throw new CloudDomainError("CAPABILITY_USAGE_SESSION_QUOTA_EXCEEDED", "runtime event limit for this session has been reached", 429);
+          }
+
+          const created = await tx.platformCapabilityUsageEvent.create({ data: eventData, select: rowSelect });
+          return createdResult(created);
+        });
+      } catch (error) {
+        if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
+          const existing = await db.platformCapabilityUsageEvent.findUnique({
+            where: { sourceEventKey: input.sourceEventKey },
+            select: existingSelect,
+          });
+          if (sameEvent(existing)) return idempotentResult(existing);
+        }
+        throw error;
+      }
+    }
+
     try {
       const created = await db.platformCapabilityUsageEvent.create({
-        data: {
-          id: randomUUID(),
-          ...input,
-          eventDigest,
-        },
-        select: { id: true, eventDigest: true, occurredAt: true },
+        data: eventData,
+        select: rowSelect,
       });
-      return { eventId: created.id, eventDigest: created.eventDigest, occurredAt: created.occurredAt.toISOString(), idempotent: false };
+      return createdResult(created);
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
         const existing = await db.platformCapabilityUsageEvent.findUnique({
           where: { sourceEventKey: input.sourceEventKey },
-          select: { id: true, eventDigest: true, occurredAt: true, organizationId: true, workspaceId: true, capabilityId: true, runtimeId: true, operationId: true, eventType: true, result: true, source: true, actorUserId: true, sessionId: true, repositoryId: true, goalRef: true, requestId: true },
+          select: existingSelect,
         });
-        const sameEvent = existing
-          && existing.organizationId === input.organizationId
-          && existing.workspaceId === input.workspaceId
-          && existing.capabilityId === input.capabilityId
-          && existing.runtimeId === input.runtimeId
-          && existing.operationId === input.operationId
-          && existing.eventType === input.eventType
-          && existing.result === input.result
-          && existing.source === input.source
-          && existing.actorUserId === input.actorUserId
-          && existing.sessionId === input.sessionId
-          && existing.repositoryId === input.repositoryId
-          && existing.goalRef === input.goalRef
-          && existing.requestId === input.requestId;
-        if (sameEvent) return { eventId: existing.id, eventDigest: existing.eventDigest, occurredAt: existing.occurredAt.toISOString(), idempotent: true };
+        if (sameEvent(existing)) return idempotentResult(existing);
       }
       throw error;
     }

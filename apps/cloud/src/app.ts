@@ -2691,19 +2691,21 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       if (!mappedRuntimes?.includes(body.runtimeId)) {
         throw new CloudDomainError("CAPABILITY_RUNTIME_OPERATION_UNMAPPED", "runtime usage operation is not mapped to the reported runtime", 409);
       }
-      const decision = evaluateCapabilityPolicyV2(policy, {
-        capabilityId: body.capabilityId as never,
+      const decisions = new Map(required.map(capabilityId => [capabilityId, evaluateCapabilityPolicyV2(policy, {
+        capabilityId,
         workspaceId: capability.workspaceId,
         sessionId: capability.sessionId,
         deviceId: capability.deviceId,
         repositoryId: capability.repositoryId,
         goalRef: capability.activeGoalRef,
         authorityRevision: capability.authorityRevision,
-      });
+      })] as const));
+      const decision = decisions.get(body.capabilityId as never);
+      if (!decision) throw new CloudDomainError("CAPABILITY_OPERATION_UNMAPPED", "runtime usage capability is not required by the mapped operation", 409);
       if (body.eventType === "UNMET_DEMAND" && decision.allowed) {
         throw new CloudDomainError("CAPABILITY_UNMET_DEMAND_NOT_PROVEN", "the current workspace policy does not deny this capability", 409);
       }
-      if (body.eventType === "USED" && !decision.allowed) {
+      if (body.eventType === "USED" && required.some(capabilityId => !decisions.get(capabilityId)?.allowed)) {
         throw new CloudDomainError("CAPABILITY_USAGE_NOT_AUTHORIZED", "the current workspace policy does not authorize this capability use", 409);
       }
       const event = await dependencies.platformCapabilityUsageAnalytics.recordRuntimeEvent({

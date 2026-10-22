@@ -237,16 +237,17 @@ const SCRIPT = String.raw`
   }
   function renderAnalytics() {
     const totals = state.analytics?.totals || {};
+    const runtimeReportedTotals = state.analytics?.runtimeReportedUnverified?.totals || {};
     const summary = byId("analytics-summary"); summary.replaceChildren();
     const rows = byId("analytics-table"); rows.replaceChildren();
     byId("analytics-as-of").textContent = "";
     if (state.analyticsError) { rows.append(el("p", "Usage analytics unavailable: " + state.analyticsError, "inline-error")); return; }
     if (!state.analytics) { rows.append(el("p", "Loading recorded capability events…", "empty")); return; }
-    const metrics = [["Actual uses", totals.used], ["Succeeded", totals.succeeded], ["Failed", totals.failed], ["Unmet requests", totals.unmetDemand], ["Recommendations shown", totals.recommended]];
+    const metrics = [["Cloud-observed uses", totals.used], ["Cloud-observed succeeded", totals.succeeded], ["Cloud-observed failed", totals.failed], ["Cloud-observed unmet requests", totals.unmetDemand], ["Recommendations shown", totals.recommended], ["Runtime-reported uses (unverified)", runtimeReportedTotals.used], ["Runtime-reported unmet requests (unverified)", runtimeReportedTotals.unmetDemand]];
     for (const metric of metrics) {
       const card = el("article", undefined, "metric-card"); card.append(el("span", metric[0], "label"), el("strong", Number.isSafeInteger(metric[1]) ? metric[1] : 0)); summary.append(card);
     }
-    byId("analytics-as-of").textContent = "Recorded event window: " + state.analytics.windowDays + " days · as of " + new Date(state.analytics.asOf).toLocaleString();
+    byId("analytics-as-of").textContent = "Recorded event window: " + state.analytics.windowDays + " days · as of " + new Date(state.analytics.asOf).toLocaleString() + ". Capability totals and recommendations use Cloud-observed events; runtime-reported counts are unverified telemetry.";
     const nameById = new Map((state.catalog?.capabilities || []).map((entry) => [entry.capabilityId, entry.displayName || entry.capabilityId]));
     const analyticsRows = (Array.isArray(state.analytics.capabilities) ? state.analytics.capabilities : []).map((item) => {
       const row = document.createElement("tr"); const identity = el("div", undefined, "capability-name"); identity.append(el("strong", nameById.get(item.capabilityId) || item.capabilityId), el("small", item.capabilityId)); addCell(row, identity);

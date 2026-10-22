@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { Prisma, type PrismaClient } from "@prisma/client";
-import { PlatformCapabilityUsageAnalyticsService } from "../src/platformCapabilityUsageAnalyticsService.js";
+import {
+  MAX_RUNTIME_REPORTED_EVENTS_PER_SESSION,
+  PlatformCapabilityUsageAnalyticsService,
+} from "../src/platformCapabilityUsageAnalyticsService.js";
 
 const ORGANIZATION_ID = "11111111-1111-4111-8111-111111111111";
 const WORKSPACE_ID = "22222222-2222-4222-8222-222222222222";
@@ -16,7 +19,35 @@ function knownRequestError(code: string): Error {
 
 function createFakePrisma(groupResults: unknown[] = []) {
   const events: Array<Record<string, any>> = [];
+  const groupByQueries: Array<Record<string, any>> = [];
+  const advisoryLockTails = new Map<string, Promise<void>>();
   const prisma: any = {
+    $transaction: async (operation: (tx: any) => Promise<unknown>) => {
+      const lockReleases: Array<() => void> = [];
+      const tx = {
+        ...prisma,
+        $executeRaw: async (_strings: TemplateStringsArray, ...values: unknown[]) => {
+          const key = String(values[0]);
+          let releaseLock: () => void = () => {};
+          const currentLock = new Promise<void>(resolve => { releaseLock = resolve; });
+          const previousLock = advisoryLockTails.get(key) ?? Promise.resolve();
+          advisoryLockTails.set(key, currentLock);
+          await previousLock;
+          lockReleases.push(() => {
+            releaseLock();
+            if (advisoryLockTails.get(key) === currentLock) advisoryLockTails.delete(key);
+          });
+        },
+      };
+      try {
+        return await operation(tx);
+      } finally {
+        for (const release of lockReleases.reverse()) release();
+      }
+    },
+    controlSession: {
+      findUnique: async () => ({ createdAt: new Date(NOW - 60 * 60 * 1_000) }),
+    },
     platformCapabilityUsageEvent: {
       create: async ({ data }: any) => {
         if (events.some(event => event.sourceEventKey === data.sourceEventKey)) throw knownRequestError("P2002");
@@ -24,10 +55,25 @@ function createFakePrisma(groupResults: unknown[] = []) {
         return data;
       },
       findUnique: async ({ where }: any) => events.find(event => event.sourceEventKey === where.sourceEventKey) ?? null,
-      groupBy: async () => groupResults,
+      count: async ({ where }: any) => events.filter(event => event.sessionId === where.sessionId
+        && event.organizationId === where.organizationId
+        && event.workspaceId === where.workspaceId
+        && event.occurredAt >= where.occurredAt.gte).length,
+      groupBy: async (query: Record<string, any>) => {
+        groupByQueries.push(query);
+        return whereSourceFilter(query.where, groupResults);
+      },
     },
   };
-  return { prisma: prisma as PrismaClient, events };
+  return { prisma: prisma as PrismaClient, events, groupByQueries };
+}
+
+function whereSourceFilter(where: Record<string, any>, groups: unknown[]): unknown[] {
+  if (typeof where.source !== "string") return groups;
+  return groups.filter(group => {
+    const source = (group as Record<string, unknown>).source;
+    return typeof source !== "string" || source === where.source;
+  });
 }
 
 describe("PlatformCapabilityUsageAnalyticsService", () => {
@@ -122,6 +168,52 @@ describe("PlatformCapabilityUsageAnalyticsService", () => {
     });
   });
 
+  it("atomically bounds runtime-reported rows per session while preserving idempotent retries at the limit", async () => {
+    const { prisma, events } = createFakePrisma();
+    const service = new PlatformCapabilityUsageAnalyticsService(prisma);
+    const base = {
+      organizationId: ORGANIZATION_ID,
+      workspaceId: WORKSPACE_ID,
+      capabilityId: "LOCAL_REPO_READONLY",
+      runtimeId: "planloop-mcp",
+      operationId: "mcp.read_file",
+      eventType: "USED" as const,
+      result: "SUCCEEDED" as const,
+      sessionId: SESSION_ID,
+      repositoryId: REPOSITORY_ID,
+      goalRef: "goal-quota-test",
+      now: NOW,
+    };
+    const firstInput = { ...base, requestId: "70000000-0000-4000-8000-000000000000" };
+    const first = await service.recordRuntimeEvent(firstInput);
+
+    const sequentialFillCount = MAX_RUNTIME_REPORTED_EVENTS_PER_SESSION - 10;
+    for (let index = 1; index < sequentialFillCount; index += 1) {
+      await service.recordRuntimeEvent({
+        ...base,
+        requestId: `70000000-0000-4000-8000-${index.toString(16).padStart(12, "0")}`,
+      });
+    }
+
+    const concurrentWrites = await Promise.allSettled(Array.from({ length: 20 }, (_, index) => service.recordRuntimeEvent({
+      ...base,
+      requestId: `70000000-0000-4000-8000-${(1_000 + index).toString(16).padStart(12, "0")}`,
+    })));
+    expect(concurrentWrites.filter(result => result.status === "fulfilled")).toHaveLength(10);
+    expect(concurrentWrites.filter(result => result.status === "rejected")).toHaveLength(10);
+    expect(concurrentWrites.filter(result => result.status === "rejected").every(result =>
+      result.status === "rejected" && (result.reason as { code?: string }).code === "CAPABILITY_USAGE_SESSION_QUOTA_EXCEEDED",
+    )).toBe(true);
+
+    const retryAtLimit = await service.recordRuntimeEvent(firstInput);
+    expect(retryAtLimit).toMatchObject({ eventId: first.eventId, idempotent: true });
+    await expect(service.recordRuntimeEvent({
+      ...base,
+      requestId: "70000000-0000-4000-8000-000000000fff",
+    })).rejects.toMatchObject({ code: "CAPABILITY_USAGE_SESSION_QUOTA_EXCEEDED", httpStatus: 429 });
+    expect(events).toHaveLength(MAX_RUNTIME_REPORTED_EVENTS_PER_SESSION);
+  });
+
   it("rejects runtime sources outside the authenticated runtime event lane", async () => {
     const { prisma, events } = createFakePrisma();
     const service = new PlatformCapabilityUsageAnalyticsService(prisma);
@@ -198,25 +290,41 @@ describe("PlatformCapabilityUsageAnalyticsService", () => {
   });
 
   it("reports counts from persisted events and only recommends selectable capabilities with unmet demand", async () => {
-    const { prisma, events } = createFakePrisma([
-      { capabilityId: "LOCAL_REPO_READONLY", eventType: "USED", result: "SUCCEEDED", _count: { _all: 4 } },
-      { capabilityId: "LOCAL_REPO_READONLY", eventType: "UNMET_DEMAND", result: "DENIED", _count: { _all: 2 } },
-      { capabilityId: "LOCAL_REPO_READONLY", eventType: "RECOMMENDED", result: "SHOWN", _count: { _all: 1 } },
+    const { prisma, events, groupByQueries } = createFakePrisma([
+      { source: "PLANLOOP_CLOUD_RUNTIME", capabilityId: "LOCAL_REPO_READONLY", eventType: "USED", result: "SUCCEEDED", _count: { _all: 4 } },
+      { source: "PLANLOOP_CLOUD_RUNTIME", capabilityId: "LOCAL_REPO_READONLY", eventType: "UNMET_DEMAND", result: "DENIED", _count: { _all: 2 } },
+      { source: "CLOUD_CAPABILITY_RECOMMENDATION", capabilityId: "LOCAL_REPO_READONLY", eventType: "RECOMMENDED", result: "SHOWN", _count: { _all: 1 } },
+      { source: "PLANLOOP_MCP_RUNTIME", capabilityId: "LOCAL_REPO_READONLY", eventType: "USED", result: "SUCCEEDED", _count: { _all: 99 } },
+      { source: "PLANLOOP_DESKTOP_COMPANION_BRIDGE", capabilityId: "CLOUD_SYNC", eventType: "UNMET_DEMAND", result: "DENIED", _count: { _all: 88 } },
     ]);
-    (prisma as any).platformCapabilityUsageEvent.groupBy = async (query: any) => query.by.includes("eventType")
-      ? [
-        { capabilityId: "LOCAL_REPO_READONLY", eventType: "USED", result: "SUCCEEDED", _count: { _all: 4 } },
-        { capabilityId: "LOCAL_REPO_READONLY", eventType: "UNMET_DEMAND", result: "DENIED", _count: { _all: 2 } },
-        { capabilityId: "LOCAL_REPO_READONLY", eventType: "RECOMMENDED", result: "SHOWN", _count: { _all: 1 } },
-      ]
-      : [
+    (prisma as any).platformCapabilityUsageEvent.groupBy = async (query: any) => {
+      groupByQueries.push(query);
+      return query.by.includes("eventType")
+      ? whereSourceFilter(query.where, [
+        { source: "PLANLOOP_CLOUD_RUNTIME", capabilityId: "LOCAL_REPO_READONLY", eventType: "USED", result: "SUCCEEDED", _count: { _all: 4 } },
+        { source: "PLANLOOP_CLOUD_RUNTIME", capabilityId: "LOCAL_REPO_READONLY", eventType: "UNMET_DEMAND", result: "DENIED", _count: { _all: 2 } },
+        { source: "CLOUD_CAPABILITY_RECOMMENDATION", capabilityId: "LOCAL_REPO_READONLY", eventType: "RECOMMENDED", result: "SHOWN", _count: { _all: 1 } },
+        { source: "PLANLOOP_MCP_RUNTIME", capabilityId: "LOCAL_REPO_READONLY", eventType: "USED", result: "SUCCEEDED", _count: { _all: 99 } },
+        { source: "PLANLOOP_DESKTOP_COMPANION_BRIDGE", capabilityId: "CLOUD_SYNC", eventType: "UNMET_DEMAND", result: "DENIED", _count: { _all: 88 } },
+      ])
+      : whereSourceFilter(query.where, [
         { capabilityId: "LOCAL_REPO_READONLY", _count: { _all: 2 }, _max: { occurredAt: new Date(NOW - 60_000) } },
         { capabilityId: "CLOUD_SYNC", _count: { _all: 3 }, _max: { occurredAt: new Date(NOW - 30_000) } },
-      ];
+      ]);
+    };
     const service = new PlatformCapabilityUsageAnalyticsService(prisma, async id => id === "LOCAL_REPO_READONLY");
 
     const analytics = await service.readWorkspaceAnalytics({ organizationId: ORGANIZATION_ID, workspaceId: WORKSPACE_ID, windowDays: 7, now: NOW });
+    expect(analytics.totalsTrust).toBe("CLOUD_OBSERVED");
     expect(analytics.totals).toEqual({ used: 4, succeeded: 4, failed: 0, unmetDemand: 2, recommended: 1 });
+    expect(analytics.runtimeReportedUnverified).toEqual({
+      trust: "UNVERIFIED_RUNTIME_REPORTS",
+      totals: { used: 99, succeeded: 99, failed: 0, unmetDemand: 88 },
+      capabilities: [
+        { capabilityId: "LOCAL_REPO_READONLY", used: 99, succeeded: 99, failed: 0, unmetDemand: 0 },
+        { capabilityId: "CLOUD_SYNC", used: 0, succeeded: 0, failed: 0, unmetDemand: 88 },
+      ],
+    });
     const recommendations = await service.recommendWorkspaceCapabilities({
       organizationId: ORGANIZATION_ID,
       workspaceId: WORKSPACE_ID,
@@ -230,6 +338,7 @@ describe("PlatformCapabilityUsageAnalyticsService", () => {
       unmetDemandCount: 2,
       lastUnmetAt: new Date(NOW - 60_000).toISOString(),
     }]);
+    expect(groupByQueries.some(query => query.where.source === "PLANLOOP_CLOUD_RUNTIME")).toBe(true);
     const retry = await service.recommendWorkspaceCapabilities({
       organizationId: ORGANIZATION_ID,
       workspaceId: WORKSPACE_ID,
