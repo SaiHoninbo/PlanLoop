@@ -93,6 +93,34 @@ struct OAuthPKCEClientTests {
     }
 
     @Test
+    func stagingVerificationBundleDisablesOAuthBeforeCreatingSessionOrAnchor() async {
+        var factoryCallCount = 0
+        var anchorCallCount = 0
+        let client = OAuthPKCEClient(
+            configuration: makeConfiguration(),
+            authenticationSessionFactory: { _, _, completion in
+                factoryCallCount += 1
+                return MockOAuthAuthenticationSession(completion: completion)
+            },
+            presentationAnchorProvider: {
+                anchorCallCount += 1
+                return NSWindow()
+            },
+            applicationBundleIdentifier: DisposableDesktopStagingProfile.stagingVerificationBundleIdentifier,
+        )
+
+        do {
+            _ = try await client.authorize(state: "state-1")
+            Issue.record("staging verification bundle unexpectedly started OAuth")
+        } catch {
+            #expect(error.localizedDescription == OAuthPKCEError.stagingVerificationOAuthUnavailable.localizedDescription)
+        }
+
+        #expect(factoryCallCount == 0)
+        #expect(anchorCallCount == 0)
+    }
+
+    @Test
     func startFalseFailsClosedAndIsTraced() async {
         var traces: [OAuthPKCETraceEvent] = []
         var mockSession: MockOAuthAuthenticationSession?

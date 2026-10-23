@@ -12,14 +12,23 @@ let package = Package(
             targets: ["PlanLoopDesktop"],
         ),
     ],
+    dependencies: [
+        .package(path: "../../../CodexUsageStatus"),
+    ],
     targets: [
         .executableTarget(
             name: "PlanLoopDesktop",
+            dependencies: [
+                .product(name: "CodexUsageStatusCore", package: "codexusagestatus"),
+            ],
             path: "Sources/PlanLoopDesktop",
         ),
         .testTarget(
             name: "PlanLoopDesktopTests",
-            dependencies: ["PlanLoopDesktop"],
+            dependencies: [
+                "PlanLoopDesktop",
+                .product(name: "CodexUsageStatusCore", package: "codexusagestatus"),
+            ],
             path: "Tests/PlanLoopDesktopTests",
         ),
     ],

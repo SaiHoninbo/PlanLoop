@@ -23,12 +23,16 @@ protocol AsyncDeviceProofSigner: Sendable {
 
 final class DeviceIdentityStore: DeviceProofSigner, AsyncDeviceProofSigner, @unchecked Sendable {
     private let keychain: KeychainStore
-    private let service = "com.planloop.desktop.device"
+    private let service: String
     private let account = "ed25519-signing-key-v1"
     private let deviceIdAccount = "device-id-v1"
 
-    init(keychain: KeychainStore = KeychainStore()) {
+    init(
+        keychain: KeychainStore = KeychainStore(),
+        service: String = "com.planloop.desktop.device",
+    ) {
         self.keychain = keychain
+        self.service = service
     }
 
     func privateKey() throws -> Curve25519.Signing.PrivateKey {

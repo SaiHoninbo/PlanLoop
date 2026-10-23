@@ -101,6 +101,7 @@ enum OAuthPKCEError: LocalizedError {
     case presentationUnavailable
     case authorizationCancelled
     case invalidCallback
+    case stagingVerificationOAuthUnavailable
     case tokenExchangeFailed
 
     var errorDescription: String? {
@@ -108,6 +109,7 @@ enum OAuthPKCEError: LocalizedError {
         case .presentationUnavailable: return "找不到可用的 macOS OAuth 瀏覽器 presentation anchor"
         case .authorizationCancelled: return "OAuth 授權已取消"
         case .invalidCallback: return "OAuth callback 無效"
+        case .stagingVerificationOAuthUnavailable: return "Staging verification builds do not support OAuth callbacks"
         case .tokenExchangeFailed: return "OAuth token exchange 失敗"
         }
     }
@@ -145,6 +147,7 @@ final class OAuthPKCEClient: NSObject, ASWebAuthenticationPresentationContextPro
     private let session: URLSession
     private let authenticationSessionFactory: OAuthAuthenticationSessionFactory
     private let presentationAnchorProvider: @MainActor () -> ASPresentationAnchor?
+    private let applicationBundleIdentifier: String?
     private var authenticationSession: (any OAuthAuthenticationSession)?
     private var currentPresentationAnchor: ASPresentationAnchor?
     /// State is retained only for the active authorization transaction so the
@@ -166,11 +169,13 @@ final class OAuthPKCEClient: NSObject, ASWebAuthenticationPresentationContextPro
         presentationAnchorProvider: @escaping @MainActor () -> ASPresentationAnchor? = {
             OAuthPKCEClient.defaultPresentationAnchor()
         },
+        applicationBundleIdentifier: String? = Bundle.main.bundleIdentifier,
     ) {
         self.configuration = configuration
         self.session = session
         self.authenticationSessionFactory = authenticationSessionFactory
         self.presentationAnchorProvider = presentationAnchorProvider
+        self.applicationBundleIdentifier = applicationBundleIdentifier
     }
 
     func setTraceHandler(_ handler: ((OAuthPKCETraceEvent) -> Void)?) {
@@ -183,6 +188,10 @@ final class OAuthPKCEClient: NSObject, ASWebAuthenticationPresentationContextPro
 
     func authorize(state: String) async throws -> (code: String, verifier: String) {
         trace("oauth.authorize.enter", detail: "host=\(configuration.authorizationEndpoint.host ?? "-")")
+        guard applicationBundleIdentifier != DisposableDesktopStagingProfile.stagingVerificationBundleIdentifier else {
+            trace("oauth.authorize.blocked", detail: "stagingVerificationOAuthUnavailable")
+            throw OAuthPKCEError.stagingVerificationOAuthUnavailable
+        }
         let request = authorizationRequest(state: state)
         currentAuthorizationState = state
         let callbackURLScheme = URL(string: configuration.redirectURI)?.scheme
