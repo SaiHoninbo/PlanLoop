@@ -1440,6 +1440,43 @@ struct DesktopIdentityLifecycleServiceTests {
     }
 
     @Test
+    func desktopStoreIgnoresLateUsageReceiptAfterIdentitySignOut() async throws {
+        let cloud = MockLifecycleCloud()
+        cloud.capabilityUsageEventDelayNanoseconds = 150_000_000
+        let (service, rootURL) = try await startGenesisAuthorizedLifecycle(cloud: cloud)
+        let configurationURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopDesktopUsageDeliverySignOut-\(UUID().uuidString).json")
+        let event = DesktopPlatformCapabilityUsageEventV1(
+            requestId: "00000000-0000-4000-8000-000000000011",
+            capabilityId: "LOCAL_SOURCE_WRITE",
+            operationId: "runtime.source_mutation",
+            runtimeId: "codex-companion",
+            eventType: .used,
+            result: .succeeded,
+        )
+        let store = DesktopStore(identityLifecycleService: service, configurationURL: configurationURL)
+        defer {
+            store.stopEverything()
+            service.stop()
+            try? FileManager.default.removeItem(at: rootURL)
+            try? FileManager.default.removeItem(at: configurationURL)
+        }
+
+        store.enqueueCapabilityUsageEvent(event)
+        #expect(store.capabilityUsageEventDeliveryState == .submitting(requestId: event.requestId))
+        try await waitUntil { cloud.capabilityUsageEventStarted }
+        store.signOutIdentity()
+        #expect(store.capabilityUsageEventDeliveryState == .notSubmitted)
+        let statusAfterSignOut = store.trustedExecutionIntentStatus
+
+        try await Task.sleep(nanoseconds: 250_000_000)
+
+        #expect(cloud.recordedCapabilityUsageEvents == [event])
+        #expect(store.capabilityUsageEventDeliveryState == .notSubmitted)
+        #expect(store.trustedExecutionIntentStatus == statusAfterSignOut)
+    }
+
+    @Test
     func failedReadonlyCapabilityRenewalRetainsStillValidGrant() async throws {
         let cloud = MockLifecycleCloud()
         cloud.readonlyCapabilityExpiryOffsets = [30]
@@ -4629,6 +4666,8 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
     var readonlyCapabilityIssueDelaysNanoseconds: [Int: UInt64] = [:]
     var readonlyCapabilityIssueCompletedCount = 0
     var recordedCapabilityUsageEvents: [DesktopPlatformCapabilityUsageEventV1] = []
+    var capabilityUsageEventStarted = false
+    var capabilityUsageEventDelayNanoseconds: UInt64 = 0
     var recordedCapabilityUsageSessionId: String?
     var recordedCapabilityUsageScope: DesktopCapabilityScope?
     var engineeringWorkStatusReadback: EngineeringWorkStatusCloudReadback?
@@ -4721,6 +4760,10 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
         capability: DesktopReadonlyCapabilityGrant,
         event: DesktopPlatformCapabilityUsageEventV1,
     ) async throws {
+        capabilityUsageEventStarted = true
+        if capabilityUsageEventDelayNanoseconds > 0 {
+            try await Task.sleep(nanoseconds: capabilityUsageEventDelayNanoseconds)
+        }
         recordedCapabilityUsageSessionId = capability.sessionId
         recordedCapabilityUsageScope = capability.scope
         recordedCapabilityUsageEvents.append(event)

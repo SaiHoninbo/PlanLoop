@@ -146,6 +146,7 @@ final class DesktopStore: ObservableObject {
         didSet {
             guard oldValue != acceptedExecutionAdmission else { return }
             pendingCompanionCapabilityUsageEvent = nil
+            capabilityUsageEventDeliveryContext = nil
             capabilityUsageEventDeliveryState = .notSubmitted
             trustedExecutionIntent = nil
             selectedTrustedExecutionPaths = []
@@ -154,6 +155,12 @@ final class DesktopStore: ObservableObject {
     }
     /// Short-lived correlation for one Desktop-issued directive; no credentials.
     private var pendingCompanionCapabilityUsageEvent: PendingCompanionCapabilityUsageEvent?
+    private struct CapabilityUsageEventDeliveryContext: Equatable {
+        let requestID: String
+        let sessionID: String?
+        let authorityRevision: Int?
+    }
+    private var capabilityUsageEventDeliveryContext: CapabilityUsageEventDeliveryContext?
     @Published private(set) var isResolvingTrustedExecutionIntent = false
     @Published private(set) var isExecutingTrustedDirective = false
     @Published private(set) var selectedTrustedExecutionPaths: Set<String> = []
@@ -2899,12 +2906,20 @@ final class DesktopStore: ObservableObject {
     }
 
     func enqueueCapabilityUsageEvent(_ event: DesktopPlatformCapabilityUsageEventV1) {
+        let authority = identityLifecycleService.currentAuthority
+        let deliveryContext = CapabilityUsageEventDeliveryContext(
+            requestID: event.requestId,
+            sessionID: authority?.sessionId,
+            authorityRevision: authority?.authorityRevision,
+        )
+        capabilityUsageEventDeliveryContext = deliveryContext
         capabilityUsageEventDeliveryState = .submitting(requestId: event.requestId)
         trustedExecutionIntentStatus = "Companion 結果已收到；使用分析正在送出 Cloud，尚未取得回執。"
         let lifecycleService = identityLifecycleService
         Task { @MainActor [weak self] in
             let accepted = await lifecycleService.recordPlatformCapabilityUsageEvent(event)
             guard let self,
+                  self.capabilityUsageEventDeliveryContext == deliveryContext,
                   self.capabilityUsageEventDeliveryState == .submitting(requestId: event.requestId) else {
                 return
             }
@@ -3522,6 +3537,7 @@ final class DesktopStore: ObservableObject {
 
     private func applyIdentityAuthority(_ authority: DesktopIdentityAuthority?) {
         pendingCompanionCapabilityUsageEvent = nil
+        capabilityUsageEventDeliveryContext = nil
         capabilityUsageEventDeliveryState = .notSubmitted
         clearOwnerCapabilityProductPath(clearPendingBinding: true)
         authorityBrokerService.stop()
