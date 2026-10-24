@@ -8,6 +8,7 @@ const testsRoot = path.join(packageRoot, "tests");
 const excludedIntegrationTests = new Set([
   "controlPlaneClient.cloud.integration.test.ts",
   "controlledAuthorityCrossLane.e2e.test.ts",
+  "orchestrator.crossRepoAccelerationCandidatePack.test.ts",
 ]);
 const outsideClosurePatterns = [
   /(?:^|\/)apps\/cloud(?:\/|$)/u,
