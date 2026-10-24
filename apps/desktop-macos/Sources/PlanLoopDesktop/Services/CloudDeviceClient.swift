@@ -1965,7 +1965,7 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
     func recordCapabilityUsageEvent(
         capability: DesktopReadonlyCapabilityGrant,
         event: DesktopPlatformCapabilityUsageEventV1,
-    ) async throws {
+    ) async throws -> DesktopCapabilityUsageEventReceipt {
         guard capability.scope == .readonlyFilesystem,
               UUID(uuidString: capability.sessionId) != nil,
               capability.expiresAt > Date(),
@@ -1988,17 +1988,19 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
         request.httpBody = try JSONEncoder().encode(event)
         for attempt in 1...3 {
             do {
-                let _: CloudCapabilityUsageEventResponse = try await execute(
+                let receipt: DesktopCapabilityUsageEventReceipt = try await execute(
                     request,
                     operation: .platformCapabilityUsageEvent,
                     redactingCredential: capability.token,
                 )
-                return
+                guard receipt.isValid else { throw CloudDeviceClientError.invalidResponse }
+                return receipt
             } catch {
                 guard attempt < 3, Self.isRetryableCapabilityUsageFailure(error) else { throw error }
                 try await Task.sleep(nanoseconds: UInt64(attempt) * 50_000_000)
             }
         }
+        throw CloudDeviceClientError.invalidResponse
     }
 
     private static func isRetryableCapabilityUsageFailure(_ error: Error) -> Bool {
@@ -4775,13 +4777,6 @@ private struct ReadonlyCapabilityIssueResponse: Decodable {
     let token: String
     let scope: [String]
     let expiresAt: String
-}
-
-private struct CloudCapabilityUsageEventResponse: Decodable {
-    let eventId: String
-    let eventDigest: String
-    let occurredAt: String
-    let idempotent: Bool
 }
 
 private struct CloudMaterialAuthorizationGrantDTO: Decodable {

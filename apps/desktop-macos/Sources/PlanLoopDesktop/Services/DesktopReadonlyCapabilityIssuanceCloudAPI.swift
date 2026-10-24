@@ -44,9 +44,32 @@ struct DesktopPlatformCapabilityUsageEventV1: Encodable, Equatable, Sendable {
     let result: DesktopCapabilityUsageResultV1
 }
 
+/// Cloud's immutable acknowledgement for one usage event. The receipt is
+/// correlation data for a later authorized readback; it is not execution
+/// evidence or PM acceptance.
+struct DesktopCapabilityUsageEventReceipt: Decodable, Equatable, Sendable {
+    let eventId: String
+    let eventDigest: String
+    let occurredAt: String
+    let idempotent: Bool
+
+    var isValid: Bool {
+        let fractionalISO8601 = ISO8601DateFormatter()
+        fractionalISO8601.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        guard UUID(uuidString: eventId) != nil,
+              eventDigest.count == 64,
+              eventDigest.allSatisfy(\.isHexDigit),
+              (fractionalISO8601.date(from: occurredAt) != nil || ISO8601DateFormatter().date(from: occurredAt) != nil) else {
+            return false
+        }
+        return true
+    }
+}
+
 protocol DesktopPlatformCapabilityUsageCloudAPI: Sendable {
+    @discardableResult
     func recordCapabilityUsageEvent(
         capability: DesktopReadonlyCapabilityGrant,
         event: DesktopPlatformCapabilityUsageEventV1,
-    ) async throws
+    ) async throws -> DesktopCapabilityUsageEventReceipt
 }

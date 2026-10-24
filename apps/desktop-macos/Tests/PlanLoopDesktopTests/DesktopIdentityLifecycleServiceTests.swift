@@ -1370,7 +1370,7 @@ struct DesktopIdentityLifecycleServiceTests {
             result: .succeeded,
         )
 
-        #expect(await service.recordPlatformCapabilityUsageEvent(event))
+        #expect(await service.recordPlatformCapabilityUsageEvent(event) != nil)
         #expect(cloud.recordedCapabilityUsageEvents == [event])
         #expect(cloud.recordedCapabilityUsageSessionId == MockLifecycleCloud.session)
         #expect(cloud.recordedCapabilityUsageScope == .readonlyFilesystem)
@@ -1404,6 +1404,8 @@ struct DesktopIdentityLifecycleServiceTests {
             store.capabilityUsageEventDeliveryState == .cloudAccepted(requestId: event.requestId)
         }
         #expect(store.trustedExecutionIntentStatus.contains("Cloud 已接受"))
+        #expect(store.capabilityUsageEventReceipt?.eventId == "00000000-0000-4000-8000-000000000099")
+        #expect(store.capabilityUsageEventReceipt?.eventDigest == String(repeating: "b", count: 64))
         #expect(cloud.recordedCapabilityUsageEvents == [event])
     }
 
@@ -4759,7 +4761,7 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
     func recordCapabilityUsageEvent(
         capability: DesktopReadonlyCapabilityGrant,
         event: DesktopPlatformCapabilityUsageEventV1,
-    ) async throws {
+    ) async throws -> DesktopCapabilityUsageEventReceipt {
         capabilityUsageEventStarted = true
         if capabilityUsageEventDelayNanoseconds > 0 {
             try await Task.sleep(nanoseconds: capabilityUsageEventDelayNanoseconds)
@@ -4767,6 +4769,12 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
         recordedCapabilityUsageSessionId = capability.sessionId
         recordedCapabilityUsageScope = capability.scope
         recordedCapabilityUsageEvents.append(event)
+        return DesktopCapabilityUsageEventReceipt(
+            eventId: "00000000-0000-4000-8000-000000000099",
+            eventDigest: String(repeating: "b", count: 64),
+            occurredAt: "2026-10-21T12:00:00.000Z",
+            idempotent: false,
+        )
     }
 
     func fetchEngineeringWorkStatus(

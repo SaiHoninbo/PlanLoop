@@ -2071,7 +2071,7 @@ struct CloudDeviceClientTests {
         TraceURLProtocol.reset(
             statusCode: 201,
             payload: try JSONSerialization.data(withJSONObject: [
-                "eventId": "00000000-0000-0000-0000-000000000009",
+                "eventId": "00000000-0000-4000-8000-000000000009",
                 "eventDigest": String(repeating: "a", count: 64),
                 "occurredAt": "2026-10-21T12:00:00.000Z",
                 "idempotent": false,
@@ -2080,7 +2080,11 @@ struct CloudDeviceClientTests {
         let collector = LockedTraceCollector()
         let client = traceClient(collector: collector)
 
-        try await client.recordCapabilityUsageEvent(capability: grant, event: event)
+        let receipt = try await client.recordCapabilityUsageEvent(capability: grant, event: event)
+        #expect(receipt.eventId == "00000000-0000-4000-8000-000000000009")
+        #expect(receipt.eventDigest == String(repeating: "a", count: 64))
+        #expect(receipt.occurredAt == "2026-10-21T12:00:00.000Z")
+        #expect(receipt.idempotent == false)
 
         let request = try #require(TraceURLProtocol.lastRequest)
         #expect(request.httpMethod == "POST")
@@ -2119,7 +2123,7 @@ struct CloudDeviceClientTests {
         let client = traceClient(collector: LockedTraceCollector())
 
         do {
-            try await client.recordCapabilityUsageEvent(capability: grant, event: event)
+            _ = try await client.recordCapabilityUsageEvent(capability: grant, event: event)
             Issue.record("unmapped Desktop usage projection should be rejected")
         } catch CloudDeviceClientError.invalidResponse {}
         #expect(TraceURLProtocol.requestCount == 0)

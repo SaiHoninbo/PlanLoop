@@ -142,12 +142,14 @@ final class DesktopStore: ObservableObject {
     @Published private(set) var isRequestingExecutionAdmission = false
     @Published private(set) var executionAdmissionStatus = "等待目前 Companion owner binding。"
     @Published private(set) var capabilityUsageEventDeliveryState: DesktopCapabilityUsageEventDeliveryState = .notSubmitted
+    @Published private(set) var capabilityUsageEventReceipt: DesktopCapabilityUsageEventReceipt? = nil
     @Published private(set) var acceptedExecutionAdmission: DesktopExecutionAdmissionBinding? {
         didSet {
             guard oldValue != acceptedExecutionAdmission else { return }
             pendingCompanionCapabilityUsageEvent = nil
             capabilityUsageEventDeliveryContext = nil
             capabilityUsageEventDeliveryState = .notSubmitted
+            capabilityUsageEventReceipt = nil
             trustedExecutionIntent = nil
             selectedTrustedExecutionPaths = []
             trustedExecutionIntentStatus = "Admission 已改變或清除；等待目前有效的 Cloud admission。"
@@ -2917,16 +2919,18 @@ final class DesktopStore: ObservableObject {
         trustedExecutionIntentStatus = "Companion 結果已收到；使用分析正在送出 Cloud，尚未取得回執。"
         let lifecycleService = identityLifecycleService
         Task { @MainActor [weak self] in
-            let accepted = await lifecycleService.recordPlatformCapabilityUsageEvent(event)
+            let receipt = await lifecycleService.recordPlatformCapabilityUsageEvent(event)
             guard let self,
                   self.capabilityUsageEventDeliveryContext == deliveryContext,
                   self.capabilityUsageEventDeliveryState == .submitting(requestId: event.requestId) else {
                 return
             }
-            if accepted {
+            if let receipt {
+                self.capabilityUsageEventReceipt = receipt
                 self.capabilityUsageEventDeliveryState = .cloudAccepted(requestId: event.requestId)
                 self.trustedExecutionIntentStatus = "Cloud 已接受使用分析事件（已取得回執）；持久化讀回與 Repo containment／Evidence 仍須獨立驗證。"
             } else {
+                self.capabilityUsageEventReceipt = nil
                 self.capabilityUsageEventDeliveryState = .submissionFailed(requestId: event.requestId)
                 self.trustedExecutionIntentStatus = "Cloud 使用分析事件送出失敗；未宣稱已保存，也未將結果升格為 Goal 證據。"
             }
@@ -3539,6 +3543,7 @@ final class DesktopStore: ObservableObject {
         pendingCompanionCapabilityUsageEvent = nil
         capabilityUsageEventDeliveryContext = nil
         capabilityUsageEventDeliveryState = .notSubmitted
+        capabilityUsageEventReceipt = nil
         clearOwnerCapabilityProductPath(clearPendingBinding: true)
         authorityBrokerService.stop()
         if let authority {

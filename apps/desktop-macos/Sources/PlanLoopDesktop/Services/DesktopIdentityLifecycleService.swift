@@ -594,7 +594,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
     /// Reports Companion usage through the existing Desktop-held, short-lived
     /// readonly grant. The bearer is never passed to the Companion process.
     @discardableResult
-    func recordPlatformCapabilityUsageEvent(_ event: DesktopPlatformCapabilityUsageEventV1) async -> Bool {
+    func recordPlatformCapabilityUsageEvent(_ event: DesktopPlatformCapabilityUsageEventV1) async -> DesktopCapabilityUsageEventReceipt? {
         guard UUID(uuidString: event.requestId) != nil,
               event.capabilityId == "LOCAL_SOURCE_WRITE",
               event.operationId == "runtime.source_mutation",
@@ -607,16 +607,16 @@ final class DesktopIdentityLifecycleService: ObservableObject {
               grant.scope == .readonlyFilesystem,
               let reporter = activeCloud as? any DesktopPlatformCapabilityUsageCloudAPI else {
             trace("capabilityUsage.unavailable", detail: "active readonly grant or Companion usage reporter missing")
-            return false
+            return nil
         }
 
         do {
-            try await reporter.recordCapabilityUsageEvent(capability: grant, event: event)
+            let receipt = try await reporter.recordCapabilityUsageEvent(capability: grant, event: event)
             trace("capabilityUsage.recorded", detail: "runtime=codex-companion operation=runtime.source_mutation")
-            return true
+            return receipt
         } catch {
             trace("capabilityUsage.rejected", detail: "errorType=\(String(reflecting: type(of: error)))")
-            return false
+            return nil
         }
     }
 
