@@ -1345,6 +1345,38 @@ struct DesktopIdentityLifecycleServiceTests {
     }
 
     @Test
+    func capabilityUsageEventUsesTheActiveDesktopReadonlyGrant() async throws {
+        let cloud = MockLifecycleCloud()
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: try Self.boundTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            heartbeatIntervalNanoseconds: 10_000_000,
+        )
+        defer { service.stop() }
+
+        service.start(configuration: Self.configuration())
+        try await waitUntil {
+            service.snapshot.state == .active
+                && service.currentReadonlyCapabilityGrant() != nil
+        }
+        let event = DesktopPlatformCapabilityUsageEventV1(
+            requestId: "00000000-0000-4000-8000-000000000009",
+            capabilityId: "LOCAL_SOURCE_WRITE",
+            operationId: "runtime.source_mutation",
+            runtimeId: "codex-companion",
+            eventType: .used,
+            result: .succeeded,
+        )
+
+        #expect(await service.recordPlatformCapabilityUsageEvent(event))
+        #expect(cloud.recordedCapabilityUsageEvents == [event])
+        #expect(cloud.recordedCapabilityUsageSessionId == MockLifecycleCloud.session)
+        #expect(cloud.recordedCapabilityUsageScope == .readonlyFilesystem)
+    }
+
+    @Test
     func failedReadonlyCapabilityRenewalRetainsStillValidGrant() async throws {
         let cloud = MockLifecycleCloud()
         cloud.readonlyCapabilityExpiryOffsets = [30]
@@ -4453,7 +4485,7 @@ private final class UnusedOwnerCapabilityAuthorityFetcher: AuthoritySnapshotFetc
     }
 }
 
-private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI, DesktopRepoDiscoveryCloudAPI, DesktopRepositoryDeclarationCloudAPI, DesktopRepositoryBindingCloudAPI, DesktopGenesisAdmissionCloudAPI, DesktopFreshSessionWorkContextDiscoveryCloudAPI, DesktopReadonlyCapabilityIssuanceCloudAPI, DesktopMaterialAuthorizationCloudAPI, DesktopAuthoritativeEngineeringWorkStatusCloudAPI, DesktopWriterLeaseAuthorityCloudAPI, CloudDeviceClientTraceConfigurable, @unchecked Sendable {
+private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI, DesktopRepoDiscoveryCloudAPI, DesktopRepositoryDeclarationCloudAPI, DesktopRepositoryBindingCloudAPI, DesktopGenesisAdmissionCloudAPI, DesktopFreshSessionWorkContextDiscoveryCloudAPI, DesktopReadonlyCapabilityIssuanceCloudAPI, DesktopPlatformCapabilityUsageCloudAPI, DesktopMaterialAuthorizationCloudAPI, DesktopAuthoritativeEngineeringWorkStatusCloudAPI, DesktopWriterLeaseAuthorityCloudAPI, CloudDeviceClientTraceConfigurable, @unchecked Sendable {
     struct DeclarationCall: Equatable {
         let repositoryId: String?
         let canonicalAlias: String
@@ -4533,6 +4565,9 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
     var readonlyCapabilityIssueFailures: Set<Int> = []
     var readonlyCapabilityIssueDelaysNanoseconds: [Int: UInt64] = [:]
     var readonlyCapabilityIssueCompletedCount = 0
+    var recordedCapabilityUsageEvents: [DesktopPlatformCapabilityUsageEventV1] = []
+    var recordedCapabilityUsageSessionId: String?
+    var recordedCapabilityUsageScope: DesktopCapabilityScope?
     var engineeringWorkStatusReadback: EngineeringWorkStatusCloudReadback?
     var requireCompleteEngineeringWorkStatusObservation = false
     var lastEngineeringWorkStatusBranch: String?
@@ -4617,6 +4652,15 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
             scope: .readonlyFilesystem,
             expiresAt: Date().addingTimeInterval(expiryOffset),
         )
+    }
+
+    func recordCapabilityUsageEvent(
+        capability: DesktopReadonlyCapabilityGrant,
+        event: DesktopPlatformCapabilityUsageEventV1,
+    ) async throws {
+        recordedCapabilityUsageSessionId = capability.sessionId
+        recordedCapabilityUsageScope = capability.scope
+        recordedCapabilityUsageEvents.append(event)
     }
 
     func fetchEngineeringWorkStatus(

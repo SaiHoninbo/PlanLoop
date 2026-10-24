@@ -22,3 +22,31 @@ protocol DesktopReadonlyCapabilityIssuanceCloudAPI: Sendable {
         ttlSeconds: Int?,
     ) async throws -> DesktopReadonlyCapabilityGrant
 }
+
+enum DesktopCapabilityUsageEventTypeV1: String, Encodable, Equatable, Sendable {
+    case used = "USED"
+    case unmetDemand = "UNMET_DEMAND"
+}
+
+enum DesktopCapabilityUsageResultV1: String, Encodable, Equatable, Sendable {
+    case succeeded = "SUCCEEDED"
+    case failed = "FAILED"
+    case denied = "DENIED"
+}
+
+/// Companion telemetry remains distinct from execution evidence and PM acceptance.
+struct DesktopPlatformCapabilityUsageEventV1: Encodable, Equatable, Sendable {
+    let requestId: String
+    let capabilityId: String
+    let operationId: String
+    let runtimeId: String
+    let eventType: DesktopCapabilityUsageEventTypeV1
+    let result: DesktopCapabilityUsageResultV1
+}
+
+protocol DesktopPlatformCapabilityUsageCloudAPI: Sendable {
+    func recordCapabilityUsageEvent(
+        capability: DesktopReadonlyCapabilityGrant,
+        event: DesktopPlatformCapabilityUsageEventV1,
+    ) async throws
+}
