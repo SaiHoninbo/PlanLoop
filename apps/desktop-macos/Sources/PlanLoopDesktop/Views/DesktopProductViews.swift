@@ -198,7 +198,7 @@ struct EngineeringWorkStatusCard: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button("重新讀取") { refresh() }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(PlanLoopSecondaryButtonStyle())
             }
 
             EngineeringReadbackLine(label: "Goal / Intent", field: readback.goalIntent)
@@ -353,7 +353,7 @@ struct ExecutionAdmissionCard: View {
                     Label("為目前 Repo 取得本次執行 lease", systemImage: "lock.open")
                 }
             }
-            .buttonStyle(.bordered)
+            .buttonStyle(PlanLoopSecondaryButtonStyle())
             .disabled(!store.canRequestExecutionAdmission)
 
             Button {
@@ -365,7 +365,7 @@ struct ExecutionAdmissionCard: View {
                     Label("讀取已核准 V2 intent（不執行）", systemImage: "doc.text.magnifyingglass")
                 }
             }
-            .buttonStyle(.bordered)
+            .buttonStyle(PlanLoopSecondaryButtonStyle())
             .disabled(!store.canResolveTrustedExecutionIntent)
 
             Button {
@@ -400,55 +400,34 @@ struct ExecutionAdmissionCard: View {
 
 struct ProjectsView: View {
     @ObservedObject var store: DesktopStore
+    var includesHeading = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
-            HStack(alignment: .firstTextBaseline) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("專案")
-                        .font(.largeTitle.bold())
-                    Text("管理已加入這台 Mac 的本機專案。")
-                        .foregroundStyle(.secondary)
-                }
+            HStack {
+                if includesHeading { Text("專案").font(.largeTitle.bold()) }
+                else { Text("已加入的專案").font(.headline) }
                 Spacer()
-                Button {
-                    store.addFolders()
-                } label: {
+                Button { store.addFolders() } label: {
                     Label("加入專案", systemImage: "folder.badge.plus")
                 }
                 .buttonStyle(.borderedProminent)
+                .accessibilityIdentifier("menubar.projects.add")
             }
-
-            if !store.configuration.roots.isEmpty {
-                Text("\(store.configuration.roots.count) 個專案")
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(.secondary)
-            }
-
             if store.configuration.roots.isEmpty {
-                ContentUnavailableView(
-                    "尚未加入專案",
-                    systemImage: "folder.badge.questionmark",
-                    description: Text("使用「加入專案」選擇本機 Git Repo。"),
-                )
+                ContentUnavailableView("尚未加入專案", systemImage: "folder.badge.questionmark",
+                                       description: Text("選擇本機 Git 專案後，就能在這裡查看工作。"))
+                    .frame(maxWidth: .infinity).padding(.vertical, 18)
             } else {
-                ScrollView {
-                    LazyVStack(spacing: 12) {
-                        ForEach(store.configuration.roots) { root in
-                            ProjectRow(root: root) {
-                                store.selectedRootID = root.id
-                                store.removeSelectedRoot()
-                            }
-                        }
+                ForEach(store.configuration.roots) { root in
+                    ProjectRow(root: root) {
+                        store.selectedRootID = root.id
+                        store.removeSelectedRoot()
                     }
                 }
             }
-            Spacer()
         }
-        .padding(28)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.windowBackground)
-        .navigationTitle("專案")
     }
 }
 
