@@ -3,7 +3,14 @@ set -euo pipefail
 
 MODE="${1:-run}"
 APP_NAME="PlanLoopDesktop"
+APP_PROFILE="production"
 BUNDLE_ID="com.planloop.desktop"
+STAGING_VERIFICATION_PROFILE_ID="2a7e6afc-2f21-40c5-91a5-b892d659ee14"
+STAGING_VERIFICATION_CLOUD_URL="https://planloop-cloud-e2e-staging.up.railway.app"
+if [[ "$MODE" == "staging-package" || "$MODE" == "--staging-package" ]]; then
+  APP_PROFILE="staging-verification"
+  BUNDLE_ID="com.planloop.desktop.staging-verification"
+fi
 MIN_SYSTEM_VERSION="14.0"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -117,7 +124,11 @@ cleanup_content_addressed_snapshot_dependencies() {
 
 trap cleanup_mcp_snapshot EXIT
 
-if [[ "${PLANLOOP_BUILD_AND_RUN_SOURCE_ONLY:-false}" != "true" && "$MODE" != package && "$MODE" != --package ]]; then
+if [[ "${PLANLOOP_BUILD_AND_RUN_SOURCE_ONLY:-false}" != "true" \
+  && "$MODE" != package \
+  && "$MODE" != --package \
+  && "$MODE" != staging-package \
+  && "$MODE" != --staging-package ]]; then
   pkill -x "$APP_NAME" >/dev/null 2>&1 || true
 fi
 
@@ -1289,17 +1300,22 @@ write_info_plist() {
   fi
   /usr/libexec/PlistBuddy -c "Add :LSMinimumSystemVersion string $declared_minimum" "$INFO_PLIST"
   /usr/libexec/PlistBuddy -c "Add :NSPrincipalClass string NSApplication" "$INFO_PLIST"
-  /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes array" "$INFO_PLIST"
-  /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0 dict" "$INFO_PLIST"
-  /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleTypeRole string Editor" "$INFO_PLIST"
-  /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLName string com.planloop.desktop.oauth" "$INFO_PLIST"
-  /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes array" "$INFO_PLIST"
-  /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string com.planloop.desktop" "$INFO_PLIST"
-  /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:1 dict" "$INFO_PLIST"
-  /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:1:CFBundleTypeRole string Editor" "$INFO_PLIST"
-  /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:1:CFBundleURLName string com.planloop.desktop.genesis" "$INFO_PLIST"
-  /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:1:CFBundleURLSchemes array" "$INFO_PLIST"
-  /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:1:CFBundleURLSchemes:0 string planloop" "$INFO_PLIST"
+  if [[ "$APP_PROFILE" == "staging-verification" ]]; then
+    /usr/libexec/PlistBuddy -c "Add :PlanLoopStagingVerificationProfileID string $STAGING_VERIFICATION_PROFILE_ID" "$INFO_PLIST"
+    /usr/libexec/PlistBuddy -c "Add :PlanLoopStagingVerificationCloudURL string $STAGING_VERIFICATION_CLOUD_URL" "$INFO_PLIST"
+  else
+    /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes array" "$INFO_PLIST"
+    /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0 dict" "$INFO_PLIST"
+    /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleTypeRole string Editor" "$INFO_PLIST"
+    /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLName string com.planloop.desktop.oauth" "$INFO_PLIST"
+    /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes array" "$INFO_PLIST"
+    /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string com.planloop.desktop" "$INFO_PLIST"
+    /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:1 dict" "$INFO_PLIST"
+    /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:1:CFBundleTypeRole string Editor" "$INFO_PLIST"
+    /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:1:CFBundleURLName string com.planloop.desktop.genesis" "$INFO_PLIST"
+    /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:1:CFBundleURLSchemes array" "$INFO_PLIST"
+    /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:1:CFBundleURLSchemes:0 string planloop" "$INFO_PLIST"
+  fi
 }
 
 sign_local_bundle() {
@@ -1390,6 +1406,13 @@ case "$MODE" in
     cleanup_content_addressed_snapshot_dependencies
     assert_forbidden_scope_unchanged
     echo "PlanLoop Desktop bundle created and imported subtree unchanged."
+    ;;
+  staging-package|--staging-package)
+    FORBIDDEN_STATUS_BEFORE="$(capture_forbidden_status)"
+    build_bundle
+    cleanup_content_addressed_snapshot_dependencies
+    assert_forbidden_scope_unchanged
+    echo "PlanLoop Desktop Staging Verification bundle created without OAuth URL registrations."
     ;;
   --debug|debug)
     build_bundle
