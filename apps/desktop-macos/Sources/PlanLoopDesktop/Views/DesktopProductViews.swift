@@ -385,6 +385,11 @@ struct ExecutionAdmissionCard: View {
                 .foregroundStyle(.tertiary)
                 .fixedSize(horizontal: false, vertical: true)
 
+            Text("使用分析：\(store.capabilityUsageEventDeliveryState.summary)")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
+
             Text("Admission、intent 讀取與 Execute 是三個分開的明確操作；啟動 Companion 不會執行 Codex。")
                 .font(.caption)
                 .foregroundStyle(.tertiary)

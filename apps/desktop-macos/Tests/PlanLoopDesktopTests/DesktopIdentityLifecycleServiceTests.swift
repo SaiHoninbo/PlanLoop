@@ -1377,6 +1377,69 @@ struct DesktopIdentityLifecycleServiceTests {
     }
 
     @Test
+    func desktopStoreWaitsForCloudReceiptBeforeReportingUsageAccepted() async throws {
+        let cloud = MockLifecycleCloud()
+        let (service, rootURL) = try await startGenesisAuthorizedLifecycle(cloud: cloud)
+        let configurationURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopDesktopUsageDelivery-\(UUID().uuidString).json")
+        let event = DesktopPlatformCapabilityUsageEventV1(
+            requestId: "00000000-0000-4000-8000-000000000009",
+            capabilityId: "LOCAL_SOURCE_WRITE",
+            operationId: "runtime.source_mutation",
+            runtimeId: "codex-companion",
+            eventType: .used,
+            result: .succeeded,
+        )
+        let store = DesktopStore(identityLifecycleService: service, configurationURL: configurationURL)
+        defer {
+            store.stopEverything()
+            service.stop()
+            try? FileManager.default.removeItem(at: rootURL)
+            try? FileManager.default.removeItem(at: configurationURL)
+        }
+
+        store.enqueueCapabilityUsageEvent(event)
+        #expect(store.capabilityUsageEventDeliveryState == .submitting(requestId: event.requestId))
+        try await waitUntil {
+            store.capabilityUsageEventDeliveryState == .cloudAccepted(requestId: event.requestId)
+        }
+        #expect(store.trustedExecutionIntentStatus.contains("Cloud 已接受"))
+        #expect(cloud.recordedCapabilityUsageEvents == [event])
+    }
+
+    @Test
+    func desktopStoreReportsUsageSubmissionFailureWithoutClaimingPersistence() async throws {
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: try Self.boundTokenStore(),
+            heartbeatIntervalNanoseconds: 30_000_000_000,
+        )
+        let configurationURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopDesktopUsageDeliveryFailure-\(UUID().uuidString).json")
+        let event = DesktopPlatformCapabilityUsageEventV1(
+            requestId: "00000000-0000-4000-8000-000000000010",
+            capabilityId: "LOCAL_SOURCE_WRITE",
+            operationId: "runtime.source_mutation",
+            runtimeId: "codex-companion",
+            eventType: .used,
+            result: .failed,
+        )
+        let store = DesktopStore(identityLifecycleService: service, configurationURL: configurationURL)
+        defer {
+            store.stopEverything()
+            service.stop()
+            try? FileManager.default.removeItem(at: configurationURL)
+        }
+
+        store.enqueueCapabilityUsageEvent(event)
+        try await waitUntil {
+            store.capabilityUsageEventDeliveryState == .submissionFailed(requestId: event.requestId)
+        }
+        #expect(store.trustedExecutionIntentStatus.contains("送出失敗"))
+        #expect(!store.trustedExecutionIntentStatus.contains("已接受使用分析事件"))
+    }
+
+    @Test
     func failedReadonlyCapabilityRenewalRetainsStillValidGrant() async throws {
         let cloud = MockLifecycleCloud()
         cloud.readonlyCapabilityExpiryOffsets = [30]

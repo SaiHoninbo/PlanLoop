@@ -141,10 +141,12 @@ final class DesktopStore: ObservableObject {
     @Published private(set) var materialAuthorizationReadback: MaterialAuthorizationReadback? = nil
     @Published private(set) var isRequestingExecutionAdmission = false
     @Published private(set) var executionAdmissionStatus = "等待目前 Companion owner binding。"
+    @Published private(set) var capabilityUsageEventDeliveryState: DesktopCapabilityUsageEventDeliveryState = .notSubmitted
     @Published private(set) var acceptedExecutionAdmission: DesktopExecutionAdmissionBinding? {
         didSet {
             guard oldValue != acceptedExecutionAdmission else { return }
             pendingCompanionCapabilityUsageEvent = nil
+            capabilityUsageEventDeliveryState = .notSubmitted
             trustedExecutionIntent = nil
             selectedTrustedExecutionPaths = []
             trustedExecutionIntentStatus = "Admission 已改變或清除；等待目前有效的 Cloud admission。"
@@ -2887,19 +2889,32 @@ final class DesktopStore: ObservableObject {
         pendingCompanionCapabilityUsageEvent = nil
         switch event.result {
         case .succeeded:
-            trustedExecutionIntentStatus = "Companion 回報 V2 Execute 終止成功；使用分析已送交 Cloud，Repo containment／Evidence 仍須獨立驗證。"
+            trustedExecutionIntentStatus = "Companion 回報 V2 Execute 終止成功；使用分析尚未送出，Repo containment／Evidence 仍須獨立驗證。"
         case .failed:
-            trustedExecutionIntentStatus = "Companion 回報 V2 Execute 失敗；使用分析已送交 Cloud，未將結果升格為 Goal 證據。"
+            trustedExecutionIntentStatus = "Companion 回報 V2 Execute 失敗；使用分析尚未送出，未將結果升格為 Goal 證據。"
         case .denied:
-            trustedExecutionIntentStatus = "Companion 使用需求遭拒；使用分析已送交 Cloud，未將結果升格為 Goal 證據。"
+            trustedExecutionIntentStatus = "Companion 使用需求遭拒；使用分析尚未送出，未將結果升格為 Goal 證據。"
         }
         enqueueCapabilityUsageEvent(event)
     }
 
-    private func enqueueCapabilityUsageEvent(_ event: DesktopPlatformCapabilityUsageEventV1) {
+    func enqueueCapabilityUsageEvent(_ event: DesktopPlatformCapabilityUsageEventV1) {
+        capabilityUsageEventDeliveryState = .submitting(requestId: event.requestId)
+        trustedExecutionIntentStatus = "Companion 結果已收到；使用分析正在送出 Cloud，尚未取得回執。"
         let lifecycleService = identityLifecycleService
-        Task { @MainActor in
-            _ = await lifecycleService.recordPlatformCapabilityUsageEvent(event)
+        Task { @MainActor [weak self] in
+            let accepted = await lifecycleService.recordPlatformCapabilityUsageEvent(event)
+            guard let self,
+                  self.capabilityUsageEventDeliveryState == .submitting(requestId: event.requestId) else {
+                return
+            }
+            if accepted {
+                self.capabilityUsageEventDeliveryState = .cloudAccepted(requestId: event.requestId)
+                self.trustedExecutionIntentStatus = "Cloud 已接受使用分析事件（已取得回執）；持久化讀回與 Repo containment／Evidence 仍須獨立驗證。"
+            } else {
+                self.capabilityUsageEventDeliveryState = .submissionFailed(requestId: event.requestId)
+                self.trustedExecutionIntentStatus = "Cloud 使用分析事件送出失敗；未宣稱已保存，也未將結果升格為 Goal 證據。"
+            }
         }
     }
 
@@ -3507,6 +3522,7 @@ final class DesktopStore: ObservableObject {
 
     private func applyIdentityAuthority(_ authority: DesktopIdentityAuthority?) {
         pendingCompanionCapabilityUsageEvent = nil
+        capabilityUsageEventDeliveryState = .notSubmitted
         clearOwnerCapabilityProductPath(clearPendingBinding: true)
         authorityBrokerService.stop()
         if let authority {
