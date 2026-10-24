@@ -594,7 +594,10 @@ final class DesktopIdentityLifecycleService: ObservableObject {
     /// Reports Companion usage through the existing Desktop-held, short-lived
     /// readonly grant. The bearer is never passed to the Companion process.
     @discardableResult
-    func recordPlatformCapabilityUsageEvent(_ event: DesktopPlatformCapabilityUsageEventV1) async -> DesktopCapabilityUsageEventReceipt? {
+    func recordPlatformCapabilityUsageEvent(
+        _ event: DesktopPlatformCapabilityUsageEventV1,
+        expectedAuthority: DesktopIdentityAuthority?,
+    ) async -> DesktopCapabilityUsageEventReceipt? {
         guard UUID(uuidString: event.requestId) != nil,
               event.capabilityId == "LOCAL_SOURCE_WRITE",
               event.operationId == "runtime.source_mutation",
@@ -602,6 +605,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
               (event.eventType == .used && (event.result == .succeeded || event.result == .failed))
                 || (event.eventType == .unmetDemand && event.result == .denied),
               let authority = activeAuthority,
+              authority == expectedAuthority,
               let grant = currentReadonlyCapabilityGrant(),
               grant.sessionId == authority.sessionId,
               grant.scope == .readonlyFilesystem,

@@ -1370,10 +1370,138 @@ struct DesktopIdentityLifecycleServiceTests {
             result: .succeeded,
         )
 
-        #expect(await service.recordPlatformCapabilityUsageEvent(event) != nil)
+        #expect(await service.recordPlatformCapabilityUsageEvent(event, expectedAuthority: service.currentAuthority) != nil)
         #expect(cloud.recordedCapabilityUsageEvents == [event])
         #expect(cloud.recordedCapabilityUsageSessionId == MockLifecycleCloud.session)
         #expect(cloud.recordedCapabilityUsageScope == .readonlyFilesystem)
+    }
+
+    @Test
+    func capabilityUsageEventRejectsMismatchedCapturedAuthority() async throws {
+        let cloud = MockLifecycleCloud()
+        let (service, rootURL) = try await startGenesisAuthorizedLifecycle(cloud: cloud)
+        defer {
+            service.stop()
+            try? FileManager.default.removeItem(at: rootURL)
+        }
+        let authority = try #require(service.currentAuthority)
+        let event = DesktopPlatformCapabilityUsageEventV1(
+            requestId: "00000000-0000-4000-8000-000000000012",
+            capabilityId: "LOCAL_SOURCE_WRITE",
+            operationId: "runtime.source_mutation",
+            runtimeId: "codex-companion",
+            eventType: .used,
+            result: .succeeded,
+        )
+        for changedSession in [true, false] {
+            let capturedAuthority = DesktopIdentityAuthority(
+                deviceId: authority.deviceId,
+                sessionId: changedSession ? "prior-session" : authority.sessionId,
+                organizationId: authority.organizationId,
+                workspaceId: authority.workspaceId,
+                membershipId: authority.membershipId,
+                projectRef: authority.projectRef,
+                deviceStatus: authority.deviceStatus,
+                sessionStatus: authority.sessionStatus,
+                repositoryId: authority.repositoryId,
+                activeGoalRef: authority.activeGoalRef,
+                goalId: authority.goalId,
+                goalVersionId: authority.goalVersionId,
+                goalRepoBindingId: authority.goalRepoBindingId,
+                authorityRevision: changedSession ? authority.authorityRevision : authority.authorityRevision - 1,
+                endpointIdentity: authority.endpointIdentity,
+                managedRuntime: authority.managedRuntime,
+                repositoryBindings: authority.repositoryBindings,
+            )
+            #expect(await service.recordPlatformCapabilityUsageEvent(event, expectedAuthority: capturedAuthority) == nil)
+        }
+        #expect(cloud.recordedCapabilityUsageEvents.isEmpty)
+        #expect(!cloud.capabilityUsageEventStarted)
+    }
+
+    @Test
+    func desktopStoreClearsPreviousReceiptWhileNextEventIsPending() async throws {
+        let cloud = MockLifecycleCloud()
+        let (service, rootURL) = try await startGenesisAuthorizedLifecycle(cloud: cloud)
+        let configurationURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopDesktopUsageDeliveryNext-\(UUID().uuidString).json")
+        let store = DesktopStore(identityLifecycleService: service, configurationURL: configurationURL)
+        defer {
+            store.stopEverything()
+            service.stop()
+            try? FileManager.default.removeItem(at: rootURL)
+            try? FileManager.default.removeItem(at: configurationURL)
+        }
+        let first = DesktopPlatformCapabilityUsageEventV1(
+            requestId: "00000000-0000-4000-8000-000000000013",
+            capabilityId: "LOCAL_SOURCE_WRITE",
+            operationId: "runtime.source_mutation",
+            runtimeId: "codex-companion",
+            eventType: .used,
+            result: .succeeded,
+        )
+        store.enqueueCapabilityUsageEvent(first)
+        try await waitUntil { store.capabilityUsageEventDeliveryState == .cloudAccepted(requestId: first.requestId) }
+        #expect(store.capabilityUsageEventReceipt != nil)
+
+        let second = DesktopPlatformCapabilityUsageEventV1(
+            requestId: "00000000-0000-4000-8000-000000000014",
+            capabilityId: "LOCAL_SOURCE_WRITE",
+            operationId: "runtime.source_mutation",
+            runtimeId: "codex-companion",
+            eventType: .used,
+            result: .failed,
+        )
+        cloud.capabilityUsageEventDelayNanoseconds = 30_000_000
+        cloud.capabilityUsageEventReceipt = DesktopCapabilityUsageEventReceipt(
+            eventId: "00000000-0000-4000-8000-000000000100",
+            eventDigest: String(repeating: "c", count: 64),
+            occurredAt: "2026-10-21T12:00:01.000Z",
+            idempotent: false,
+        )
+        store.enqueueCapabilityUsageEvent(second)
+        #expect(store.capabilityUsageEventDeliveryState == .submitting(requestId: second.requestId))
+        #expect(store.capabilityUsageEventReceipt == nil)
+        try await waitUntil { store.capabilityUsageEventDeliveryState == .cloudAccepted(requestId: second.requestId) }
+        #expect(store.capabilityUsageEventReceipt == cloud.capabilityUsageEventReceipt)
+        #expect(cloud.recordedCapabilityUsageEvents == [first, second])
+    }
+
+    @Test
+    func desktopStoreRetainsEveryQueuedUsageEventForTheSameAuthority() async throws {
+        let cloud = MockLifecycleCloud()
+        let (service, rootURL) = try await startGenesisAuthorizedLifecycle(cloud: cloud)
+        let configurationURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopDesktopUsageDeliveryQueued-\(UUID().uuidString).json")
+        let store = DesktopStore(identityLifecycleService: service, configurationURL: configurationURL)
+        defer {
+            store.stopEverything()
+            service.stop()
+            try? FileManager.default.removeItem(at: rootURL)
+            try? FileManager.default.removeItem(at: configurationURL)
+        }
+        let first = DesktopPlatformCapabilityUsageEventV1(
+            requestId: "00000000-0000-4000-8000-000000000015",
+            capabilityId: "LOCAL_SOURCE_WRITE",
+            operationId: "runtime.source_mutation",
+            runtimeId: "codex-companion",
+            eventType: .used,
+            result: .succeeded,
+        )
+        let replacement = DesktopPlatformCapabilityUsageEventV1(
+            requestId: "00000000-0000-4000-8000-000000000016",
+            capabilityId: "LOCAL_SOURCE_WRITE",
+            operationId: "runtime.source_mutation",
+            runtimeId: "codex-companion",
+            eventType: .used,
+            result: .failed,
+        )
+        store.enqueueCapabilityUsageEvent(first)
+        store.enqueueCapabilityUsageEvent(replacement)
+        try await waitUntil { store.capabilityUsageEventDeliveryState == .cloudAccepted(requestId: replacement.requestId) }
+        try await waitUntil { cloud.recordedCapabilityUsageEvents.count == 2 }
+        #expect(cloud.recordedCapabilityUsageEvents.contains(first))
+        #expect(cloud.recordedCapabilityUsageEvents.contains(replacement))
     }
 
     @Test
@@ -4670,6 +4798,12 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
     var recordedCapabilityUsageEvents: [DesktopPlatformCapabilityUsageEventV1] = []
     var capabilityUsageEventStarted = false
     var capabilityUsageEventDelayNanoseconds: UInt64 = 0
+    var capabilityUsageEventReceipt = DesktopCapabilityUsageEventReceipt(
+        eventId: "00000000-0000-4000-8000-000000000099",
+        eventDigest: String(repeating: "b", count: 64),
+        occurredAt: "2026-10-21T12:00:00.000Z",
+        idempotent: false,
+    )
     var recordedCapabilityUsageSessionId: String?
     var recordedCapabilityUsageScope: DesktopCapabilityScope?
     var engineeringWorkStatusReadback: EngineeringWorkStatusCloudReadback?
@@ -4769,12 +4903,7 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
         recordedCapabilityUsageSessionId = capability.sessionId
         recordedCapabilityUsageScope = capability.scope
         recordedCapabilityUsageEvents.append(event)
-        return DesktopCapabilityUsageEventReceipt(
-            eventId: "00000000-0000-4000-8000-000000000099",
-            eventDigest: String(repeating: "b", count: 64),
-            occurredAt: "2026-10-21T12:00:00.000Z",
-            idempotent: false,
-        )
+        return capabilityUsageEventReceipt
     }
 
     func fetchEngineeringWorkStatus(

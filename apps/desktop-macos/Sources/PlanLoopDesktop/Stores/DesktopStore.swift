@@ -2915,13 +2915,15 @@ final class DesktopStore: ObservableObject {
             authorityRevision: authority?.authorityRevision,
         )
         capabilityUsageEventDeliveryContext = deliveryContext
+        capabilityUsageEventReceipt = nil
         capabilityUsageEventDeliveryState = .submitting(requestId: event.requestId)
         trustedExecutionIntentStatus = "Companion 結果已收到；使用分析正在送出 Cloud，尚未取得回執。"
         let lifecycleService = identityLifecycleService
         Task { @MainActor [weak self] in
-            let receipt = await lifecycleService.recordPlatformCapabilityUsageEvent(event)
             guard let self,
-                  self.capabilityUsageEventDeliveryContext == deliveryContext,
+                  lifecycleService.currentAuthority == authority else { return }
+            let receipt = await lifecycleService.recordPlatformCapabilityUsageEvent(event, expectedAuthority: authority)
+            guard self.capabilityUsageEventDeliveryContext == deliveryContext,
                   self.capabilityUsageEventDeliveryState == .submitting(requestId: event.requestId) else {
                 return
             }
