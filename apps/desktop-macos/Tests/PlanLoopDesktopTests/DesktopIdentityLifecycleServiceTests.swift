@@ -40,6 +40,23 @@ private final class GitFixtureOutputBuffer: @unchecked Sendable {
     }
 }
 
+private final class LifecycleHeartbeatCompletionSignal: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storedCompleted = false
+
+    var completed: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedCompleted
+    }
+
+    func markCompleted() {
+        lock.lock()
+        storedCompleted = true
+        lock.unlock()
+    }
+}
+
 @MainActor
 @Suite
 struct DesktopIdentityLifecycleServiceTests {
@@ -703,13 +720,16 @@ struct DesktopIdentityLifecycleServiceTests {
     @Test
     func wrongAuthorityRevisionSkipsPmReadbackAndUnavailablePmReadbackRetriesSameContext() async throws {
         let cloud = MockLifecycleCloudWithExecutionJobs()
+        let heartbeatCompletion = LifecycleHeartbeatCompletionSignal()
         let (service, rootURL) = try await startGenesisAuthorizedLifecycle(
             cloud: cloud,
             heartbeatIntervalNanoseconds: 3_600_000_000_000,
+            onHeartbeat: { heartbeatCompletion.markCompleted() },
         )
-        try await waitUntil { cloud.heartbeatCount > 0 }
-        #expect(cloud.heartbeatCount > 0)
+        try await waitUntil { heartbeatCompletion.completed }
+        #expect(heartbeatCompletion.completed)
         defer {
+            service.onHeartbeat = nil
             service.stop()
             try? FileManager.default.removeItem(at: rootURL)
         }
@@ -843,8 +863,16 @@ struct DesktopIdentityLifecycleServiceTests {
     @Test
     func acceptedEscrowProductCallerBuildsFromRetainedE1AndNeverPersistsCandidateBytes() async throws {
         let cloud = MockLifecycleCloudWithExecutionJobs()
-        let (service, repositoryURL) = try await startGenesisAuthorizedLifecycle(cloud: cloud)
+        let heartbeatCompletion = LifecycleHeartbeatCompletionSignal()
+        let (service, repositoryURL) = try await startGenesisAuthorizedLifecycle(
+            cloud: cloud,
+            heartbeatIntervalNanoseconds: 3_600_000_000_000,
+            onHeartbeat: { heartbeatCompletion.markCompleted() },
+        )
+        try await waitUntil { heartbeatCompletion.completed }
+        #expect(heartbeatCompletion.completed)
         defer {
+            service.onHeartbeat = nil
             service.stop()
             try? FileManager.default.removeItem(at: repositoryURL)
         }
@@ -989,13 +1017,16 @@ struct DesktopIdentityLifecycleServiceTests {
     @Test
     func desktopStoreRetriesExact0032JoinWithoutSigningOrPostingAndKeepsUnsignedFacts() async throws {
         let cloud = MockLifecycleCloudWithExecutionJobs()
+        let heartbeatCompletion = LifecycleHeartbeatCompletionSignal()
         let (service, repositoryURL) = try await startGenesisAuthorizedLifecycle(
             cloud: cloud,
             heartbeatIntervalNanoseconds: 3_600_000_000_000,
+            onHeartbeat: { heartbeatCompletion.markCompleted() },
         )
-        try await waitUntil { cloud.heartbeatCount > 0 }
-        #expect(cloud.heartbeatCount > 0)
+        try await waitUntil { heartbeatCompletion.completed }
+        #expect(heartbeatCompletion.completed)
         defer {
+            service.onHeartbeat = nil
             service.stop()
             try? FileManager.default.removeItem(at: repositoryURL)
         }
@@ -1160,13 +1191,16 @@ struct DesktopIdentityLifecycleServiceTests {
     @Test
     func desktopStorePersistsAndRetriesExactSignedCustodyRequestAfterAmbiguousPost() async throws {
         let cloud = MockLifecycleCloudWithExecutionJobs()
+        let heartbeatCompletion = LifecycleHeartbeatCompletionSignal()
         let (service, repositoryURL) = try await startGenesisAuthorizedLifecycle(
             cloud: cloud,
             heartbeatIntervalNanoseconds: 3_600_000_000_000,
+            onHeartbeat: { heartbeatCompletion.markCompleted() },
         )
-        try await waitUntil { cloud.heartbeatCount > 0 }
-        #expect(cloud.heartbeatCount > 0)
+        try await waitUntil { heartbeatCompletion.completed }
+        #expect(heartbeatCompletion.completed)
         defer {
+            service.onHeartbeat = nil
             service.stop()
             try? FileManager.default.removeItem(at: repositoryURL)
         }
