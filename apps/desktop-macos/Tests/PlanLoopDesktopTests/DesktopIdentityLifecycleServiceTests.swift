@@ -4228,6 +4228,7 @@ struct DesktopIdentityLifecycleServiceTests {
 
         let repositoryURL = URL(fileURLWithPath: registeredRepository.path, isDirectory: true)
             .standardizedFileURL
+        try FileManager.default.createDirectory(at: repositoryURL, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: managedWorkspacesRoot, withIntermediateDirectories: true)
         _ = try runGitFixture(["-C", repositoryURL.path, "init", "--quiet", "--initial-branch=main"])
         _ = try runGitFixture(["-C", repositoryURL.path, "config", "--local", "user.name", "PlanLoop Test Fixture"])
