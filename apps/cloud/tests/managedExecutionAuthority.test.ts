@@ -1,10 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { computeWriterLeaseDigest } from "@planloop/shared-contracts";
 import { createManagedExecutionAuthority } from "../src/managedExecutionAuthority.js";
 import { InMemoryWriterLeaseCustodyStore } from "../src/writerLeaseRecoveryService.js";
 
 describe("managed execution Cloud authority port", () => {
-  it("reads the authoritative lease and records terminal release without a second store", async () => {
+  it("keeps the lease active when terminal release lacks authoritative candidate integration evidence", async () => {
     const now = Date.now();
     const organizationId = "org-managed-authority";
     const workspaceId = "workspace-managed-authority";
@@ -36,11 +35,12 @@ describe("managed execution Cloud authority port", () => {
     const fresh = await authority.read(binding);
     expect(fresh.custody.writerAuthority).toBe("ACTIVE");
     expect(fresh.custody.lease?.leaseId).toBe(lease.leaseId);
-    await authority.release(binding, { threadId: "thread-managed-authority", turnId: "turn-managed-authority", status: "completed" });
+    await expect(authority.release(binding, { threadId: "thread-managed-authority", turnId: "turn-managed-authority", status: "completed" }))
+      .rejects.toMatchObject({ code: "WRITER_LEASE_INTEGRATION_CANDIDATE_REQUIRED" });
     const after = await authority.read(binding);
-    expect(after.custody.writerAuthority).toBe("RELEASED");
-    expect(after.custody.resolutionStatus).toBe("FENCED");
-    expect(computeWriterLeaseDigest(lease)).toHaveLength(64);
+    expect(after.custody.writerAuthority).toBe("ACTIVE");
+    expect(after.custody.lease?.leaseId).toBe(lease.leaseId);
+    expect(after.custody.currentFencingToken).toBe(lease.fencingToken);
   });
 });
 

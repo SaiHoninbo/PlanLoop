@@ -803,6 +803,7 @@ describe("Engineering Work Status read-only API", () => {
           buildSummary,
           failureReason: null,
           terminalProofDigest,
+          candidateContentDigest,
           evidenceReference: `writer-lease-release:${admission.writerLease.leaseId}:${terminalProofDigest}`,
           terminalAt,
         },

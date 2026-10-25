@@ -79,11 +79,17 @@ export function parseEngineeringWorkStatusReadback(input: unknown): Record<strin
     if (isTerminal !== (terminal !== null)) throw new Error("Invalid engineering work status executionJob terminal state");
     if (terminal !== null) {
       const item = record(terminal, "executionJob.terminalResult");
-      exact(item, ["jobId", "executionRunId", "deviceId", "repositoryId", "repositoryBindingId", "status", "finalHead", "changedPaths", "changedPathsDigest", "testSummary", "buildSummary", "failureReason", "terminalProofDigest", "evidenceReference", "terminalAt"], "executionJob.terminalResult");
+      const terminalResultKeys = ["jobId", "executionRunId", "deviceId", "repositoryId", "repositoryBindingId", "status", "finalHead", "changedPaths", "changedPathsDigest", "testSummary", "buildSummary", "failureReason", "terminalProofDigest", "candidateContentDigest", "evidenceReference", "terminalAt"];
+      exact(item, terminalResultKeys, "executionJob.terminalResult", terminalResultKeys.filter(key => key !== "candidateContentDigest"));
       for (const key of ["jobId", "executionRunId", "deviceId", "repositoryId", "repositoryBindingId", "status", "evidenceReference"]) text(item[key], `executionJob.terminalResult.${key}`);
       if (item.jobId !== job.jobId || item.executionRunId !== job.executionRunId || item.deviceId !== job.deviceId || item.repositoryId !== job.repositoryId || item.repositoryBindingId !== job.repositoryBindingId || item.status !== job.status) throw new Error("Invalid engineering work status executionJob terminal identity");
       if (typeof item.finalHead !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/iu.test(item.finalHead)) throw new Error("Invalid engineering work status executionJob final HEAD");
       for (const key of ["changedPathsDigest", "terminalProofDigest"]) if (typeof item[key] !== "string" || !/^[a-f0-9]{64}$/iu.test(item[key])) throw new Error(`Invalid engineering work status executionJob.${key}`);
+      optionalText(item.candidateContentDigest, "executionJob.terminalResult.candidateContentDigest");
+      if (item.candidateContentDigest !== null && item.candidateContentDigest !== undefined
+        && (typeof item.candidateContentDigest !== "string" || !/^[a-f0-9]{64}$/iu.test(item.candidateContentDigest))) {
+        throw new Error("Invalid engineering work status executionJob.terminalResult.candidateContentDigest");
+      }
       for (const key of ["testSummary", "buildSummary", "failureReason"]) optionalText(item[key], `executionJob.terminalResult.${key}`);
       if (item.changedPaths !== null && (!Array.isArray(item.changedPaths) || item.changedPaths.some(path => typeof path !== "string"))) throw new Error("Invalid engineering work status executionJob changed paths");
       timestamp(item.terminalAt, "executionJob.terminalResult.terminalAt");

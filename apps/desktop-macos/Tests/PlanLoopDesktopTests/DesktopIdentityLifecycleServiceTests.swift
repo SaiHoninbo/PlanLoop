@@ -44,13 +44,30 @@ private final class GitFixtureOutputBuffer: @unchecked Sendable {
 @Suite
 struct DesktopIdentityLifecycleServiceTests {
     private func makeFreshSessionTraceChannel() throws -> (directory: URL, channel: LifecycleTraceFileChannel) {
-        let directory = FileManager.default.temporaryDirectory
+        let packageDirectory = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let directory = packageDirectory
+            .appendingPathComponent(".build", isDirectory: true)
+            .appendingPathComponent("test-traces", isDirectory: true)
             .appendingPathComponent("planloop-fresh-session-trace-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         return (directory, try LifecycleTraceFileChannel(directoryURL: directory))
     }
 
     private func persistedStages(from channel: LifecycleTraceFileChannel) throws -> [String] {
-        try String(contentsOf: channel.fileURL, encoding: .utf8)
+        let fileManager = FileManager.default
+        guard fileManager.fileExists(atPath: channel.fileURL.path) else {
+            let directoryExists = fileManager.fileExists(atPath: channel.directoryURL.path)
+            let directoryContents = (try? fileManager.contentsOfDirectory(atPath: channel.directoryURL.path))?.sorted() ?? []
+            throw NSError(
+                domain: "PlanLoopLifecycleTraceTest",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Lifecycle trace file disappeared before read; parentExists=\(directoryExists), parentEntries=\(directoryContents), path=\(channel.fileURL.path)"],
+            )
+        }
+        return try String(contentsOf: channel.fileURL, encoding: .utf8)
             .split(separator: "\n")
             .compactMap { line in
                 let record = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any]

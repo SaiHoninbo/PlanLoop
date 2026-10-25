@@ -68,6 +68,7 @@ test("engineering work status accepts only a same-identity terminal Job and Run"
     buildSummary: null,
     failureReason: null,
     terminalProofDigest: "c".repeat(64),
+    candidateContentDigest: "f".repeat(64),
     evidenceReference: "writer-lease-release:lease:digest",
     terminalAt,
   };
@@ -87,6 +88,12 @@ test("engineering work status accepts only a same-identity terminal Job and Run"
     terminalResult,
   };
   assert.doesNotThrow(() => parseEngineeringWorkStatusReadback(readback([], executionJob)));
+  const { candidateContentDigest: _candidateContentDigest, ...legacyTerminalResult } = terminalResult;
+  assert.doesNotThrow(() => parseEngineeringWorkStatusReadback(readback([], { ...executionJob, terminalResult: legacyTerminalResult })));
+  for (const candidateContentDigest of ["not-a-digest", "f".repeat(63), "g".repeat(64)]) {
+    const invalid = { ...executionJob, terminalResult: { ...terminalResult, candidateContentDigest } };
+    assert.throws(() => parseEngineeringWorkStatusReadback(readback([], invalid)));
+  }
   const mismatched = { ...executionJob, terminalResult: { ...terminalResult, executionRunId: "33333333-3333-4333-8333-333333333333" } };
   assert.throws(() => parseEngineeringWorkStatusReadback(readback([], mismatched)));
 });
