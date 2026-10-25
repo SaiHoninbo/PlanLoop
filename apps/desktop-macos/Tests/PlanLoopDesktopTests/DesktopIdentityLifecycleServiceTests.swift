@@ -724,9 +724,8 @@ struct DesktopIdentityLifecycleServiceTests {
         let (service, rootURL) = try await startGenesisAuthorizedLifecycle(
             cloud: cloud,
             heartbeatIntervalNanoseconds: 3_600_000_000_000,
-            onHeartbeat: { heartbeatCompletion.markCompleted() },
+            heartbeatCompletionSignal: heartbeatCompletion,
         )
-        try await waitUntil { heartbeatCompletion.completed }
         #expect(heartbeatCompletion.completed)
         defer {
             service.onHeartbeat = nil
@@ -867,9 +866,8 @@ struct DesktopIdentityLifecycleServiceTests {
         let (service, repositoryURL) = try await startGenesisAuthorizedLifecycle(
             cloud: cloud,
             heartbeatIntervalNanoseconds: 3_600_000_000_000,
-            onHeartbeat: { heartbeatCompletion.markCompleted() },
+            heartbeatCompletionSignal: heartbeatCompletion,
         )
-        try await waitUntil { heartbeatCompletion.completed }
         #expect(heartbeatCompletion.completed)
         defer {
             service.onHeartbeat = nil
@@ -1021,9 +1019,8 @@ struct DesktopIdentityLifecycleServiceTests {
         let (service, repositoryURL) = try await startGenesisAuthorizedLifecycle(
             cloud: cloud,
             heartbeatIntervalNanoseconds: 3_600_000_000_000,
-            onHeartbeat: { heartbeatCompletion.markCompleted() },
+            heartbeatCompletionSignal: heartbeatCompletion,
         )
-        try await waitUntil { heartbeatCompletion.completed }
         #expect(heartbeatCompletion.completed)
         defer {
             service.onHeartbeat = nil
@@ -1195,9 +1192,8 @@ struct DesktopIdentityLifecycleServiceTests {
         let (service, repositoryURL) = try await startGenesisAuthorizedLifecycle(
             cloud: cloud,
             heartbeatIntervalNanoseconds: 3_600_000_000_000,
-            onHeartbeat: { heartbeatCompletion.markCompleted() },
+            heartbeatCompletionSignal: heartbeatCompletion,
         )
-        try await waitUntil { heartbeatCompletion.completed }
         #expect(heartbeatCompletion.completed)
         defer {
             service.onHeartbeat = nil
@@ -4134,7 +4130,7 @@ struct DesktopIdentityLifecycleServiceTests {
         cloud: MockLifecycleCloud,
         integrityIdentity: Bool = false,
         heartbeatIntervalNanoseconds: UInt64 = 30_000_000_000,
-        onHeartbeat: (() -> Void)? = nil,
+        heartbeatCompletionSignal: LifecycleHeartbeatCompletionSignal? = nil,
     ) async throws -> (DesktopIdentityLifecycleService, URL) {
         let rootURL = try temporaryRepositoryDirectory()
         let repositoryId = "00000000-0000-4000-8000-000000000021"
@@ -4174,10 +4170,19 @@ struct DesktopIdentityLifecycleServiceTests {
             oauthFactory: { _ in MockLifecycleOAuth() },
             heartbeatIntervalNanoseconds: heartbeatIntervalNanoseconds,
         )
-        service.onHeartbeat = onHeartbeat
+        if let heartbeatCompletionSignal {
+            service.onHeartbeat = { heartbeatCompletionSignal.markCompleted() }
+        }
         service.start(configuration: configuration)
         do {
-            try await waitUntil { service.snapshot.state == .active }
+            try await waitForGenesisAuthority(service: service, cloud: cloud)
+            if let heartbeatCompletionSignal {
+                try await waitForInitialHeartbeatCompletion(
+                    signal: heartbeatCompletionSignal,
+                    service: service,
+                    cloud: cloud,
+                )
+            }
             let freshRoot = RepoRoot(
                 id: root.id,
                 alias: root.alias,
@@ -4898,6 +4903,69 @@ struct DesktopIdentityLifecycleServiceTests {
             try await Task.sleep(nanoseconds: 5_000_000)
         }
         Issue.record("Timed out waiting for lifecycle state")
+    }
+
+    private func waitForGenesisAuthority(
+        service: DesktopIdentityLifecycleService,
+        cloud: MockLifecycleCloud,
+    ) async throws {
+        for _ in 0..<1_000 {
+            if service.snapshot.state == .active, service.currentAuthority != nil {
+                return
+            }
+            if service.snapshot.state == .failed || service.snapshot.state == .revoked {
+                throw lifecycleBootstrapTimeout(service: service, cloud: cloud, reason: "lifecycle failed closed")
+            }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        throw lifecycleBootstrapTimeout(service: service, cloud: cloud, reason: "bounded active-authority wait elapsed")
+    }
+
+    private func waitForInitialHeartbeatCompletion(
+        signal: LifecycleHeartbeatCompletionSignal,
+        service: DesktopIdentityLifecycleService,
+        cloud: MockLifecycleCloud,
+    ) async throws {
+        for _ in 0..<1_000 {
+            if signal.completed {
+                return
+            }
+            if service.snapshot.state == .failed || service.snapshot.state == .revoked {
+                throw lifecycleBootstrapTimeout(service: service, cloud: cloud, reason: "initial heartbeat failed closed")
+            }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        throw lifecycleBootstrapTimeout(
+            service: service,
+            cloud: cloud,
+            reason: "initial heartbeat did not complete before fixture Genesis changed authority",
+        )
+    }
+
+    private func lifecycleBootstrapTimeout(
+        service: DesktopIdentityLifecycleService,
+        cloud: MockLifecycleCloud,
+        reason: String,
+    ) -> NSError {
+        let stages = service.traceEvents.map(\.stage).joined(separator: " > ")
+        let cloudCalls = [
+            "challenge=\(cloud.challengeRequestCount)",
+            "enrollment=\(cloud.enrollmentRequestCount)",
+            "status=\(cloud.statusRequestCount)",
+            "lease=\(cloud.leaseAcquireCount)",
+            "session=\(cloud.createdSessionCount)",
+            "endpoint=\(cloud.endpointRegistrationCount)",
+            "discovery=\(cloud.discoveryCount)",
+            "binding=\(cloud.bindingCount)",
+            "genesis=\(cloud.genesisCallCount)",
+            "readonlyCapability=\(cloud.readonlyCapabilityIssueCount)",
+        ].joined(separator: ",")
+        let description = "Lifecycle fixture did not reach the expected authority boundary: \(reason); state=\(service.snapshot.state); stages=[\(stages)]; cloudCalls=[\(cloudCalls)]"
+        return NSError(
+            domain: "PlanLoopDesktopLifecycleTest",
+            code: 1,
+            userInfo: [NSLocalizedDescriptionKey: description],
+        )
     }
 }
 

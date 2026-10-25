@@ -1488,7 +1488,11 @@ build_bundle() {
   write_info_plist
   sign_local_bundle
   if [[ -n "$SWIFTPM_HANDOFF_RECEIPT" ]]; then
-    verify_swiftpm_build_handoff "$APP_BINARY" >/dev/null
+    # The unsigned executable bytes were matched to the SwiftPM handoff when
+    # write_desktop_build_identity_manifest staged the receipt. Ad-hoc signing
+    # changes the Mach-O signature blob, so revalidate receipt/source identity
+    # here without comparing the now-signed executable to the unsigned digest.
+    verify_swiftpm_build_handoff >/dev/null
   fi
 }
 

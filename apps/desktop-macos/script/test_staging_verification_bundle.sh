@@ -39,6 +39,12 @@ PLIST_JSON="$(plutil -convert json -o - "$INFO_PLIST")"
 BUILD_SCRIPT="$ROOT_DIR/script/build_and_run.sh"
 grep -Fq 'SWIFTPM_HANDOFF_RECEIPT="${PLANLOOP_SWIFTPM_HANDOFF_RECEIPT:-}"' "$BUILD_SCRIPT"
 grep -Fq 'verify_swiftpm_build_handoff "$APP_BINARY" >/dev/null' "$BUILD_SCRIPT"
+BUILD_BUNDLE_BODY="$(sed -n '/^build_bundle() {/,/^}/p' "$BUILD_SCRIPT")"
+grep -Fq 'verify_swiftpm_build_handoff >/dev/null' <<<"$BUILD_BUNDLE_BODY"
+if grep -Fq 'verify_swiftpm_build_handoff "$APP_BINARY"' <<<"$BUILD_BUNDLE_BODY"; then
+  echo "Post-sign Staging verification must not compare signed executable bytes to the unsigned SwiftPM artifact." >&2
+  exit 1
+fi
 if grep -Fq 'compile_with_swiftc_fallback' "$BUILD_SCRIPT"; then
   echo "Staging candidate packaging must not fall back to a partial direct swiftc build." >&2
   exit 1

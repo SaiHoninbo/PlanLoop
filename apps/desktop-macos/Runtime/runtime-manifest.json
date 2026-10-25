@@ -30,17 +30,17 @@
   },
   "planloop_mcp": {
     "source_identity_type": "GIT_EXACT_HEAD",
-    "source_head_context": "a72274bbc154ef2be00f993dc8f43640506c9bab",
+    "source_head_context": "ac0a0a89d39481f37860300354968a6b0d2a6a16",
     "runtime_closure_paths": [
       "components/planloop-mcp",
       "packages/planloop-review-skills",
       "packages/shared-contracts"
     ],
-    "source_commit": "a72274bbc154ef2be00f993dc8f43640506c9bab",
-    "source_tree": "f47834691939e009128e3702ba53dfe461683f9e",
+    "source_commit": "a1b282d9eb5862a6099a6216cb7ef8684779be5a",
+    "source_tree": "0ab0bf51bbdb02a4034aca956b7b138afc4d60f1",
     "package_lock_sha256": "093cd8a5dfbc9063f58512afb4beae9ca34acfd3c294bc2c2a68d7b9c4e1c3fd",
     "artifact_sha256": "46d2700f964a8f1c61334711709bd9b756c2aa008d79a95fb7cc0b5c89e72b8b",
-    "runtime_module_graph_digest": "9f0da3df59b918f170171938c0f6091e10d7b2b0918d5fb4cf84d00e888facd2"
+    "runtime_module_graph_digest": "afef26533b607d12a3151f05756e71603b7b9e86b8a6054fc7621cd3fd177724"
   },
   "shared_contracts": {
     "source_commit": "a2fa2c8074c5188a2ae1e32fa52b716d6aedd10c",
@@ -48,7 +48,7 @@
     "package_lock_sha256": "16365537365ead32cb72f0b9889cfeab5127a6ee9ffc1512f1fc1813399f93ed"
   },
   "review_skills": {
-    "source_commit": "03cc7130e1ea7da1d866378cd381ce1f9a9ffa2f",
+    "source_commit": "9bb0019dabf5b9e29b59c777f63d42ec854620af",
     "source_tree": "c7818fbeff794553b7452008338614e8ad19bfba",
     "package_lock_sha256": "6c827597ab9957f13e2a7b0456d2de4be5e8a6edf5130653311284ba4a991168",
     "artifact_sha256": "fbdbc965f7c6e3dffed2f835b260e917e4694fab2a345a1f4e2d4fe8b715084e",
@@ -56,7 +56,7 @@
   },
   "companion": {
     "source_identity_type": "GIT_EXACT_HEAD",
-    "source_head_context": "a72274bbc154ef2be00f993dc8f43640506c9bab",
+    "source_head_context": "ac0a0a89d39481f37860300354968a6b0d2a6a16",
     "source_commit": "9da1f0596c37303166c684fe9998c6ab7a377a69",
     "source_tree": "4d5075aa31d181765b545622d98cbffb0300871f",
     "package_lock_sha256": "fab9450a293ce4df9dee01084267cd96e616bf6f75438c7c04e3b53d714623a5",
