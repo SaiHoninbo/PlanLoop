@@ -1673,7 +1673,7 @@ struct DesktopIdentityLifecycleServiceTests {
     @Test
     func readonlyCapabilityRenewalRetainsCurrentGrantWhileReplacementIsPending() async throws {
         let cloud = MockLifecycleCloud()
-        cloud.readonlyCapabilityExpiryOffsets = [30, 300]
+        cloud.readonlyCapabilityExpiryOffsets = [75, 300]
         cloud.readonlyCapabilityTokenOverrides = ["initial-capability-token", "replacement-capability-token"]
         let replacementIssueStarted = AsyncTestLatch()
         let allowReplacementIssueToFinish = AsyncTestLatch()
