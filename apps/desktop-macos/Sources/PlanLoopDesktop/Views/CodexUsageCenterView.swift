@@ -108,19 +108,17 @@ private struct CodexUsageCenterSectionView: View {
     let isActive: Bool
     let navigate: (CodexUsageStatusPlanLoopSection) -> Void
 
-    @ViewBuilder
-    var body: some View {
+    var body: AnyView {
         if section == .overview && host.isReadOnlyPreview {
-            ScrollView { CodexUsageReadOnlyOverview(snapshot: projection) }
-        } else {
-            CodexUsageStatusPlanLoopSectionView(
-                host: host,
-                section: section,
-                projection: projection,
-                isActive: isActive,
-                navigate: navigate,
-            )
+            return AnyView(ScrollView { CodexUsageReadOnlyOverview(snapshot: projection) })
         }
+        return AnyView(CodexUsageStatusPlanLoopSectionView(
+            host: host,
+            section: section,
+            projection: projection,
+            isActive: isActive,
+            navigate: navigate,
+        ))
     }
 }
 
