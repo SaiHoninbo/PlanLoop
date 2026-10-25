@@ -218,14 +218,14 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: SaiHoninbo/CodexUsageStatus
-          ref: 2a5fae05dc6c5b60d7542ec27a7fc8ffb295324b
+          ref: 3903332a3134310a394337893e6fdad7d25b843d
           path: paired/CodexUsageStatus
           persist-credentials: false
 
       - name: Verify paired source identity and arm64 runner
         env:
           EXPECTED_PLANLOOP_SHA: ${{ github.sha }}
-          EXPECTED_CODEX_USAGE_STATUS_SHA: 2a5fae05dc6c5b60d7542ec27a7fc8ffb295324b
+          EXPECTED_CODEX_USAGE_STATUS_SHA: 3903332a3134310a394337893e6fdad7d25b843d
         run: |
           set -euo pipefail
           test "$(uname -m)" = arm64
@@ -260,7 +260,7 @@ jobs:
         env:
           PLANLOOP_APP_DIST_DIR: /private/tmp/planloop-ci-app-${{ github.run_id }}-${{ github.run_attempt }}
           EXPECTED_PLANLOOP_SHA: ${{ github.sha }}
-          EXPECTED_CODEX_USAGE_STATUS_SHA: 2a5fae05dc6c5b60d7542ec27a7fc8ffb295324b
+          EXPECTED_CODEX_USAGE_STATUS_SHA: 3903332a3134310a394337893e6fdad7d25b843d
         run: |
           set -euo pipefail
           bash paired/PlanLoop/apps/desktop-macos/script/build_and_run.sh --staging-package

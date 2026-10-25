@@ -38,7 +38,9 @@ struct CodexUsageCenterView: View {
                                     ScrollView { CodexUsageReadOnlyOverview(snapshot: projection.snapshot) }
                                 } else {
                                     CodexUsageStatusPlanLoopSectionView(host: integrationHost, section: section,
-                                                                        projection: projection.snapshot, navigate: navigate)
+                                                                        projection: projection.snapshot,
+                                                                        isActive: selectedSection == section,
+                                                                        navigate: navigate)
                                 }
                             }
                                 .opacity(selectedSection == section ? 1 : 0)
