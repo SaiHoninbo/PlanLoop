@@ -3,6 +3,43 @@ import Foundation
 import Testing
 @testable import PlanLoopDesktop
 
+private actor AsyncTestLatch {
+    private var isReleased = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        guard !isReleased else { return }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+
+    func release() {
+        guard !isReleased else { return }
+        isReleased = true
+        let pending = waiters
+        waiters.removeAll()
+        pending.forEach { $0.resume() }
+    }
+}
+
+private final class GitFixtureOutputBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+
+    func set(_ value: Data) {
+        lock.lock()
+        data = value
+        lock.unlock()
+    }
+
+    func get() -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        return data
+    }
+}
+
 @MainActor
 @Suite
 struct DesktopIdentityLifecycleServiceTests {
@@ -1638,7 +1675,10 @@ struct DesktopIdentityLifecycleServiceTests {
         let cloud = MockLifecycleCloud()
         cloud.readonlyCapabilityExpiryOffsets = [30, 300]
         cloud.readonlyCapabilityTokenOverrides = ["initial-capability-token", "replacement-capability-token"]
-        cloud.readonlyCapabilityIssueDelaysNanoseconds = [2: 250_000_000]
+        let replacementIssueStarted = AsyncTestLatch()
+        let allowReplacementIssueToFinish = AsyncTestLatch()
+        cloud.readonlyCapabilityIssueStartSignal = replacementIssueStarted
+        cloud.readonlyCapabilityIssueCompletionGate = allowReplacementIssueToFinish
         let service = DesktopIdentityLifecycleService(
             identity: FixedLifecycleIdentity(),
             tokenStore: try Self.boundTokenStore(),
@@ -1646,7 +1686,10 @@ struct DesktopIdentityLifecycleServiceTests {
             oauthFactory: { _ in MockLifecycleOAuth() },
             heartbeatIntervalNanoseconds: 10_000_000,
         )
-        defer { service.stop() }
+        defer {
+            service.stop()
+            Task { await allowReplacementIssueToFinish.release() }
+        }
 
         service.start(configuration: Self.configuration())
         try await waitUntil {
@@ -1656,10 +1699,9 @@ struct DesktopIdentityLifecycleServiceTests {
         }
         let initialGrant = try #require(service.currentReadonlyCapabilityGrant())
 
-        try await waitUntil {
-            cloud.readonlyCapabilityIssueCount >= 2
-                && cloud.readonlyCapabilityIssueCompletedCount == 1
-        }
+        await replacementIssueStarted.wait()
+        #expect(cloud.readonlyCapabilityIssueCount == 2)
+        #expect(cloud.readonlyCapabilityIssueCompletedCount == 1)
 
         let retainedWhilePending = try #require(service.currentReadonlyCapabilityGrant())
         #expect(retainedWhilePending.capabilityId == initialGrant.capabilityId)
@@ -1667,6 +1709,7 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(retainedWhilePending.expiresAt == initialGrant.expiresAt)
         #expect(retainedWhilePending.expiresAt > Date())
 
+        await allowReplacementIssueToFinish.release()
         try await waitUntil {
             cloud.readonlyCapabilityIssueCompletedCount >= 2
                 && service.currentReadonlyCapabilityGrant()?.token == "replacement-capability-token"
@@ -4254,11 +4297,92 @@ struct DesktopIdentityLifecycleServiceTests {
     }
 
     private func runGitFixture(_ arguments: [String]) throws -> Data {
-        let result = try GoalGitCustodyLocalGitProcessRunnerV1().run(arguments: arguments)
-        guard result.exitStatus == 0 else {
-            throw GoalGitCustodyLocalCommitAdapterV1Error.gitCommandFailed
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        process.arguments = [
+            "-c", "credential.helper=",
+            "-c", "core.askPass=/usr/bin/false",
+            "-c", "core.fsmonitor=false",
+        ] + arguments
+
+        var environment = ProcessInfo.processInfo.environment
+        environment["GIT_OPTIONAL_LOCKS"] = "0"
+        environment["GIT_TERMINAL_PROMPT"] = "0"
+        environment["GIT_CONFIG_NOSYSTEM"] = "1"
+        environment["GIT_CONFIG_GLOBAL"] = "/dev/null"
+        environment["GIT_ASKPASS"] = "/usr/bin/false"
+        environment["SSH_ASKPASS"] = "/usr/bin/false"
+        environment["GIT_SSH_COMMAND"] = "/usr/bin/ssh -F /dev/null -o BatchMode=yes -o IdentityAgent=none -o IdentitiesOnly=yes -o PubkeyAuthentication=no -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o GSSAPIAuthentication=no"
+        for key in Array(environment.keys) where key.hasPrefix("GIT_CONFIG_") && key != "GIT_CONFIG_NOSYSTEM" && key != "GIT_CONFIG_GLOBAL" {
+            environment.removeValue(forKey: key)
         }
-        return result.standardOutput
+        for key in ["GIT_TRACE", "GIT_TRACE_SETUP", "GIT_TRACE_PACKET", "GIT_CURL_VERBOSE", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"] {
+            environment.removeValue(forKey: key)
+        }
+        process.environment = environment
+
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
+        let stdoutBuffer = GitFixtureOutputBuffer()
+        let stderrBuffer = GitFixtureOutputBuffer()
+        let readers = DispatchGroup()
+        readers.enter()
+        DispatchQueue.global(qos: .utility).async {
+            stdoutBuffer.set(stdoutPipe.fileHandleForReading.readDataToEndOfFile())
+            readers.leave()
+        }
+        readers.enter()
+        DispatchQueue.global(qos: .utility).async {
+            stderrBuffer.set(stderrPipe.fileHandleForReading.readDataToEndOfFile())
+            readers.leave()
+        }
+
+        do {
+            try process.run()
+        } catch {
+            stdoutPipe.fileHandleForWriting.closeFile()
+            stderrPipe.fileHandleForWriting.closeFile()
+            readers.wait()
+            throw NSError(
+                domain: "PlanLoopDesktopTests.GitFixture",
+                code: -1,
+                userInfo: [NSLocalizedDescriptionKey: "git fixture command \(gitFixtureCommandName(arguments)) could not start"],
+            )
+        }
+        process.waitUntilExit()
+        stdoutPipe.fileHandleForWriting.closeFile()
+        stderrPipe.fileHandleForWriting.closeFile()
+        readers.wait()
+
+        guard process.terminationStatus == 0 else {
+            let stderr = sanitizedGitFixtureStderr(stderrBuffer.get())
+            throw NSError(
+                domain: "PlanLoopDesktopTests.GitFixture",
+                code: Int(process.terminationStatus),
+                userInfo: [NSLocalizedDescriptionKey: "git fixture command \(gitFixtureCommandName(arguments)) exited \(process.terminationStatus); stderr: \(stderr.isEmpty ? "<empty>" : stderr)"],
+            )
+        }
+        return stdoutBuffer.get()
+    }
+
+    private func gitFixtureCommandName(_ arguments: [String]) -> String {
+        let commands: Set<String> = ["init", "config", "remote", "commit", "rev-parse", "worktree", "diff", "status", "add"]
+        guard let index = arguments.firstIndex(where: commands.contains) else { return "unknown" }
+        let command = arguments[index]
+        if command == "remote" || command == "worktree" {
+            return "\(command) \(arguments.dropFirst(index + 1).first ?? "unknown")"
+        }
+        return command
+    }
+
+    private func sanitizedGitFixtureStderr(_ data: Data) -> String {
+        var output = String(decoding: data, as: UTF8.self)
+        for pattern in [#"https?://[^\s\"'<>]+"#, #"(?:/Users|/private|/tmp|/var)/[^\s\"'<>]+"#, #"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}"#] {
+            output = output.replacingOccurrences(of: pattern, with: "<redacted>", options: [.regularExpression, .caseInsensitive])
+        }
+        return String(output.trimmingCharacters(in: .whitespacesAndNewlines).prefix(300))
     }
 
     private func makePmAcceptanceReadback(
@@ -4795,6 +4919,8 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
     var readonlyCapabilityIssueFailures: Set<Int> = []
     var readonlyCapabilityIssueDelaysNanoseconds: [Int: UInt64] = [:]
     var readonlyCapabilityIssueCompletedCount = 0
+    var readonlyCapabilityIssueStartSignal: AsyncTestLatch?
+    var readonlyCapabilityIssueCompletionGate: AsyncTestLatch?
     var recordedCapabilityUsageEvents: [DesktopPlatformCapabilityUsageEventV1] = []
     var capabilityUsageEventStarted = false
     var capabilityUsageEventDelayNanoseconds: UInt64 = 0
@@ -4867,16 +4993,23 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
         ttlSeconds: Int?,
     ) async throws -> DesktopReadonlyCapabilityGrant {
         readonlyCapabilityIssueCount += 1
-        if readonlyCapabilityIssueFailures.contains(readonlyCapabilityIssueCount) {
+        let issueNumber = readonlyCapabilityIssueCount
+        if readonlyCapabilityIssueFailures.contains(issueNumber) {
             throw CloudDeviceClientError.invalidResponse
         }
-        if let delay = readonlyCapabilityIssueDelaysNanoseconds[readonlyCapabilityIssueCount] {
+        if issueNumber == 2, let readonlyCapabilityIssueStartSignal {
+            await readonlyCapabilityIssueStartSignal.release()
+        }
+        if issueNumber == 2, let readonlyCapabilityIssueCompletionGate {
+            await readonlyCapabilityIssueCompletionGate.wait()
+        }
+        if let delay = readonlyCapabilityIssueDelaysNanoseconds[issueNumber] {
             try await Task.sleep(nanoseconds: delay)
         }
         readonlyCapabilityIssueCompletedCount += 1
         lastReadonlyCapabilitySessionId = sessionId
         lastReadonlyCapabilityAccessToken = accessToken
-        let issueIndex = readonlyCapabilityIssueCount - 1
+        let issueIndex = issueNumber - 1
         let expiryOffset = readonlyCapabilityExpiryOffsets.indices.contains(issueIndex)
             ? readonlyCapabilityExpiryOffsets[issueIndex]
             : Double(ttlSeconds ?? 300)
@@ -4884,7 +5017,7 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
             ? readonlyCapabilityTokenOverrides[issueIndex]
             : "opaque.readonly-capability-token"
         return DesktopReadonlyCapabilityGrant(
-            capabilityId: "readonly-capability-\(readonlyCapabilityIssueCount)",
+            capabilityId: "readonly-capability-\(issueNumber)",
             sessionId: sessionId,
             token: token,
             scope: .readonlyFilesystem,

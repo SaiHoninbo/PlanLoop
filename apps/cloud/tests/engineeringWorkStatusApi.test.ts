@@ -15,7 +15,7 @@ import { createEngineeringIntent, linkEngineeringIntentGoal } from "../src/engin
 import { admitExecutionAndIssueWriterLease } from "../src/executionAdmissionService.js";
 import { canonicalizeExecutionPlanPayload, executionPlanDigest, executionScopeDigest } from "../src/executionScopeApprovalService.js";
 import { claimPendingEngineeringExecutionJob, persistEngineeringExecutionTerminalResult } from "../src/engineeringExecutionJobService.js";
-import { PrismaWriterLeaseCustodyStore, releaseWriterLease } from "../src/writerLeaseRecoveryService.js";
+import { PrismaWriterLeaseCustodyStore, recordWriterLeaseTerminal, releaseWriterLease, type WriterLeaseIntegrationProofRequest } from "../src/writerLeaseRecoveryService.js";
 import {
   InMemoryControlPlaneStore,
   bindRepository,
@@ -519,7 +519,29 @@ describe("Engineering Work Status read-only API", () => {
       facts: admissionFacts,
       signature: signBytes(null, Buffer.from(canonicalExecutionAdmissionObservationV1Bytes(admissionFacts)), admissionPrivateKey).toString("base64url"),
     };
-    const writerLeaseCustody = new PrismaWriterLeaseCustodyStore(persistenceStore);
+    const writerLeaseCustody = Object.assign(new PrismaWriterLeaseCustodyStore(persistenceStore), {
+      // This API test supplies an exact integration-proof readback at the store boundary. The
+      // dedicated custody tests cover production Prisma evidence reconstruction independently.
+      async readIntegrationProof(request: WriterLeaseIntegrationProofRequest) {
+        return {
+          organizationId: request.organizationId,
+          workspaceId: request.workspaceId,
+          repositoryBindingId: request.repositoryBindingId,
+          goalId: request.goalId,
+          jobId: request.jobId,
+          executionRunId: request.executionRunId,
+          writerLeaseId: request.leaseId,
+          writerEpoch: request.expectedEpoch,
+          writerFencingToken: request.expectedFencingToken,
+          terminalProofDigest: request.terminalProofDigest,
+          candidateContentDigest: request.candidateContentDigest,
+          custodyId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+          revision: request.integrationCustodyRevision,
+          decisionDigest: "d".repeat(64),
+          observedAt: new Date(Date.parse(terminalAt) - 1).toISOString(),
+        };
+      },
+    });
     const admission = await admitExecutionAndIssueWriterLease({
       prisma: persistenceStore,
       writerLeaseCustody,
@@ -558,8 +580,9 @@ describe("Engineering Work Status read-only API", () => {
       testSummary,
       buildSummary,
     })).digest("hex");
+    const candidateContentDigest = createHash("sha256").update("controlled candidate bytes").digest("hex");
     const terminalAt = new Date(issuedAtMs + 1_000).toISOString();
-    const released = await releaseWriterLease(writerLeaseCustody, {
+    await recordWriterLeaseTerminal(writerLeaseCustody, {
       organizationId,
       workspaceId,
       repositoryBindingId,
@@ -573,11 +596,11 @@ describe("Engineering Work Status read-only API", () => {
       terminalAt,
       occurredAt: terminalAt,
       executionStatus: "completed",
+      candidateContentDigest,
       testSummary,
       buildSummary,
       now: Date.parse(terminalAt),
     });
-    expect(released).toMatchObject({ writerAuthority: "RELEASED", lease: { leaseId: admission.writerLease.leaseId, executionRunId: admission.executionRunId } });
     const persistedResult = await persistEngineeringExecutionTerminalResult({
       prisma: persistenceStore,
       writerLeaseCustody,
@@ -595,12 +618,48 @@ describe("Engineering Work Status read-only API", () => {
         changedPaths,
         changedPathsDigest,
         terminalProofDigest,
+        candidateContentDigest,
         testSummary,
         buildSummary,
         failureReason: null,
       },
     });
     expect(persistedResult).toMatchObject({ id: pendingJob.id, executionRunId: admission.executionRunId, status: "COMPLETED" });
+    const released = await releaseWriterLease(writerLeaseCustody, {
+      organizationId,
+      workspaceId,
+      repositoryBindingId,
+      leaseId: admission.writerLease.leaseId,
+      expectedEpoch: admission.writerLease.epoch,
+      expectedFencingToken: admission.writerLease.fencingToken,
+      expectedLeaseDigest: computeWriterLeaseDigest(admission.writerLease),
+      terminalProofDigest,
+      candidateContentDigest,
+      integrationProofRequest: {
+        organizationId,
+        workspaceId,
+        repositoryBindingId,
+        goalId,
+        jobId: pendingJob.id,
+        leaseId: admission.writerLease.leaseId,
+        executionRunId: admission.executionRunId,
+        expectedEpoch: admission.writerLease.epoch,
+        expectedFencingToken: admission.writerLease.fencingToken,
+        expectedLeaseDigest: computeWriterLeaseDigest(admission.writerLease),
+        terminalProofDigest,
+        candidateContentDigest,
+        integrationCustodyRevision: 1,
+      },
+      canonicalHead: repositoryHead,
+      changedPathsDigest,
+      terminalAt,
+      occurredAt: terminalAt,
+      executionStatus: "completed",
+      testSummary,
+      buildSummary,
+      now: Date.parse(terminalAt),
+    });
+    expect(released).toMatchObject({ writerAuthority: "RELEASED", lease: { leaseId: admission.writerLease.leaseId, executionRunId: admission.executionRunId } });
 
     const repoLocalAuthorityPrisma = {
       $transaction: async (callback: (tx: any) => unknown) => callback({
