@@ -1170,7 +1170,17 @@ struct DesktopIdentityLifecycleServiceTests {
     @Test
     func desktopStorePersistsAndRetriesExactSignedCustodyRequestAfterAmbiguousPost() async throws {
         let cloud = MockLifecycleCloudWithExecutionJobs()
-        let (service, repositoryURL) = try await startGenesisAuthorizedLifecycle(cloud: cloud)
+        let (heartbeatStream, heartbeatContinuation) = AsyncStream<Void>.makeStream()
+        let (service, repositoryURL) = try await startGenesisAuthorizedLifecycle(
+            cloud: cloud,
+            heartbeatIntervalNanoseconds: 3_600_000_000_000,
+            onHeartbeat: { heartbeatContinuation.yield(()) },
+        )
+        var heartbeatIterator = heartbeatStream.makeAsyncIterator()
+        _ = await heartbeatIterator.next()
+        #expect(cloud.heartbeatCount > 0)
+        heartbeatContinuation.finish()
+        service.onHeartbeat = nil
         defer {
             service.stop()
             try? FileManager.default.removeItem(at: repositoryURL)
@@ -2798,10 +2808,9 @@ struct DesktopIdentityLifecycleServiceTests {
     @Test
     func lifecycleTraceProvesTaskAndFirstPartyHumanAuthProgression() async throws {
         let cloud = MockLifecycleCloud()
-        let traceDirectory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("planloop-lifecycle-service-trace-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: traceDirectory) }
-        let traceChannel = try LifecycleTraceFileChannel(directoryURL: traceDirectory)
+        let trace = try makeFreshSessionTraceChannel()
+        defer { try? FileManager.default.removeItem(at: trace.directory) }
+        let traceChannel = trace.channel
         let service = DesktopIdentityLifecycleService(
             identity: FixedLifecycleIdentity(),
             tokenStore: BoundMemoryOAuthTokenStore(),
@@ -2827,15 +2836,10 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(stages.contains("oauthAuthorization.started"))
         #expect(stages.contains("oauthAuthorization.completed"))
 
-        let persistedStages = try String(contentsOf: traceChannel.fileURL, encoding: .utf8)
-            .split(separator: "\n")
-            .compactMap { line -> String? in
-                let object = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any]
-                return object?["stage"] as? String
-            }
-        #expect(persistedStages.contains("lifecycleTask.enter"))
-        #expect(persistedStages.contains("run.enter"))
-        #expect(persistedStages.contains("planLoopHumanAuth.ready"))
+        let persistedTraceStages = try persistedStages(from: traceChannel)
+        #expect(persistedTraceStages.contains("lifecycleTask.enter"))
+        #expect(persistedTraceStages.contains("run.enter"))
+        #expect(persistedTraceStages.contains("planLoopHumanAuth.ready"))
 
         service.stop()
     }
