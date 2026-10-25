@@ -30,26 +30,13 @@ struct CodexUsageCenterView: View {
             }
             Divider()
             if let integrationHost {
-                ZStack(alignment: .topLeading) {
-                    ForEach(CodexUsageStatusPlanLoopSection.allCases, id: \.rawValue) { section in
-                        if visitedSections.contains(section) {
-                            Group {
-                                if section == .overview && integrationHost.isReadOnlyPreview {
-                                    ScrollView { CodexUsageReadOnlyOverview(snapshot: projection.snapshot) }
-                                } else {
-                                    CodexUsageStatusPlanLoopSectionView(host: integrationHost, section: section,
-                                                                        projection: projection.snapshot,
-                                                                        isActive: selectedSection == section,
-                                                                        navigate: navigate)
-                                }
-                            }
-                                .opacity(selectedSection == section ? 1 : 0)
-                                .allowsHitTesting(selectedSection == section)
-                                .accessibilityHidden(selectedSection != section)
-                                .zIndex(selectedSection == section ? 1 : 0)
-                        }
-                    }
-                }
+                CodexUsageCenterSectionStackView(
+                    host: integrationHost,
+                    projection: projection.snapshot,
+                    selectedSection: selectedSection,
+                    visitedSections: visitedSections,
+                    navigate: navigate,
+                )
             } else {
                 ContentUnavailableView("尚無可用的用量資料", systemImage: "chart.bar.xaxis",
                                        description: Text("用量服務尚未與此工作階段連接。請至設定檢查資料來源。"))
@@ -79,6 +66,59 @@ struct CodexUsageCenterView: View {
         case .preferences:
             if let openPreferences { openPreferences() }
             else { selectedSection = section; visitedSections.insert(section) }
+        }
+    }
+}
+
+@MainActor
+private struct CodexUsageCenterSectionStackView: View {
+    let host: CodexUsageStatusPlanLoopIntegrationHost
+    let projection: CodexUsageProjectionSnapshot
+    let selectedSection: CodexUsageStatusPlanLoopSection
+    let visitedSections: Set<CodexUsageStatusPlanLoopSection>
+    let navigate: (CodexUsageStatusPlanLoopSection) -> Void
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            ForEach(CodexUsageStatusPlanLoopSection.allCases, id: \.rawValue) { section in
+                if visitedSections.contains(section) {
+                    CodexUsageCenterSectionView(
+                        host: host,
+                        projection: projection,
+                        section: section,
+                        isActive: selectedSection == section,
+                        navigate: navigate,
+                    )
+                    .opacity(selectedSection == section ? 1 : 0)
+                    .allowsHitTesting(selectedSection == section)
+                    .accessibilityHidden(selectedSection != section)
+                    .zIndex(selectedSection == section ? 1 : 0)
+                }
+            }
+        }
+    }
+}
+
+@MainActor
+private struct CodexUsageCenterSectionView: View {
+    let host: CodexUsageStatusPlanLoopIntegrationHost
+    let projection: CodexUsageProjectionSnapshot
+    let section: CodexUsageStatusPlanLoopSection
+    let isActive: Bool
+    let navigate: (CodexUsageStatusPlanLoopSection) -> Void
+
+    @ViewBuilder
+    var body: some View {
+        if section == .overview && host.isReadOnlyPreview {
+            ScrollView { CodexUsageReadOnlyOverview(snapshot: projection) }
+        } else {
+            CodexUsageStatusPlanLoopSectionView(
+                host: host,
+                section: section,
+                projection: projection,
+                isActive: isActive,
+                navigate: navigate,
+            )
         }
     }
 }
