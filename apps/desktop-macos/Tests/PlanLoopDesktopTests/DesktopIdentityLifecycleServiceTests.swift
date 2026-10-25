@@ -1091,6 +1091,11 @@ struct DesktopIdentityLifecycleServiceTests {
             managedCompanionWorkspaceRoot: companionRoot,
         )
         defer { store.stopEverything() }
+        // This test drives both readback attempts explicitly. DesktopStore
+        // also schedules readback and job polling after a confirmed-device
+        // heartbeat; disable that callback so the lifecycle poll cannot race
+        // the controlled responses or make the in-flight guard drop a pass.
+        service.onHeartbeat = nil
 
         await store.refreshPendingGoalGitCustodyPmReadbacks()
         #expect(store.custodyObservationStatus.contains("保留同一 job/run 與 unsigned facts 待下次重試"))
