@@ -70,7 +70,7 @@ struct AcceptedCandidateEscrowLocalReadbackV1 {
     /// Local verifier-only callback. Reuses every E1 admission/readback check;
     /// raw candidate material is not added to a context, DTO, or persistence.
     @MainActor
-    static func withVerifiedBytes<T>(
+    static func withVerifiedBytes<T: Sendable>(
         rootURL: URL,
         terminalContext: DesktopVerifiedTerminalExecutionContext,
         expectedCandidateContentDigest: String,
