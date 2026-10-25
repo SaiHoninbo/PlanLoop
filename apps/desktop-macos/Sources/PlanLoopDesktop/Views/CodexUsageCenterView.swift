@@ -4,6 +4,7 @@ import SwiftUI
 
 /// PlanLoop owns the native layout; the existing donor host continues to own
 /// all usage data, history, account actions, preferences and safety checks.
+@MainActor
 struct CodexUsageCenterView: View {
     @ObservedObject var projection: CodexUsageProjectionProvider
     let integrationHost: CodexUsageStatusPlanLoopIntegrationHost?
