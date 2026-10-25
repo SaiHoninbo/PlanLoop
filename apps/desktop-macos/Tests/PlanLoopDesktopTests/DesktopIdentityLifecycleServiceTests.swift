@@ -703,17 +703,12 @@ struct DesktopIdentityLifecycleServiceTests {
     @Test
     func wrongAuthorityRevisionSkipsPmReadbackAndUnavailablePmReadbackRetriesSameContext() async throws {
         let cloud = MockLifecycleCloudWithExecutionJobs()
-        let (heartbeatStream, heartbeatContinuation) = AsyncStream<Void>.makeStream()
         let (service, rootURL) = try await startGenesisAuthorizedLifecycle(
             cloud: cloud,
             heartbeatIntervalNanoseconds: 3_600_000_000_000,
-            onHeartbeat: { heartbeatContinuation.yield(()) },
         )
-        var heartbeatIterator = heartbeatStream.makeAsyncIterator()
-        _ = await heartbeatIterator.next()
+        try await waitUntil { cloud.heartbeatCount > 0 }
         #expect(cloud.heartbeatCount > 0)
-        heartbeatContinuation.finish()
-        service.onHeartbeat = nil
         defer {
             service.stop()
             try? FileManager.default.removeItem(at: rootURL)
@@ -994,17 +989,12 @@ struct DesktopIdentityLifecycleServiceTests {
     @Test
     func desktopStoreRetriesExact0032JoinWithoutSigningOrPostingAndKeepsUnsignedFacts() async throws {
         let cloud = MockLifecycleCloudWithExecutionJobs()
-        let (heartbeatStream, heartbeatContinuation) = AsyncStream<Void>.makeStream()
         let (service, repositoryURL) = try await startGenesisAuthorizedLifecycle(
             cloud: cloud,
             heartbeatIntervalNanoseconds: 3_600_000_000_000,
-            onHeartbeat: { heartbeatContinuation.yield(()) },
         )
-        var heartbeatIterator = heartbeatStream.makeAsyncIterator()
-        _ = await heartbeatIterator.next()
+        try await waitUntil { cloud.heartbeatCount > 0 }
         #expect(cloud.heartbeatCount > 0)
-        heartbeatContinuation.finish()
-        service.onHeartbeat = nil
         defer {
             service.stop()
             try? FileManager.default.removeItem(at: repositoryURL)
@@ -1170,17 +1160,12 @@ struct DesktopIdentityLifecycleServiceTests {
     @Test
     func desktopStorePersistsAndRetriesExactSignedCustodyRequestAfterAmbiguousPost() async throws {
         let cloud = MockLifecycleCloudWithExecutionJobs()
-        let (heartbeatStream, heartbeatContinuation) = AsyncStream<Void>.makeStream()
         let (service, repositoryURL) = try await startGenesisAuthorizedLifecycle(
             cloud: cloud,
             heartbeatIntervalNanoseconds: 3_600_000_000_000,
-            onHeartbeat: { heartbeatContinuation.yield(()) },
         )
-        var heartbeatIterator = heartbeatStream.makeAsyncIterator()
-        _ = await heartbeatIterator.next()
+        try await waitUntil { cloud.heartbeatCount > 0 }
         #expect(cloud.heartbeatCount > 0)
-        heartbeatContinuation.finish()
-        service.onHeartbeat = nil
         defer {
             service.stop()
             try? FileManager.default.removeItem(at: repositoryURL)
