@@ -204,15 +204,79 @@ jobs:
         run: npm --prefix runtimes/codex-companion test
 
   desktop:
-    name: Desktop Swift contracts
+    name: Desktop Swift tests and verified Staging bundle
     runs-on: macos-15
-    timeout-minutes: 20
+    timeout-minutes: 60
     steps:
-      - name: Check out pull request
+      - name: Check out PlanLoop pull request source
         uses: actions/checkout@v4
+        with:
+          path: paired/PlanLoop
+          persist-credentials: false
 
-      - name: Run Desktop Swift tests
-        run: swift test --package-path apps/desktop-macos
+      - name: Check out pinned CodexUsageStatus dependency
+        uses: actions/checkout@v4
+        with:
+          repository: SaiHoninbo/CodexUsageStatus
+          ref: 2a5fae05dc6c5b60d7542ec27a7fc8ffb295324b
+          path: paired/CodexUsageStatus
+          persist-credentials: false
+
+      - name: Verify paired source identity and arm64 runner
+        env:
+          EXPECTED_PLANLOOP_SHA: ${{ github.sha }}
+          EXPECTED_CODEX_USAGE_STATUS_SHA: 2a5fae05dc6c5b60d7542ec27a7fc8ffb295324b
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          test "$(git -C paired/PlanLoop rev-parse HEAD)" = "$EXPECTED_PLANLOOP_SHA"
+          test "$(git -C paired/CodexUsageStatus rev-parse HEAD)" = "$EXPECTED_CODEX_USAGE_STATUS_SHA"
+
+      - name: Run Desktop Swift tests against the paired repositories
+        run: swift test --package-path paired/PlanLoop/apps/desktop-macos
+
+      - name: Check Staging bundle and handoff source contracts
+        run: |
+          bash paired/PlanLoop/apps/desktop-macos/script/test_staging_verification_bundle.sh
+          python3 paired/PlanLoop/apps/desktop-macos/script/test_verified_swiftpm_build_handoff.py
+
+      - name: Prepare pinned runtime inputs and offline package cache
+        run: bash paired/PlanLoop/apps/desktop-macos/script/prepare_ci_runtime_inputs.sh
+
+      - name: Build and attest the paired SwiftPM artifact
+        run: |
+          set -euo pipefail
+          handoff_output="$(zsh paired/PlanLoop/apps/desktop-macos/script/produce_swiftpm_build_handoff.zsh)"
+          printf '%s\n' "$handoff_output"
+          handoff_dir="$(printf '%s\n' "$handoff_output" | sed -n 's/^SWIFTPM_HANDOFF_DIR=//p')"
+          scratch_dir="$(printf '%s\n' "$handoff_output" | sed -n 's/^SWIFTPM_HANDOFF_SCRATCH=//p')"
+          test -n "$handoff_dir"
+          test -n "$scratch_dir"
+          test -f "$handoff_dir/handoff.json"
+          printf 'PLANLOOP_SWIFTPM_HANDOFF_RECEIPT=%s/handoff.json\n' "$handoff_dir" >> "$GITHUB_ENV"
+          printf 'PLANLOOP_SWIFTPM_SCRATCH_PATH=%s\n' "$scratch_dir" >> "$GITHUB_ENV"
+
+      - name: Package and verify the Staging App Bundle from the attested artifact
+        env:
+          PLANLOOP_APP_DIST_DIR: /private/tmp/planloop-ci-app-${{ github.run_id }}-${{ github.run_attempt }}
+          EXPECTED_PLANLOOP_SHA: ${{ github.sha }}
+          EXPECTED_CODEX_USAGE_STATUS_SHA: 2a5fae05dc6c5b60d7542ec27a7fc8ffb295324b
+        run: |
+          set -euo pipefail
+          bash paired/PlanLoop/apps/desktop-macos/script/build_and_run.sh --staging-package
+          app_bundle="$PLANLOOP_APP_DIST_DIR/PlanLoop Desktop.app"
+          manifest="$app_bundle/Contents/Resources/Runtime/runtime-manifest.json"
+          test -x "$app_bundle/Contents/MacOS/PlanLoopDesktop"
+          jq -e \
+            --arg planloop "$EXPECTED_PLANLOOP_SHA" \
+            --arg donor "$EXPECTED_CODEX_USAGE_STATUS_SHA" \
+            '.desktop.source_commit == $planloop and .codex_usage_status.source_commit == $donor and .swiftpm_build_handoff.artifact_sha256 != null' \
+            "$manifest"
+          codesign --verify --deep --strict --verbose=2 "$app_bundle"
+          printf 'App bundle executable SHA-256: '
+          shasum -a 256 "$app_bundle/Contents/MacOS/PlanLoopDesktop"
+          printf 'Runtime manifest SHA-256: '
+          shasum -a 256 "$manifest"
 
   repository-integrity:
     name: Repository integrity

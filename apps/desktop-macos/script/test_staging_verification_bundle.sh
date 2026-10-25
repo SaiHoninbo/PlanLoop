@@ -36,4 +36,12 @@ PLIST_JSON="$(plutil -convert json -o - "$INFO_PLIST")"
 [[ "$(jq -r '.PlanLoopStagingVerificationCloudURL' <<<"$PLIST_JSON")" == "$STAGING_VERIFICATION_CLOUD_URL" ]]
 [[ "$(jq -r 'has("CFBundleURLTypes")' <<<"$PLIST_JSON")" == "false" ]]
 
-echo "Staging verification bundle metadata test passed."
+BUILD_SCRIPT="$ROOT_DIR/script/build_and_run.sh"
+grep -Fq 'SWIFTPM_HANDOFF_RECEIPT="${PLANLOOP_SWIFTPM_HANDOFF_RECEIPT:-}"' "$BUILD_SCRIPT"
+grep -Fq 'verify_swiftpm_build_handoff "$APP_BINARY" >/dev/null' "$BUILD_SCRIPT"
+if grep -Fq 'compile_with_swiftc_fallback' "$BUILD_SCRIPT"; then
+  echo "Staging candidate packaging must not fall back to a partial direct swiftc build." >&2
+  exit 1
+fi
+
+echo "Staging verification bundle metadata and verified SwiftPM handoff tests passed."

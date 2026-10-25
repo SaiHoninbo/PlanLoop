@@ -28,6 +28,26 @@ if [[ -n "${PLANLOOP_APP_DIST_DIR:-}" ]]; then
     exit 1
   }
 fi
+SWIFTPM_HANDOFF_RECEIPT="${PLANLOOP_SWIFTPM_HANDOFF_RECEIPT:-}"
+SWIFTPM_BUILD_ARGUMENTS=()
+resolved_swiftpm_scratch=""
+if [[ -n "${PLANLOOP_SWIFTPM_SCRATCH_PATH:-}" || "$DIST_DIR" == /private/tmp/* ]]; then
+  requested_swiftpm_scratch="${PLANLOOP_SWIFTPM_SCRATCH_PATH:-$DIST_DIR/.swiftpm-scratch}"
+  [[ "$requested_swiftpm_scratch" == /private/tmp/* ]] || {
+    echo "PLANLOOP_SWIFTPM_SCRATCH_PATH must be under /private/tmp." >&2
+    exit 1
+  }
+  mkdir -p "$requested_swiftpm_scratch"
+  resolved_swiftpm_scratch="$(cd "$requested_swiftpm_scratch" && pwd -P)"
+  [[ "$resolved_swiftpm_scratch" == /private/tmp/* ]] || {
+    echo "PLANLOOP_SWIFTPM_SCRATCH_PATH resolves outside /private/tmp." >&2
+    exit 1
+  }
+  SWIFTPM_BUILD_ARGUMENTS=(--scratch-path "$resolved_swiftpm_scratch")
+fi
+# Packaging controls are consumed by this wrapper and must not leak into
+# SwiftPM plugins or runtime packaging subprocesses.
+unset PLANLOOP_APP_DIST_DIR PLANLOOP_SWIFTPM_SCRATCH_PATH
 APP_BUNDLE="$DIST_DIR/PlanLoop Desktop.app"
 APP_CONTENTS="$APP_BUNDLE/Contents"
 APP_MACOS="$APP_CONTENTS/MacOS"
@@ -134,6 +154,36 @@ fi
 
 sha256_file() {
   shasum -a 256 "$1" | awk '{print $1}'
+}
+
+verify_swiftpm_build_handoff() {
+  [[ -n "$SWIFTPM_HANDOFF_RECEIPT" ]] || {
+    echo "Verified SwiftPM handoff receipt is required for this packaging path." >&2
+    return 1
+  }
+  [[ -n "$resolved_swiftpm_scratch" ]] || {
+    echo "Verified SwiftPM packaging requires an explicit isolated scratch path." >&2
+    return 1
+  }
+  local candidate_binary="${1:-}"
+  local output_mode="${2:-}"
+  local verifier_args=(
+    verify
+    --receipt "$SWIFTPM_HANDOFF_RECEIPT"
+    --planloop-repo "$REPO_DIR"
+    --donor-repo "$ROOT_DIR/../../../CodexUsageStatus"
+    --planloop-package "$ROOT_DIR"
+    --expected-scratch "$resolved_swiftpm_scratch"
+    --producer-script "$ROOT_DIR/script/produce_swiftpm_build_handoff.zsh"
+    --consumer-script "$ROOT_DIR/script/build_and_run.sh"
+  )
+  if [[ -n "$candidate_binary" ]]; then
+    verifier_args+=(--candidate-binary "$candidate_binary")
+  fi
+  if [[ "$output_mode" == "print-binary-path" ]]; then
+    verifier_args+=(--print-binary-path)
+  fi
+  /usr/bin/python3 "$ROOT_DIR/script/verified_swiftpm_build_handoff.py" "${verifier_args[@]}"
 }
 
 compute_runtime_module_graph_digest() {
@@ -664,38 +714,31 @@ verify_runtime_inputs() {
   fi
 }
 
-compile_with_swiftc_fallback() {
-  local sdk_path
-  sdk_path="${PLANLOOP_MACOS_SDK:-$(xcrun --sdk macosx26.5 --show-sdk-path 2>/dev/null || xcrun --sdk macosx --show-sdk-path)}"
-  local module_cache="${TMPDIR:-/tmp}/planloop-desktop-swift-module-cache"
-  local source
-  local swift_sources=()
-  mkdir -p "$module_cache"
-
-  while IFS= read -r source; do
-    swift_sources+=("$source")
-  done < <(find "$ROOT_DIR/Sources/PlanLoopDesktop" -type f -name '*.swift' -print | sort)
-  [[ "${#swift_sources[@]}" -gt 0 ]] || { echo "No Desktop Swift sources found for direct swiftc fallback." >&2; exit 1; }
-
-  swiftc \
-    -sdk "$sdk_path" \
-    -target arm64-apple-macosx14.0 \
-    -module-cache-path "$module_cache" \
-    -o "$APP_BINARY" \
-    "${swift_sources[@]}" \
-    -framework SwiftUI \
-    -framework AppKit \
-    -framework Security
-}
-
 build_desktop_binary() {
   mkdir -p "$APP_MACOS"
-  if swift build -c debug --package-path "$ROOT_DIR"; then
-    cp "$(swift build --show-bin-path --configuration debug --package-path "$ROOT_DIR")/$APP_NAME" "$APP_BINARY"
-  else
-    echo "SwiftPM unavailable; using direct swiftc fallback with the installed macOS SDK." >&2
-    compile_with_swiftc_fallback
+  if [[ -n "$SWIFTPM_HANDOFF_RECEIPT" ]]; then
+    local verified_swiftpm_binary expected_binary_sha
+    verified_swiftpm_binary="$(verify_swiftpm_build_handoff "" print-binary-path)"
+    cp "$verified_swiftpm_binary" "$APP_BINARY"
+    expected_binary_sha="$(jq -er '.artifact.sha256' "$SWIFTPM_HANDOFF_RECEIPT")"
+    [[ "$(sha256_file "$APP_BINARY")" == "$expected_binary_sha" ]] || {
+      echo "Copied Desktop executable differs from the verified SwiftPM handoff." >&2
+      return 1
+    }
+    chmod +x "$APP_BINARY"
+    return 0
   fi
+  if ! swift build -c debug --package-path "$ROOT_DIR" "${SWIFTPM_BUILD_ARGUMENTS[@]}"; then
+    echo "SwiftPM failed; refusing to create an incomplete Desktop candidate without its declared package dependencies." >&2
+    return 1
+  fi
+  local swift_bin_path
+  swift_bin_path="$(swift build --show-bin-path --configuration debug --package-path "$ROOT_DIR" "${SWIFTPM_BUILD_ARGUMENTS[@]}")"
+  [[ -x "$swift_bin_path/$APP_NAME" ]] || {
+    echo "SwiftPM completed without the expected Desktop executable; refusing to create an incomplete candidate." >&2
+    return 1
+  }
+  cp "$swift_bin_path/$APP_NAME" "$APP_BINARY"
   chmod +x "$APP_BINARY"
 }
 
@@ -952,6 +995,68 @@ write_staged_codex_runtime_manifest() {
 write_desktop_build_identity_manifest() {
   local destination="$APP_RESOURCES/runtime-manifest.json"
   local temporary="$destination.tmp"
+  if [[ -n "$SWIFTPM_HANDOFF_RECEIPT" ]]; then
+    verify_swiftpm_build_handoff "$APP_BINARY" >/dev/null
+    local receipt_json
+    receipt_json="$(cat "$SWIFTPM_HANDOFF_RECEIPT")"
+    jq \
+      --argjson receipt "$receipt_json" \
+      '.desktop = {
+        source_commit: $receipt.sources.planloop.commit,
+        source_tree: $receipt.sources.planloop.tree,
+        source_content_sha256: $receipt.sources.planloop.swift_package.content_sha256,
+        package_manifest_sha256: $receipt.sources.planloop.swift_package.package_manifest_sha256,
+        package_resolved_sha256: $receipt.sources.planloop.swift_package.package_resolved_sha256,
+        working_tree_status_sha256: $receipt.sources.planloop.status_sha256,
+        dirty_path_count: $receipt.sources.planloop.status_entry_count,
+        staged_diff_sha256: $receipt.sources.planloop.staged_diff_sha256,
+        worktree_diff_sha256: $receipt.sources.planloop.worktree_diff_sha256,
+        head_to_worktree_diff_sha256: $receipt.sources.planloop.head_to_worktree_diff_sha256
+      }
+      | .codex_usage_status = {
+        source_commit: $receipt.sources.codex_usage_status.commit,
+        source_tree: $receipt.sources.codex_usage_status.tree,
+        source_content_sha256: $receipt.sources.codex_usage_status.swift_package.content_sha256,
+        package_manifest_sha256: $receipt.sources.codex_usage_status.swift_package.package_manifest_sha256,
+        package_resolved_sha256: $receipt.sources.codex_usage_status.swift_package.package_resolved_sha256,
+        working_tree_status_sha256: $receipt.sources.codex_usage_status.status_sha256,
+        dirty_path_count: $receipt.sources.codex_usage_status.status_entry_count,
+        staged_diff_sha256: $receipt.sources.codex_usage_status.staged_diff_sha256,
+        worktree_diff_sha256: $receipt.sources.codex_usage_status.worktree_diff_sha256,
+        head_to_worktree_diff_sha256: $receipt.sources.codex_usage_status.head_to_worktree_diff_sha256
+      }
+      | .swiftpm_build_handoff = {
+        handoff_id: $receipt.handoff_id,
+        artifact_sha256: $receipt.artifact.sha256,
+        artifact_size_bytes: $receipt.artifact.size_bytes,
+        architectures: $receipt.artifact.architectures,
+        package_path: $receipt.build.package_path,
+        scratch_path: $receipt.build.scratch_path,
+        build_log_sha256: $receipt.build.log_sha256,
+        swift_path: $receipt.producer.toolchain.swift_path,
+        swift_sha256: $receipt.producer.toolchain.swift_sha256,
+        swift_version: $receipt.producer.toolchain.swift_version,
+        producer_script_sha256: $receipt.producer.script_sha256,
+        consumer_script_sha256: $receipt.producer.consumer_script_sha256
+      }' \
+      "$destination" > "$temporary"
+    mv "$temporary" "$destination"
+    jq -e \
+      --argjson receipt "$receipt_json" \
+      '.desktop.source_commit == $receipt.sources.planloop.commit
+        and .desktop.source_tree == $receipt.sources.planloop.tree
+        and .desktop.source_content_sha256 == $receipt.sources.planloop.swift_package.content_sha256
+        and .codex_usage_status.source_commit == $receipt.sources.codex_usage_status.commit
+        and .codex_usage_status.source_tree == $receipt.sources.codex_usage_status.tree
+        and .codex_usage_status.source_content_sha256 == $receipt.sources.codex_usage_status.swift_package.content_sha256
+        and .swiftpm_build_handoff.handoff_id == $receipt.handoff_id
+        and .swiftpm_build_handoff.artifact_sha256 == $receipt.artifact.sha256' \
+      "$destination" >/dev/null || {
+      echo "Dual-repository SwiftPM handoff manifest readback mismatch." >&2
+      exit 1
+    }
+    return 0
+  fi
   local desktop_status source_commit source_tree
   desktop_status="$(git -C "$REPO_DIR" status --short --untracked-files=all -- apps/desktop-macos)"
   [[ -z "$desktop_status" ]] || {
@@ -1382,6 +1487,9 @@ build_bundle() {
   stage_runtime
   write_info_plist
   sign_local_bundle
+  if [[ -n "$SWIFTPM_HANDOFF_RECEIPT" ]]; then
+    verify_swiftpm_build_handoff "$APP_BINARY" >/dev/null
+  fi
 }
 
 open_app() {
