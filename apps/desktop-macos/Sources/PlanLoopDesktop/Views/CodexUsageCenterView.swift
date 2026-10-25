@@ -108,20 +108,23 @@ private struct CodexUsageCenterSectionView: View {
     let isActive: Bool
     let navigate: (CodexUsageStatusPlanLoopSection) -> Void
 
-    var body: AnyView {
+    @ViewBuilder
+    var body: some View {
         if section == .overview && host.isReadOnlyPreview {
-            return AnyView(ScrollView { CodexUsageReadOnlyOverview(snapshot: projection) })
+            ScrollView { CodexUsageReadOnlyOverview(snapshot: projection) }
+        } else {
+            CodexUsageStatusPlanLoopSectionView(
+                host: host,
+                section: section,
+                projection: projection,
+                isActive: isActive,
+                navigate: navigate,
+            )
         }
-        return AnyView(CodexUsageStatusPlanLoopSectionView(
-            host: host,
-            section: section,
-            projection: projection,
-            isActive: isActive,
-            navigate: navigate,
-        ))
     }
 }
 
+@MainActor
 struct CodexUsageSettingsSectionView: View {
     @ObservedObject var projection: CodexUsageProjectionProvider
     let integrationHost: CodexUsageStatusPlanLoopIntegrationHost?
@@ -139,7 +142,10 @@ struct CodexUsageSettingsSectionView: View {
             } else {
                 ContentUnavailableView("用量服務尚未就緒", systemImage: "chart.bar.xaxis",
                                        description: Text("目前沒有與此工作階段綁定的用量服務。"))
-                Toggle("追蹤 Codex 焦點", isOn: Binding(get: { hudController.trackingEnabled }, set: hudController.setTrackingEnabled))
+                Toggle("追蹤 Codex 焦點", isOn: Binding(
+                    get: { hudController.trackingEnabled },
+                    set: { isEnabled in hudController.setTrackingEnabled(isEnabled) },
+                ))
                 Button(hudController.isHUDVisible ? "隱藏 HUD" : "顯示 HUD") { hudController.toggleVisibility() }
                     .buttonStyle(PlanLoopSecondaryButtonStyle())
             }
