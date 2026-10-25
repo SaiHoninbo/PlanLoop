@@ -703,7 +703,17 @@ struct DesktopIdentityLifecycleServiceTests {
     @Test
     func wrongAuthorityRevisionSkipsPmReadbackAndUnavailablePmReadbackRetriesSameContext() async throws {
         let cloud = MockLifecycleCloudWithExecutionJobs()
-        let (service, rootURL) = try await startGenesisAuthorizedLifecycle(cloud: cloud)
+        let (heartbeatStream, heartbeatContinuation) = AsyncStream<Void>.makeStream()
+        let (service, rootURL) = try await startGenesisAuthorizedLifecycle(
+            cloud: cloud,
+            heartbeatIntervalNanoseconds: 3_600_000_000_000,
+            onHeartbeat: { heartbeatContinuation.yield(()) },
+        )
+        var heartbeatIterator = heartbeatStream.makeAsyncIterator()
+        _ = await heartbeatIterator.next()
+        #expect(cloud.heartbeatCount > 0)
+        heartbeatContinuation.finish()
+        service.onHeartbeat = nil
         defer {
             service.stop()
             try? FileManager.default.removeItem(at: rootURL)
@@ -984,7 +994,17 @@ struct DesktopIdentityLifecycleServiceTests {
     @Test
     func desktopStoreRetriesExact0032JoinWithoutSigningOrPostingAndKeepsUnsignedFacts() async throws {
         let cloud = MockLifecycleCloudWithExecutionJobs()
-        let (service, repositoryURL) = try await startGenesisAuthorizedLifecycle(cloud: cloud)
+        let (heartbeatStream, heartbeatContinuation) = AsyncStream<Void>.makeStream()
+        let (service, repositoryURL) = try await startGenesisAuthorizedLifecycle(
+            cloud: cloud,
+            heartbeatIntervalNanoseconds: 3_600_000_000_000,
+            onHeartbeat: { heartbeatContinuation.yield(()) },
+        )
+        var heartbeatIterator = heartbeatStream.makeAsyncIterator()
+        _ = await heartbeatIterator.next()
+        #expect(cloud.heartbeatCount > 0)
+        heartbeatContinuation.finish()
+        service.onHeartbeat = nil
         defer {
             service.stop()
             try? FileManager.default.removeItem(at: repositoryURL)
@@ -1091,11 +1111,10 @@ struct DesktopIdentityLifecycleServiceTests {
             managedCompanionWorkspaceRoot: companionRoot,
         )
         defer { store.stopEverything() }
-        // This test drives both readback attempts explicitly. DesktopStore
-        // also schedules readback and job polling after a confirmed-device
-        // heartbeat; disable that callback so the lifecycle poll cannot race
-        // the controlled responses or make the in-flight guard drop a pass.
-        service.onHeartbeat = nil
+        // This test drives both readback attempts explicitly. The initial
+        // lifecycle heartbeat was observed before constructing DesktopStore,
+        // and the long interval keeps automatic polling out of this controlled
+        // readback sequence.
 
         await store.refreshPendingGoalGitCustodyPmReadbacks()
         #expect(store.custodyObservationStatus.contains("保留同一 job/run 與 unsigned facts 待下次重試"))
@@ -4091,6 +4110,8 @@ struct DesktopIdentityLifecycleServiceTests {
     private func startGenesisAuthorizedLifecycle(
         cloud: MockLifecycleCloud,
         integrityIdentity: Bool = false,
+        heartbeatIntervalNanoseconds: UInt64 = 30_000_000_000,
+        onHeartbeat: (() -> Void)? = nil,
     ) async throws -> (DesktopIdentityLifecycleService, URL) {
         let rootURL = try temporaryRepositoryDirectory()
         let repositoryId = "00000000-0000-4000-8000-000000000021"
@@ -4128,8 +4149,9 @@ struct DesktopIdentityLifecycleServiceTests {
             tokenStore: try Self.boundTokenStore(organizationId: configuration.organizationId),
             cloudFactory: { _, _ in cloud },
             oauthFactory: { _ in MockLifecycleOAuth() },
-            heartbeatIntervalNanoseconds: 30_000_000_000,
+            heartbeatIntervalNanoseconds: heartbeatIntervalNanoseconds,
         )
+        service.onHeartbeat = onHeartbeat
         service.start(configuration: configuration)
         do {
             try await waitUntil { service.snapshot.state == .active }
