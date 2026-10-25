@@ -15,7 +15,7 @@ import { createEngineeringIntent, linkEngineeringIntentGoal } from "../src/engin
 import { admitExecutionAndIssueWriterLease } from "../src/executionAdmissionService.js";
 import { canonicalizeExecutionPlanPayload, executionPlanDigest, executionScopeDigest } from "../src/executionScopeApprovalService.js";
 import { claimPendingEngineeringExecutionJob, persistEngineeringExecutionTerminalResult } from "../src/engineeringExecutionJobService.js";
-import { PrismaWriterLeaseCustodyStore, recordWriterLeaseTerminal, releaseWriterLease, type WriterLeaseIntegrationProofRequest } from "../src/writerLeaseRecoveryService.js";
+import { PrismaWriterLeaseCustodyStore, recordWriterLeaseTerminal, releaseWriterLease, type WriterLeaseCustodyScope, type WriterLeaseIntegrationProofRequest, type WriterLeaseLedgerStore } from "../src/writerLeaseRecoveryService.js";
 import {
   InMemoryControlPlaneStore,
   bindRepository,
@@ -519,27 +519,32 @@ describe("Engineering Work Status read-only API", () => {
       facts: admissionFacts,
       signature: signBytes(null, Buffer.from(canonicalExecutionAdmissionObservationV1Bytes(admissionFacts)), admissionPrivateKey).toString("base64url"),
     };
+    const readIntegrationProof = async (request: WriterLeaseIntegrationProofRequest) => ({
+      organizationId: request.organizationId,
+      workspaceId: request.workspaceId,
+      repositoryBindingId: request.repositoryBindingId,
+      goalId: request.goalId,
+      jobId: request.jobId,
+      executionRunId: request.executionRunId,
+      writerLeaseId: request.leaseId,
+      writerEpoch: request.expectedEpoch,
+      writerFencingToken: request.expectedFencingToken,
+      terminalProofDigest: request.terminalProofDigest,
+      candidateContentDigest: request.candidateContentDigest,
+      custodyId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+      revision: request.integrationCustodyRevision,
+      decisionDigest: "d".repeat(64),
+      observedAt: new Date(Date.parse(terminalAt) - 1).toISOString(),
+    });
     const writerLeaseCustody = Object.assign(new PrismaWriterLeaseCustodyStore(persistenceStore), {
-      // This API test supplies an exact integration-proof readback at the store boundary. The
-      // dedicated custody tests cover production Prisma evidence reconstruction independently.
-      async readIntegrationProof(request: WriterLeaseIntegrationProofRequest) {
-        return {
-          organizationId: request.organizationId,
-          workspaceId: request.workspaceId,
-          repositoryBindingId: request.repositoryBindingId,
-          goalId: request.goalId,
-          jobId: request.jobId,
-          executionRunId: request.executionRunId,
-          writerLeaseId: request.leaseId,
-          writerEpoch: request.expectedEpoch,
-          writerFencingToken: request.expectedFencingToken,
-          terminalProofDigest: request.terminalProofDigest,
-          candidateContentDigest: request.candidateContentDigest,
-          custodyId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
-          revision: request.integrationCustodyRevision,
-          decisionDigest: "d".repeat(64),
-          observedAt: new Date(Date.parse(terminalAt) - 1).toISOString(),
-        };
+      // This API test supplies an exact integration-proof readback at the transaction store boundary.
+      // Dedicated custody tests cover production Prisma evidence reconstruction independently.
+      readIntegrationProof,
+      async withScopeLock<T>(_scope: WriterLeaseCustodyScope, work: (store: WriterLeaseLedgerStore) => Promise<T>): Promise<T> {
+        return persistenceStore.$transaction(async (tx: any) => work(Object.assign(
+          new PrismaWriterLeaseCustodyStore(tx as never),
+          { readIntegrationProof },
+        )));
       },
     });
     const admission = await admitExecutionAndIssueWriterLease({
