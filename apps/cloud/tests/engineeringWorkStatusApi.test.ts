@@ -15,7 +15,7 @@ import { createEngineeringIntent, linkEngineeringIntentGoal } from "../src/engin
 import { admitExecutionAndIssueWriterLease } from "../src/executionAdmissionService.js";
 import { canonicalizeExecutionPlanPayload, executionPlanDigest, executionScopeDigest } from "../src/executionScopeApprovalService.js";
 import { claimPendingEngineeringExecutionJob, persistEngineeringExecutionTerminalResult } from "../src/engineeringExecutionJobService.js";
-import { PrismaWriterLeaseCustodyStore, releaseWriterLease } from "../src/writerLeaseRecoveryService.js";
+import { PrismaWriterLeaseCustodyStore, recordWriterLeaseTerminal, releaseWriterLease } from "../src/writerLeaseRecoveryService.js";
 import {
   InMemoryControlPlaneStore,
   bindRepository,
@@ -559,7 +559,7 @@ describe("Engineering Work Status read-only API", () => {
       buildSummary,
     })).digest("hex");
     const terminalAt = new Date(issuedAtMs + 1_000).toISOString();
-    const released = await releaseWriterLease(writerLeaseCustody, {
+    const terminalRecord = await recordWriterLeaseTerminal(writerLeaseCustody, {
       organizationId,
       workspaceId,
       repositoryBindingId,
@@ -577,7 +577,27 @@ describe("Engineering Work Status read-only API", () => {
       buildSummary,
       now: Date.parse(terminalAt),
     });
-    expect(released).toMatchObject({ writerAuthority: "RELEASED", lease: { leaseId: admission.writerLease.leaseId, executionRunId: admission.executionRunId } });
+    expect(terminalRecord).toMatchObject({ writerAuthority: "ACTIVE", resolutionStatus: "ACTIVE", lease: { leaseId: admission.writerLease.leaseId, executionRunId: admission.executionRunId } });
+    await expect(releaseWriterLease(writerLeaseCustody, {
+      organizationId,
+      workspaceId,
+      repositoryBindingId,
+      leaseId: admission.writerLease.leaseId,
+      expectedEpoch: admission.writerLease.epoch,
+      expectedFencingToken: admission.writerLease.fencingToken,
+      expectedLeaseDigest: computeWriterLeaseDigest(admission.writerLease),
+      terminalProofDigest,
+      canonicalHead: repositoryHead,
+      changedPathsDigest,
+      terminalAt,
+      occurredAt: terminalAt,
+      executionStatus: "completed",
+      testSummary,
+      buildSummary,
+      now: Date.parse(terminalAt),
+    })).rejects.toMatchObject({ code: "WRITER_LEASE_INTEGRATION_CANDIDATE_REQUIRED" });
+    const eventsAfterRejectedRelease = await writerLeaseCustody.listEvents({ organizationId, workspaceId, repositoryBindingId });
+    expect(eventsAfterRejectedRelease.some(event => event.action === "WRITER_LEASE_RELEASED")).toBe(false);
     const persistedResult = await persistEngineeringExecutionTerminalResult({
       prisma: persistenceStore,
       writerLeaseCustody,
@@ -739,11 +759,10 @@ describe("Engineering Work Status read-only API", () => {
           buildSummary,
           failureReason: null,
           terminalProofDigest,
-          evidenceReference: `writer-lease-release:${admission.writerLease.leaseId}:${terminalProofDigest}`,
+          evidenceReference: `writer-lease-terminal:${admission.writerLease.leaseId}:${terminalProofDigest}`,
           terminalAt,
         },
       });
-
       const requiredCloudRequests = [
         "POST /v1/control-access/exchange",
         "POST /v1/control-capabilities/introspect",
