@@ -677,11 +677,15 @@ struct DesktopIdentityLifecycleServiceTests {
         }
         store.retainVerifiedTerminalExecutionContext(staleRevisionContext)
         guard FileManager.default.fileExists(atPath: queueURL.path) else {
-            Issue.record("Queue file was not created after stale-revision retain: \(store.custodyObservationStatus)")
+            Issue.record("Queue file was not created after stale-revision retain at \(queueURL.path): \(store.custodyObservationStatus)")
             return
         }
         await store.refreshPendingGoalGitCustodyPmReadbacks()
         #expect(cloud.pmAcceptanceReadbackRequestCount == 0)
+        guard FileManager.default.fileExists(atPath: queueURL.path) else {
+            Issue.record("Queue file disappeared after stale-revision PM refresh at \(queueURL.path): \(store.custodyObservationStatus)")
+            return
+        }
         #expect(try JSONDecoder().decode([DesktopPendingGoalGitCustodyReadback].self, from: Data(contentsOf: queueURL)).first?.terminalContext == staleRevisionContext)
 
         let exactContext = makeTerminalContext(authority: authority)
@@ -691,13 +695,17 @@ struct DesktopIdentityLifecycleServiceTests {
         }
         store.retainVerifiedTerminalExecutionContext(exactContext)
         guard FileManager.default.fileExists(atPath: queueURL.path) else {
-            Issue.record("Queue file was not created after exact-revision retain: \(store.custodyObservationStatus)")
+            Issue.record("Queue file was not created after exact-revision retain at \(queueURL.path): \(store.custodyObservationStatus)")
             return
         }
         let retainedBytes = try Data(contentsOf: queueURL)
         cloud.pmAcceptanceReadbackError = CloudDeviceClientError.invalidResponse
         await store.refreshPendingGoalGitCustodyPmReadbacks()
         #expect(cloud.pmAcceptanceReadbackRequestCount == 1)
+        guard FileManager.default.fileExists(atPath: queueURL.path) else {
+            Issue.record("Queue file disappeared after unavailable PM refresh at \(queueURL.path): \(store.custodyObservationStatus)")
+            return
+        }
         #expect(try Data(contentsOf: queueURL) == retainedBytes)
         #expect(store.custodyObservationStatus.contains("保留"))
 
@@ -705,6 +713,10 @@ struct DesktopIdentityLifecycleServiceTests {
         cloud.pmAcceptanceReadback = makePmAcceptanceReadback(for: exactContext)
         await store.refreshPendingGoalGitCustodyPmReadbacks()
         #expect(cloud.pmAcceptanceReadbackRequestCount == 2)
+        guard FileManager.default.fileExists(atPath: queueURL.path) else {
+            Issue.record("Queue file disappeared after accepted PM refresh at \(queueURL.path): \(store.custodyObservationStatus)")
+            return
+        }
         #expect(cloud.pmAcceptanceJobId == exactContext.engineeringExecutionJobId)
         #expect(cloud.pmAcceptanceRunId == exactContext.executionRunId)
         #expect(try Data(contentsOf: queueURL) == retainedBytes)
@@ -800,7 +812,7 @@ struct DesktopIdentityLifecycleServiceTests {
     @Test
     func acceptedEscrowProductCallerBuildsFromRetainedE1AndNeverPersistsCandidateBytes() async throws {
         let cloud = MockLifecycleCloudWithExecutionJobs()
-        let (service, repositoryURL) = try await startGenesisAuthorizedLifecycle(cloud: cloud)
+        let (service, repositoryURL) = try await startGenesisAuthorizedLifecycle(cloud: cloud, integrityIdentity: true)
         defer {
             service.stop()
             try? FileManager.default.removeItem(at: repositoryURL)
@@ -835,6 +847,10 @@ struct DesktopIdentityLifecycleServiceTests {
             changedPathsDigest: changedPathsDigest,
             candidateContentDigest: candidateDigest,
         )
+        guard context.isValid else {
+            Issue.record("Accepted-escrow terminal context is invalid")
+            return
+        }
         let localCandidate = try writeAcceptedCandidateE1Fixture(
             rootURL: candidateRoot,
             context: context,
@@ -922,12 +938,20 @@ struct DesktopIdentityLifecycleServiceTests {
         )
         defer { store.stopEverything() }
         store.retainVerifiedTerminalExecutionContext(context)
+        guard FileManager.default.fileExists(atPath: queueURL.path) else {
+            Issue.record("Accepted-escrow queue file missing after retain at \(queueURL.path): \(store.custodyObservationStatus)")
+            return
+        }
         let retainedBeforeReadback = try Data(contentsOf: queueURL)
         let retainedRecords = try JSONDecoder().decode([DesktopPendingGoalGitCustodyReadback].self, from: retainedBeforeReadback)
         #expect(retainedRecords.first?.terminalContext.repositoryObservation == context.repositoryObservation)
         #expect(retainedRecords.first?.terminalContext.workspaceObservation == context.workspaceObservation)
 
         await store.refreshPendingGoalGitCustodyPmReadbacks()
+        guard FileManager.default.fileExists(atPath: queueURL.path) else {
+            Issue.record("Accepted-escrow queue file missing after PM refresh at \(queueURL.path): \(store.custodyObservationStatus)")
+            return
+        }
 
         #expect(cloud.pmAcceptanceReadbackRequestCount == 2)
         #expect(cloud.pmAcceptanceJobId == context.engineeringExecutionJobId)
@@ -946,7 +970,7 @@ struct DesktopIdentityLifecycleServiceTests {
     @Test
     func desktopStoreRetriesExact0032JoinWithoutSigningOrPostingAndKeepsUnsignedFacts() async throws {
         let cloud = MockLifecycleCloudWithExecutionJobs()
-        let (service, repositoryURL) = try await startGenesisAuthorizedLifecycle(cloud: cloud)
+        let (service, repositoryURL) = try await startGenesisAuthorizedLifecycle(cloud: cloud, integrityIdentity: true)
         defer {
             service.stop()
             try? FileManager.default.removeItem(at: repositoryURL)
@@ -981,6 +1005,10 @@ struct DesktopIdentityLifecycleServiceTests {
             changedPathsDigest: changedPathsDigest,
             candidateContentDigest: candidateDigest,
         )
+        guard context.isValid else {
+            Issue.record("0032 retry terminal context is invalid")
+            return
+        }
         let localCandidate = try writeAcceptedCandidateE1Fixture(
             rootURL: candidateRoot,
             context: context,
@@ -1055,6 +1083,10 @@ struct DesktopIdentityLifecycleServiceTests {
         defer { store.stopEverything() }
 
         await store.refreshPendingGoalGitCustodyPmReadbacks()
+        guard FileManager.default.fileExists(atPath: queueURL.path) else {
+            Issue.record("0032 retry queue file missing after PM refresh at \(queueURL.path): \(store.custodyObservationStatus)")
+            return
+        }
         #expect(store.custodyObservationStatus.contains("保留同一 job/run 與 unsigned facts 待下次重試"))
         #expect(cloud.pmAcceptanceReadbackRequestCount == 2)
         #expect(cloud.acceptedEscrowComposeRequestCount == 1)
@@ -1076,6 +1108,10 @@ struct DesktopIdentityLifecycleServiceTests {
             )),
         )
         await store.refreshPendingGoalGitCustodyPmReadbacks()
+        guard FileManager.default.fileExists(atPath: queueURL.path) else {
+            Issue.record("0032 retry queue file missing after admission refresh at \(queueURL.path): \(store.custodyObservationStatus)")
+            return
+        }
 
         #expect(store.custodyObservationStatus.contains("Fresh authenticated COMMIT_ELIGIBLE readback 未通過"))
         #expect(store.custodyObservationStatus.contains("未執行本機 commit"))
@@ -1108,7 +1144,7 @@ struct DesktopIdentityLifecycleServiceTests {
     @Test
     func desktopStorePersistsAndRetriesExactSignedCustodyRequestAfterAmbiguousPost() async throws {
         let cloud = MockLifecycleCloudWithExecutionJobs()
-        let (service, repositoryURL) = try await startGenesisAuthorizedLifecycle(cloud: cloud)
+        let (service, repositoryURL) = try await startGenesisAuthorizedLifecycle(cloud: cloud, integrityIdentity: true)
         defer {
             service.stop()
             try? FileManager.default.removeItem(at: repositoryURL)
@@ -1143,6 +1179,10 @@ struct DesktopIdentityLifecycleServiceTests {
             changedPathsDigest: changedPathsDigest,
             candidateContentDigest: candidateDigest,
         )
+        guard context.isValid else {
+            Issue.record("Custody-retry terminal context is invalid")
+            return
+        }
         let localCandidate = try writeAcceptedCandidateE1Fixture(
             rootURL: candidateRoot,
             context: context,
@@ -1203,8 +1243,16 @@ struct DesktopIdentityLifecycleServiceTests {
         )
         defer { store.stopEverything() }
         store.retainVerifiedTerminalExecutionContext(context)
+        guard FileManager.default.fileExists(atPath: queueURL.path) else {
+            Issue.record("Custody-retry queue file missing after retain at \(queueURL.path): \(store.custodyObservationStatus)")
+            return
+        }
 
         await store.refreshPendingGoalGitCustodyPmReadbacks()
+        guard FileManager.default.fileExists(atPath: queueURL.path) else {
+            Issue.record("Custody-retry queue file missing after PM refresh at \(queueURL.path): \(store.custodyObservationStatus)")
+            return
+        }
 
         #expect(cloud.externalAdmissionReadbackRequestCount == 1)
         #expect(cloud.custodyPrepareRequestCount == 1)
@@ -1224,6 +1272,10 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(firstPersisted.range(of: fileBytes) == nil)
 
         await store.refreshPendingGoalGitCustodyPmReadbacks()
+        guard FileManager.default.fileExists(atPath: queueURL.path) else {
+            Issue.record("Custody-retry queue file missing after ambiguous-post retry at \(queueURL.path): \(store.custodyObservationStatus)")
+            return
+        }
 
         #expect(cloud.externalAdmissionReadbackRequestCount == 1)
         #expect(cloud.custodyPrepareRequestCount == 1)
@@ -1516,6 +1568,10 @@ struct DesktopIdentityLifecycleServiceTests {
 
         service.start(configuration: Self.configuration())
         try await waitUntil { service.snapshot.state == .active && cloud.heartbeatCount > 0 && heartbeatCallbacks > 0 }
+        guard FileManager.default.fileExists(atPath: trace.channel.fileURL.path) else {
+            Issue.record("Lifecycle trace file missing after activation: \(trace.channel.fileURL.path)")
+            return
+        }
 
         #expect(oauth.authorizeCount == 1)
         #expect(cloud.requestedMembershipId == Self.configuration().membershipId)
