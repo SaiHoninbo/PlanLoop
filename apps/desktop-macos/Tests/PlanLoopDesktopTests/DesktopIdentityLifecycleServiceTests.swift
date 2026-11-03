@@ -649,7 +649,7 @@ struct DesktopIdentityLifecycleServiceTests {
     @Test
     func wrongAuthorityRevisionSkipsPmReadbackAndUnavailablePmReadbackRetriesSameContext() async throws {
         let cloud = MockLifecycleCloudWithExecutionJobs()
-        let (service, rootURL) = try await startGenesisAuthorizedLifecycle(cloud: cloud)
+        let (service, rootURL) = try await startGenesisAuthorizedLifecycle(cloud: cloud, integrityIdentity: true)
         defer {
             service.stop()
             try? FileManager.default.removeItem(at: rootURL)
@@ -671,13 +671,29 @@ struct DesktopIdentityLifecycleServiceTests {
             authority: authority,
             authorityRevision: authority.authorityRevision + 1,
         )
+        guard staleRevisionContext.isValid else {
+            Issue.record("Stale-revision terminal context was invalid before queue persistence")
+            return
+        }
         store.retainVerifiedTerminalExecutionContext(staleRevisionContext)
+        guard FileManager.default.fileExists(atPath: queueURL.path) else {
+            Issue.record("Queue file was not created after stale-revision retain: \(store.custodyObservationStatus)")
+            return
+        }
         await store.refreshPendingGoalGitCustodyPmReadbacks()
         #expect(cloud.pmAcceptanceReadbackRequestCount == 0)
         #expect(try JSONDecoder().decode([DesktopPendingGoalGitCustodyReadback].self, from: Data(contentsOf: queueURL)).first?.terminalContext == staleRevisionContext)
 
         let exactContext = makeTerminalContext(authority: authority)
+        guard exactContext.isValid else {
+            Issue.record("Exact-revision terminal context was invalid before queue persistence")
+            return
+        }
         store.retainVerifiedTerminalExecutionContext(exactContext)
+        guard FileManager.default.fileExists(atPath: queueURL.path) else {
+            Issue.record("Queue file was not created after exact-revision retain: \(store.custodyObservationStatus)")
+            return
+        }
         let retainedBytes = try Data(contentsOf: queueURL)
         cloud.pmAcceptanceReadbackError = CloudDeviceClientError.invalidResponse
         await store.refreshPendingGoalGitCustodyPmReadbacks()
