@@ -500,7 +500,7 @@ function decision(
 export function evaluateGoalGitCustody(input: GoalGitCustodyEvaluationInput): GoalGitCustodyDecision {
   const parsed = parseGoalGitCustodyEvaluationInput(input);
   if (parsed.mode === "NO_SOURCE_CHANGE") {
-    return decision("WORKING", false, false, false, false, "ALLOWED", { NO_SOURCE_CHANGE_TERMINAL: true });
+    return decision("WORKING", false, false, false, false, "BLOCKED", { NO_SOURCE_CHANGE_TERMINAL: true });
   }
 
   const { acceptedIdentity: accepted, currentAuthorityReadback: current, currentWriterAuthority: authority, observation, proofs } = parsed;

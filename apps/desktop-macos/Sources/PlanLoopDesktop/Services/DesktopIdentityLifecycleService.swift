@@ -535,6 +535,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
     private let managedRuntimeStore: ManagedMCPRuntimeConfigurationStoring?
     private let lifecycleTraceFileChannel: LifecycleTraceFileChannel?
     private let heartbeatIntervalNanoseconds: UInt64
+    private let readonlyCapabilityNowProvider: () -> Date
     private let logger = Logger(subsystem: "com.planloop.desktop", category: "identity-lifecycle")
     private var lifecycleTask: Task<Void, Never>?
     private var heartbeatTask: Task<Void, Never>?
@@ -577,6 +578,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         managedRuntimeStore: ManagedMCPRuntimeConfigurationStoring? = nil,
         lifecycleTraceFileChannel: LifecycleTraceFileChannel? = try? LifecycleTraceFileChannel(),
         heartbeatIntervalNanoseconds: UInt64 = 30_000_000_000,
+        readonlyCapabilityNowProvider: @escaping () -> Date = { Date() },
     ) {
         self.identity = identity
         self.tokenStore = tokenStore
@@ -585,13 +587,15 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         self.managedRuntimeStore = managedRuntimeStore
         self.lifecycleTraceFileChannel = lifecycleTraceFileChannel
         self.heartbeatIntervalNanoseconds = heartbeatIntervalNanoseconds
+        self.readonlyCapabilityNowProvider = readonlyCapabilityNowProvider
     }
 
     var currentAuthority: DesktopIdentityAuthority? { activeAuthority }
 
     /// Returns only an unexpired, session-bound capability from this lifecycle
     /// owner. The OAuth credential remains private to this service.
-    func currentReadonlyCapabilityGrant(now: Date = Date()) -> DesktopReadonlyCapabilityGrant? {
+    func currentReadonlyCapabilityGrant(now: Date? = nil) -> DesktopReadonlyCapabilityGrant? {
+        let now = now ?? readonlyCapabilityNowProvider()
         guard let grant = activeReadonlyCapabilityGrant,
               let authority = activeAuthority,
               grant.sessionId == authority.sessionId,
@@ -3639,7 +3643,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
               let issuer = activeCloud as? any DesktopReadonlyCapabilityIssuanceCloudAPI,
               let credential = activeCredential,
               credential.tokens.accessToken == accessToken else {
-            if (activeReadonlyCapabilityGrant?.expiresAt ?? Date.distantPast) <= Date() {
+            if (activeReadonlyCapabilityGrant?.expiresAt ?? Date.distantPast) <= readonlyCapabilityNowProvider() {
                 activeReadonlyCapabilityGrant = nil
             }
             trace("readonlyCapability.unavailable", detail: "active authority, credential, or Cloud issuer missing")
@@ -3657,7 +3661,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                   stillCurrentCredential,
                   grant.sessionId == authority.sessionId,
                   grant.scope == .readonlyFilesystem,
-                  grant.expiresAt > Date(),
+                  grant.expiresAt > readonlyCapabilityNowProvider(),
                   Self.isBoundedOpaqueValue(grant.capabilityId, maximumUTF8Length: 256),
                   Self.isBoundedOpaqueValue(grant.token, maximumUTF8Length: 4_096) else {
                 trace("readonlyCapability.rejected", detail: "Cloud grant did not match active session custody")
@@ -3667,7 +3671,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             onReadonlyCapabilityGrantAvailable?()
             trace("readonlyCapability.ready", detail: "session-bound; memory-only")
         } catch {
-            if (activeReadonlyCapabilityGrant?.expiresAt ?? Date.distantPast) <= Date() {
+            if (activeReadonlyCapabilityGrant?.expiresAt ?? Date.distantPast) <= readonlyCapabilityNowProvider() {
                 activeReadonlyCapabilityGrant = nil
             }
             // Capability issuance is a sibling product plane. Cloud identity
@@ -3686,12 +3690,12 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             activeReadonlyCapabilityGrant = nil
         }
         if let current = activeReadonlyCapabilityGrant,
-           current.expiresAt.timeIntervalSinceNow > Self.readonlyCapabilityRenewalLeadTime {
+           current.expiresAt.timeIntervalSince(readonlyCapabilityNowProvider()) > Self.readonlyCapabilityRenewalLeadTime {
             return
         }
         guard let credential = activeCredential,
               credential.isReusable() else {
-            if (activeReadonlyCapabilityGrant?.expiresAt ?? Date.distantPast) <= Date() {
+            if (activeReadonlyCapabilityGrant?.expiresAt ?? Date.distantPast) <= readonlyCapabilityNowProvider() {
                 activeReadonlyCapabilityGrant = nil
             }
             trace("readonlyCapability.renewalUnavailable", detail: "active credential missing or expired")

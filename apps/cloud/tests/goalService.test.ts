@@ -79,6 +79,15 @@ function custodyDigest(value: unknown): string {
   return createHash("sha256").update(stable(value)).digest("hex");
 }
 
+function successorRequestDigest(value: unknown): string {
+  const stable = (item: unknown): string => {
+    if (Array.isArray(item)) return `[${item.map(stable).join(",")}]`;
+    if (item && typeof item === "object") return `{${Object.entries(item as Record<string, unknown>).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([key, child]) => `${JSON.stringify(key)}:${stable(child)}`).join(",")}}`;
+    return JSON.stringify(item);
+  };
+  return createHash("sha256").update(stable(value)).digest("hex");
+}
+
 function seedNoSourceCustody(prisma: any) {
   const evaluation = { mode: "NO_SOURCE_CHANGE", repositoryBindingId: ids.repositoryId, goalId: ids.goalId, goalVersionId: ids.goalId, explicitTerminalProof: true };
   const decision = { state: "WORKING", commitEligible: false, pushEligible: false, sourceCustodyClosed: false, retirementEligible: false, successorAdmission: "ALLOWED", reasons: ["NO_SOURCE_CHANGE_TERMINAL"] };
@@ -160,18 +169,30 @@ describe("Goal runtime lifecycle", () => {
     await expect(terminalizeBlockedGoal(fakePrisma("99999999-9999-4999-8999-999999999999"), ids.actorUserId, ids.goalId, terminalInput)).rejects.toMatchObject({ code: "MEMBERSHIP_NOT_AUTHORIZED" });
   });
 
-  it("creates exactly one distinct successor and rejects thread reuse", async () => {
+  it("blocks successor admission from legacy NO_SOURCE_CHANGE custody without Writer Lease closure", async () => {
     const prisma = fakePrisma();
     await terminalizeBlockedGoal(prisma, ids.actorUserId, ids.goalId, terminalInput);
     const successorInput = { workspaceId: ids.workspaceId, predecessorProviderGoalId: "provider-goal-a", predecessorProviderThreadId: "provider-thread-a", successorProviderGoalId: "provider-goal-b", successorProviderThreadId: "provider-thread-b", successorProviderState: "ACTIVE" as const, ...seedNoSourceCustody(prisma), reason: "new provider thread", idempotencyKey: "successor-once" };
-    const result = await createGoalSuccessor(prisma, ids.actorUserId, ids.goalId, successorInput);
-    expect(result.successorProviderGoalId).toBe("provider-goal-b");
-    const duplicate = await createGoalSuccessor(prisma, ids.actorUserId, ids.goalId, successorInput);
-    expect(duplicate.successorGoalId).toBe(result.successorGoalId);
-    await expect(createGoalSuccessor(prisma, ids.actorUserId, ids.goalId, { ...successorInput, successorProviderThreadId: "provider-thread-a", idempotencyKey: "successor-two" })).rejects.toThrow();
+    await expect(createGoalSuccessor(prisma, ids.actorUserId, ids.goalId, successorInput)).rejects.toMatchObject({ code: "RECONCILIATION_REQUIRED" });
+    expect(prisma._state.succession).toBeNull();
+    expect(prisma._state.threads.has("provider-thread-b")).toBe(false);
   });
 
-  it("supports explicit pre-binding recovery without manufacturing repository custody", async () => {
+  it("revalidates legacy NO_SOURCE_CHANGE custody before replaying a stored successor", async () => {
+    const prisma = fakePrisma();
+    await terminalizeBlockedGoal(prisma, ids.actorUserId, ids.goalId, terminalInput);
+    const successorInput = { workspaceId: ids.workspaceId, predecessorProviderGoalId: "provider-goal-a", predecessorProviderThreadId: "provider-thread-a", successorProviderGoalId: "provider-goal-b", successorProviderThreadId: "provider-thread-b", successorProviderState: "ACTIVE" as const, ...seedNoSourceCustody(prisma), reason: "new provider thread", idempotencyKey: "successor-once" };
+    prisma._state.succession = {
+      idempotencyKey: successorInput.idempotencyKey,
+      requestDigest: successorRequestDigest(successorInput),
+      successorGoalId: "legacy-successor-goal",
+    };
+
+    await expect(createGoalSuccessor(prisma, ids.actorUserId, ids.goalId, successorInput)).rejects.toMatchObject({ code: "RECONCILIATION_REQUIRED" });
+    expect(prisma._state.succession.successorGoalId).toBe("legacy-successor-goal");
+  });
+
+  it("keeps pre-binding recovery on hold without verified Writer Lease no-change closure", async () => {
     const prisma: any = fakePrisma();
     const state = prisma._state;
     state.session.currentGoalRepoBindingId = null;
@@ -193,7 +214,7 @@ describe("Goal runtime lifecycle", () => {
     expect(result.providerThreadReusable).toBe(false);
     expect(prisma._state.goalRepoBinding).toBeUndefined();
     const custodyAssertion = seedNoSourceCustody(prisma);
-    const successor = await createGoalSuccessor(prisma, ids.actorUserId, ids.goalId, {
+    await expect(createGoalSuccessor(prisma, ids.actorUserId, ids.goalId, {
       workspaceId: ids.workspaceId,
       predecessorProviderGoalId: "provider-goal-a",
       predecessorProviderThreadId: "provider-thread-a",
@@ -203,8 +224,8 @@ describe("Goal runtime lifecycle", () => {
       ...custodyAssertion,
       reason: "continue from administrative recovery",
       idempotencyKey: "pre-binding-successor-once",
-    });
-    expect(successor.successorProviderGoalId).toBe("provider-goal-pre-binding-successor");
+    })).rejects.toMatchObject({ code: "RECONCILIATION_REQUIRED" });
+    expect(prisma._state.succession).toBeNull();
   });
 
   it("fails closed when pre-binding recovery is attempted after binding or without assignment", async () => {

@@ -302,8 +302,8 @@ describe.skipIf(!databaseUrl)("Prisma Goal Git custody reconciliation", () => {
     });
     expect(noSource.mode).toBe("NO_SOURCE_CHANGE");
     expect(noSource.custodyRevision).toBeNull();
-    expect(noSource.decision.successorAdmission).toBe("ALLOWED");
-    await expect(assertAuthoritativePredecessorCustody(prisma!, ids.goalId, { custodyId: noSource.custodyId, revision: noSource.revision, identityDigest: noSource.identityDigest })).resolves.toBeUndefined();
+    expect(noSource.decision.successorAdmission).toBe("BLOCKED");
+    await expect(assertAuthoritativePredecessorCustody(prisma!, ids.goalId, { custodyId: noSource.custodyId, revision: noSource.revision, identityDigest: noSource.identityDigest })).rejects.toMatchObject({ code: "RECONCILIATION_REQUIRED" });
     expect(leaseDigest).toBe(evaluation.acceptedIdentity.writerLease.leaseDigest);
   });
 });

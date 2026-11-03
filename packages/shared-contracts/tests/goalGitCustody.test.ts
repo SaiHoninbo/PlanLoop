@@ -152,7 +152,7 @@ describe("Goal-bound Git custody contract", () => {
       pushEligible: false,
       sourceCustodyClosed: false,
       retirementEligible: false,
-      successorAdmission: "ALLOWED",
+      successorAdmission: "BLOCKED",
       reasons: ["NO_SOURCE_CHANGE_TERMINAL"],
     });
 

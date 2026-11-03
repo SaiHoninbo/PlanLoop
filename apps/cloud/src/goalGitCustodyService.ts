@@ -769,13 +769,12 @@ export async function assertAuthoritativePredecessorAnchor(
 }
 
 function successorAllowed(read: GoalGitCustodyReadback): void {
+  if (read.evaluation.mode === "NO_SOURCE_CHANGE") {
+    fail("RECONCILIATION_REQUIRED", "NO_SOURCE_CHANGE successor admission requires a verified Writer Lease no-change closure");
+  }
   const decision = read.decision;
   if (decision.successorAdmission !== "ALLOWED") fail("CUSTODY_STALE", "successor admission is blocked by authoritative source custody");
   if (decision.state === "CUSTODY_STALE" || decision.state === "RECONCILIATION_REQUIRED") fail("CUSTODY_STALE", "successor admission is blocked by authoritative source custody");
-  if (read.evaluation.mode === "NO_SOURCE_CHANGE") {
-    if (!read.evaluation.explicitTerminalProof) fail("RECONCILIATION_REQUIRED", "NO_SOURCE_CHANGE requires explicit terminal proof");
-    return;
-  }
   if (!decision.sourceCustodyClosed || !["SOURCE_CUSTODY_CLOSED", "RETIREMENT_ELIGIBLE", "RETIRED"].includes(decision.state)) {
     fail("RECONCILIATION_REQUIRED", "successor admission requires closed source custody");
   }

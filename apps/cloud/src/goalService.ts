@@ -280,7 +280,14 @@ export async function createGoalSuccessor(prisma: PrismaClient, actorUserId: str
     if (!predecessorThread || predecessorThread.goalId !== predecessor.id || predecessorThread.providerGoalId !== request.predecessorProviderGoalId || predecessorThread.reusable || predecessorThread.terminalDisposition !== "BLOCKED_MATERIAL" || !predecessorThread.terminalAt) deny("GOAL_TERMINAL_DISPOSITION_REQUIRED", "the predecessor provider thread is not durably fenced");
     const existing = await tx.goalSuccession.findUnique({ where: { predecessorGoalId_organizationId_workspaceId: { predecessorGoalId: predecessor.id, organizationId: predecessor.organizationId, workspaceId: predecessor.workspaceId } } });
     if (existing) {
-      if (existing.idempotencyKey === request.idempotencyKey && existing.requestDigest === digest) return readback(tx, predecessor.id);
+      if (existing.idempotencyKey === request.idempotencyKey && existing.requestDigest === digest) {
+        await assertAuthoritativePredecessorCustody(tx, predecessor.id, request.goalGitCustodyId === undefined ? undefined : {
+          custodyId: request.goalGitCustodyId,
+          revision: request.goalGitCustodyRevision!,
+          identityDigest: request.goalGitCustodyIdentityDigest!,
+        });
+        return readback(tx, predecessor.id);
+      }
       if (existing.idempotencyKey === request.idempotencyKey) deny("GOAL_IDEMPOTENCY_CONFLICT", "the idempotency key was reused with a different successor request");
       deny("GOAL_SUCCESSOR_ALREADY_EXISTS", "the predecessor already has a successor");
     }

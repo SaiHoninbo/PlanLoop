@@ -495,6 +495,10 @@ function replay(events: readonly WriterLeaseLedgerEvent[], now: number): ReplayS
     if ((event.action === "WRITER_LEASE_FENCED" || event.action === "WRITER_LEASE_RELEASED") && (event.currentEpoch <= event.lease.epoch || event.currentFencingToken <= event.lease.fencingToken)) {
       throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "a writer lease fence did not advance beyond the lease counters", 500);
     }
+    if (existing && event.action === "WRITER_LEASE_TERMINAL_RECORDED"
+      && (event.currentEpoch !== previousEpoch || event.currentFencingToken !== previousFencingToken)) {
+      throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "terminal recording cannot advance WriterLease fencing counters", 500);
+    }
     previousEpoch = event.currentEpoch;
     previousFencingToken = event.currentFencingToken;
     currentEpoch = Math.max(currentEpoch, event.currentEpoch);
@@ -515,10 +519,6 @@ function replay(events: readonly WriterLeaseLedgerEvent[], now: number): ReplayS
         }
       } else if (computeWriterLeaseDigest(existing.lease) !== computeWriterLeaseDigest(event.lease)) {
         throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease identity changed in the append-only ledger", 500);
-      }
-      if (event.action === "WRITER_LEASE_TERMINAL_RECORDED"
-        && (event.currentEpoch !== previousEpoch || event.currentFencingToken !== previousFencingToken)) {
-        throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "terminal recording cannot advance WriterLease fencing counters", 500);
       }
     }
     const state: LeaseState = existing ?? { lease: event.lease, fenced: false, lastAction: event.action, terminalReason: null, terminal: null, recovery: null, recoveryOccurredAt: null, issuedOccurredAt: event.occurredAt, issuedActorUserId: event.actorUserId };
@@ -1023,6 +1023,10 @@ export async function recordWriterLeaseTerminal(
       && (event.action === "WRITER_LEASE_TERMINAL_RECORDED" || event.action === "WRITER_LEASE_RELEASED")
       && event.terminal !== null && event.terminal !== undefined);
     if (priorTerminal) {
+      if (target.lease.epoch !== input.expectedEpoch || target.lease.fencingToken !== input.expectedFencingToken
+        || computeWriterLeaseDigest(target.lease) !== input.expectedLeaseDigest) {
+        throw domain("WRITER_LEASE_TARGET_CHANGED", "terminal evidence does not match the exact active WriterLease", 409);
+      }
       if (!sameTerminalFacts(priorTerminal.terminal, terminal)
         || priorTerminal.terminal?.terminalProofDigest !== input.terminalProofDigest) {
         throw domain("WRITER_LEASE_TERMINAL_CONFLICT", "WriterLease terminal facts are immutable", 409);
@@ -1200,7 +1204,9 @@ class PrismaWriterLeaseLedgerStore implements WriterLeaseLedgerStore {
 
     const terminal = isRecord(job.terminalResult) ? job.terminalResult : null;
     if (!terminal || terminal.jobId !== input.jobId || terminal.executionRunId !== input.executionRunId
-      || terminal.writerLeaseId !== input.leaseId || terminal.terminalProofDigest !== input.terminalProofDigest
+      || terminal.evidenceReference !== `writer-lease-terminal:${input.leaseId}:${input.terminalProofDigest}`
+      || (Object.prototype.hasOwnProperty.call(terminal, "writerLeaseId") && terminal.writerLeaseId !== input.leaseId)
+      || terminal.terminalProofDigest !== input.terminalProofDigest
       || terminal.repositoryBindingId !== input.repositoryBindingId || terminal.deviceId !== job.targetDeviceId
       || terminal.status !== "COMPLETED" || typeof terminal.finalHead !== "string"
       || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/iu.test(terminal.finalHead)

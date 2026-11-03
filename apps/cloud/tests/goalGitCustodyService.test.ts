@@ -497,7 +497,7 @@ describe("Phase B durable custody reconciled with Phase A", () => {
     expect(result.custodyRevision).toBeNull();
     expect(result.evaluation).toEqual(noSourceEvaluation());
     expect(result.decision.state).toBe("WORKING");
-    expect(result.decision.successorAdmission).toBe("ALLOWED");
+    expect(result.decision.successorAdmission).toBe("BLOCKED");
     expect([...prisma._state.custodies.values()][0].acceptedIdentity).toBe(Prisma.DbNull);
   });
 
