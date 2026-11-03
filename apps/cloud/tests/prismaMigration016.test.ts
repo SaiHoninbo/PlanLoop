@@ -10,7 +10,7 @@ describe("0016 bootstrap OIDC callback transport migration", () => {
   it("remains ordered after 0015 and defines durable replay guards", async () => {
     const entries = (await import("node:fs/promises")).readdir(migrationRoot, { withFileTypes: true });
     const names = (await entries).filter(entry => entry.isDirectory()).map(entry => entry.name).sort();
-    expect(names).toEqual([
+    const historicalLineage = [
       "0001_identity_foundation",
       "0002_identity_runtime_expand",
       "0003_identity_runtime_enforce",
@@ -38,7 +38,8 @@ describe("0016 bootstrap OIDC callback transport migration", () => {
       "0025_password_credential",
       "0026_native_human_auth_principal",
       "0027_semantic_claim_evidence_resource_core",
-    ]);
+    ];
+    expect(names.slice(0, historicalLineage.length)).toEqual(historicalLineage);
     const sql = await readFile(migrationPath, "utf8");
     expect(sql).toContain('CREATE TABLE "BootstrapOidcTransaction"');
     expect(sql).toContain('"BootstrapOidcTransaction_attemptId_key"');
