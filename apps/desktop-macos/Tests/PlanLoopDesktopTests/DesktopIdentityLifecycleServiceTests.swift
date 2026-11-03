@@ -276,12 +276,14 @@ struct DesktopIdentityLifecycleServiceTests {
             intentId: configuration.projectRef,
             now: now,
         ))
-        let configURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("PlanLoopCustodyBuilder-\(UUID().uuidString).json")
+        let configDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopCustodyBuilder-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: configDirectory, withIntermediateDirectories: false)
+        let configURL = configDirectory.appendingPathComponent("configuration.json")
         let store = DesktopStore(identityLifecycleService: service, configurationURL: configURL)
         defer {
             store.stopEverything()
-            try? FileManager.default.removeItem(at: configURL.deletingLastPathComponent())
+            try? FileManager.default.removeItem(at: configDirectory)
         }
 
         let proof = DesktopExecutionOwnerProtocolV2.TerminalProof(
@@ -677,13 +679,13 @@ struct DesktopIdentityLifecycleServiceTests {
         }
         store.retainVerifiedTerminalExecutionContext(staleRevisionContext)
         guard FileManager.default.fileExists(atPath: queueURL.path) else {
-            Issue.record("Queue file was not created after stale-revision retain at \(queueURL.path): \(testFilesystemState(for: queueURL)); \(store.custodyObservationStatus)")
+            Issue.record("Queue file was not created after stale-revision retain at \(queueURL.path): \(store.custodyObservationStatus)")
             return
         }
         await store.refreshPendingGoalGitCustodyPmReadbacks()
         #expect(cloud.pmAcceptanceReadbackRequestCount == 0)
         guard FileManager.default.fileExists(atPath: queueURL.path) else {
-            Issue.record("Queue file disappeared after stale-revision PM refresh at \(queueURL.path): \(testFilesystemState(for: queueURL)); \(store.custodyObservationStatus)")
+            Issue.record("Queue file disappeared after stale-revision PM refresh at \(queueURL.path): \(store.custodyObservationStatus)")
             return
         }
         #expect(try JSONDecoder().decode([DesktopPendingGoalGitCustodyReadback].self, from: Data(contentsOf: queueURL)).first?.terminalContext == staleRevisionContext)
@@ -695,7 +697,7 @@ struct DesktopIdentityLifecycleServiceTests {
         }
         store.retainVerifiedTerminalExecutionContext(exactContext)
         guard FileManager.default.fileExists(atPath: queueURL.path) else {
-            Issue.record("Queue file was not created after exact-revision retain at \(queueURL.path): \(testFilesystemState(for: queueURL)); \(store.custodyObservationStatus)")
+            Issue.record("Queue file was not created after exact-revision retain at \(queueURL.path): \(store.custodyObservationStatus)")
             return
         }
         let retainedBytes = try Data(contentsOf: queueURL)
@@ -703,7 +705,7 @@ struct DesktopIdentityLifecycleServiceTests {
         await store.refreshPendingGoalGitCustodyPmReadbacks()
         #expect(cloud.pmAcceptanceReadbackRequestCount == 1)
         guard FileManager.default.fileExists(atPath: queueURL.path) else {
-            Issue.record("Queue file disappeared after unavailable PM refresh at \(queueURL.path): \(testFilesystemState(for: queueURL)); \(store.custodyObservationStatus)")
+            Issue.record("Queue file disappeared after unavailable PM refresh at \(queueURL.path): \(store.custodyObservationStatus)")
             return
         }
         #expect(try Data(contentsOf: queueURL) == retainedBytes)
@@ -714,7 +716,7 @@ struct DesktopIdentityLifecycleServiceTests {
         await store.refreshPendingGoalGitCustodyPmReadbacks()
         #expect(cloud.pmAcceptanceReadbackRequestCount == 2)
         guard FileManager.default.fileExists(atPath: queueURL.path) else {
-            Issue.record("Queue file disappeared after accepted PM refresh at \(queueURL.path): \(testFilesystemState(for: queueURL)); \(store.custodyObservationStatus)")
+            Issue.record("Queue file disappeared after accepted PM refresh at \(queueURL.path): \(store.custodyObservationStatus)")
             return
         }
         #expect(cloud.pmAcceptanceJobId == exactContext.engineeringExecutionJobId)
@@ -939,7 +941,7 @@ struct DesktopIdentityLifecycleServiceTests {
         defer { store.stopEverything() }
         store.retainVerifiedTerminalExecutionContext(context)
         guard FileManager.default.fileExists(atPath: queueURL.path) else {
-            Issue.record("Accepted-escrow queue file missing after retain at \(queueURL.path): \(testFilesystemState(for: queueURL)); \(store.custodyObservationStatus)")
+            Issue.record("Accepted-escrow queue file missing after retain at \(queueURL.path): \(store.custodyObservationStatus)")
             return
         }
         let retainedBeforeReadback = try Data(contentsOf: queueURL)
@@ -949,7 +951,7 @@ struct DesktopIdentityLifecycleServiceTests {
 
         await store.refreshPendingGoalGitCustodyPmReadbacks()
         guard FileManager.default.fileExists(atPath: queueURL.path) else {
-            Issue.record("Accepted-escrow queue file missing after PM refresh at \(queueURL.path): \(testFilesystemState(for: queueURL)); \(store.custodyObservationStatus)")
+            Issue.record("Accepted-escrow queue file missing after PM refresh at \(queueURL.path): \(store.custodyObservationStatus)")
             return
         }
 
@@ -1084,7 +1086,7 @@ struct DesktopIdentityLifecycleServiceTests {
 
         await store.refreshPendingGoalGitCustodyPmReadbacks()
         guard FileManager.default.fileExists(atPath: queueURL.path) else {
-            Issue.record("0032 retry queue file missing after PM refresh at \(queueURL.path): \(testFilesystemState(for: queueURL)); \(store.custodyObservationStatus)")
+            Issue.record("0032 retry queue file missing after PM refresh at \(queueURL.path): \(store.custodyObservationStatus)")
             return
         }
         #expect(store.custodyObservationStatus.contains("保留同一 job/run 與 unsigned facts 待下次重試"))
@@ -1109,7 +1111,7 @@ struct DesktopIdentityLifecycleServiceTests {
         )
         await store.refreshPendingGoalGitCustodyPmReadbacks()
         guard FileManager.default.fileExists(atPath: queueURL.path) else {
-            Issue.record("0032 retry queue file missing after admission refresh at \(queueURL.path): \(testFilesystemState(for: queueURL)); \(store.custodyObservationStatus)")
+            Issue.record("0032 retry queue file missing after admission refresh at \(queueURL.path): \(store.custodyObservationStatus)")
             return
         }
 
@@ -1244,13 +1246,13 @@ struct DesktopIdentityLifecycleServiceTests {
         defer { store.stopEverything() }
         store.retainVerifiedTerminalExecutionContext(context)
         guard FileManager.default.fileExists(atPath: queueURL.path) else {
-            Issue.record("Custody-retry queue file missing after retain at \(queueURL.path): \(testFilesystemState(for: queueURL)); \(store.custodyObservationStatus)")
+            Issue.record("Custody-retry queue file missing after retain at \(queueURL.path): \(store.custodyObservationStatus)")
             return
         }
 
         await store.refreshPendingGoalGitCustodyPmReadbacks()
         guard FileManager.default.fileExists(atPath: queueURL.path) else {
-            Issue.record("Custody-retry queue file missing after PM refresh at \(queueURL.path): \(testFilesystemState(for: queueURL)); \(store.custodyObservationStatus)")
+            Issue.record("Custody-retry queue file missing after PM refresh at \(queueURL.path): \(store.custodyObservationStatus)")
             return
         }
 
@@ -1273,7 +1275,7 @@ struct DesktopIdentityLifecycleServiceTests {
 
         await store.refreshPendingGoalGitCustodyPmReadbacks()
         guard FileManager.default.fileExists(atPath: queueURL.path) else {
-            Issue.record("Custody-retry queue file missing after ambiguous-post retry at \(queueURL.path): \(testFilesystemState(for: queueURL)); \(store.custodyObservationStatus)")
+            Issue.record("Custody-retry queue file missing after ambiguous-post retry at \(queueURL.path): \(store.custodyObservationStatus)")
             return
         }
 
@@ -1569,7 +1571,7 @@ struct DesktopIdentityLifecycleServiceTests {
         service.start(configuration: Self.configuration())
         try await waitUntil { service.snapshot.state == .active && cloud.heartbeatCount > 0 && heartbeatCallbacks > 0 }
         guard FileManager.default.fileExists(atPath: trace.channel.fileURL.path) else {
-            Issue.record("Lifecycle trace file missing after activation: \(testFilesystemState(for: trace.channel.fileURL))")
+            Issue.record("Lifecycle trace file missing after activation: \(trace.channel.fileURL.path)")
             return
         }
 
@@ -4075,21 +4077,10 @@ struct DesktopIdentityLifecycleServiceTests {
         )
     }
 
-    private func testFilesystemState(for fileURL: URL) -> String {
-        let fileManager = FileManager.default
-        let parentURL = fileURL.deletingLastPathComponent()
-        let parentEntries = (try? fileManager.contentsOfDirectory(atPath: parentURL.path)) ?? []
-        return "fileExists=\(fileManager.fileExists(atPath: fileURL.path)), parentExists=\(fileManager.fileExists(atPath: parentURL.path)), parentEntries=\(parentEntries.sorted())"
-    }
-
     private func runGitFixture(_ arguments: [String]) throws -> Data {
         let result = try GoalGitCustodyLocalGitProcessRunnerV1().run(arguments: arguments)
         guard result.exitStatus == 0 else {
-            throw NSError(
-                domain: "PlanLoopDesktopTestGitFixture",
-                code: Int(result.exitStatus),
-                userInfo: [NSLocalizedDescriptionKey: "git fixture command failed: /usr/bin/git \(arguments.joined(separator: " ")) (exit \(result.exitStatus))"],
-            )
+            throw GoalGitCustodyLocalCommitAdapterV1Error.gitCommandFailed
         }
         return result.standardOutput
     }
