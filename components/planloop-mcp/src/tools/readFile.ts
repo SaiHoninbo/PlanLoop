@@ -142,6 +142,10 @@ export function registerReadFileTool(server: McpServer, context: PolicyContext):
         if (expected_content_digest !== undefined && expected_content_digest.toLowerCase() !== readResult.fullSourceContentDigest) {
           throw new PolicyError("OBSERVATION_DRIFT", "The file content no longer matches the prior search observation.");
         }
+        state.warnings.push({
+          code: "repository_state_not_observed",
+          message: "This content read verifies file bytes and worktree path but does not observe HEAD or repository-wide Git status; null status_digest is unobserved, not CLEAN. Use repo_git_snapshot_get for a complete fresh Git snapshot.",
+        });
         const boundedRequest = start_line !== undefined || max_lines !== undefined || max_bytes !== undefined || preview === true;
         let content = readResult.content;
         let returnedByteLength = Buffer.byteLength(content, "utf8");

@@ -340,11 +340,14 @@ export async function readReadonlyGitValue(input: {
 }
 
 /**
- * Read only the bounded Git anchors needed to describe a source-read
- * observation.  The status bytes are hashed exactly as returned by Git; the
- * digest is an observation anchor, not a content revision.
+ * Read bounded Git anchors for a source-read observation when requested.
+ * Content-only callers retain the proven worktree identity but intentionally
+ * defer HEAD and full status; callers must keep that result PARTIAL.
  */
-export async function observeReadAnchors(rootPath: string): Promise<ReadObservationAnchors> {
+export async function observeReadAnchors(
+  rootPath: string,
+  options: { includeGitStatus?: boolean } = {},
+): Promise<ReadObservationAnchors> {
   const observedAt = new Date().toISOString();
   let canonicalRoot: string | null = null;
   let worktreeIdentity: ReadObservationAnchors["worktreeIdentity"] = {
@@ -365,6 +368,20 @@ export async function observeReadAnchors(rootPath: string): Promise<ReadObservat
     };
   } catch {
     return { observedAt, headAnchor: null, statusDigest: null, observationId: null, observationCoherence: "NOT_PROVEN", worktreeIdentity };
+  }
+
+  // Content reads prove file bytes and the containing worktree path without
+  // spawning HEAD or repository-wide status commands. Full Git state remains
+  // available through observeReadonlyGit and repo_git_snapshot_get.
+  if (options.includeGitStatus === false) {
+    return {
+      observedAt,
+      headAnchor: null,
+      statusDigest: null,
+      observationId: null,
+      observationCoherence: "PARTIAL",
+      worktreeIdentity,
+    };
   }
 
   // Avoid spawning Git for ordinary non-repository roots.  A linked

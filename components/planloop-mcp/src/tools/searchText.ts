@@ -650,6 +650,10 @@ export function registerSearchTextTool(server: McpServer, context: PolicyContext
           }
         }
 
+        state.warnings.push({
+          code: "repository_state_not_observed",
+          message: "search_text completeness describes content scope only; HEAD and repository-wide Git status are not collected. Use repo_git_snapshot_get for a complete fresh Git snapshot.",
+        });
         const budgetedData = enforceSearchOutputBudget(
           normalizedQuery,
           matches,

@@ -607,7 +607,7 @@ export async function readTextFile(
       }
       buffer = candidate;
       const observationRoot = context.rootByAlias.get(resolved.alias)?.rootRealPath ?? context.rootRealPath;
-      readObservation = await observeReadAnchors(observationRoot);
+      readObservation = await observeReadAnchors(observationRoot, { includeGitStatus: false });
       break;
     } catch (error) {
       lastError = error;
