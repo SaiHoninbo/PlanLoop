@@ -14,6 +14,7 @@ HEALTH_URL="http://127.0.0.1:$MANAGED_RUNTIME_PORT/health"
 STATUS_URL="http://127.0.0.1:$MANAGED_RUNTIME_PORT/status"
 EXPECTED_SERVER_BINARY="$ROOT_DIR/dist/index.js"
 ROOT_MUTATION_SCRIPT="$ROOT_DIR/scripts/mutate-mcp-roots.mjs"
+ROOT_STATUS_SCRIPT="$ROOT_DIR/scripts/list-mcp-roots.mjs"
 
 ensure_config() {
   if [[ ! -f "$CONFIG_PATH" ]]; then
@@ -152,22 +153,34 @@ load_roots() {
 }
 
 list_roots() {
-  load_roots
-  echo "目前 repo 清單："
-  if [[ "${#ROOT_ALIASES[@]}" -eq 0 ]]; then
-    echo "(空)"
-  else
-    local index
-    for index in "${!ROOT_ALIASES[@]}"; do
-      printf '%d. %s -> %s\n' "$((index + 1))" "${ROOT_ALIASES[$index]}" "${ROOT_PATHS[$index]}"
-    done
+  ensure_config
+  local node_bin
+  node_bin="$(find_node_bin)"
+  local metadata_path="${MCP_PROJECT_TARGETS_FILE:-$(dirname "$CONFIG_PATH")/mcp-project-targets.json}"
+  local listing
+  if ! listing="$("$node_bin" "$ROOT_STATUS_SCRIPT" "$CONFIG_PATH" "$metadata_path" 2>&1)"; then
+    echo "Root 清單驗證失敗；設定或 Metadata 不可用。"
+    printf '%s\n' "$listing"
+    return 1
   fi
+  echo "目前 mcp-local Root 清單（每列重新驗證 filesystem identity）："
+  local index=0
+  printf '%s\n' "$listing" | while IFS=$'\t' read -r alias_name root_type root_path status read_capability git_capability validation; do
+    case "$alias_name" in
+      ROOT_LIST=*|ROOT_AUDIT=*) printf '%s\n' "$alias_name" ;;
+      "(empty)") echo "(空)" ;;
+      "") ;;
+      *) index=$((index + 1)); printf '%d. %s -> %s [type=%s status=%s read=%s git=%s last_validation=%s]\n' \
+        "$index" "$alias_name" "$root_path" "$root_type" "$status" "$read_capability" "$git_capability" "$validation" ;;
+    esac
+  done
   echo
 }
 
 append_repo_mapping() {
   local alias_name="$1"
   local repo_path="$2"
+  local root_type="$3"
   local existing_alias
 
   if existing_alias="$(find_existing_repo_alias_by_path "$repo_path")"; then
@@ -187,13 +200,14 @@ append_repo_mapping() {
   local mutation_output
   local mutation_status
   set +e
-  mutation_output="$(MCP_ROOT_ALIAS="$alias_name" "$node_bin" "$ROOT_MUTATION_SCRIPT" add "$repo_path" "$CONFIG_PATH" "$metadata_path" 2>&1)"
+  mutation_output="$(MCP_ROOT_ALIAS="$alias_name" "$node_bin" "$ROOT_MUTATION_SCRIPT" add "$repo_path" "$CONFIG_PATH" "$metadata_path" "--root-type=$root_type" --confirm-root 2>&1)"
   mutation_status=$?
   set -e
   if [[ -n "$mutation_output" ]]; then
     printf '%s\n' "$mutation_output"
   fi
   if [[ "$mutation_status" -eq 0 ]]; then
+    run_local_root_smoke "$alias_name" "$repo_path" "$metadata_path" || true
     return 0
   fi
   if grep -Eq 'SAME_REPO_WORKTREE|SAME_LOGICAL_REPO' <<<"$mutation_output"; then
@@ -202,7 +216,8 @@ append_repo_mapping() {
     confirmation="$(printf '%s' "$confirmation" | tr '[:upper:]' '[:lower:]')"
     confirmation="$(trim_line "$confirmation")"
     if [[ "$confirmation" == "y" ]]; then
-      MCP_ROOT_ALIAS="$alias_name" "$node_bin" "$ROOT_MUTATION_SCRIPT" add "$repo_path" "$CONFIG_PATH" "$metadata_path" --confirm-identity-duplicate
+      MCP_ROOT_ALIAS="$alias_name" "$node_bin" "$ROOT_MUTATION_SCRIPT" add "$repo_path" "$CONFIG_PATH" "$metadata_path" "--root-type=$root_type" --confirm-root --confirm-identity-duplicate
+      run_local_root_smoke "$alias_name" "$repo_path" "$metadata_path" || true
       return $?
     fi
     echo "已取消建立第二個 ACTIVE checkout。"
@@ -210,8 +225,29 @@ append_repo_mapping() {
   return "$mutation_status"
 }
 
+run_local_root_smoke() {
+  local alias_name="$1"
+  local root_path="$2"
+  local metadata_path="$3"
+  local smoke_script="$ROOT_DIR/dist/rootManagerSmoke.js"
+  if [[ ! -f "$smoke_script" ]]; then
+    echo "LOCAL_TOOL_SMOKE=NOT_BUILT（目前只確認設定重新讀回；需由新 Build 提供 smoke runner）"
+    return 0
+  fi
+  set +e
+  MCP_ROOTS_FILE="$CONFIG_PATH" MCP_PROJECT_TARGETS_FILE="$metadata_path" \
+    node "$smoke_script" "$alias_name" "$root_path" "$metadata_path"
+  local smoke_status=$?
+  set -e
+  if [[ "$smoke_status" -ne 0 ]]; then
+    echo "Root mapping 保留；請依 smoke 結果檢查此來源。"
+  fi
+  return 0
+}
+
 collect_alias_for_path() {
   local repo_path="$1"
+  local root_type="$2"
   local alias_input
   local alias_name
 
@@ -234,7 +270,7 @@ collect_alias_for_path() {
     fi
   fi
 
-  append_repo_mapping "$alias_name" "$repo_path"
+  append_repo_mapping "$alias_name" "$repo_path" "$root_type"
 }
 
 add_repo_from_path() {
@@ -256,7 +292,51 @@ add_repo_from_path() {
     return 1
   fi
 
-  collect_alias_for_path "$repo_path"
+  local node_bin
+  node_bin="$(find_node_bin)"
+  local metadata_path="${MCP_PROJECT_TARGETS_FILE:-$(dirname "$CONFIG_PATH")/mcp-project-targets.json}"
+  local inspection
+  if ! inspection="$("$node_bin" "$ROOT_MUTATION_SCRIPT" inspect "$repo_path" "$CONFIG_PATH" "$metadata_path" 2>&1)"; then
+    printf '%s\n' "$inspection"
+    return 1
+  fi
+  local canonical_path git_capability root_type confirmation
+  canonical_path="$(printf '%s' "$inspection" | "$node_bin" -e 'let s=""; process.stdin.on("data",x=>s+=x).on("end",()=>process.stdout.write(JSON.parse(s).canonical_path))')"
+  git_capability="$(printf '%s' "$inspection" | "$node_bin" -e 'let s=""; process.stdin.on("data",x=>s+=x).on("end",()=>process.stdout.write(JSON.parse(s).git_capability))')"
+  printf '%s\n' "$inspection" | "$node_bin" -e '
+    let s=""; process.stdin.on("data",x=>s+=x).on("end",()=>{
+      const p=JSON.parse(s);
+      console.log(`Canonical path: ${p.canonical_path}`);
+      console.log(`Git capability: ${p.git_capability}`);
+      console.log(`HEAD: ${p.head ?? "NOT_APPLICABLE"}`);
+      console.log(`Branch: ${p.branch ?? "NOT_APPLICABLE"}`);
+      console.log(`Git remote identity: ${p.git_capability === "AVAILABLE" ? (p.git_remote_status === "AVAILABLE" ? (p.remote_identity_proven ? "PROVEN" : "NOT_CONFIGURED") : "UNKNOWN") : "NOT_APPLICABLE"}`);
+      console.log(`Git status: ${p.git_status}`);
+      console.log(`Worktree relation: ${p.worktree_relation}`);
+    });
+  '
+  if [[ "$git_capability" == "AVAILABLE" ]]; then
+    root_type="repository"
+  else
+    local type_choice
+    read -r -p "此路徑不是 Git Repo。請選擇授權類型 [E]VIDENCE / [D]IRECTORY（其他輸入取消）: " type_choice || type_choice=""
+    type_choice="$(printf '%s' "$type_choice" | tr '[:upper:]' '[:lower:]')"
+    case "$type_choice" in
+      e) root_type="evidence" ;;
+      d) root_type="directory" ;;
+      *) echo "已取消；沒有變更設定。"; return 1 ;;
+    esac
+  fi
+  local root_type_display
+  root_type_display="$(printf '%s' "$root_type" | tr '[:lower:]' '[:upper:]')"
+  printf '將只授權這個精確路徑：%s\nRoot Type: %s\n' "$canonical_path" "$root_type_display"
+  read -r -p "確認新增此 Root？[y/N] " confirmation || confirmation=""
+  confirmation="$(printf '%s' "$confirmation" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+  if [[ "$confirmation" != "y" && "$confirmation" != "yes" ]]; then
+    echo "已取消；沒有變更設定。"
+    return 1
+  fi
+  collect_alias_for_path "$canonical_path" "$root_type"
 }
 
 add_repo_from_clipboard() {
@@ -543,23 +623,66 @@ stop_server_only() {
   stop_launchctl_job "$SERVER_LAUNCHD_LABEL" "$SERVER_PID_FILE" "MCP server"
 }
 
-open_config_in_editor() {
+view_root_config() {
   local metadata_path="${MCP_PROJECT_TARGETS_FILE:-$(dirname "$CONFIG_PATH")/mcp-project-targets.json}"
   local node_bin
   node_bin="$(find_node_bin)"
   local sidecar_state
   sidecar_state="$($node_bin --input-type=module -e 'const mod=await import(process.argv[1]); const result=mod.loadSidecar(process.argv[2]); process.stdout.write(result.state)' "$ROOT_DIR/scripts/mcp-root-materialization.mjs" "$metadata_path" 2>/dev/null || printf INVALID)"
   if [[ "$sidecar_state" == "VALID" ]]; then
-    echo "mcp-project-targets.json 為 VALID；已停用直接編輯 mcp-roots.conf。請使用 Root Manager 的 atomic add/remove 或 Desktop declaration 流程。"
-    return 0
+    echo "mcp-project-targets.json 為 VALID；mcp-roots.conf 僅供唯讀檢視，新增或移除請使用 Root Manager 的明確確認流程。"
   fi
   if [[ "$sidecar_state" == "INVALID" ]]; then
-    echo "project target metadata sidecar invalid；拒絕直接編輯，請先修復 sidecar。" >&2
+    echo "project target metadata sidecar invalid；唯讀檢視已停止，請先修復 sidecar。" >&2
     return 1
   fi
-  ensure_config
-  open -a TextEdit "$CONFIG_PATH"
-  echo "已用 TextEdit 打開設定檔。"
+  if [[ ! -f "$CONFIG_PATH" ]]; then
+    echo "mcp-roots.conf 尚不存在；沒有建立或修改設定。新增來源請使用選項 5／6。"
+    return 0
+  fi
+  echo "mcp-roots.conf 唯讀預覽："
+  cat "$CONFIG_PATH"
+  echo "新增／移除操作必須使用選項 5／6／7，以記錄明確 Root Type 與稽核事件。"
+  list_roots
+  manage_codex_config_diagnostics
+}
+
+manage_codex_config_diagnostics() {
+  local node_bin
+  node_bin="$(find_node_bin)"
+  local binding_path="${MCP_CODEX_CONFIG_DIAGNOSTICS_FILE:-$(dirname "$CONFIG_PATH")/mcp-codex-config-diagnostics.json}"
+  local metadata_path="${MCP_PROJECT_TARGETS_FILE:-$(dirname "$CONFIG_PATH")/mcp-project-targets.json}"
+  local helper="$ROOT_DIR/scripts/manage-codex-config-diagnostics.mjs"
+  local answer
+
+  if [[ -e "$binding_path" ]]; then
+    echo "目前有一筆單檔、遮蔽後 Codex config.toml 診斷授權；不會讀取或顯示原始設定值。"
+    read -r -p "要撤銷這筆檔案授權嗎？[y/N] " answer || answer=""
+    answer="$(printf '%s' "$answer" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+    if [[ "$answer" == "y" || "$answer" == "yes" ]]; then
+      "$node_bin" "$helper" revoke "$binding_path" "$CONFIG_PATH" "$metadata_path"
+    else
+      echo "已保留現有單檔診斷授權。"
+    fi
+    return 0
+  fi
+
+  local inspection
+  if ! inspection="$("$node_bin" "$helper" inspect 2>/dev/null)"; then
+    echo "CODEX_CONFIG_DIAGNOSTICS=UNAVAILABLE（未找到正確路徑下的普通 config.toml；沒有任何讀取授權）"
+    return 0
+  fi
+  local canonical_path byte_length
+  canonical_path="$(printf '%s' "$inspection" | "$node_bin" -e 'let s="";process.stdin.on("data",x=>s+=x).on("end",()=>process.stdout.write(JSON.parse(s).canonicalPath))')"
+  byte_length="$(printf '%s' "$inspection" | "$node_bin" -e 'let s="";process.stdin.on("data",x=>s+=x).on("end",()=>process.stdout.write(String(JSON.parse(s).byteLength)))')"
+  printf '單檔授權範圍：%s\n大小：%s bytes\n只會回傳 allowlist 設定是否存在與數量；所有 TOML 值與原始內容均不輸出。\n' "$canonical_path" "$byte_length"
+  read -r -p "要授權 MCP 8787 對這個精確檔案提供遮蔽診斷嗎？[y/N] " answer || answer=""
+  answer="$(printf '%s' "$answer" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+  if [[ "$answer" != "y" && "$answer" != "yes" ]]; then
+    echo "已取消；Codex 設定檔仍不可讀。"
+    return 0
+  fi
+  "$node_bin" "$helper" grant "$binding_path" "$CONFIG_PATH" "$metadata_path" "$canonical_path"
 }
 
 show_connector_url() {

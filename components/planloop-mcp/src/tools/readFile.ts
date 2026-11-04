@@ -16,12 +16,14 @@ import {
   truncateText,
 } from "../policy.js";
 import type { FileReadRecord, ToolEnvelope } from "../types.js";
+import { CODEX_CONFIG_DIAGNOSTICS_ALIAS, CODEX_CONFIG_DIAGNOSTICS_FILE_NAME, isCodexDiagnosticsReference, loadCodexConfigDiagnosticBinding, readMaskedCodexConfig } from "../codexConfigDiagnostics.js";
 import {
   assertSourceAvailable,
   sourceAuthorityError,
   sourceAuthorityFor,
   sourceAuthoritySchema,
   sourceScopeSchema,
+  localMaskedFileDiagnosticAuthority,
   type SourceAuthorityEnvelope,
 } from "../repositorySourceAuthority.js";
 
@@ -97,11 +99,24 @@ function assertOptionalPositiveInteger(value: unknown, name: string): asserts va
   }
 }
 
+function codexDiagnosticPath(relativePath: string, repositoryAlias?: string): boolean {
+  const normalized = relativePath.trim().replaceAll("\\", "/");
+  if (repositoryAlias === CODEX_CONFIG_DIAGNOSTICS_ALIAS) return normalized === CODEX_CONFIG_DIAGNOSTICS_FILE_NAME;
+  return repositoryAlias === undefined && normalized === `${CODEX_CONFIG_DIAGNOSTICS_ALIAS}/${CODEX_CONFIG_DIAGNOSTICS_FILE_NAME}`;
+}
+
+function codexDiagnosticScope(): string {
+  return `${CODEX_CONFIG_DIAGNOSTICS_ALIAS}/${CODEX_CONFIG_DIAGNOSTICS_FILE_NAME}`;
+}
+
 export function registerReadFileTool(server: McpServer, context: PolicyContext): void {
+  const description = context.codexConfigDiagnosticsState === "VALID"
+    ? "Read a safe text file from the allowlisted root. The approved codex_config_diagnostics/config.toml virtual path returns only masked setting presence and counts, never raw Codex setting values."
+    : "Read a safe text file from the allowlisted root.";
   server.registerTool(
     "read_file",
     {
-      description: "Read a safe text file from the allowlisted root.",
+      description,
       inputSchema: readFileInputSchema,
       outputSchema: readFileOutputSchema,
     },
@@ -113,6 +128,103 @@ export function registerReadFileTool(server: McpServer, context: PolicyContext):
         assertOptionalPositiveInteger(start_line, "start_line");
         assertOptionalPositiveInteger(max_lines, "max_lines");
         assertOptionalPositiveInteger(max_bytes, "max_bytes");
+        const codexDiagnosticRequested = !context.rootByAlias.has(CODEX_CONFIG_DIAGNOSTICS_ALIAS) && isCodexDiagnosticsReference(repository_alias, relative_path);
+        if (codexDiagnosticRequested && !codexDiagnosticPath(relative_path, repository_alias)) {
+          throw new PolicyError("codex_diagnostics_scope_invalid", "The virtual Codex diagnostic exposes only the exact config.toml projection.");
+        }
+        if (codexDiagnosticRequested) {
+          sourceAuthority = localMaskedFileDiagnosticAuthority();
+          if (source_scope !== undefined && source_scope !== "LOCAL_ONLY") {
+            throw new PolicyError("codex_diagnostics_local_scope_required", "Masked Codex config diagnostics are available only from the explicit local file authorization.");
+          }
+          if (context.rootByAlias.has(CODEX_CONFIG_DIAGNOSTICS_ALIAS)) {
+            throw new PolicyError("codex_diagnostics_unavailable", "The reserved masked diagnostic alias conflicts with a configured root alias.");
+          }
+          const currentBinding = await loadCodexConfigDiagnosticBinding(context.config.codexConfigDiagnosticsFile);
+          if (!currentBinding.binding || currentBinding.state !== "VALID") {
+            throw new PolicyError("codex_diagnostics_unavailable", "No valid explicit file-level authorization exists for masked Codex config diagnostics.");
+          }
+          if (expected_content_digest !== undefined) {
+            throw new PolicyError("codex_diagnostics_digest_unavailable", "A raw source content digest is not available for masked Codex diagnostics.");
+          }
+          let diagnostic;
+          try {
+            diagnostic = await readMaskedCodexConfig(currentBinding.binding);
+          } catch (error) {
+            const code = error instanceof Error && error.message === "CODEX_CONFIG_IDENTITY_CHANGED"
+              ? "codex_diagnostics_identity_changed"
+              : error instanceof Error && error.message === "CODEX_CONFIG_CHANGED_DURING_READ"
+                ? "codex_diagnostics_observation_drift"
+                : "codex_diagnostics_read_unavailable";
+            throw new PolicyError(code, "The authorized Codex config file could not be safely revalidated; no settings content was returned.");
+          }
+          const boundedRequest = start_line !== undefined || max_lines !== undefined || max_bytes !== undefined || preview === true;
+          const effectiveMaxBytes = Math.min(
+            context.config.maxOutputBytes,
+            max_bytes ?? context.config.maxOutputBytes,
+            preview === true ? context.config.readPreviewBytes : context.config.maxOutputBytes,
+          );
+          const projection = boundedRequest
+            ? projectBoundedText(diagnostic.content, { startLine: start_line, maxLines: max_lines, maxBytes: effectiveMaxBytes })
+            : undefined;
+          const content = projection?.content ?? diagnostic.content;
+          const returnedByteLength = Buffer.byteLength(content, "utf8");
+          if (projection?.truncated) {
+            state.truncated = true;
+            state.warnings.push({ code: "bounded_read_truncated", message: `Masked diagnostic projection capped at ${effectiveMaxBytes} bytes or the requested line range.` });
+          }
+          state.warnings.push({
+            code: "codex_config_values_masked",
+            message: "Only allowlisted setting presence and redacted counts are returned; raw TOML values and contents are never exposed.",
+          });
+          const emptyRange = { requested_start_line: null, requested_max_lines: null, returned_start_line: null, returned_end_line: null };
+          const range = projection?.range ? {
+            requested_start_line: projection.range.requestedStartLine,
+            requested_max_lines: projection.range.requestedMaxLines,
+            returned_start_line: projection.range.returnedStartLine,
+            returned_end_line: projection.range.returnedEndLine,
+          } : boundedRequest ? emptyRange : null;
+          const worktreeIdentity = {
+            status: "NOT_PROVEN" as const,
+            path_digest: diagnostic.pathDigest,
+            device: diagnostic.filesystemDeviceId,
+            inode: diagnostic.filesystemInode,
+          };
+          const output: ToolEnvelope<FileReadRecord> = {
+            tool: "read_file",
+            root_label: "CODEX_CONFIG_DIAGNOSTICS",
+            path_scope: codexDiagnosticScope(),
+            truncated: state.truncated,
+            warnings: state.warnings,
+            errors: state.errors,
+            source_authority: sourceAuthority,
+            data: {
+              path: CODEX_CONFIG_DIAGNOSTICS_FILE_NAME,
+              content,
+              byte_length: diagnostic.byteLength,
+              returned_byte_length: returnedByteLength,
+              full_source_content_digest: null,
+              digest_basis: "UNAVAILABLE",
+              returned_projection_digest: sha256Text(content),
+              observed_at: diagnostic.observedAt,
+              observation_id: diagnostic.observationId,
+              head_anchor: null,
+              status_digest: null,
+              worktree_identity: worktreeIdentity,
+              range,
+              returned_range: range,
+              read_observation: {
+                observed_at: diagnostic.observedAt,
+                observation_id: diagnostic.observationId,
+                observation_coherence: "PARTIAL",
+                head_anchor: null,
+                status_digest: null,
+                worktree_identity: worktreeIdentity,
+              },
+            },
+          };
+          return { content: [{ type: "text", text: JSON.stringify(output, null, 2) }], structuredContent: output };
+        }
         sourceAuthority = sourceAuthorityFor(context, { requestedScope: source_scope });
         assertSourceAvailable(sourceAuthority);
         if (sourceAuthority.resolution === "PARTIAL") {
@@ -142,6 +254,10 @@ export function registerReadFileTool(server: McpServer, context: PolicyContext):
         if (expected_content_digest !== undefined && expected_content_digest.toLowerCase() !== readResult.fullSourceContentDigest) {
           throw new PolicyError("OBSERVATION_DRIFT", "The file content no longer matches the prior search observation.");
         }
+        state.warnings.push({
+          code: "repository_state_not_observed",
+          message: "This content read verifies file bytes and worktree path but does not observe HEAD or repository-wide Git status; null status_digest is unobserved, not CLEAN. Use repo_git_snapshot_get for a complete fresh Git snapshot.",
+        });
         const boundedRequest = start_line !== undefined || max_lines !== undefined || max_bytes !== undefined || preview === true;
         let content = readResult.content;
         let returnedByteLength = Buffer.byteLength(content, "utf8");

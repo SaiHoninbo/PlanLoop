@@ -6,6 +6,7 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/runtime-common.sh"
 
 CONFIG_PATH="${MCP_ROOTS_FILE:-$ROOT_DIR/mcp-roots.conf}"
 PROJECT_TARGETS_PATH="${MCP_PROJECT_TARGETS_FILE:-$(dirname "$CONFIG_PATH")/mcp-project-targets.json}"
+CODEX_CONFIG_DIAGNOSTICS_PATH="${MCP_CODEX_CONFIG_DIAGNOSTICS_FILE:-$(dirname "$CONFIG_PATH")/mcp-codex-config-diagnostics.json}"
 # HOST is the socket bind address. ALLOWED_HOSTS only validates the HTTP Host
 # header; it does not widen the listener or publish DNS. Keep this distinction
 # explicit so a named tunnel may address the loopback-only runtime safely.
@@ -138,11 +139,15 @@ declare -a LOCAL_ENV=(
   "ALLOWED_HOSTS=$LOCAL_ALLOWED_HOSTS"
   "MCP_ROOTS_FILE=$CONFIG_PATH"
   "MCP_PROJECT_TARGETS_FILE=$PROJECT_TARGETS_PATH"
+  "MCP_CODEX_CONFIG_DIAGNOSTICS_FILE=$CODEX_CONFIG_DIAGNOSTICS_PATH"
 )
 # The public mcp.foodiebro.tech connector negotiates the modern MCP wire
 # protocol.  Enable that lane only for this explicit 8787 launcher; the
 # generic runtime keeps the modern gate closed unless a caller opts in.
 LOCAL_ENV+=("PLANLOOP_MCP_MODERN_RUNTIME_ENABLED=true")
+if [[ -n "${CODEX_HOME:-}" ]]; then
+  LOCAL_ENV+=("CODEX_HOME=$CODEX_HOME")
+fi
 if [[ -n "${MCP_LOCAL_AUTH_TOKEN_FILE:-}" ]]; then
   LOCAL_ENV+=("MCP_LOCAL_AUTH_TOKEN_FILE=$MCP_LOCAL_AUTH_TOKEN_FILE")
 fi

@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { loadSidecar, parseConfig, canonical } from "./mcp-root-materialization.mjs";
 
-const DANGEROUS_EXACT = new Set(["/private", "/etc", "/var", "/system", "/library"]);
+const DANGEROUS_EXACT = new Set(["/private", "/tmp", "/private/tmp", "/etc", "/private/etc", "/var", "/private/var", "/system", "/library"]);
 const DANGEROUS_BASENAMES = new Set(["desktop", "downloads"]);
 
 function isDangerousPath(value) {
@@ -20,11 +20,21 @@ function isDangerousPath(value) {
     if (!candidates.includes(real)) candidates.push(real);
   } catch {}
   const home = path.resolve(os.homedir());
+  const homeCandidates = new Set([home]);
+  const codexCandidates = new Set([path.resolve(home, ".codex")]);
+  try {
+    const realHome = fs.realpathSync.native(home);
+    homeCandidates.add(realHome);
+    codexCandidates.add(path.resolve(realHome, ".codex"));
+  } catch {}
+  for (const codexPath of [...codexCandidates]) {
+    try { codexCandidates.add(fs.realpathSync.native(codexPath)); } catch {}
+  }
   return candidates.some(candidate => {
-    if (candidate === "/" || candidate === home || candidate === "/Users/md") return true;
+    if (candidate === "/" || homeCandidates.has(candidate) || candidate === "/Users/md") return true;
     const exact = candidate.startsWith("/private/") ? candidate.slice("/private".length) : candidate;
     if (DANGEROUS_EXACT.has(candidate.toLowerCase()) || DANGEROUS_EXACT.has(exact.toLowerCase())) return true;
-    if (candidate === path.resolve(home, ".codex")) return true;
+    if (codexCandidates.has(candidate)) return true;
     return DANGEROUS_BASENAMES.has(path.basename(candidate).toLowerCase());
   });
 }
@@ -84,7 +94,7 @@ function project({ configPath, sidecarPath }) {
       excluded.push({ alias: entry.alias, reason: `TARGET_${target.status}` });
       continue;
     }
-    if (target.kind !== "repository" && target.kind !== "evidence") {
+    if (target.kind !== "repository" && target.kind !== "evidence" && target.kind !== "directory") {
       excluded.push({ alias: entry.alias, reason: "TARGET_KIND_NOT_RUNTIME" });
       continue;
     }

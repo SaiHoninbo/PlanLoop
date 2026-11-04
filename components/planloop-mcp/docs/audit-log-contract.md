@@ -78,6 +78,17 @@ is enforcement.
 
 ## RC1 Statement
 
-This document defines a future contract only.
+The local Root Manager now writes a bounded, owner-only
+`mcp-roots.conf.audit.jsonl` beside the local roots config for confirmed root
+adds, removes, alias changes, bulk removals, D14 scan confirmations, and
+explicit single-file Codex diagnostic grants or revocations. Each record is
+appended under the same local mutation lock and contains the action,
+root type, alias, canonical path digest, filesystem identity, Git capability,
+and before/after config and metadata digests. It does not contain raw paths,
+file contents, remotes, tokens, or credentials. The Root Manager summary shows
+the validated record count and latest event. These records remain evidence;
+they never grant access or replace the active config and sidecar checks.
 
-RC1 does not implement a runtime audit log system through this batch.
+The broader operator/admin, login, execution, approval, commit, and push audit
+events in this document remain a future contract and are not implemented by
+the local read-only Root Manager lane.

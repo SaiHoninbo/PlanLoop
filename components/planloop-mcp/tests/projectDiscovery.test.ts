@@ -14,6 +14,7 @@ import {
   materializeApprovedTargets,
   canonicalPathDigest,
   aliasesNear,
+  projectTargetToRoot,
 } from "../src/projectDiscovery.js";
 
 const execFileAsync = promisify(execFile);
@@ -212,7 +213,7 @@ test("materialization approval does not bypass duplicate repository identity fen
   }
 });
 
-test("source manifests classify exported project trees without reading manifest contents", async () => {
+test("non-Git source manifests stay excluded until an explicit EVIDENCE or DIRECTORY choice", async () => {
   const parent = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-source-manifest-"));
   try {
     const laravel = path.join(parent, "foodiebro_admin-main");
@@ -240,11 +241,14 @@ test("source manifests classify exported project trees without reading manifest 
     const result = await discoverProjectTargets(parent);
     const byName = new Map(result.targets.map(target => [target.display_name, target]));
     for (const name of ["foodiebro_admin-main", "foodiebro_order_do-main", "foodiebro_order-main", "pos-master"]) {
-      assert.equal(byName.get(name)?.kind, "repository");
-      assert.equal(byName.get(name)?.status, "PENDING");
-      assert.equal(byName.get(name)?.classification_basis, "source_manifest");
-      assert.equal(byName.get(name)?.identity, undefined);
-      assert.equal(byName.get(name)?.reason, "SOURCE_MANIFEST");
+      assert.equal(byName.get(name)?.kind, "excluded");
+      assert.equal(byName.get(name)?.status, "REJECTED");
+      assert.equal(byName.get(name)?.classification_basis, "unknown");
+      assert.equal(byName.get(name)?.identity?.remote, undefined);
+      assert.equal(byName.get(name)?.identity?.default_branch, undefined);
+      assert.match(byName.get(name)?.identity?.filesystem_device ?? "", /^[1-9][0-9]*$/u);
+      assert.match(byName.get(name)?.identity?.filesystem_inode ?? "", /^[1-9][0-9]*$/u);
+      assert.equal(byName.get(name)?.reason, "NON_GIT_SOURCE_MANIFEST");
     }
     assert.equal(byName.get("package-only")?.kind, "excluded");
     assert.equal(byName.get("ordinary")?.kind, "excluded");
@@ -370,6 +374,102 @@ test("project target loader distinguishes absent, valid and invalid sidecars", a
     await fs.writeFile(invalidMaterialization, "not-json\n");
     await assert.rejects(() => materializeApprovedTargets(invalidMaterialization, discovered, []), /PROJECT_TARGETS_INVALID/);
     assert.equal(await fs.readFile(invalidMaterialization, "utf8"), "not-json\n");
+  } finally {
+    await fs.rm(parent, { recursive: true, force: true });
+  }
+});
+
+test("explicit DIRECTORY targets load as read roots and require explicit local-root identity", async () => {
+  const parent = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-directory-target-"));
+  try {
+    const directory = path.join(parent, "engineering-evidence");
+    await fs.mkdir(directory);
+    const canonical = await fs.realpath(directory);
+    const stat = await fs.stat(canonical, { bigint: true });
+    const digest = canonicalPathDigest(canonical);
+    const target = {
+      project_identity: `path:${digest}`,
+      display_name: "engineering-evidence",
+      selected_parent: parent,
+      alias: "engineering_evidence",
+      kind: "directory" as const,
+      status: "ACTIVE" as const,
+      canonical_path: canonical,
+      canonical_path_digest: digest,
+      scan_depth: 1,
+      scan_status: "SCANNED" as const,
+      classification_basis: "explicit_local_root" as const,
+      identity: { filesystem_device: stat.dev.toString(), filesystem_inode: stat.ino.toString() },
+      reason: "EXPLICIT_DIRECTORY_ROOT",
+      discovered_at: new Date().toISOString(),
+    };
+    const metadataPath = path.join(parent, "mcp-project-targets.json");
+    await fs.writeFile(metadataPath, `${JSON.stringify({ schemaVersion: 1, targets: [target] })}\n`);
+    assert.equal((await loadProjectTargetsState(metadataPath)).state, "VALID");
+    assert.deepEqual(projectTargetToRoot(target), {
+      alias: "engineering_evidence",
+      path: canonical,
+      rootLabel: "ENGINEERING_EVIDENCE",
+    });
+
+    const invalidPath = path.join(parent, "invalid-directory-target.json");
+    await fs.writeFile(invalidPath, `${JSON.stringify({ schemaVersion: 1, targets: [{ ...target, reason: "EVIDENCE_SIGNAL" }] })}\n`);
+    assert.equal((await loadProjectTargetsState(invalidPath)).state, "INVALID");
+  } finally {
+    await fs.rm(parent, { recursive: true, force: true });
+  }
+});
+
+test("materialization keeps active authority inert when an explicit root changes type", async () => {
+  const parent = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-root-type-drift-"));
+  try {
+    const root = path.join(parent, "engineering-root");
+    const metadataPath = path.join(parent, "mcp-project-targets.json");
+    await fs.mkdir(root);
+    const canonical = await fs.realpath(root);
+    const initialStat = await fs.stat(canonical, { bigint: true });
+    const digest = canonicalPathDigest(canonical);
+    const directoryTarget = {
+      project_identity: `path:${digest}`,
+      display_name: "engineering-root",
+      selected_parent: parent,
+      alias: "engineering_root",
+      kind: "directory" as const,
+      status: "ACTIVE" as const,
+      canonical_path: canonical,
+      canonical_path_digest: digest,
+      scan_depth: 1,
+      scan_status: "SCANNED" as const,
+      classification_basis: "explicit_local_root" as const,
+      identity: { filesystem_device: initialStat.dev.toString(), filesystem_inode: initialStat.ino.toString() },
+      reason: "EXPLICIT_DIRECTORY_ROOT",
+      discovered_at: new Date().toISOString(),
+    };
+    await fs.writeFile(metadataPath, `${JSON.stringify({ schemaVersion: 1, targets: [directoryTarget] })}\n`);
+
+    await execFileAsync("git", ["init", "-q", canonical]);
+    const becameRepository = await discoverProjectTargets(parent, {
+      existingRoots: [canonical],
+      existingRootKinds: new Map([[canonical, "directory" as const]]),
+    });
+    const repositoryObservation = becameRepository.targets.find(target => target.canonical_path === canonical);
+    assert.equal(repositoryObservation?.kind, "repository");
+    const repositoryMaterialized = await materializeApprovedTargets(metadataPath, becameRepository, [digest]);
+    const repositoryTarget = repositoryMaterialized.find(target => target.canonical_path === canonical);
+    assert.equal(repositoryTarget?.status, "PENDING");
+    assert.equal(repositoryTarget?.reason, "ROOT_TYPE_CHANGED");
+
+    await fs.rm(path.join(canonical, ".git"), { recursive: true, force: true });
+    const lostRepository = await discoverProjectTargets(parent, {
+      existingRoots: [canonical],
+      existingRootKinds: new Map([[canonical, "repository" as const]]),
+    });
+    const lostRepositoryObservation = lostRepository.targets.find(target => target.canonical_path === canonical);
+    assert.equal(lostRepositoryObservation?.kind, "excluded");
+    const rejectedMaterialized = await materializeApprovedTargets(metadataPath, lostRepository, [digest]);
+    const rejectedTarget = rejectedMaterialized.find(target => target.canonical_path === canonical);
+    assert.equal(rejectedTarget?.status, "REJECTED");
+    assert.equal(rejectedTarget?.reason, "ROOT_TYPE_CHANGED");
   } finally {
     await fs.rm(parent, { recursive: true, force: true });
   }

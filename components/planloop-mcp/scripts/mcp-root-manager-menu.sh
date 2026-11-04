@@ -48,10 +48,10 @@ show_entry_menu() {
 2. mcp-local localhost 健康檢查 (8787)
 3. 顯示 mcp-local connector URL
 4. 顯示 mcp-local repo 清單
-5. 新增 mcp-local repo（手動輸入）
-6. 新增 mcp-local repo（剪貼簿路徑）
+5. 新增 mcp-local Root（手動輸入；Repo／Evidence／Directory）
+6. 新增 mcp-local Root（剪貼簿路徑；Repo／Evidence／Directory）
 7. 移除 mcp-local repo
-8. 編輯 mcp-roots.conf
+8. 唯讀檢視 Root 設定／管理單檔 Codex 遮蔽診斷
 9. 清空 mcp-local repo 清單
 10. 修改 mcp-local repo alias
 
@@ -71,7 +71,7 @@ D10. 停用 declaration 狀態
 D11. 顯示 Web GPT list／resolve／read E2E 指引
 D12. 一次清空 legacy local repo 清單（不刪資料夾／不動 Cloud）
 D13. 離開（`13` 也可作為相容快捷鍵）
-D14. 選擇父資料夾，一次掃描匯入 local repo／confirmed evidence（unknown 僅預覽）
+D14. 選擇父資料夾，掃描 Repo／Evidence（unknown 僅預覽；一般目錄用 5／6 精確授權）
 EOF
 }
 
@@ -173,7 +173,7 @@ main() {
   while true; do
     print_entry_header
     show_entry_menu
-    if ! read -r -p "請選擇 [1-10 / D1-D13]（另有 D14 掃描匯入）: " choice; then
+    if ! read -r -p "請選擇 [1-10 / D1-D14]: " choice; then
       exit 0
     fi
     case "$choice" in
@@ -207,7 +207,7 @@ main() {
         pause_entry_screen
         ;;
       8)
-        open_config_in_editor || true
+        view_root_config || true
         pause_entry_screen
         ;;
       9)

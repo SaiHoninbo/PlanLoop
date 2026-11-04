@@ -24,7 +24,7 @@ const requestedParent = path.resolve(parentArg);
 const dangerousChildBasenames = new Set(["desktop", "downloads"]);
 const dangerousParent = value => {
   const lower = value.toLowerCase();
-  const exact = new Set(["/", "/private", "/etc", "/var", "/system", "/library", "/users/md"]);
+  const exact = new Set(["/", "/private", "/tmp", "/private/tmp", "/etc", "/var", "/system", "/library", "/users/md"]);
   const withoutPrivate = lower.startsWith("/private/") ? lower.slice("/private".length) : lower;
   return exact.has(lower) || exact.has(withoutPrivate) || dangerousChildBasenames.has(path.basename(value).toLowerCase());
 };
@@ -34,8 +34,10 @@ if (dangerousParent(requestedParent)) {
 }
 const parent = canonical(requestedParent);
 const home = canonical(process.env.HOME || process.cwd());
+const codexCandidates = new Set([path.join(home, ".codex")]);
+try { codexCandidates.add(canonical(path.join(home, ".codex"))); } catch {}
 const parentLower = parent.toLowerCase();
-if (dangerousParent(parent) || [home.toLowerCase(), path.join(home, ".codex").toLowerCase()].includes(parentLower)) {
+if (dangerousParent(parent) || [home.toLowerCase(), ...[...codexCandidates].map(value => value.toLowerCase())].includes(parentLower)) {
   console.error(`拒絕掃描危險父資料夾：${parent}`);
   process.exit(3);
 }
@@ -57,8 +59,12 @@ const safeRemote = raw => {
 const gitInfo = directory => {
   try {
     const inspected = inspectFilesystemIdentity(directory);
-    return inspected.isRepository ? { identity: inspected.identity, gitCommonDir: inspected.gitCommonDir } : undefined;
-  } catch { return undefined; }
+    if (inspected.isRepository && inspected.gitRemoteStatus !== "AVAILABLE") throw new Error("GIT_IDENTITY_UNAVAILABLE");
+    return { isRepository: inspected.isRepository, identity: inspected.identity, gitCommonDir: inspected.gitCommonDir };
+  } catch (error) {
+    if (error instanceof Error && ["GIT_CLASSIFICATION_UNAVAILABLE", "GIT_IDENTITY_UNAVAILABLE"].includes(error.message)) throw error;
+    return undefined;
+  }
 };
 
 const existingText = fs.existsSync(configPath)
@@ -92,6 +98,18 @@ for (const line of existingText.split(/\r?\n/)) {
     console.error("mcp-roots.conf contains a missing or non-canonical root; no changes were made.");
     process.exit(4);
   }
+}
+
+const existingRootKinds = new Map();
+try {
+  const currentMetadata = JSON.parse(fs.readFileSync(metadataPath, "utf8"));
+  for (const target of currentMetadata.targets || []) {
+    if (target?.status === "ACTIVE" && ["repository", "evidence", "directory"].includes(target.kind) && typeof target.canonical_path === "string") {
+      existingRootKinds.set(target.canonical_path, target.kind);
+    }
+  }
+} catch {
+  // The strict metadata read below fails closed before a confirmation prompt.
 }
 
 const hasFile = (directory, name) => {
@@ -159,7 +177,7 @@ const scan = (directory, depth) => {
       records.push({ project_identity: `path:${lexicalDigest}`, display_name: entry.name, selected_parent: parent, kind: "excluded", status: "REJECTED", canonical_path: lexical, canonical_path_digest: lexicalDigest, scan_depth: depth, scan_status: "ERROR", classification_basis: "symlink_escape", reason: "SYMLINK_ESCAPE", discovered_at: new Date().toISOString() });
       continue;
     }
-    if (!escaped && (dangerousParent(canonicalPath) || dangerousChildBasenames.has(path.basename(canonicalPath).toLowerCase()) || [home.toLowerCase(), path.join(home, ".codex").toLowerCase()].includes(canonicalPath.toLowerCase()))) {
+    if (!escaped && (dangerousParent(canonicalPath) || dangerousChildBasenames.has(path.basename(canonicalPath).toLowerCase()) || [home.toLowerCase(), ...[...codexCandidates].map(value => value.toLowerCase())].includes(canonicalPath.toLowerCase()))) {
       records.push({ project_identity: `path:${pathDigest}`, display_name: entry.name.normalize("NFC").slice(0, 160), selected_parent: parent, kind: "excluded", status: "REJECTED", canonical_path: canonicalPath, canonical_path_digest: pathDigest, scan_depth: depth, scan_status: "ERROR", classification_basis: "unknown", reason: "DANGEROUS_PATH", discovered_at: new Date().toISOString() });
       continue;
     }
@@ -167,19 +185,42 @@ const scan = (directory, depth) => {
     const identity = git?.identity;
     if (git?.gitCommonDir) transientCommonDirs.set(pathDigest, git.gitCommonDir);
     const lower = entry.name.normalize("NFC").toLowerCase();
-    const sourceManifest = !escaped && !git ? sourceManifestSignal(canonicalPath) : undefined;
-    const explicitRoot = !escaped && !git && existingAliases.has(canonicalPath);
+    const sourceManifest = !escaped && !git?.isRepository ? sourceManifestSignal(canonicalPath) : undefined;
+    const explicitRoot = !escaped && !git?.isRepository && existingAliases.has(canonicalPath);
+    const evidenceSignal = evidenceNames.has(lower) || lower.includes("test-report") || lower.includes("test_report");
+    const selectedExistingKind = existingRootKinds.get(canonicalPath);
     const classificationBasis = escaped
       ? "symlink_escape"
-      : identity
+      : git?.isRepository
         ? "git_top_level"
-        : evidenceNames.has(lower) || lower.includes("test-report") || lower.includes("test_report")
-          ? "evidence_signal"
-          : explicitRoot
-            ? "explicit_local_root"
-            : sourceManifest || "unknown";
-    const kind = escaped || classificationBasis === "unknown" ? "excluded" : classificationBasis === "evidence_signal" ? "evidence" : "repository";
-    records.push({ project_identity: identity?.remote ? `remote:${digest(identity.remote)}` : `path:${pathDigest}`, display_name: entry.name.normalize("NFC").slice(0, 160), selected_parent: parent, kind, status: escaped || kind !== "repository" ? "REJECTED" : "PENDING", canonical_path: canonicalPath, canonical_path_digest: pathDigest, scan_depth: depth, scan_status: escaped ? "ERROR" : "SCANNED", classification_basis: classificationBasis, ...(identity ? { identity } : {}), ...(escaped ? { reason: "SYMLINK_ESCAPE" } : kind === "excluded" ? { reason: "NO_REPOSITORY_OR_EVIDENCE_SIGNAL" } : classificationBasis === "source_manifest" ? { reason: "SOURCE_MANIFEST" } : classificationBasis === "explicit_local_root" ? { reason: "EXPLICIT_LOCAL_ROOT" } : {}), discovered_at: new Date().toISOString() });
+        : explicitRoot && (selectedExistingKind === "evidence" || selectedExistingKind === "directory")
+          ? "explicit_local_root"
+          : evidenceSignal
+            ? "evidence_signal"
+            : "unknown";
+    const kind = escaped
+      ? "excluded"
+      : git?.isRepository
+        ? "repository"
+        : explicitRoot
+          ? selectedExistingKind === "evidence" || selectedExistingKind === "directory" ? selectedExistingKind : "excluded"
+          : evidenceSignal ? "evidence" : "excluded";
+    const reason = escaped
+      ? "SYMLINK_ESCAPE"
+        : explicitRoot && selectedExistingKind === "repository"
+          ? "ROOT_TYPE_CHANGED"
+          : explicitRoot && !selectedExistingKind
+            ? "ROOT_TYPE_CONFIRMATION_REQUIRED"
+            : kind === "directory"
+        ? "EXPLICIT_DIRECTORY_ROOT"
+        : explicitRoot && kind === "evidence" && !evidenceSignal
+          ? "EXPLICIT_EVIDENCE_ROOT"
+          : kind === "excluded" && sourceManifest
+            ? "NON_GIT_SOURCE_MANIFEST"
+            : kind === "excluded" ? "NO_REPOSITORY_OR_EVIDENCE_SIGNAL"
+              : classificationBasis === "source_manifest" ? "SOURCE_MANIFEST"
+                : classificationBasis === "explicit_local_root" ? "EXPLICIT_LOCAL_ROOT" : undefined;
+    records.push({ project_identity: identity?.remote ? `remote:${digest(identity.remote)}` : `path:${pathDigest}`, display_name: entry.name.normalize("NFC").slice(0, 160), selected_parent: parent, kind, status: escaped ? "REJECTED" : kind === "excluded" ? "REJECTED" : kind === "directory" || kind === "evidence" ? (explicitRoot ? "ACTIVE" : "REJECTED") : "PENDING", canonical_path: canonicalPath, canonical_path_digest: pathDigest, scan_depth: depth, scan_status: escaped ? "ERROR" : "SCANNED", classification_basis: classificationBasis, ...(identity ? { identity } : {}), ...(reason ? { reason } : {}), discovered_at: new Date().toISOString() });
     if (!escaped && depth < scanDepth && kind === "excluded") scan(canonicalPath, depth + 1);
   }
   if (entries.length > MAX_CHILDREN) console.error(`子項目超過上限 ${MAX_CHILDREN}，其餘保持 excluded/pending 未掃描。`);
@@ -209,7 +250,7 @@ const isValidMetadataTarget = item => {
   if (typeof item.display_name !== "string" || item.display_name.length > 160 || /[\u0000-\u001f\u007f]/u.test(item.display_name)) return false;
   if (typeof item.selected_parent !== "string" || !path.isAbsolute(item.selected_parent) || path.resolve(item.selected_parent) !== item.selected_parent) return false;
   if (item.alias !== undefined && (typeof item.alias !== "string" || !/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(item.alias))) return false;
-  if (!["repository", "evidence", "excluded"].includes(item.kind) || !["ACTIVE", "PENDING", "REJECTED"].includes(item.status)) return false;
+  if (!["repository", "evidence", "directory", "excluded"].includes(item.kind) || !["ACTIVE", "PENDING", "REJECTED"].includes(item.status)) return false;
   if (item.kind === "excluded" && item.status === "ACTIVE") return false;
   if (typeof item.canonical_path !== "string" || !path.isAbsolute(item.canonical_path) || path.resolve(item.canonical_path) !== item.canonical_path || /[\u0000-\u001f\u007f]/u.test(item.canonical_path)) return false;
   if (!/^[a-f0-9]{64}$/i.test(item.canonical_path_digest || "") || digest(item.canonical_path) !== item.canonical_path_digest.toLowerCase()) return false;
@@ -217,9 +258,11 @@ const isValidMetadataTarget = item => {
   if (!["SCANNED", "PENDING", "ERROR"].includes(item.scan_status)) return false;
   if (item.classification_basis !== undefined && !["git_top_level", "evidence_signal", "explicit_local_root", "source_manifest", "symlink_escape", "unknown"].includes(item.classification_basis)) return false;
   if (item.classification_basis !== undefined) {
-    const allowed = item.kind === "repository" ? ["git_top_level", "source_manifest", "explicit_local_root"] : item.kind === "evidence" ? ["evidence_signal", "explicit_local_root"] : ["unknown", "symlink_escape"];
+    const allowed = item.kind === "repository" ? ["git_top_level", "source_manifest", "explicit_local_root"] : item.kind === "evidence" ? ["evidence_signal", "explicit_local_root"] : item.kind === "directory" ? ["explicit_local_root"] : ["unknown", "symlink_escape"];
     if (!allowed.includes(item.classification_basis)) return false;
+    if (item.kind === "directory" && (item.classification_basis !== "explicit_local_root" || item.reason !== "EXPLICIT_DIRECTORY_ROOT")) return false;
   }
+  if (item.kind === "directory" && (item.classification_basis !== "explicit_local_root" || item.reason !== "EXPLICIT_DIRECTORY_ROOT")) return false;
   if (item.reason !== undefined && (typeof item.reason !== "string" || item.reason.length > 128 || /[\u0000-\u001f\u007f]/u.test(item.reason))) return false;
   if (item.discovered_at !== undefined && (typeof item.discovered_at !== "string" || Number.isNaN(Date.parse(item.discovered_at)))) return false;
   if (item.identity !== undefined) {
@@ -227,6 +270,7 @@ const isValidMetadataTarget = item => {
     const keys = Object.keys(item.identity);
     if (keys.some(key => !["remote", "default_branch", "filesystem_device", "filesystem_inode"].includes(key))) return false;
     if (item.identity.remote !== undefined && (typeof item.identity.remote !== "string" || item.identity.remote.length > 512 || item.identity.remote.includes("@") || /[\u0000-\u001f\u007f]/u.test(item.identity.remote))) return false;
+    if ((item.kind === "directory" || item.kind === "evidence") && item.identity.remote !== undefined) return false;
     if (item.identity.default_branch !== undefined && (typeof item.identity.default_branch !== "string" || item.identity.default_branch.length > 128 || /[\u0000-\u001f\u007f]/u.test(item.identity.default_branch))) return false;
     if (item.identity.filesystem_device !== undefined && (typeof item.identity.filesystem_device !== "string" || !/^[1-9][0-9]*$/u.test(item.identity.filesystem_device))) return false;
     if (item.identity.filesystem_inode !== undefined && (typeof item.identity.filesystem_inode !== "string" || !/^[1-9][0-9]*$/u.test(item.identity.filesystem_inode))) return false;
@@ -361,24 +405,36 @@ const aliasFor = record => {
   used.add(aliasCollisionKey(base));
   return base;
 };
-for (const record of records) if (record.kind === "repository" || record.kind === "evidence") record.alias = aliasFor(record);
+for (const record of records) if (record.kind === "repository" || record.kind === "evidence" || record.kind === "directory") record.alias = aliasFor(record);
 const moduleHints = previewModuleHints(records);
 console.log(`掃描邊界：${parent}（depth<=${scanDepth}；parent 不會成為 active root）`);
-for (const record of records) console.log(`- ${record.kind}: ${record.display_name}${record.kind === "repository" || record.kind === "evidence" ? ` -> ${record.alias}` : "（不匯入）"}`);
+for (const record of records) {
+  const detail = record.kind === "repository" || record.kind === "evidence" || record.kind === "directory" ? ` -> ${record.alias}` : "（不匯入）";
+  const guidance = record.reason === "NON_GIT_SOURCE_MANIFEST" ? "（非 Git 來源；請用選項 5／6 對精確路徑選 EVIDENCE 或 DIRECTORY）" : "";
+  console.log(`- ${record.kind}: ${record.display_name} -> ${record.canonical_path}${detail}${guidance}`);
+}
 for (const hint of moduleHints) console.log(`- module_hint: ${hint.alias}/${hint.relativePath}（${hint.reason}；preview only，不建立 root）`);
 const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-const answer = await new Promise(resolve => rl.question("輸入「確認匯入」以 materialize confirmed repository/evidence targets：", resolve));
+const answer = await new Promise(resolve => rl.question("輸入「確認匯入」以 materialize 已列出的 Repo／Evidence；unknown 仍保持預覽：", resolve));
 rl.close();
 if (String(answer).trim() !== "確認匯入") { console.log("已取消；設定沒有變更。"); process.exit(0); }
 
 const existingDiscoveredPath = records.some(record => existingAliases.has(record.canonical_path));
 const initialScan = ((metadataTargets.length === 0) && !existingDiscoveredPath) || (!metadataExists && !existingDiscoveredPath);
 const materialized = records.map(record => {
-  if (record.kind !== "repository" && record.kind !== "evidence") return record;
+  if (record.kind !== "repository" && record.kind !== "evidence" && record.kind !== "directory") return record;
   const prior = oldByPath.get(record.canonical_path_digest);
   if (prior && samePathIdentityConflict(prior, record)) {
     delete record.alias;
     return { ...record, status: "PENDING", reason: "IDENTITY_CONFLICT" };
+  }
+  if (prior && prior.kind !== record.kind) {
+    return {
+      ...record,
+      status: record.kind === "excluded" ? "REJECTED" : "PENDING",
+      ...(prior.alias ? { alias: prior.alias } : {}),
+      reason: "ROOT_TYPE_CHANGED",
+    };
   }
   // Metadata is advisory: an ACTIVE sidecar record without a currently
   // materialized roots-config alias must not resurrect filesystem authority.
@@ -408,7 +464,7 @@ for (const record of materialized) {
   // Only targets observed in this scan may be materialized into the explicit
   // roots config. Undiscovered stale metadata remains advisory and inert.
   if (!discoveredByDigest.has(record.canonical_path_digest)) continue;
-  if ((record.kind === "repository" || record.kind === "evidence") && record.status === "ACTIVE" && !existingAliases.has(record.canonical_path)) payload += `${record.alias}=${record.canonical_path}\n`;
+  if ((record.kind === "repository" || record.kind === "evidence" || record.kind === "directory") && record.status === "ACTIVE" && !existingAliases.has(record.canonical_path)) payload += `${record.alias}=${record.canonical_path}\n`;
 }
 // The confirmation is a durable boundary decision, not an evidence shortcut.
 // Persist it even when the first scan contains no evidence child so a later
@@ -419,14 +475,38 @@ const updatedParentConfirmations = shouldConfirmParent
   ? [...parentConfirmations, { selected_parent: parent, generation: parentConfirmations.reduce((max, item) => Math.max(max, item.generation), 0) + 1, confirmed_at: new Date().toISOString() }]
   : parentConfirmations;
 const metadataPayload = `${JSON.stringify({ schemaVersion: 1, targets: materialized, ...(updatedParentConfirmations.length > 0 ? { parent_confirmations: updatedParentConfirmations } : {}) }, null, 2)}\n`;
+const auditEvents = [{
+  action: "ROOT_DISCOVERY_CONFIRMED",
+  alias: null,
+  root_type: null,
+  root_path_digest: digest(parent),
+  root_identity_digest: null,
+  filesystem_device: null,
+  filesystem_inode: null,
+  git_capability: "UNKNOWN",
+  scope_item_count: records.length,
+}];
+for (const record of materialized) {
+  if (!discoveredByDigest.has(record.canonical_path_digest) || existingAliases.has(record.canonical_path) || record.status !== "ACTIVE") continue;
+  auditEvents.push({
+    action: "ROOT_DISCOVERY_MATERIALIZE",
+    alias: record.alias ?? null,
+    root_type: record.kind,
+    root_path_digest: record.canonical_path_digest,
+    root_identity_digest: record.identity?.remote ? digest(record.identity.remote) : null,
+    filesystem_device: record.identity?.filesystem_device ?? null,
+    filesystem_inode: record.identity?.filesystem_inode ?? null,
+    git_capability: record.kind === "repository" ? "AVAILABLE" : "NOT_APPLICABLE",
+  });
+}
 try {
   const expectedConfigSha = fs.existsSync(configPath) ? digest(fs.readFileSync(configPath, "utf8")) : digest("");
   const expectedMetadataSha = fs.existsSync(metadataPath) ? digest(fs.readFileSync(metadataPath, "utf8")) : "__ABSENT__";
-  atomicWritePair({ configPath, metadataPath, configText: payload, metadataText: metadataPayload, expectedConfigSha, expectedMetadataSha });
+  atomicWritePair({ configPath, metadataPath, configText: payload, metadataText: metadataPayload, expectedConfigSha, expectedMetadataSha, auditEvents });
 } catch (error) {
   console.error(`materialization failed; existing files were left unchanged: ${error instanceof Error ? error.message : String(error)}`);
   process.exit(4);
 }
-const confirmed = materialized.filter(item => (item.kind === "repository" || item.kind === "evidence") && item.status === "ACTIVE").length;
-const pending = materialized.filter(item => (item.kind === "repository" || item.kind === "evidence") && item.status === "PENDING").length;
-console.log(`已 materialize ${confirmed} 個 confirmed target（repository + evidence）；另有 ${pending} 個新 target 保持 PENDING，unknown/excluded/parent 保持非 active。`);
+const confirmed = materialized.filter(item => (item.kind === "repository" || item.kind === "evidence" || item.kind === "directory") && item.status === "ACTIVE").length;
+const pending = materialized.filter(item => (item.kind === "repository" || item.kind === "evidence" || item.kind === "directory") && item.status === "PENDING").length;
+console.log(`已 materialize ${confirmed} 個 confirmed target（repository + evidence + existing directory）；另有 ${pending} 個新 target 保持 PENDING，unknown/excluded/parent 保持非 active。`);

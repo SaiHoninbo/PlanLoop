@@ -3,11 +3,14 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { parseConfig } from "../src/config.js";
 import { createPolicyContext } from "../src/policy.js";
 import { registerRepositorySelectionTools } from "../src/tools/repositorySelection.js";
 
 type Handler = (input: Record<string, unknown>) => Promise<{ structuredContent: Record<string, any>; isError?: boolean }>;
+const execFileAsync = promisify(execFile);
 
 function captureHandlers(context: Awaited<ReturnType<typeof createPolicyContext>>): Map<string, Handler> {
   const handlers = new Map<string, Handler>();
@@ -72,6 +75,7 @@ test("repository selection tools expose safe metadata and resolve an explicit al
 test("explicit source scopes resolve only configured local aliases and fail closed for remote", async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-repository-source-scope-"));
   try {
+    await execFileAsync("git", ["init", "-q"], { cwd: root });
     const context = await createPolicyContext(parseConfig(["--root-map", `planloop=${root}`]));
     const handlers = captureHandlers(context);
     const local = await handlers.get("resolve_repository")!({ query: "planloop", source_scope: "LOCAL_ONLY" });

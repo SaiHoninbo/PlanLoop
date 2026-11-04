@@ -28,7 +28,7 @@ export interface DirEntryRecord {
   modified_at: string;
   /** Safe optional metadata for the virtual multi-root listing. */
   project?: string;
-  target_kind?: "repository" | "evidence" | "excluded";
+  target_kind?: "repository" | "evidence" | "directory" | "excluded";
   display_name?: string;
 }
 

@@ -344,7 +344,7 @@ export async function readReadonlyGitValue(input: {
  * observation.  The status bytes are hashed exactly as returned by Git; the
  * digest is an observation anchor, not a content revision.
  */
-export async function observeReadAnchors(rootPath: string): Promise<ReadObservationAnchors> {
+export async function observeReadAnchors(rootPath: string, options: { includeGitStatus?: boolean } = {}): Promise<ReadObservationAnchors> {
   const observedAt = new Date().toISOString();
   let canonicalRoot: string | null = null;
   let worktreeIdentity: ReadObservationAnchors["worktreeIdentity"] = {
@@ -365,6 +365,10 @@ export async function observeReadAnchors(rootPath: string): Promise<ReadObservat
     };
   } catch {
     return { observedAt, headAnchor: null, statusDigest: null, observationId: null, observationCoherence: "NOT_PROVEN", worktreeIdentity };
+  }
+
+  if (options.includeGitStatus === false) {
+    return { observedAt, headAnchor: null, statusDigest: null, observationId: null, observationCoherence: "PARTIAL", worktreeIdentity };
   }
 
   // Avoid spawning Git for ordinary non-repository roots.  A linked
@@ -498,7 +502,7 @@ export async function observeReadonlyGit(input: { rootPath: string; comparisonRe
     .update("\0").update(headAfter.stdout).update("\0").update(comparisonAfter.stdout).update("\0").update(observedAt)
     .digest("hex");
   return { rootPath,comparisonRef:input.comparisonRef,branch,headBefore,comparisonBefore,status,unstagedDiff,stagedDiff,headAfter,comparisonAfter,
-    completeness:complete?"COMPLETE":"PARTIAL",cleanliness:observationComplete?(dirty?"DIRTY":anchorsComplete?"CLEAN":"UNKNOWN"):"UNKNOWN",
+    completeness:complete?"COMPLETE":"PARTIAL",cleanliness:complete?(dirty?"DIRTY":"CLEAN"):"UNKNOWN",
     headStability:stability(headBefore,headAfter),comparisonRefStability:stability(comparisonBefore,comparisonAfter),alignment:head&&comparison?head===comparison?"EQUAL":"DIFFERENT":"UNKNOWN",
     observationId, observedAt, observationSource:"LOCAL_READONLY_GIT", observationCoherence, statusDigest,
     localVsComparisonRef: localVsComparison(relationship), worktreeIdentity };

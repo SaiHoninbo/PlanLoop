@@ -30,6 +30,8 @@ export interface AppConfig {
   deviceRepoMappingsFile?: string;
   localRootApprovalsFile?: string;
   projectTargetsFile?: string;
+  /** Optional owner-confirmed one-file Codex config diagnostics binding. */
+  codexConfigDiagnosticsFile?: string;
   explicitRootMappingsConfigured: boolean;
   port: number;
   host: string;
@@ -82,7 +84,7 @@ const DEFAULT_PORT = LEGACY_LOCAL_PORT;
 const DEFAULT_HOST = "127.0.0.1";
 const DEFAULT_MCP_PATH = "/mcp";
 const DANGEROUS_BASENAMES = new Set(["desktop", "downloads"]);
-const DANGEROUS_EXACT_ROOTS = new Set(["/private", "/etc", "/var", "/system", "/library"]);
+const DANGEROUS_EXACT_ROOTS = new Set(["/private", "/tmp", "/private/tmp", "/etc", "/private/etc", "/var", "/private/var", "/system", "/library"]);
 
 function expandHome(input: string): string {
   if (input === "~") {
@@ -354,6 +356,18 @@ function parseCloudflareAccessAuth(
 export function isDangerousRootCandidate(rootPath: string): boolean {
   const normalized = path.resolve(rootPath);
   const home = path.resolve(os.homedir());
+  const homeCandidates = new Set([home]);
+  const codexCandidates = new Set([path.resolve(home, ".codex")]);
+  try {
+    const realHome = fs.realpathSync.native(home);
+    homeCandidates.add(realHome);
+    codexCandidates.add(path.resolve(realHome, ".codex"));
+  } catch {
+    // Keep the lexical home path when it is not currently available.
+  }
+  for (const codexPath of [...codexCandidates]) {
+    try { codexCandidates.add(fs.realpathSync.native(codexPath)); } catch { /* keep lexical candidate */ }
+  }
   const candidates = [normalized];
   try {
     const real = fs.realpathSync.native(normalized);
@@ -363,10 +377,10 @@ export function isDangerousRootCandidate(rootPath: string): boolean {
   }
 
   return candidates.some(candidate => {
-    if (candidate === "/" || candidate === home || candidate === "/Users/md") return true;
+    if (candidate === "/" || homeCandidates.has(candidate) || candidate === "/Users/md") return true;
     const exactCandidate = candidate.startsWith("/private/") ? candidate.slice("/private".length) : candidate;
     if (DANGEROUS_EXACT_ROOTS.has(candidate.toLowerCase()) || DANGEROUS_EXACT_ROOTS.has(exactCandidate.toLowerCase())) return true;
-    if (candidate === path.resolve(home, ".codex")) return true;
+    if (codexCandidates.has(candidate)) return true;
     return DANGEROUS_BASENAMES.has(path.basename(candidate).toLowerCase());
   });
 }
@@ -394,6 +408,19 @@ export function parseConfig(argv: string[]): AppConfig {
     if (path.isAbsolute(rootsFile)) {
       projectTargetsFile = path.join(path.dirname(rootsFile), "mcp-project-targets.json");
     }
+  }
+  const rootsFileForDiagnostics = process.env.MCP_ROOTS_FILE ? expandHome(process.env.MCP_ROOTS_FILE.trim()) : undefined;
+  let codexConfigDiagnosticsFile = parseAbsoluteLocalJsonPath(process.env.MCP_CODEX_CONFIG_DIAGNOSTICS_FILE, "MCP_CODEX_CONFIG_DIAGNOSTICS_FILE");
+  if (codexConfigDiagnosticsFile) {
+    if (!rootsFileForDiagnostics || !path.isAbsolute(rootsFileForDiagnostics)) {
+      throw new Error("MCP_CODEX_CONFIG_DIAGNOSTICS_FILE requires the local MCP_ROOTS_FILE manager boundary.");
+    }
+    const expectedBindingPath = path.join(path.dirname(rootsFileForDiagnostics), "mcp-codex-config-diagnostics.json");
+    if (path.resolve(codexConfigDiagnosticsFile) !== path.resolve(expectedBindingPath)) {
+      throw new Error("MCP_CODEX_CONFIG_DIAGNOSTICS_FILE must use the owner-managed file beside MCP_ROOTS_FILE.");
+    }
+  } else if (rootsFileForDiagnostics && path.isAbsolute(rootsFileForDiagnostics)) {
+    codexConfigDiagnosticsFile = path.join(path.dirname(rootsFileForDiagnostics), "mcp-codex-config-diagnostics.json");
   }
   let allowPublicBind = false;
   let controlledMode = process.env.MCP_CONTROLLED_MODE === "true";
@@ -463,6 +490,13 @@ export function parseConfig(argv: string[]): AppConfig {
         projectTargetsFile = parseAbsoluteLocalJsonPath(
           argv[index + 1] ?? "",
           "--project-targets-file",
+        );
+        index += 1;
+        break;
+      case "--codex-config-diagnostics-file":
+        codexConfigDiagnosticsFile = parseAbsoluteLocalJsonPath(
+          argv[index + 1] ?? "",
+          "--codex-config-diagnostics-file",
         );
         index += 1;
         break;
@@ -597,6 +631,7 @@ export function parseConfig(argv: string[]): AppConfig {
     deviceRepoMappingsFile,
     localRootApprovalsFile,
     projectTargetsFile,
+    codexConfigDiagnosticsFile,
     explicitRootMappingsConfigured: configuredRoots.length > 0,
     port,
     host,

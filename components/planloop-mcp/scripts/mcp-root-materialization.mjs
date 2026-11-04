@@ -10,6 +10,10 @@ import { execFileSync } from "node:child_process";
 
 export const MAX_PROJECT_TARGETS_BYTES = 2 * 1024 * 1024;
 export const MAX_DISCOVERY_TARGETS = 5000;
+export const MAX_ROOT_AUDIT_BYTES = 4 * 1024 * 1024;
+const ROOT_AUDIT_ACTIONS = new Set(["ROOT_ADD", "ROOT_REMOVE", "ROOT_RENAME", "ROOT_REMOVE_ALL", "ROOT_DISCOVERY_MATERIALIZE", "ROOT_DISCOVERY_CONFIRMED", "CODEX_CONFIG_DIAGNOSTIC_GRANT", "CODEX_CONFIG_DIAGNOSTIC_REVOKE"]);
+const ROOT_AUDIT_TYPES = new Set(["repository", "evidence", "directory"]);
+const ROOT_AUDIT_GIT_CAPABILITIES = new Set(["AVAILABLE", "NOT_APPLICABLE", "UNKNOWN"]);
 const EVIDENCE_SIGNAL_NAMES = new Set(["evidence", "evidence-bundle", "evidence_bundle", "test-report", "test-reports", "test_report", "test_reports", "測試報告", "證據"]);
 
 function isEvidenceSignalName(value) {
@@ -177,16 +181,20 @@ export function loadSidecar(metadataPath) {
       aliases.add(item.alias);
       aliasKeys.add(aliasKey);
     }
-    if (!["repository", "evidence", "excluded"].includes(item.kind) || !["ACTIVE", "PENDING", "REJECTED"].includes(item.status)) return { state: "INVALID", targets: [], parent_confirmations: [] };
+    if (!["repository", "evidence", "directory", "excluded"].includes(item.kind) || !["ACTIVE", "PENDING", "REJECTED"].includes(item.status)) return { state: "INVALID", targets: [], parent_confirmations: [] };
     if (item.kind === "excluded" && item.status === "ACTIVE") return { state: "INVALID", targets: [], parent_confirmations: [] };
     if (item.classification_basis !== undefined) {
       const allowed = item.kind === "repository" ? ["git_top_level", "source_manifest", "explicit_local_root"]
-        : item.kind === "evidence" ? ["evidence_signal", "explicit_local_root"] : ["unknown", "symlink_escape"];
+        : item.kind === "evidence" ? ["evidence_signal", "explicit_local_root"]
+          : item.kind === "directory" ? ["explicit_local_root"] : ["unknown", "symlink_escape"];
       if (!allowed.includes(item.classification_basis)) return { state: "INVALID", targets: [], parent_confirmations: [] };
       if (item.kind === "repository" && item.classification_basis === "explicit_local_root" && !["EXPLICIT_LOCAL_ROOT", "RETAINED_ROOT_MIGRATION", "MOVED_EXISTING_TARGET"].includes(item.reason)) return { state: "INVALID", targets: [], parent_confirmations: [] };
       if (item.kind === "repository" && item.classification_basis === "explicit_local_root" && isEvidenceSignalName(item.display_name)) return { state: "INVALID", targets: [], parent_confirmations: [] };
       if (item.kind === "evidence" && item.classification_basis === "evidence_signal" && !isEvidenceSignalName(item.display_name)) return { state: "INVALID", targets: [], parent_confirmations: [] };
+      if (item.kind === "directory" && item.classification_basis === "explicit_local_root" && item.reason !== "EXPLICIT_DIRECTORY_ROOT") return { state: "INVALID", targets: [], parent_confirmations: [] };
+      if (item.kind === "directory" && item.status === "ACTIVE" && item.classification_basis !== "explicit_local_root") return { state: "INVALID", targets: [], parent_confirmations: [] };
     }
+    if (item.kind === "directory" && (item.classification_basis !== "explicit_local_root" || item.reason !== "EXPLICIT_DIRECTORY_ROOT")) return { state: "INVALID", targets: [], parent_confirmations: [] };
     if (!Number.isInteger(item.scan_depth) || item.scan_depth < 1 || item.scan_depth > 2 || !["SCANNED", "PENDING", "ERROR"].includes(item.scan_status)) return { state: "INVALID", targets: [], parent_confirmations: [] };
     if (item.reason !== undefined && (typeof item.reason !== "string" || item.reason.length > 128 || /[\u0000-\u001f\u007f]/u.test(item.reason))) return { state: "INVALID", targets: [], parent_confirmations: [] };
     if (item.discovered_at !== undefined && (typeof item.discovered_at !== "string" || Number.isNaN(Date.parse(item.discovered_at)))) return { state: "INVALID", targets: [], parent_confirmations: [] };
@@ -196,6 +204,7 @@ export function loadSidecar(metadataPath) {
       if (Object.keys(item.identity).some(key => !identityKeys.has(key))) return { state: "INVALID", targets: [], parent_confirmations: [] };
       const identity = item.identity;
       if (identity.remote !== undefined && (typeof identity.remote !== "string" || identity.remote.length > 512 || identity.remote.includes("@") || /[\u0000-\u001f\u007f]/u.test(identity.remote))) return { state: "INVALID", targets: [], parent_confirmations: [] };
+      if ((item.kind === "directory" || item.kind === "evidence") && identity.remote !== undefined) return { state: "INVALID", targets: [], parent_confirmations: [] };
       if (identity.default_branch !== undefined && (typeof identity.default_branch !== "string" || identity.default_branch.length > 128 || /[\u0000-\u001f\u007f]/u.test(identity.default_branch))) return { state: "INVALID", targets: [], parent_confirmations: [] };
       if (identity.filesystem_device !== undefined && (typeof identity.filesystem_device !== "string" || !/^[1-9][0-9]*$/u.test(identity.filesystem_device))) return { state: "INVALID", targets: [], parent_confirmations: [] };
       if (identity.filesystem_inode !== undefined && (typeof identity.filesystem_inode !== "string" || !/^[1-9][0-9]*$/u.test(identity.filesystem_inode))) return { state: "INVALID", targets: [], parent_confirmations: [] };
@@ -213,21 +222,45 @@ export function inspectFilesystemIdentity(targetPath) {
   let remote;
   let branch;
   let gitCommonDir;
-  try {
-    remote = requireGit(real, ["config", "--get", "remote.origin.url"]);
-    remote = sanitizeRemote(remote);
-  } catch {}
-  try { branch = requireGit(real, ["symbolic-ref", "--quiet", "--short", "HEAD"]); } catch {}
-  try {
-    const rawCommonDir = requireGit(real, ["rev-parse", "--git-common-dir"]);
-    gitCommonDir = canonical(path.isAbsolute(rawCommonDir) ? rawCommonDir : path.resolve(real, rawCommonDir));
-  } catch {}
   let isRepository = false;
+  let gitRemoteStatus = "NOT_APPLICABLE";
   try {
     const top = canonical(requireGit(real, ["rev-parse", "--show-toplevel"]));
     isRepository = top === real;
-  } catch {}
-  return { real, stat, isRepository, gitCommonDir, identity: { ...(remote ? { remote } : {}), ...(branch ? { default_branch: branch.replace(/^origin\//u, "") } : {}), filesystem_device: stat.dev.toString(), filesystem_inode: stat.ino.toString() } };
+  } catch (error) {
+    const failure = error && typeof error === "object" ? error : {};
+    let hasGitMarker = false;
+    try { fs.lstatSync(path.join(real, ".git")); hasGitMarker = true; } catch {}
+    if (hasGitMarker || ["ENOENT", "EACCES", "ETIMEDOUT", "EIO"].includes(failure.code) || failure.signal || failure.status !== 128) {
+      const unavailable = new Error("GIT_CLASSIFICATION_UNAVAILABLE");
+      unavailable.cause = error;
+      throw unavailable;
+    }
+  }
+  if (isRepository) {
+    const remoteObservation = inspectGitRemote(real);
+    gitRemoteStatus = remoteObservation.status;
+    remote = remoteObservation.remote;
+    try { branch = requireGit(real, ["symbolic-ref", "--quiet", "--short", "HEAD"]); } catch {}
+    try {
+      const rawCommonDir = requireGit(real, ["rev-parse", "--git-common-dir"]);
+      gitCommonDir = canonical(path.isAbsolute(rawCommonDir) ? rawCommonDir : path.resolve(real, rawCommonDir));
+    } catch {}
+  }
+  return { real, stat, isRepository, gitCommonDir, gitRemoteStatus, identity: { ...(remote ? { remote } : {}), ...(branch ? { default_branch: branch.replace(/^origin\//u, "") } : {}), filesystem_device: stat.dev.toString(), filesystem_inode: stat.ino.toString() } };
+}
+
+function inspectGitRemote(directory) {
+  try {
+    const raw = requireGit(directory, ["config", "--get", "remote.origin.url"]);
+    if (!raw) return { status: "UNKNOWN" };
+    const remote = sanitizeRemote(raw);
+    return remote ? { status: "AVAILABLE", remote } : { status: "UNKNOWN" };
+  } catch (error) {
+    const failure = error && typeof error === "object" ? error : {};
+    if (failure.status === 1 && !failure.signal) return { status: "AVAILABLE" };
+    return { status: "UNKNOWN" };
+  }
 }
 
 function hasRegularFile(directory, fileName) {
@@ -248,15 +281,28 @@ export function sourceManifestSignal(directory) {
   return false;
 }
 
-export function classifyFilesystemTarget(targetPath, inspected = inspectFilesystemIdentity(targetPath)) {
+export function classifyFilesystemTarget(targetPath, inspected = inspectFilesystemIdentity(targetPath), requestedKind) {
   if (inspected.isRepository) return { kind: "repository", classification_basis: "git_top_level", reason: "GIT_TOP_LEVEL" };
+  if (requestedKind === "evidence" || requestedKind === "directory") {
+    return {
+      kind: requestedKind,
+      classification_basis: "explicit_local_root",
+      reason: requestedKind === "evidence" ? "EXPLICIT_EVIDENCE_ROOT" : "EXPLICIT_DIRECTORY_ROOT",
+    };
+  }
   if (isEvidenceSignalName(path.basename(inspected.real))) return { kind: "evidence", classification_basis: "evidence_signal", reason: "EVIDENCE_SIGNAL" };
   if (sourceManifestSignal(inspected.real)) return { kind: "repository", classification_basis: "source_manifest", reason: "SOURCE_MANIFEST" };
   return { kind: "excluded", classification_basis: "unknown", reason: "NO_REPOSITORY_OR_EVIDENCE_SIGNAL" };
 }
 
 function requireGit(cwd, args) {
-  return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  return execFileSync("git", ["-C", cwd, "-c", "core.fsmonitor=false", ...args], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+    timeout: 2_000,
+    maxBuffer: 64 * 1024,
+    env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+  }).trim();
 }
 
 function sanitizeRemote(raw) {
@@ -310,8 +356,127 @@ export function identityConflict(left, right) {
   return false;
 }
 
-export function atomicWritePair({ configPath, metadataPath, configText, metadataText, expectedConfigSha, expectedMetadataSha }) {
+function auditDigest(value) {
+  return typeof value === "string" && /^[a-f0-9]{64}$/iu.test(value);
+}
+
+function isRootAuditRecord(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const item = value;
+  const allowed = new Set([
+    "schema_version", "event_id", "occurred_at", "actor", "action", "result", "alias", "previous_alias",
+    "root_type", "root_path_digest", "root_identity_digest", "filesystem_device", "filesystem_inode",
+    "git_capability", "scope_item_count", "config_digest_before", "config_digest_after",
+    "metadata_digest_before", "metadata_digest_after",
+  ]);
+  if (Object.keys(item).some(key => !allowed.has(key))) return false;
+  if (item.schema_version !== 1 || typeof item.event_id !== "string" || !/^[a-f0-9-]{36}$/iu.test(item.event_id) ||
+    typeof item.occurred_at !== "string" || Number.isNaN(Date.parse(item.occurred_at)) || item.actor !== "LOCAL_ROOT_MANAGER" ||
+    !ROOT_AUDIT_ACTIONS.has(item.action) || item.result !== "COMMIT_ATTEMPTED") return false;
+  for (const key of ["alias", "previous_alias"]) {
+    if (item[key] !== null && item[key] !== undefined && (typeof item[key] !== "string" || !/^[a-z0-9][a-z0-9_-]{0,63}$/u.test(item[key]))) return false;
+  }
+  if (item.root_type !== null && item.root_type !== undefined && !ROOT_AUDIT_TYPES.has(item.root_type)) return false;
+  for (const key of ["root_path_digest", "root_identity_digest"]) {
+    if (item[key] !== null && item[key] !== undefined && !auditDigest(item[key])) return false;
+  }
+  for (const key of ["filesystem_device", "filesystem_inode"]) {
+    if (item[key] !== null && item[key] !== undefined && (typeof item[key] !== "string" || !/^[1-9][0-9]*$/u.test(item[key]))) return false;
+  }
+  if (!ROOT_AUDIT_GIT_CAPABILITIES.has(item.git_capability)) return false;
+  if (item.scope_item_count !== undefined && (!Number.isSafeInteger(item.scope_item_count) || item.scope_item_count < 0)) return false;
+  for (const key of ["config_digest_before", "config_digest_after", "metadata_digest_after"]) if (!auditDigest(item[key])) return false;
+  if (item.metadata_digest_before !== null && item.metadata_digest_before !== undefined && !auditDigest(item.metadata_digest_before)) return false;
+  return true;
+}
+
+function loadRootAuditText(auditPath) {
+  let stat;
+  try { stat = fs.lstatSync(auditPath); } catch (error) {
+    if (error?.code === "ENOENT") return "";
+    throw new Error("ROOT_AUDIT_UNAVAILABLE");
+  }
+  if (!stat.isFile() || stat.isSymbolicLink() || (stat.mode & 0o077) !== 0 || stat.size > MAX_ROOT_AUDIT_BYTES) throw new Error("ROOT_AUDIT_INVALID");
+  const text = fs.readFileSync(auditPath, "utf8");
+  if (Buffer.byteLength(text, "utf8") > MAX_ROOT_AUDIT_BYTES || !text.endsWith("\n")) throw new Error("ROOT_AUDIT_INVALID");
+  const lines = text.split("\n").filter(Boolean);
+  if (lines.some(line => { try { return !isRootAuditRecord(JSON.parse(line)); } catch { return true; } })) throw new Error("ROOT_AUDIT_INVALID");
+  return text;
+}
+
+export function readRootAuditSummary(configPath) {
+  const auditPath = `${path.resolve(configPath)}.audit.jsonl`;
+  try {
+    const text = loadRootAuditText(auditPath);
+    if (!text) return { state: "ABSENT", count: 0 };
+    const records = text.trimEnd().split("\n").map(line => JSON.parse(line));
+    const last = records.at(-1);
+    return { state: "VALID", count: records.length, last_action: last.action, last_occurred_at: last.occurred_at };
+  } catch (error) {
+    return { state: "INVALID", count: 0, error: error instanceof Error ? error.message : "ROOT_AUDIT_INVALID" };
+  }
+}
+
+function createRootAuditRecords(events, configDigestBefore, configDigestAfter, metadataDigestBefore, metadataDigestAfter) {
+  return events.map(event => {
+    const record = {
+      schema_version: 1,
+      event_id: crypto.randomUUID(),
+      occurred_at: new Date().toISOString(),
+      actor: "LOCAL_ROOT_MANAGER",
+      action: event.action,
+      result: "COMMIT_ATTEMPTED",
+      alias: event.alias ?? null,
+      previous_alias: event.previous_alias ?? null,
+      root_type: event.root_type ?? null,
+      root_path_digest: event.root_path_digest ?? null,
+      root_identity_digest: event.root_identity_digest ?? null,
+      filesystem_device: event.filesystem_device ?? null,
+      filesystem_inode: event.filesystem_inode ?? null,
+      git_capability: event.git_capability ?? "UNKNOWN",
+      ...(event.scope_item_count !== undefined ? { scope_item_count: event.scope_item_count } : {}),
+      config_digest_before: configDigestBefore,
+      config_digest_after: configDigestAfter,
+      metadata_digest_before: metadataDigestBefore ?? null,
+      metadata_digest_after: metadataDigestAfter,
+    };
+    if (!isRootAuditRecord(record)) throw new Error("ROOT_AUDIT_EVENT_INVALID");
+    return record;
+  });
+}
+
+export function appendRootAuditEvents(configPath, metadataPath, events) {
+  if (!Array.isArray(events) || events.length === 0) return;
   const lockPath = `${configPath}.materialize.lock`;
+  const auditPath = `${configPath}.audit.jsonl`;
+  let lockFd;
+  try {
+    fs.mkdirSync(path.dirname(configPath), { recursive: true });
+    lockFd = fs.openSync(lockPath, "wx", 0o600);
+    const currentConfig = fs.existsSync(configPath) ? fs.readFileSync(configPath) : Buffer.from("");
+    const currentMetadata = fs.existsSync(metadataPath) ? fs.readFileSync(metadataPath) : undefined;
+    const configHash = digest(currentConfig.toString("utf8"));
+    const metadataHash = currentMetadata === undefined ? undefined : digest(currentMetadata.toString("utf8"));
+    const currentAudit = loadRootAuditText(auditPath);
+    const records = createRootAuditRecords(events, configHash, configHash, metadataHash, metadataHash ?? digest(""));
+    const nextAudit = `${currentAudit}${records.map(record => JSON.stringify(record)).join("\n")}\n`;
+    if (Buffer.byteLength(nextAudit, "utf8") > MAX_ROOT_AUDIT_BYTES) throw new Error("ROOT_AUDIT_LIMIT");
+    const temporary = `${auditPath}.${process.pid}.tmp`;
+    try {
+      fs.writeFileSync(temporary, nextAudit, { mode: 0o600, flag: "wx" });
+      fs.renameSync(temporary, auditPath);
+    } finally {
+      if (fs.existsSync(temporary)) fs.unlinkSync(temporary);
+    }
+  } finally {
+    if (lockFd !== undefined) fs.closeSync(lockFd);
+    if (lockFd !== undefined) { try { fs.unlinkSync(lockPath); } catch {} }
+  }
+}
+
+export function atomicWritePair({ configPath, metadataPath, configText, metadataText, expectedConfigSha, expectedMetadataSha, auditEvents = [] }) {
+  const lockPath = `${configPath}.materialize.lock`;
+  const auditPath = `${configPath}.audit.jsonl`;
   let lockFd;
   try {
     fs.mkdirSync(path.dirname(configPath), { recursive: true });
@@ -324,15 +489,36 @@ export function atomicWritePair({ configPath, metadataPath, configText, metadata
     if (expectedConfigSha !== undefined && currentConfigSha !== expectedConfigSha) throw new Error("CONFIG_EXPECTED_OLD_MISMATCH");
     if (expectedMetadataSha === "__ABSENT__" && currentMetadataSha !== undefined) throw new Error("METADATA_EXPECTED_OLD_MISMATCH");
     if (expectedMetadataSha !== undefined && expectedMetadataSha !== "__ABSENT__" && currentMetadataSha !== expectedMetadataSha) throw new Error("METADATA_EXPECTED_OLD_MISMATCH");
+    const auditText = auditEvents.length > 0 ? loadRootAuditText(auditPath) : undefined;
+    const auditRecords = auditEvents.length > 0
+      ? createRootAuditRecords(
+          auditEvents,
+          currentConfigSha,
+          digest(String(configText)),
+          currentMetadataSha,
+          digest(String(metadataText)),
+        )
+      : [];
+    const nextAuditText = auditText === undefined
+      ? undefined
+      : `${auditText}${auditRecords.map(record => JSON.stringify(record)).join("\n")}\n`;
+    if (nextAuditText !== undefined && Buffer.byteLength(nextAuditText, "utf8") > MAX_ROOT_AUDIT_BYTES) throw new Error("ROOT_AUDIT_LIMIT");
     const configTemp = `${configPath}.${process.pid}.tmp`;
     const metadataTemp = `${metadataPath}.${process.pid}.tmp`;
     const configBackup = `${configPath}.${process.pid}.before`;
     const metadataBackup = `${metadataPath}.${process.pid}.before`;
+    const auditTemp = `${auditPath}.${process.pid}.tmp`;
+    const auditBackup = `${auditPath}.${process.pid}.before`;
     if (fs.existsSync(configPath)) fs.copyFileSync(configPath, configBackup);
     if (fs.existsSync(metadataPath)) fs.copyFileSync(metadataPath, metadataBackup);
+    if (nextAuditText !== undefined && fs.existsSync(auditPath)) fs.copyFileSync(auditPath, auditBackup);
     try {
       fs.writeFileSync(configTemp, configText, { mode: 0o600 });
       fs.writeFileSync(metadataTemp, metadataText, { mode: 0o600 });
+      if (nextAuditText !== undefined) fs.writeFileSync(auditTemp, nextAuditText, { mode: 0o600 });
+      // Audit records contain only path digests and safe root identity fields.
+      // Publish them under the same lock as the mapping and metadata write.
+      if (nextAuditText !== undefined) fs.renameSync(auditTemp, auditPath);
       fs.renameSync(metadataTemp, metadataPath);
       // Publish advisory metadata first. If the process dies before the
       // config rename, an orphan ACTIVE sidecar cannot grant filesystem
@@ -341,12 +527,20 @@ export function atomicWritePair({ configPath, metadataPath, configText, metadata
     } catch (error) {
       if (fs.existsSync(configBackup)) fs.renameSync(configBackup, configPath); else if (fs.existsSync(configPath)) fs.unlinkSync(configPath);
       if (fs.existsSync(metadataBackup)) fs.renameSync(metadataBackup, metadataPath); else if (fs.existsSync(metadataPath)) fs.unlinkSync(metadataPath);
+      if (nextAuditText !== undefined) {
+        if (fs.existsSync(auditBackup)) fs.renameSync(auditBackup, auditPath); else if (fs.existsSync(auditPath)) fs.unlinkSync(auditPath);
+      }
       if (fs.existsSync(configTemp)) fs.unlinkSync(configTemp);
       if (fs.existsSync(metadataTemp)) fs.unlinkSync(metadataTemp);
+      if (fs.existsSync(auditTemp)) fs.unlinkSync(auditTemp);
       throw error;
     } finally {
       if (fs.existsSync(configBackup)) fs.unlinkSync(configBackup);
       if (fs.existsSync(metadataBackup)) fs.unlinkSync(metadataBackup);
+      if (fs.existsSync(auditBackup)) fs.unlinkSync(auditBackup);
+      if (fs.existsSync(configTemp)) fs.unlinkSync(configTemp);
+      if (fs.existsSync(metadataTemp)) fs.unlinkSync(metadataTemp);
+      if (fs.existsSync(auditTemp)) fs.unlinkSync(auditTemp);
     }
   } finally {
     if (lockFd !== undefined) fs.closeSync(lockFd);

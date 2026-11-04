@@ -178,6 +178,25 @@ export function sourceAuthorityError(
   }
 }
 
+/** Authority envelope for an explicitly approved, local, masked settings-file
+ * diagnostic. This is a local filesystem observation, not a repository root
+ * or a Cloud-authoritative source. */
+export function localMaskedFileDiagnosticAuthority(): SourceAuthorityEnvelope {
+  return {
+    requested_source: "UNSPECIFIED",
+    resolved_source: "UNRESOLVED",
+    scope_origin: "EXPLICIT_CALLER",
+    resolution: "EXACT",
+    authority_class: "LOCAL_FILESYSTEM_OBSERVATION",
+    cloud_authoritative: false,
+    goal_binding_proven: false,
+    fallback_used: false,
+    cross_source_substitution: false,
+    requested_sources_satisfied: true,
+    available_sources: [],
+  };
+}
+
 export function assertSourceAvailable(envelope: SourceAuthorityEnvelope): void {
   if (envelope.resolution === "SOURCE_UNAVAILABLE") {
     throw new PolicyError("REMOTE_PROVIDER_UNAVAILABLE", "The requested remote repository provider is unavailable.");

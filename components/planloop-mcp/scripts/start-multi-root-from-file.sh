@@ -28,7 +28,7 @@ fi
 
 if [[ "$PORT" != "$MANAGED_RUNTIME_PORT" || -z "${MCP_DEVICE_REPO_MAPPINGS_FILE:-}" ]] && [[ ! -f "$CONFIG_PATH" ]]; then
   echo "Missing config file: $CONFIG_PATH" >&2
-  echo "Edit $ROOT_DIR/mcp-roots.conf or pass a config file path." >&2
+  echo "Add confirmed roots through MCP Root Manager options 5/6, or pass a typed and authorized config file path." >&2
   exit 1
 fi
 

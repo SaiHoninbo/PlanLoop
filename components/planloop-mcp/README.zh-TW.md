@@ -58,13 +58,32 @@ Public invariants：
 
 雙擊 `MCP Root Manager.command` 會顯示完整入口選單。`1–10` 是暫時的
 `mcp-local` 本機唯讀入口：固定綁定 `127.0.0.1:8787`、讀取 legacy
-`mcp-roots.conf`，包含啟動、health、URL、列出 repo、新增 repo（手動／剪貼簿）、
-移除 repo、修改 repo alias、編輯設定與清空 legacy repo 清單；它不要求 Desktop descriptor，也不
+`mcp-roots.conf`，包含啟動、health、URL、列出 Root、新增 Root（手動／剪貼簿）、
+移除 Root、修改 alias、唯讀檢視設定、可選擇單檔 Codex 遮蔽診斷授權與清空 legacy Root 清單；它不要求 Desktop descriptor，也不
 取得 Cloud authority。Desktop managed Root Manager 的完整 `D1–D13` 選項則直接保留
 在同一個畫面，使用正式 `8888` 與 declaration／authority 流程。若設定了 mcp-local
 的 tunnel token/config，選項 `1` 可以把同一個 8787 upstream 交給 named tunnel；
 token 所屬 tunnel identity 仍由 Cloudflare 設定決定，`.command` 不會替換它。為相容
 舊的離開輸入，`13` 也會直接離開。
+
+選項 `5`、`6` 可加入精確的 `REPOSITORY`、`EVIDENCE` 或 `DIRECTORY` Root。
+管理器會先標準化實際路徑、確認是否為 Git top-level，並顯示精確路徑、HEAD、
+Branch、有界 Git 狀態（`CLEAN`、`DIRTY` 或 `UNKNOWN`）及 Worktree 關係，再要求
+確認。非 Git 資料夾必須明確選擇 `EVIDENCE` 或 `DIRECTORY`。確認後會一併寫入
+標準路徑與 Root Type Metadata 並重新讀回；Root 清單會顯示類型、可用狀態、
+Read／Git Capability 與本次 identity 驗證結果。已有 Build 時會透過同一組本機
+tool handler 執行有界 `list_dir`、`read_file`、`search_text` Smoke Test，不會改動
+正在運作的 8787 process。`D14` 維持有界掃描 Git Repo 與命名 Evidence；未知目錄僅
+預覽，需用 `5` 或 `6` 對精確路徑加入。
+
+精確的 `/`、`/private`、`/private/tmp`、整個 Home 與整個 `~/.codex` 仍會拒絕。
+經明確選擇的工程子目錄可各自加入。`auth.json`、`config.toml`、Token、認證資料與
+私鑰檔案都不提供原始內容讀取。`config.toml` 預設仍不可讀；使用者可另行確認
+選項 `8` 的精確檔案遮蔽診斷授權，且會綁定當前 `CODEX_HOME/config.toml` 的 file
+identity。下次啟動 8787 後，`list_dir` 會列出虛擬 `codex_config_diagnostics` 項目；
+`read_file` 只回傳 allowlist 設定項是否存在及數量。`read_files` 和 `search_text`
+不能使用這個虛擬來源。診斷不包含 TOML 值或原始內容，可由選項 `8` 撤銷。
+這是單檔虛擬權限，不是第四種 Root Type，也不會列舉或開放整個 `.codex` 目錄。
 選項 `1` 啟動的 8787 public local lane 會明確開啟 MCP 2026 modern protocol，
 同時保留 2025 legacy 相容；一般直接執行的 runtime 仍維持 modern gate 關閉，
 正式 managed `8888` 也不會繼承這個 opt-in。兩個協定 lane 共用同一組固定 20 個

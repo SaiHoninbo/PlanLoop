@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 import { projectBoundedText } from "../src/boundedTextRead.js";
 import { parseConfig } from "../src/config.js";
 import { createPolicyContext } from "../src/policy.js";
+import { observeReadonlyGit } from "../src/orchestrator/readonlyGitObservation.js";
 import { registerReadFileTool } from "../src/tools/readFile.js";
 import { registerReadFilesTool } from "../src/tools/readFiles.js";
 
@@ -57,6 +58,9 @@ test("read_file supports additive range, preview, and byte metadata", async () =
     assert.equal(result.structuredContent.data.content, "two\n");
     assert.equal(result.structuredContent.data.byte_length, Buffer.byteLength("one\ntwo\nthree\n"));
     assert.equal(result.structuredContent.data.returned_byte_length, 4);
+    assert.equal(result.structuredContent.data.read_observation.observation_coherence, "PARTIAL");
+    assert.equal(result.structuredContent.data.status_digest, null);
+    assert.equal(result.structuredContent.warnings.some((warning: { code: string }) => warning.code === "repository_state_not_observed"), true);
     assert.deepEqual(result.structuredContent.data.range, { requested_start_line: 2, requested_max_lines: 1, returned_start_line: 2, returned_end_line: 2 });
   });
 });
@@ -74,7 +78,10 @@ test("read_file exposes complete-source and returned-projection identities witho
     assert.equal(data.digest_basis, "COMPLETE_SOURCE_BYTES");
     assert.equal(data.returned_projection_digest, crypto.createHash("sha256").update(Buffer.from(data.content, "utf8")).digest("hex"));
     assert.notEqual(data.full_source_content_digest, data.returned_projection_digest);
-    assert.equal(data.read_observation.observation_coherence, "NOT_PROVEN");
+    assert.equal(data.read_observation.observation_coherence, "PARTIAL");
+    assert.equal(data.head_anchor, null);
+    assert.equal(data.status_digest, null);
+    assert.equal(result.structuredContent.warnings.some((warning: { code: string }) => warning.code === "repository_state_not_observed"), true);
   });
 });
 
@@ -103,6 +110,9 @@ test("dirty worktree content drift is rejected even when HEAD and status classif
     await fs.writeFile(file, "base\n", "utf8");
     await execFile("git", ["add", "dirty.txt"], { cwd: root });
     await execFile("git", ["commit", "-qm", "fixture"], { cwd: root });
+    const cleanSnapshot = await observeReadonlyGit({ rootPath: root, comparisonRef: "HEAD" });
+    assert.equal(cleanSnapshot.completeness, "COMPLETE");
+    assert.equal(cleanSnapshot.cleanliness, "CLEAN");
     await fs.writeFile(file, "dirty-A\n", "utf8");
 
     const context = await createPolicyContext(parseConfig(["--root", root]));
@@ -114,8 +124,19 @@ test("dirty worktree content drift is rejected even when HEAD and status classif
     const after = second.structuredContent.data;
 
     assert.notEqual(before.full_source_content_digest, after.full_source_content_digest);
-    assert.equal(before.head_anchor, after.head_anchor);
-    assert.equal(before.status_digest, after.status_digest);
+    assert.equal(before.read_observation.observation_coherence, "PARTIAL");
+    assert.equal(before.head_anchor, null);
+    assert.equal(before.status_digest, null);
+    assert.equal(after.head_anchor, null);
+    assert.equal(after.status_digest, null);
+    assert.equal(first.structuredContent.warnings.some((warning: { code: string }) => warning.code === "repository_state_not_observed"), true);
+    const dirtySnapshot = await observeReadonlyGit({ rootPath: root, comparisonRef: "HEAD" });
+    assert.equal(dirtySnapshot.completeness, "COMPLETE");
+    assert.equal(dirtySnapshot.cleanliness, "DIRTY");
+    await fs.writeFile(file, "base\n", "utf8");
+    const unknownSnapshot = await observeReadonlyGit({ rootPath: root, comparisonRef: "missing-ref" });
+    assert.equal(unknownSnapshot.completeness, "PARTIAL");
+    assert.equal(unknownSnapshot.cleanliness, "UNKNOWN");
     const rejected = await readFile({ relative_path: "dirty.txt", expected_content_digest: before.full_source_content_digest });
     assert.equal(rejected.isError, true);
     assert.equal(rejected.structuredContent.errors[0]?.code, "OBSERVATION_DRIFT");
@@ -171,6 +192,9 @@ test("read_files returns ordered partial item results and enforces batch size", 
     assert.equal(result.isError, undefined);
     assert.equal(result.structuredContent.data.items.length, 4);
     assert.equal(result.structuredContent.data.items[0].content, "ok\n");
+    assert.equal(result.structuredContent.data.items[0].read_observation.observation_coherence, "PARTIAL");
+    assert.equal(result.structuredContent.data.items[0].status_digest, null);
+    assert.equal(result.structuredContent.data.items[0].warnings.some((warning: { code: string }) => warning.code === "repository_state_not_observed"), true);
     assert.equal(result.structuredContent.data.items[1].errors[0].code, "not_found");
     assert.equal(result.structuredContent.data.items[2].errors[0].code, "deny_pattern");
     assert.equal(result.structuredContent.data.items[2].content, "");

@@ -15,10 +15,10 @@ fi
 grep -Fq '1. 啟動 mcp-local temporary local readonly (8787)' "$MENU"
 grep -Fq '啟動前會檢查已刪除 repo，逐筆詢問是否移除 local mapping' "$MENU"
 grep -Fq '4. 顯示 mcp-local repo 清單' "$MENU"
-grep -Fq '5. 新增 mcp-local repo（手動輸入）' "$MENU"
-grep -Fq '6. 新增 mcp-local repo（剪貼簿路徑）' "$MENU"
+grep -Fq '5. 新增 mcp-local Root（手動輸入；Repo／Evidence／Directory）' "$MENU"
+grep -Fq '6. 新增 mcp-local Root（剪貼簿路徑；Repo／Evidence／Directory）' "$MENU"
 grep -Fq '7. 移除 mcp-local repo' "$MENU"
-grep -Fq '8. 編輯 mcp-roots.conf' "$MENU"
+grep -Fq '8. 唯讀檢視 Root 設定／管理單檔 Codex 遮蔽診斷' "$MENU"
 grep -Fq '9. 清空 mcp-local repo 清單' "$MENU"
 grep -Fq '10. 修改 mcp-local repo alias' "$MENU"
 grep -Fq 'D1. 啟動 Desktop managed MCP server（server-only / local 8888）' "$MENU"
@@ -40,7 +40,7 @@ grep -Fq 'Desktop managed：127.0.0.1:8888' <<<"$MENU_OUTPUT"
 grep -Fq '1. 啟動 mcp-local temporary local readonly (8787)' <<<"$MENU_OUTPUT"
 grep -Fq 'D1. 啟動 Desktop managed MCP server（server-only / local 8888）' <<<"$MENU_OUTPUT"
 grep -Fq 'D13. 離開' <<<"$MENU_OUTPUT"
-grep -Fq '請選擇 [1-10 / D1-D13]' "$MENU"
+grep -Fq '請選擇 [1-10 / D1-D14]' "$MENU"
 
 OVERRIDE_OUTPUT="$(printf '2\n\n13\n' | LEGACY_LOCAL_PORT=9999 bash "$MENU" 2>&1 || true)"
 if grep -Fq '127.0.0.1:9999' <<<"$OVERRIDE_OUTPUT"; then
@@ -71,11 +71,14 @@ LOCAL_CONFIG="$LOCAL_TEST_ROOT/mcp-roots.conf"
 LOCAL_OUTPUT="$LOCAL_TEST_ROOT/menu-output.txt"
 mkdir -p "$LOCAL_REPO/src"
 printf '%s\n' '{"name":"legacy-fixture"}' >"$LOCAL_REPO/package.json"
-printf '5\n%s\nlegacy\n\n10\n1\nrenamed\n\n4\n\n7\nrenamed\n1\n\n13\n' "$LOCAL_REPO" |
+LOCAL_REPO_CANONICAL="$(cd "$LOCAL_REPO" && pwd -P)"
+printf '5\n%s\nd\ny\nlegacy\n\n10\n1\nrenamed\n\n4\n\n7\nrenamed\n1\n\n13\n' "$LOCAL_REPO" |
   MCP_ROOTS_FILE="$LOCAL_CONFIG" bash "$MENU" >"$LOCAL_OUTPUT" 2>&1
-grep -Fq "已加入：legacy -> $LOCAL_REPO" "$LOCAL_OUTPUT"
+grep -Fq "已加入：legacy -> ${LOCAL_REPO_CANONICAL}（DIRECTORY）" "$LOCAL_OUTPUT"
 grep -Fq '已修改 alias：legacy -> renamed' "$LOCAL_OUTPUT"
-grep -Fq "1. renamed -> $LOCAL_REPO" "$LOCAL_OUTPUT"
+grep -Fq "1. renamed -> $LOCAL_REPO_CANONICAL [type=DIRECTORY status=ACTIVE read=AVAILABLE git=NOT_APPLICABLE last_validation=PASS]" "$LOCAL_OUTPUT"
+grep -Fq 'ROOT_AUDIT=VALID count=2 last_action=ROOT_RENAME' "$LOCAL_OUTPUT"
+grep -Fq 'LOCAL_TOOL_SMOKE=PASS list_dir=PASS read_file=PASS search_text=PASS' "$LOCAL_OUTPUT"
 grep -Fq '已刪除 legacy local compatibility 設定：renamed' "$LOCAL_OUTPUT"
 if [[ -f "$LOCAL_CONFIG" ]] && grep -Ev '^[[:space:]]*(#|$)' "$LOCAL_CONFIG" | grep -q .; then
   echo "local menu add/remove flow must leave the mapping empty after removal." >&2
@@ -90,7 +93,7 @@ UNICODE_CONFIG="$LOCAL_TEST_ROOT/unicode-roots.conf"
 UNICODE_OUTPUT="$LOCAL_TEST_ROOT/unicode-output.txt"
 mkdir -p "$UNICODE_ROOT"
 printf '%s\n' '{"name":"unicode-fixture"}' >"$UNICODE_ROOT/package.json"
-printf '5\n%s\n點了沒主程式平板測試報告\n\n13\n' "$UNICODE_ROOT" |
+printf '5\n%s\ne\ny\n點了沒主程式平板測試報告\n\n13\n' "$UNICODE_ROOT" |
   MCP_ROOTS_FILE="$UNICODE_CONFIG" bash "$MENU" >"$UNICODE_OUTPUT" 2>&1
 grep -Eq '輸入 alias 含有不支援字元，已自動產生 ASCII alias：repo_[0-9a-f]{10}' "$UNICODE_OUTPUT"
 grep -Eq '^repo_[0-9a-f]{10}=' "$UNICODE_CONFIG"
@@ -100,7 +103,7 @@ UNICODE_BASENAME_OUTPUT="$LOCAL_TEST_ROOT/unicode-basename-output.txt"
 UNICODE_BASENAME_ROOT="$LOCAL_TEST_ROOT/另一個測試報告"
 mkdir -p "$UNICODE_BASENAME_ROOT/src"
 printf '%s\n' '{"name":"unicode-basename-fixture"}' >"$UNICODE_BASENAME_ROOT/package.json"
-printf '5\n%s\n\n\n13\n' "$UNICODE_BASENAME_ROOT" |
+printf '5\n%s\ne\ny\n\n\n13\n' "$UNICODE_BASENAME_ROOT" |
   MCP_ROOTS_FILE="$UNICODE_BASENAME_CONFIG" bash "$MENU" >"$UNICODE_BASENAME_OUTPUT" 2>&1
 grep -Eq '資料夾名稱含有不支援字元，已自動產生 ASCII alias：repo_[0-9a-f]{10}' "$UNICODE_BASENAME_OUTPUT"
 grep -Eq '^repo_[0-9a-f]{10}=' "$UNICODE_BASENAME_CONFIG"
@@ -140,26 +143,47 @@ if [[ ! -d "$STALE_LIVE" ]]; then
   exit 1
 fi
 
-# The raw config editor must use the shared sidecar loader and preserve its
-# tri-state guard: ABSENT permits the legacy editor, VALID blocks raw edits,
-# and INVALID fails closed without invoking the editor.
+# Option 8 is a read-only config preview. It never creates a config, launches
+# an editor, or bypasses the explicit root type and audit mutation flow.
 EDITOR_ROOT="$(mktemp -d)"
 EDITOR_CONFIG="$EDITOR_ROOT/mcp-roots.conf"
 EDITOR_METADATA="$EDITOR_ROOT/mcp-project-targets.json"
-EDITOR_ABSENT_OUTPUT="$(MCP_ROOTS_FILE="$EDITOR_CONFIG" MCP_PROJECT_TARGETS_FILE="$EDITOR_METADATA" MCP_ROOT_MANAGER_SOURCE_ONLY=1 bash -c 'source "$1"; open() { echo OPEN_CALLED; }; open_config_in_editor' bash "$SOURCE_ROOT/scripts/manage-mcp-roots.sh")"
-grep -Fq 'OPEN_CALLED' <<<"$EDITOR_ABSENT_OUTPUT"
+EDITOR_ABSENT_OUTPUT="$(MCP_ROOTS_FILE="$EDITOR_CONFIG" MCP_PROJECT_TARGETS_FILE="$EDITOR_METADATA" CODEX_HOME="$EDITOR_ROOT/codex-home" MCP_ROOT_MANAGER_SOURCE_ONLY=1 bash -c 'source "$1"; open() { echo OPEN_CALLED; }; view_root_config' bash "$SOURCE_ROOT/scripts/manage-mcp-roots.sh")"
+grep -Fq '尚不存在' <<<"$EDITOR_ABSENT_OUTPUT"
 [[ ! -f "$EDITOR_METADATA" ]]
+[[ ! -f "$EDITOR_CONFIG" ]]
+mkdir -p "$EDITOR_ROOT/codex-home"
+printf '[model]\nmodel = "MOCK_CODEX_CONFIG_SECRET_SENTINEL"\n' >"$EDITOR_ROOT/codex-home/config.toml"
+printf '# roots stay read-only here\n' >"$EDITOR_CONFIG"
 printf '%s\n' '{"schemaVersion":1,"targets":[]}' >"$EDITOR_METADATA"
-EDITOR_VALID_OUTPUT="$(MCP_ROOTS_FILE="$EDITOR_CONFIG" MCP_PROJECT_TARGETS_FILE="$EDITOR_METADATA" MCP_ROOT_MANAGER_SOURCE_ONLY=1 bash -c 'source "$1"; open() { echo OPEN_CALLED; }; open_config_in_editor' bash "$SOURCE_ROOT/scripts/manage-mcp-roots.sh")"
-grep -Fq 'VALID' <<<"$EDITOR_VALID_OUTPUT"
+EDITOR_CONFIG_BEFORE="$(shasum -a 256 "$EDITOR_CONFIG" | awk '{print $1}')"
+EDITOR_VALID_OUTPUT="$(printf 'n\n' | MCP_ROOTS_FILE="$EDITOR_CONFIG" MCP_PROJECT_TARGETS_FILE="$EDITOR_METADATA" CODEX_HOME="$EDITOR_ROOT/codex-home" MCP_ROOT_MANAGER_SOURCE_ONLY=1 bash -c 'source "$1"; open() { echo OPEN_CALLED; }; view_root_config' bash "$SOURCE_ROOT/scripts/manage-mcp-roots.sh")"
+grep -Fq '唯讀預覽' <<<"$EDITOR_VALID_OUTPUT"
+grep -Fq '# roots stay read-only here' <<<"$EDITOR_VALID_OUTPUT"
 if grep -Fq 'OPEN_CALLED' <<<"$EDITOR_VALID_OUTPUT"; then
-  echo "valid sidecar must block raw editor." >&2
+  echo "read-only config preview unexpectedly launched an editor." >&2
   exit 1
 fi
+if grep -Fq 'MOCK_CODEX_CONFIG_SECRET_SENTINEL' <<<"$EDITOR_VALID_OUTPUT"; then
+  echo "Root Manager authorization preview unexpectedly read raw Codex settings." >&2
+  exit 1
+fi
+[[ "$(shasum -a 256 "$EDITOR_CONFIG" | awk '{print $1}')" == "$EDITOR_CONFIG_BEFORE" ]]
+EDITOR_BINDING="$EDITOR_ROOT/mcp-codex-config-diagnostics.json"
+[[ ! -f "$EDITOR_BINDING" ]]
+EDITOR_GRANT_OUTPUT="$(printf 'y\n' | MCP_ROOTS_FILE="$EDITOR_CONFIG" MCP_PROJECT_TARGETS_FILE="$EDITOR_METADATA" CODEX_HOME="$EDITOR_ROOT/codex-home" MCP_ROOT_MANAGER_SOURCE_ONLY=1 bash -c 'source "$1"; view_root_config' bash "$SOURCE_ROOT/scripts/manage-mcp-roots.sh")"
+grep -Fq 'CODEX_CONFIG_DIAGNOSTICS=AUTHORIZED_MASKED_ONLY' <<<"$EDITOR_GRANT_OUTPUT"
+[[ -f "$EDITOR_BINDING" ]]
+if grep -Fq 'MOCK_CODEX_CONFIG_SECRET_SENTINEL' <<<"$EDITOR_GRANT_OUTPUT"; then
+  echo "Root Manager diagnostic grant exposed raw Codex config bytes." >&2
+  exit 1
+fi
+EDITOR_REVOKE_OUTPUT="$(printf 'y\n' | MCP_ROOTS_FILE="$EDITOR_CONFIG" MCP_PROJECT_TARGETS_FILE="$EDITOR_METADATA" CODEX_HOME="$EDITOR_ROOT/codex-home" MCP_ROOT_MANAGER_SOURCE_ONLY=1 bash -c 'source "$1"; view_root_config' bash "$SOURCE_ROOT/scripts/manage-mcp-roots.sh")"
+grep -Fq 'CODEX_CONFIG_DIAGNOSTICS=REVOKED' <<<"$EDITOR_REVOKE_OUTPUT"
+[[ ! -e "$EDITOR_BINDING" ]]
 printf '%s\n' 'not-json' >"$EDITOR_METADATA"
-EDITOR_CONFIG_BEFORE="$(shasum -a 256 "$EDITOR_CONFIG" | awk '{print $1}')"
 set +e
-EDITOR_INVALID_OUTPUT="$(MCP_ROOTS_FILE="$EDITOR_CONFIG" MCP_PROJECT_TARGETS_FILE="$EDITOR_METADATA" MCP_ROOT_MANAGER_SOURCE_ONLY=1 bash -c 'source "$1"; open() { echo OPEN_CALLED; }; open_config_in_editor' bash "$SOURCE_ROOT/scripts/manage-mcp-roots.sh" 2>&1)"
+EDITOR_INVALID_OUTPUT="$(MCP_ROOTS_FILE="$EDITOR_CONFIG" MCP_PROJECT_TARGETS_FILE="$EDITOR_METADATA" CODEX_HOME="$EDITOR_ROOT/codex-home" MCP_ROOT_MANAGER_SOURCE_ONLY=1 bash -c 'source "$1"; open() { echo OPEN_CALLED; }; view_root_config' bash "$SOURCE_ROOT/scripts/manage-mcp-roots.sh" 2>&1)"
 EDITOR_INVALID_RC=$?
 set -e
 [[ "$EDITOR_INVALID_RC" -eq 1 ]]
@@ -172,13 +196,13 @@ fi
 INVALID_ONLY_ROOT="$(mktemp -d)"
 printf '%s\n' 'not-json' >"$INVALID_ONLY_ROOT/mcp-project-targets.json"
 set +e
-MCP_ROOTS_FILE="$INVALID_ONLY_ROOT/mcp-roots.conf" MCP_PROJECT_TARGETS_FILE="$INVALID_ONLY_ROOT/mcp-project-targets.json" MCP_ROOT_MANAGER_SOURCE_ONLY=1 bash -c 'source "$1"; open() { echo OPEN_CALLED; }; open_config_in_editor' bash "$SOURCE_ROOT/scripts/manage-mcp-roots.sh" >"$INVALID_ONLY_ROOT/output" 2>&1
+MCP_ROOTS_FILE="$INVALID_ONLY_ROOT/mcp-roots.conf" MCP_PROJECT_TARGETS_FILE="$INVALID_ONLY_ROOT/mcp-project-targets.json" CODEX_HOME="$INVALID_ONLY_ROOT/codex-home" MCP_ROOT_MANAGER_SOURCE_ONLY=1 bash -c 'source "$1"; open() { echo OPEN_CALLED; }; view_root_config' bash "$SOURCE_ROOT/scripts/manage-mcp-roots.sh" >"$INVALID_ONLY_ROOT/output" 2>&1
 INVALID_ONLY_RC=$?
 set -e
 [[ "$INVALID_ONLY_RC" -eq 1 ]]
 [[ ! -f "$INVALID_ONLY_ROOT/mcp-roots.conf" ]]
 if grep -Fq 'OPEN_CALLED' "$INVALID_ONLY_ROOT/output"; then
-  echo "invalid sidecar must not create a config or open the editor." >&2
+  echo "invalid sidecar must not create a config or launch an editor." >&2
   exit 1
 fi
 rm -rf "$INVALID_ONLY_ROOT"

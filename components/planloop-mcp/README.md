@@ -63,17 +63,41 @@ Public invariants:
 
 Double-click `MCP Root Manager.command` to open the complete entry menu. Options
 `1–10` are the temporary `mcp-local` loopback-only controls on `127.0.0.1:8787`:
-start, health, URL, list repos, add a repo (manual or clipboard), remove a repo,
-rename a repo alias, edit `mcp-roots.conf`, and clear the legacy repo list. They read legacy
+start, health, URL, list roots, add a root (manual or clipboard), remove a root,
+rename an alias, view `mcp-roots.conf` read-only, optionally grant one exact Codex
+`config.toml` file to the masked diagnostics view, and clear the legacy root list. They read legacy
 `mcp-roots.conf`, do not require a Desktop descriptor, and do not obtain Cloud
 authority. The Desktop managed Root Manager's complete `D1–D13` choices remain
 visible on the same screen and continue to use the formal `8888`
 declaration/authority flow. If the mcp-local tunnel token/config is present,
 option `1` may hand that same 8787 upstream to the named tunnel; the Cloudflare
 tunnel identity remains defined by the external token/config and is not replaced
-by this script. For compatibility with the old exit input, `13` also exits. When
-the legacy mapping is empty on first use, option `1` prompts for a repo path and
-alias before starting the runtime.
+by this script. For compatibility with the old exit input, `13` also exits.
+
+Options `5` and `6` can add an exact `REPOSITORY`, `EVIDENCE`, or `DIRECTORY`
+root. The manager canonicalizes the selected path, checks whether it is a Git
+top-level, and shows the path, HEAD, branch, bounded Git status (`CLEAN`,
+`DIRTY`, or `UNKNOWN`), and worktree relationship before asking for confirmation.
+Non-Git folders require an explicit `EVIDENCE` or `DIRECTORY` choice. The
+confirmed canonical path and type are written together and read back; the root
+list shows type, availability, read/Git capability, and the current identity
+validation. A built local tool runner performs bounded `list_dir`, `read_file`,
+and `search_text` smoke checks without changing a running 8787 process. Option
+`D14` keeps bounded discovery for Git roots and named evidence folders; unknown
+folders remain preview-only and can be added through `5` or `6` by exact path.
+
+Exact `/`, `/private`, `/private/tmp`, the complete home directory, and the
+complete `~/.codex` directory remain denied. Explicitly selected engineering
+subdirectories can be added independently. `auth.json`, token, credential,
+password, API-key, and private-key files remain denied. The optional Codex
+setting view requires a separate exact-file confirmation in option `8` and is
+bound to the current `CODEX_HOME/config.toml` file identity. After the next
+8787 start, `list_dir` exposes the virtual `codex_config_diagnostics` entry;
+`read_file` on its `config.toml` item returns only allowlisted setting presence
+and counts. `read_files` and `search_text` cannot use this virtual source. The
+view never returns TOML values or raw file content, and option `8` can revoke
+the file grant. This virtual file-level permission is not a fourth Root Type
+and does not expose or enumerate the `.codex` directory.
 Option `1` explicitly enables the MCP 2026 modern protocol on the public local
 8787 lane while retaining 2025 legacy compatibility. Direct generic runtime
 starts keep the modern gate closed, and the formal managed `8888` lane never

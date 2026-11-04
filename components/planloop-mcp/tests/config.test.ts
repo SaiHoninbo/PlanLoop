@@ -24,6 +24,16 @@ test("parseConfig preserves dangerous root protection", () => {
     () => parseConfig(["--root", "/"]),
     /Refusing to use dangerous root path:/,
   );
+  assert.throws(
+    () => parseConfig(["--root-map", "tmp=/private/tmp"]),
+    /Refusing to use dangerous root path:/,
+  );
+  assert.equal(isDangerousRootCandidate("/private/tmp"), true);
+  assert.equal(isDangerousRootCandidate("/private/tmp/planloop-candidate"), false);
+  assert.equal(isDangerousRootCandidate(os.homedir()), true);
+  assert.equal(isDangerousRootCandidate(path.join(os.homedir(), ".codex")), true);
+  assert.equal(isDangerousRootCandidate(path.join(os.homedir(), ".codex", "worktrees")), false);
+  assert.equal(isDangerousRootCandidate(path.join(os.homedir(), ".codex", "visualizations")), false);
 });
 
 test("dangerous root basename protection is case insensitive", () => {

@@ -16,7 +16,7 @@ export const MAX_DISCOVERY_TARGETS = 5000;
 export const MAX_PROJECT_TARGETS_BYTES = 2 * 1024 * 1024;
 export const DEFAULT_PROJECT_TARGETS_FILE = "mcp-project-targets.json";
 
-export type ProjectTargetKind = "repository" | "evidence" | "excluded";
+export type ProjectTargetKind = "repository" | "evidence" | "directory" | "excluded";
 export type ProjectTargetStatus = "ACTIVE" | "PENDING" | "REJECTED";
 export type ProjectClassificationBasis =
   | "git_top_level"
@@ -68,6 +68,7 @@ export interface DiscoveryOptions {
   maxChildren?: number;
   includeParent?: boolean;
   existingRoots?: readonly string[];
+  existingRootKinds?: ReadonlyMap<string, ProjectTargetKind>;
 }
 
 export interface ProjectTargetsLoadResult {
@@ -191,6 +192,41 @@ async function gitValue(cwd: string, args: string[]): Promise<string | undefined
   }
 }
 
+async function gitTopLevelProbe(cwd: string): Promise<string | undefined> {
+  try {
+    const result = await execFileAsync("git", ["-C", cwd, "rev-parse", "--show-toplevel"], { timeout: 2_000, maxBuffer: 16 * 1024 });
+    const value = String(result.stdout).trim();
+    return value || undefined;
+  } catch (error) {
+    const failure = error && typeof error === "object" ? error as { code?: string | number; status?: number; signal?: string } : {};
+    const rawExitCode = typeof failure.status === "number" ? failure.status : failure.code;
+    const exitCode = typeof rawExitCode === "number" ? rawExitCode : typeof rawExitCode === "string" && /^\d+$/u.test(rawExitCode) ? Number(rawExitCode) : undefined;
+    let hasGitMarker = false;
+    try { await fs.lstat(path.join(cwd, ".git")); hasGitMarker = true; } catch {}
+    if (hasGitMarker || ["ENOENT", "EACCES", "ETIMEDOUT", "EIO"].includes(String(failure.code)) || failure.signal || exitCode !== 128) {
+      throw new Error("GIT_CLASSIFICATION_UNAVAILABLE");
+    }
+    return undefined;
+  }
+}
+
+async function gitRemoteProbe(cwd: string): Promise<{ remote?: string }> {
+  try {
+    const result = await execFileAsync("git", ["-C", cwd, "config", "--get", "remote.origin.url"], { timeout: 2_000, maxBuffer: 16 * 1024 });
+    const raw = String(result.stdout).trim();
+    if (!raw) throw new Error("GIT_IDENTITY_UNAVAILABLE");
+    const remote = sanitizeRemoteIdentity(raw);
+    if (!remote) throw new Error("GIT_IDENTITY_UNAVAILABLE");
+    return { remote };
+  } catch (error) {
+    const failure = error && typeof error === "object" ? error as { code?: string | number; status?: number; signal?: string } : {};
+    const rawExitCode = typeof failure.status === "number" ? failure.status : failure.code;
+    const exitCode = typeof rawExitCode === "number" ? rawExitCode : typeof rawExitCode === "string" && /^\d+$/u.test(rawExitCode) ? Number(rawExitCode) : undefined;
+    if (exitCode === 1 && !failure.signal) return {};
+    throw new Error("GIT_IDENTITY_UNAVAILABLE");
+  }
+}
+
 export function sanitizeRemoteIdentity(raw: string | undefined): string | undefined {
   if (!raw || /[\u0000-\u001f\u007f]/u.test(raw)) return undefined;
   const value = raw.trim();
@@ -214,27 +250,27 @@ export function sanitizeRemoteIdentity(raw: string | undefined): string | undefi
   }
 }
 
-async function gitIdentity(candidate: string): Promise<{ isRepository: boolean; identity?: ProjectIdentity; gitCommonDir?: string }> {
-  const topLevel = await gitValue(candidate, ["rev-parse", "--show-toplevel"]);
-  if (!topLevel) return { isRepository: false };
+async function gitIdentity(candidate: string): Promise<{ isRepository: boolean; identity: ProjectIdentity; gitCommonDir?: string }> {
+  const stat = await fs.stat(candidate);
+  const filesystemIdentity = { filesystem_device: String(stat.dev), filesystem_inode: String(stat.ino) };
+  const topLevel = await gitTopLevelProbe(candidate);
+  if (!topLevel) return { isRepository: false, identity: filesystemIdentity };
   let topReal: string;
   try {
     topReal = await fs.realpath(topLevel);
   } catch {
-    return { isRepository: false };
+    return { isRepository: false, identity: filesystemIdentity };
   }
   let candidateReal: string;
   try {
     candidateReal = await fs.realpath(candidate);
   } catch {
-    return { isRepository: false };
+    return { isRepository: false, identity: filesystemIdentity };
   }
-  if (topReal !== candidateReal) return { isRepository: false };
-  const remote = sanitizeRemoteIdentity(await gitValue(candidate, ["config", "--get", "remote.origin.url"]));
+  if (topReal !== candidateReal) return { isRepository: false, identity: filesystemIdentity };
+  const remote = (await gitRemoteProbe(candidate)).remote;
   const defaultBranch = await gitValue(candidate, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])
     ?? await gitValue(candidate, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
-  let stat: Awaited<ReturnType<typeof fs.stat>> | undefined;
-  try { stat = await fs.stat(candidate); } catch { /* identity remains path based */ }
   let gitCommonDir: string | undefined;
   const rawCommonDir = await gitValue(candidate, ["rev-parse", "--git-common-dir"]);
   if (rawCommonDir) {
@@ -245,7 +281,7 @@ async function gitIdentity(candidate: string): Promise<{ isRepository: boolean; 
     identity: {
       ...(remote ? { remote: remote.slice(0, 512) } : {}),
       ...(defaultBranch ? { default_branch: defaultBranch.replace(/^origin\//, "").slice(0, 128) } : {}),
-      ...(stat ? { filesystem_device: String(stat.dev), filesystem_inode: String(stat.ino) } : {}),
+      ...filesystemIdentity,
     },
     ...(gitCommonDir ? { gitCommonDir } : {}),
   };
@@ -370,6 +406,7 @@ async function inspectCandidate(
   candidate: string,
   depth: number,
   existingRoots: ReadonlySet<string>,
+  existingRootKinds: ReadonlyMap<string, ProjectTargetKind>,
 ): Promise<ProjectTargetRecord> {
   const name = path.basename(candidate);
   let canonicalPath = candidate;
@@ -392,21 +429,34 @@ async function inspectCandidate(
   if (isDangerousRootCandidate(canonicalPath)) {
     return { project_identity: `path:${digest(canonicalPath)}`, display_name: safeDisplayName(name), selected_parent: parent, kind: "excluded", status: "REJECTED", canonical_path: canonicalPath, canonical_path_digest: digest(canonicalPath), scan_depth: depth, scan_status: "ERROR", reason: "DANGEROUS_PATH", discovered_at: new Date().toISOString() };
   }
-  const git = scanStatus === "SCANNED" ? await gitIdentity(canonicalPath) : { isRepository: false };
+  const git: { isRepository: boolean; identity?: ProjectIdentity; gitCommonDir?: string } = scanStatus === "SCANNED"
+    ? await gitIdentity(canonicalPath)
+    : { isRepository: false };
+  const existingKind = existingRootKinds.get(canonicalPath);
   let kind: ProjectTargetKind;
   let classificationBasis: ProjectClassificationBasis;
   if (git.isRepository) {
     kind = "repository";
     classificationBasis = "git_top_level";
+  } else if (existingRoots.has(canonicalPath) && existingKind === "directory") {
+    kind = "directory";
+    classificationBasis = "explicit_local_root";
+    reason = "EXPLICIT_DIRECTORY_ROOT";
+  } else if (existingRoots.has(canonicalPath) && existingKind === "evidence") {
+    kind = "evidence";
+    classificationBasis = "explicit_local_root";
+    reason = "EXPLICIT_EVIDENCE_ROOT";
+  } else if (existingRoots.has(canonicalPath)) {
+    kind = "excluded";
+    classificationBasis = "unknown";
+    reason = existingKind === "repository" ? "ROOT_TYPE_CHANGED" : "ROOT_TYPE_CONFIRMATION_REQUIRED";
   } else if (evidenceSignal(name)) {
     kind = "evidence";
     classificationBasis = "evidence_signal";
-  } else if (existingRoots.has(canonicalPath)) {
-    kind = "repository";
-    classificationBasis = "explicit_local_root";
   } else if (scanStatus === "SCANNED" && await sourceManifestSignal(canonicalPath)) {
-    kind = "repository";
-    classificationBasis = "source_manifest";
+    kind = "excluded";
+    classificationBasis = "unknown";
+    reason = "NON_GIT_SOURCE_MANIFEST";
   } else {
     kind = "excluded";
     classificationBasis = "unknown";
@@ -418,14 +468,14 @@ async function inspectCandidate(
     display_name: safeDisplayName(name),
     selected_parent: parent,
     kind,
-    status: kind === "repository" ? "PENDING" : "REJECTED",
+    status: kind === "repository" ? "PENDING" : existingRoots.has(canonicalPath) && kind !== "excluded" ? "ACTIVE" : "REJECTED",
     canonical_path: canonicalPath,
     canonical_path_digest: digest(canonicalPath),
     scan_depth: depth,
     scan_status: scanStatus,
     classification_basis: classificationBasis,
     ...(identity ? { identity } : {}),
-    ...(reason ? { reason } : kind === "excluded" ? { reason: "NO_REPOSITORY_OR_EVIDENCE_SIGNAL" } : classificationBasis === "source_manifest" ? { reason: "SOURCE_MANIFEST" } : classificationBasis === "explicit_local_root" ? { reason: "EXPLICIT_LOCAL_ROOT" } : {}),
+    ...(reason ? { reason } : kind === "excluded" ? { reason: "NO_REPOSITORY_OR_EVIDENCE_SIGNAL" } : classificationBasis === "explicit_local_root" ? { reason: kind === "evidence" ? "EXPLICIT_EVIDENCE_ROOT" : "EXPLICIT_DIRECTORY_ROOT" } : {}),
     discovered_at: new Date().toISOString(),
   };
   if (git.gitCommonDir) Object.defineProperty(target, "__gitCommonDir", { value: git.gitCommonDir, enumerable: false });
@@ -444,10 +494,13 @@ export async function discoverProjectTargets(parentPath: string, options: Discov
   if (!parentStat.isDirectory()) throw new Error("DISCOVERY_PARENT_NOT_DIRECTORY");
   const maxChildren = Math.max(1, Math.min(MAX_DISCOVERY_CHILDREN, options.maxChildren ?? MAX_DISCOVERY_CHILDREN));
   const existingRoots = new Set<string>();
+  const existingRootKinds = new Map<string, ProjectTargetKind>();
   for (const root of options.existingRoots ?? []) {
     try {
       const canonicalRoot = await fs.realpath(path.resolve(root));
       if (!isDangerousRootCandidate(canonicalRoot)) existingRoots.add(canonicalRoot);
+      const explicitKind = options.existingRootKinds?.get(path.resolve(root));
+      if (explicitKind) existingRootKinds.set(canonicalRoot, explicitKind);
     } catch {
       // A stale explicit root cannot classify a missing child.
     }
@@ -467,10 +520,10 @@ export async function discoverProjectTargets(parentPath: string, options: Discov
       if (entry.name === ".git" || entry.name === "node_modules" || entry.name === "dist" || entry.name.startsWith(".")) continue;
       if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
       const candidate = path.join(current.directory, entry.name);
-      const target = await inspectCandidate(parent, candidate, current.level + 1, existingRoots);
+    const target = await inspectCandidate(parent, candidate, current.level + 1, existingRoots, existingRootKinds);
       if (target.scan_status === "ERROR" && target.reason === "SYMLINK_ESCAPE") warnings.push(`SYMLINK_ESCAPE:${candidate}`);
       targets.push(target);
-      if (current.level + 1 < depth && target.scan_status === "SCANNED" && target.kind !== "repository" && target.kind !== "evidence") {
+      if (current.level + 1 < depth && target.scan_status === "SCANNED" && target.kind !== "repository" && target.kind !== "evidence" && target.kind !== "directory") {
         queue.push({ directory: target.canonical_path, level: current.level + 1 });
       }
     }
@@ -507,18 +560,22 @@ function isTargetRecord(value: unknown): value is ProjectTargetRecord {
   const item = value as Record<string, unknown>;
   const allowed = new Set(["project_identity", "display_name", "selected_parent", "alias", "kind", "status", "canonical_path", "canonical_path_digest", "scan_depth", "scan_status", "classification_basis", "identity", "reason", "discovered_at"]);
   if (Object.keys(item).some(key => !allowed.has(key))) return false;
-  if (typeof item.project_identity !== "string" || !/^(path|remote):[a-f0-9]{64}$/i.test(item.project_identity) || typeof item.display_name !== "string" || item.display_name.length > 160 || /[\u0000-\u001f\u007f]/u.test(item.display_name) || typeof item.selected_parent !== "string" || !path.isAbsolute(item.selected_parent) || path.resolve(item.selected_parent) !== item.selected_parent || /[\u0000-\u001f\u007f]/u.test(item.selected_parent) || typeof item.canonical_path !== "string" || !path.isAbsolute(item.canonical_path) || path.resolve(item.canonical_path) !== item.canonical_path || /[\u0000-\u001f\u007f]/u.test(item.canonical_path) || typeof item.canonical_path_digest !== "string" || !/^[a-f0-9]{64}$/i.test(item.canonical_path_digest) || typeof item.scan_depth !== "number" || !Number.isInteger(item.scan_depth) || item.scan_depth < 1 || item.scan_depth > MAX_DISCOVERY_DEPTH || (item.scan_status !== "SCANNED" && item.scan_status !== "PENDING" && item.scan_status !== "ERROR") || (item.kind !== "repository" && item.kind !== "evidence" && item.kind !== "excluded") || (item.status !== "ACTIVE" && item.status !== "PENDING" && item.status !== "REJECTED")) return false;
+  if (typeof item.project_identity !== "string" || !/^(path|remote):[a-f0-9]{64}$/i.test(item.project_identity) || typeof item.display_name !== "string" || item.display_name.length > 160 || /[\u0000-\u001f\u007f]/u.test(item.display_name) || typeof item.selected_parent !== "string" || !path.isAbsolute(item.selected_parent) || path.resolve(item.selected_parent) !== item.selected_parent || /[\u0000-\u001f\u007f]/u.test(item.selected_parent) || typeof item.canonical_path !== "string" || !path.isAbsolute(item.canonical_path) || path.resolve(item.canonical_path) !== item.canonical_path || /[\u0000-\u001f\u007f]/u.test(item.canonical_path) || typeof item.canonical_path_digest !== "string" || !/^[a-f0-9]{64}$/i.test(item.canonical_path_digest) || typeof item.scan_depth !== "number" || !Number.isInteger(item.scan_depth) || item.scan_depth < 1 || item.scan_depth > MAX_DISCOVERY_DEPTH || (item.scan_status !== "SCANNED" && item.scan_status !== "PENDING" && item.scan_status !== "ERROR") || (item.kind !== "repository" && item.kind !== "evidence" && item.kind !== "directory" && item.kind !== "excluded") || (item.status !== "ACTIVE" && item.status !== "PENDING" && item.status !== "REJECTED")) return false;
   if (item.alias !== undefined && (typeof item.alias !== "string" || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(item.alias))) return false;
   if (item.classification_basis !== undefined && !["git_top_level", "evidence_signal", "explicit_local_root", "source_manifest", "symlink_escape", "unknown"].includes(item.classification_basis as string)) return false;
   if (item.classification_basis !== undefined) {
     const allowedBasis = item.kind === "repository"
       ? new Set(["git_top_level", "source_manifest", "explicit_local_root"])
-      : item.kind === "evidence" ? new Set(["evidence_signal", "explicit_local_root"]) : new Set(["unknown", "symlink_escape"]);
+      : item.kind === "evidence" ? new Set(["evidence_signal", "explicit_local_root"])
+        : item.kind === "directory" ? new Set(["explicit_local_root"]) : new Set(["unknown", "symlink_escape"]);
     if (!allowedBasis.has(item.classification_basis as string)) return false;
     if (item.kind === "repository" && item.classification_basis === "explicit_local_root" && !["EXPLICIT_LOCAL_ROOT", "RETAINED_ROOT_MIGRATION", "MOVED_EXISTING_TARGET"].includes(item.reason as string)) return false;
     if (item.kind === "repository" && item.classification_basis === "explicit_local_root" && isEvidenceSignalName(item.display_name as string)) return false;
     if (item.kind === "evidence" && item.classification_basis === "evidence_signal" && !isEvidenceSignalName(item.display_name as string)) return false;
+    if (item.kind === "directory" && item.classification_basis === "explicit_local_root" && item.reason !== "EXPLICIT_DIRECTORY_ROOT") return false;
+    if (item.kind === "directory" && item.status === "ACTIVE" && item.classification_basis !== "explicit_local_root") return false;
   }
+  if (item.kind === "directory" && (item.classification_basis !== "explicit_local_root" || item.reason !== "EXPLICIT_DIRECTORY_ROOT")) return false;
   // Evidence can be an explicitly confirmed local read target. Unknown and
   // excluded folders can never become active through advisory metadata.
   if (item.kind === "excluded" && item.status === "ACTIVE") return false;
@@ -529,6 +586,7 @@ function isTargetRecord(value: unknown): value is ProjectTargetRecord {
     const identity = item.identity as Record<string, unknown>;
     if (Object.keys(identity).some(key => !["remote", "default_branch", "filesystem_device", "filesystem_inode"].includes(key))) return false;
     if (identity.remote !== undefined && (typeof identity.remote !== "string" || identity.remote.length > 512 || identity.remote.includes("@") || /[\u0000-\u001f\u007f]/u.test(identity.remote))) return false;
+    if ((item.kind === "directory" || item.kind === "evidence") && identity.remote !== undefined) return false;
     if (identity.default_branch !== undefined && (typeof identity.default_branch !== "string" || identity.default_branch.length > 128 || /[\u0000-\u001f\u007f]/u.test(identity.default_branch))) return false;
     if (identity.filesystem_device !== undefined && (typeof identity.filesystem_device !== "string" || !/^[1-9][0-9]*$/.test(identity.filesystem_device))) return false;
     if (identity.filesystem_inode !== undefined && (typeof identity.filesystem_inode !== "string" || !/^[1-9][0-9]*$/.test(identity.filesystem_inode))) return false;
@@ -687,23 +745,24 @@ export async function materializeApprovedTargets(filePath: string, discovery: Pr
         // the old alias across a strong identity change.
         return {
           ...target,
-          status: target.kind === "repository" || target.kind === "evidence" ? "PENDING" : "REJECTED",
+          status: target.kind === "repository" || target.kind === "evidence" || target.kind === "directory" ? "PENDING" : "REJECTED",
           reason: "IDENTITY_CONFLICT",
         };
       }
       // A fresh filesystem classification is authoritative for this path;
       // stale metadata must not keep a target active after it becomes
-      // excluded. Evidence may be active only when explicitly approved.
+      // excluded, and a previously approved type must never transfer across
+      // a repository/evidence/directory classification change.
       if (target.kind !== previous.kind) {
-        const activeKind = target.kind === "repository" || target.kind === "evidence";
-        const retainActive = activeKind && previous.status === "ACTIVE" && (target.kind === "repository" || previous.kind === "evidence");
+        const activeKind = target.kind === "repository" || target.kind === "evidence" || target.kind === "directory";
         return {
           ...target,
-          status: (retainActive ? "ACTIVE" : "REJECTED") as ProjectTargetStatus,
+          status: (activeKind ? "PENDING" : "REJECTED") as ProjectTargetStatus,
           ...(activeKind && previous.alias ? { alias: previous.alias } : {}),
+          reason: "ROOT_TYPE_CHANGED",
         };
       }
-      if ((target.kind === "repository" || target.kind === "evidence") && approved.has(target.canonical_path_digest) && previous.status !== "ACTIVE") {
+      if ((target.kind === "repository" || target.kind === "evidence" || target.kind === "directory") && approved.has(target.canonical_path_digest) && previous.status !== "ACTIVE") {
         const alias = previous.alias ?? allocateStableAlias(target.display_name, target.canonical_path, usedAliases, target.identity?.remote);
         usedAliases.add(aliasCollisionKey(alias));
         return { ...previous, ...target, alias, status: "ACTIVE" as const };
@@ -749,7 +808,7 @@ export async function materializeApprovedTargets(filePath: string, discovery: Pr
     }
   }
   if (materialized.length > MAX_DISCOVERY_TARGETS) throw new Error("PROJECT_TARGETS_LIMIT");
-  const confirmationAccepted = discovery.targets.some(target => (target.kind === "repository" || target.kind === "evidence") && approved.has(target.canonical_path_digest));
+  const confirmationAccepted = discovery.targets.some(target => (target.kind === "repository" || target.kind === "evidence" || target.kind === "directory") && approved.has(target.canonical_path_digest));
   const parentConfirmations = confirmationAccepted && !parentConfirmed
     ? [...existingParentConfirmations, { selected_parent: discovery.parent, generation: (existingParentConfirmations.reduce((max, confirmation) => Math.max(max, confirmation.generation), 0) + 1), confirmed_at: new Date().toISOString() }]
     : existingParentConfirmations;
@@ -758,6 +817,6 @@ export async function materializeApprovedTargets(filePath: string, discovery: Pr
 }
 
 export function projectTargetToRoot(target: ProjectTargetRecord): RootConfig | undefined {
-  if ((target.kind !== "repository" && target.kind !== "evidence") || target.status !== "ACTIVE" || !target.alias) return undefined;
+  if ((target.kind !== "repository" && target.kind !== "evidence" && target.kind !== "directory") || target.status !== "ACTIVE" || !target.alias) return undefined;
   return { alias: target.alias, path: target.canonical_path, rootLabel: target.alias.replaceAll("-", "_").toUpperCase() };
 }
