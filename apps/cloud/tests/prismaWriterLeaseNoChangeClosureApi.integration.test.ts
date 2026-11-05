@@ -400,7 +400,7 @@ describe.skipIf(!databaseUrl)("HTTP WriterLease no-change closure route", () => 
       const app = buildCloudApp({
         providerStore: {} as any,
         deviceStore: new PrismaDeviceStore(db),
-        controlPlaneStore: { getSession: async id => db.controlSession.findUnique({ where: { id } }) } as any,
+        controlPlaneStore: { getSession: async (id: string) => db.controlSession.findUnique({ where: { id } }) } as any,
         goalBindingPrisma: goalBindingPrisma as any,
         engineeringIntentPrisma: db,
         authoritySnapshotStore: new PrismaAuthoritySnapshotStore(db),
