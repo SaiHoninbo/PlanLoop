@@ -204,9 +204,22 @@ jobs:
         run: npm --prefix runtimes/codex-companion test
 
   desktop:
-    name: Desktop Swift contracts and managed Companion chain
+    name: Desktop Swift contracts
     runs-on: macos-15
     timeout-minutes: 20
+    steps:
+      - name: Check out pull request
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Run Desktop Swift regression suite
+        run: swift test --package-path apps/desktop-macos
+
+  desktop-managed-chain:
+    name: Desktop managed Companion chain
+    runs-on: macos-15
+    timeout-minutes: 15
     steps:
       - name: Check out pull request
         uses: actions/checkout@v4
@@ -288,15 +301,207 @@ jobs:
 
       - name: Confirm dedicated runner port is free
         run: |
-          if /usr/sbin/lsof -nP -iTCP:8888 -sTCP:LISTEN >/dev/null 2>&1; then
+          if /usr/sbin/lsof -nP -iTCP:8888 -sTCP:LISTEN > "$RUNNER_TEMP/desktop-chain-port-check.log" 2>&1; then
             echo "Loopback port 8888 is already occupied; refusing to run the isolated managed-runtime suite." >&2
             exit 1
+          else
+            PORT_CHECK_STATUS=$?
+            if [[ "$PORT_CHECK_STATUS" -ne 1 || -s "$RUNNER_TEMP/desktop-chain-port-check.log" ]]; then
+              echo "Could not confirm that port 8888 is free; refusing to run the isolated suite." >&2
+              exit 1
+            fi
           fi
 
-      - name: Run Desktop Swift tests
+      - name: Build the Desktop test targets
+        run: swift build --package-path apps/desktop-macos --build-tests
+
+      - name: Run the five isolated product-chain tests
         env:
           PLANLOOP_ISOLATED_8888_TEST: "1"
-        run: swift test --package-path apps/desktop-macos
+        run: |
+          python3 - <<'PY_CASES'
+          import os
+          import pathlib
+          import shutil
+          import signal
+          import subprocess
+          import sys
+          import tempfile
+          import time
+
+          cases = [
+              "missingManagedAuthorityDoesNotStartEitherChild",
+              "mismatchedCompatibilityBytesFailClosedBeforeManagedStartup",
+              "ambiguousBootstrapRootFailsClosedBeforeManagedStartup",
+              "identityCallbackReadinessStartsRealCompanionAndUpdatesStore",
+              "incorrectManagedStatusNeverStartsCompanion",
+          ]
+          per_case_timeout = 120
+          failures = []
+
+          class CaseInterrupted(Exception):
+              def __init__(self, signum):
+                  self.signum = signum
+
+          def interrupt_case(signum, _frame):
+              raise CaseInterrupted(signum)
+
+          signal.signal(signal.SIGTERM, interrupt_case)
+          signal.signal(signal.SIGINT, interrupt_case)
+
+          def group_exists(pgid):
+              try:
+                  os.killpg(pgid, 0)
+                  return True
+              except ProcessLookupError:
+                  return False
+
+          def signal_group(pgid, sig):
+              try:
+                  os.killpg(pgid, sig)
+              except ProcessLookupError:
+                  pass
+
+          def clean_process_group(process):
+              if group_exists(process.pid):
+                  signal_group(process.pid, signal.SIGTERM)
+                  deadline = time.monotonic() + 3
+                  while group_exists(process.pid) and time.monotonic() < deadline:
+                      if process.poll() is None:
+                          try:
+                              process.wait(timeout=0.1)
+                          except subprocess.TimeoutExpired:
+                              pass
+                      else:
+                          time.sleep(0.1)
+                  if group_exists(process.pid):
+                      signal_group(process.pid, signal.SIGKILL)
+              if process.poll() is None:
+                  try:
+                      process.wait(timeout=3)
+                  except subprocess.TimeoutExpired:
+                      return False
+              deadline = time.monotonic() + 3
+              while group_exists(process.pid) and time.monotonic() < deadline:
+                  time.sleep(0.1)
+              return not group_exists(process.pid)
+
+          def port_is_free():
+              try:
+                  result = subprocess.run(
+                      ["/usr/sbin/lsof", "-nP", "-iTCP:8888", "-sTCP:LISTEN"],
+                      capture_output=True, text=True, timeout=10,
+                  )
+              except (OSError, subprocess.TimeoutExpired) as error:
+                  print(f"PORT_8888_CHECK_FAILED type={type(error).__name__}", flush=True)
+                  return False
+              if result.returncode == 1 and not result.stdout and not result.stderr:
+                  return True
+              if result.returncode == 0:
+                  print("PORT_8888_NOT_FREE", result.stdout, flush=True)
+                  return False
+              print("PORT_8888_CHECK_FAILED", result.stderr, flush=True)
+              return False
+
+          def mark_remaining_not_started(start_index, reason):
+              for remaining in cases[start_index:]:
+                  print(f"CASE_NOT_STARTED name={remaining} reason={reason}", flush=True)
+
+          for index, name in enumerate(cases, start=1):
+              if not port_is_free():
+                  failures.append(f"{name}: port check failed before start")
+                  mark_remaining_not_started(index - 1, "port-check")
+                  break
+              try:
+                  parent = pathlib.Path(tempfile.mkdtemp(prefix="pl-dpc-case-", dir="/private/tmp"))
+              except OSError as error:
+                  failures.append(f"{name}: fixture parent creation failed {type(error).__name__}")
+                  mark_remaining_not_started(index - 1, "fixture-parent-creation")
+                  break
+              log_path = parent / "case.log"
+              environment = os.environ.copy()
+              environment["PLANLOOP_TEST_FIXTURE_PARENT"] = str(parent)
+              command = [
+                  "swift", "test", "--package-path", "apps/desktop-macos", "--skip-build",
+                  "--filter", f"DesktopManagedRuntimeChainTests.*{name}",
+              ]
+              print(f"CASE_BEGIN index={index}/5 name={name} timeout_seconds={per_case_timeout}", flush=True)
+              process = None
+              timed_out = False
+              cleanup_ok = False
+              exit_code = None
+              interrupted_signal = None
+              try:
+                  with log_path.open("wb") as log:
+                      process = subprocess.Popen(
+                          command, stdout=log, stderr=subprocess.STDOUT,
+                          env=environment, start_new_session=True,
+                      )
+                      try:
+                          exit_code = process.wait(timeout=per_case_timeout)
+                      except subprocess.TimeoutExpired:
+                          timed_out = True
+                      except CaseInterrupted as error:
+                          interrupted_signal = error.signum
+                      finally:
+                          signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                          signal.signal(signal.SIGINT, signal.SIG_IGN)
+                          try:
+                              cleanup_ok = clean_process_group(process)
+                          except (OSError, subprocess.SubprocessError) as error:
+                              print(f"CASE_CLEANUP_ERROR name={name} type={type(error).__name__}", flush=True)
+                              cleanup_ok = False
+                          finally:
+                              signal.signal(signal.SIGTERM, interrupt_case)
+                              signal.signal(signal.SIGINT, interrupt_case)
+              except (OSError, subprocess.SubprocessError) as error:
+                  failures.append(f"{name}: runner error {type(error).__name__}")
+                  print(f"CASE_RUNNER_ERROR name={name} type={type(error).__name__}", flush=True)
+                  cleanup_ok = process is None
+              output = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
+              print(output, end="" if output.endswith("\n") else "\n", flush=True)
+              stages = [line for line in output.splitlines() if "[DesktopManagedRuntimeChainTests]" in line]
+              print(f"CASE_LAST_STAGE name={name} value={stages[-1] if stages else 'not-emitted'}", flush=True)
+              passed = (
+                  exit_code == 0 and not timed_out and cleanup_ok
+                  and f"Test {name}() passed after" in output
+                  and "Test run with 1 test passed after" in output
+              )
+              status = "PASS" if passed else "INTERRUPTED" if interrupted_signal else "TIMEOUT" if timed_out else "FAILED"
+              if not cleanup_ok:
+                  print(f"FIXTURE_PARENT_RETAINED name={name} path={parent}", flush=True)
+                  failures.append(f"{name}: process-group cleanup unconfirmed")
+                  print(f"CASE_END name={name} status={status} exit_code={exit_code} process_group_clean=false", flush=True)
+                  mark_remaining_not_started(index, "cleanup-unconfirmed")
+                  break
+              try:
+                  shutil.rmtree(parent)
+              except OSError as error:
+                  failures.append(f"{name}: fixture cleanup failed {type(error).__name__}")
+                  print(f"CASE_END name={name} status=FAILED reason=fixture-cleanup", flush=True)
+                  mark_remaining_not_started(index, "fixture-cleanup")
+                  break
+              port_clean = port_is_free()
+              if not port_clean:
+                  passed = False
+                  status = "FAILED_CLEANUP"
+              print(f"CASE_END name={name} status={status} exit_code={exit_code} process_group_clean=true port_clean={port_clean}", flush=True)
+              if not passed:
+                  failures.append(f"{name}: {status}")
+              if not port_clean:
+                  failures.append(f"{name}: port still occupied after cleanup")
+                  print(f"CASE_CLEANUP_FAILED name={name} reason=port-still-occupied", flush=True)
+                  mark_remaining_not_started(index, "port-cleanup")
+                  break
+              if interrupted_signal:
+                  mark_remaining_not_started(index, "interrupted")
+                  sys.exit(128 + interrupted_signal)
+          if failures:
+              for failure in failures:
+                  print(f"PRODUCT_CHAIN_FAILURE {failure}", flush=True)
+              sys.exit(1)
+          print("PRODUCT_CHAIN_TESTS=5/5 PASS", flush=True)
+          PY_CASES
 
   repository-integrity:
     name: Repository integrity

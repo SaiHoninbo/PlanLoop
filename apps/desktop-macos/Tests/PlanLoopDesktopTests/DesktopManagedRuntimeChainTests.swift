@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import Testing
 @testable import PlanLoopDesktop
@@ -14,17 +15,25 @@ struct DesktopManagedRuntimeChainTests {
         "Requires a dedicated isolated macOS runner because managed startup guards can bind loopback 8888 if regressed."
     ))
     func missingManagedAuthorityDoesNotStartEitherChild() async throws {
+        traceDesktopManagedRuntimeTest("missing-authority.fixture.begin")
         let fixture = try DesktopManagedRuntimeFixture.make(
             statusMode: "controlled_readonly",
             includeRealCompanion: false,
         )
-        defer { fixture.close() }
+        traceDesktopManagedRuntimeTest("missing-authority.fixture.ready")
+        defer {
+            traceDesktopManagedRuntimeTest("missing-authority.cleanup.begin")
+            fixture.close()
+            traceDesktopManagedRuntimeTest("missing-authority.cleanup.end")
+        }
 
         #expect(fixture.runtime.runtimeBundle.bundleURL == fixture.bundle.bundleURL)
         #expect(PlanLoopRuntimeService().runtimeBundle.bundleURL == Bundle.main.bundleURL)
         #expect(fixture.store.mcpCompatibilityState.compatibilityStatus == .compatible)
 
+        traceDesktopManagedRuntimeTest("missing-authority.callback.begin")
         fixture.lifecycle.onAuthorityChanged?(fixture.authority(includeManagedRuntime: false))
+        traceDesktopManagedRuntimeTest("missing-authority.callback.returned")
 
         #expect(fixture.store.notice.contains("缺少 managed MCP binding"))
         let managedStarted = await waitUntil(ticks: 5) {
@@ -33,6 +42,7 @@ struct DesktopManagedRuntimeChainTests {
         let companionStarted = await waitUntil(ticks: 5) {
             FileManager.default.fileExists(atPath: fixture.companionStartMarker.path)
         }
+        traceDesktopManagedRuntimeTest("missing-authority.marker-checks.completed")
         #expect(!managedStarted)
         #expect(!companionStarted)
         #expect(!fixture.runtime.isCompanionRunning)
@@ -41,7 +51,9 @@ struct DesktopManagedRuntimeChainTests {
         #expect(fixture.store.acceptedExecutionAdmission == nil)
         #expect(!fixture.store.isExecutingTrustedDirective)
         #expect(!fixture.store.canExecuteTrustedDirective)
+        traceDesktopManagedRuntimeTest("missing-authority.execute-guard.begin")
         await fixture.store.executeTrustedDirectiveForActiveCompanion()
+        traceDesktopManagedRuntimeTest("missing-authority.execute-guard.returned")
         #expect(fixture.store.trustedExecutionIntentStatus.contains("未送出 Execute"))
     }
 
@@ -50,10 +62,12 @@ struct DesktopManagedRuntimeChainTests {
         "Requires a dedicated isolated macOS runner because managed startup guards can bind loopback 8888 if regressed."
     ))
     func mismatchedCompatibilityBytesFailClosedBeforeManagedStartup() async throws {
+        traceDesktopManagedRuntimeTest("mismatched-compatibility.test.begin")
         let fixture = try DesktopManagedRuntimeFixture.make(
             statusMode: "controlled_readonly",
             includeRealCompanion: false,
         )
+        traceDesktopManagedRuntimeTest("mismatched-compatibility.fixture.ready")
         defer { fixture.close() }
 
         try #require(fixture.store.mcpCompatibilityState.compatibilityStatus == .compatible)
@@ -63,7 +77,9 @@ struct DesktopManagedRuntimeChainTests {
         fixture.store.refreshMCPCompatibility()
         #expect(fixture.store.mcpCompatibilityState.compatibilityStatus == .unknown)
         #expect(fixture.store.notice.contains("MCP bundled runtime provenance 與 compatibility artifact 不一致"))
+        traceDesktopManagedRuntimeTest("mismatched-compatibility.callback.begin")
         fixture.lifecycle.onAuthorityChanged?(fixture.authority(includeManagedRuntime: true))
+        traceDesktopManagedRuntimeTest("mismatched-compatibility.callback.returned")
 
         #expect(fixture.store.mcpCompatibilityState.compatibilityStatus == .unknown)
         #expect(fixture.store.notice.contains("MCP runtime compatibility 未通過"))
@@ -86,17 +102,21 @@ struct DesktopManagedRuntimeChainTests {
         "Requires a dedicated isolated macOS runner because managed startup guards can bind loopback 8888 if regressed."
     ))
     func ambiguousBootstrapRootFailsClosedBeforeManagedStartup() async throws {
+        traceDesktopManagedRuntimeTest("ambiguous-root.test.begin")
         let fixture = try DesktopManagedRuntimeFixture.make(
             statusMode: "controlled_readonly",
             includeRealCompanion: false,
         )
+        traceDesktopManagedRuntimeTest("ambiguous-root.fixture.ready")
         defer { fixture.close() }
 
         try #require(fixture.store.mcpCompatibilityState.compatibilityStatus == .compatible)
         var configuration = fixture.store.configuration
         configuration.roots.append(fixture.repositoryBinding.root)
         fixture.store.configuration = configuration
+        traceDesktopManagedRuntimeTest("ambiguous-root.callback.begin")
         fixture.lifecycle.onAuthorityChanged?(fixture.authority(includeManagedRuntime: true))
+        traceDesktopManagedRuntimeTest("ambiguous-root.callback.returned")
 
         #expect(fixture.runtime.snapshot.state == .failed)
         #expect(fixture.runtime.snapshot.message.contains("managed MCP 必須綁定唯一且存在的 planloop bootstrap repo"))
@@ -117,18 +137,24 @@ struct DesktopManagedRuntimeChainTests {
         "Requires a dedicated isolated macOS runner because managed startup guards can bind loopback 8888 if regressed."
     ))
     func identityCallbackReadinessStartsRealCompanionAndUpdatesStore() async throws {
+        traceDesktopManagedRuntimeTest("ready-chain.test.begin")
         let fixture = try DesktopManagedRuntimeFixture.make(
             statusMode: "controlled_readonly",
             includeRealCompanion: true,
         )
+        traceDesktopManagedRuntimeTest("ready-chain.fixture.ready")
         defer { fixture.close() }
 
         #expect(fixture.store.mcpCompatibilityState.compatibilityStatus == .compatible)
+        traceDesktopManagedRuntimeTest("ready-chain.callback.begin")
         fixture.lifecycle.onAuthorityChanged?(fixture.authority(includeManagedRuntime: true))
+        traceDesktopManagedRuntimeTest("ready-chain.callback.returned")
 
+        traceDesktopManagedRuntimeTest("ready-chain.wait-for-hello.begin")
         let receivedHello = await waitUntil(ticks: 150) {
             fixture.store.notice == "Companion bridge 已啟動，等待 Cloud execution authority。"
         }
+        traceDesktopManagedRuntimeTest("ready-chain.wait-for-hello.completed result=\(receivedHello)")
 
         #expect(receivedHello)
         #expect(fixture.runtime.snapshot.state == .running)
@@ -149,17 +175,25 @@ struct DesktopManagedRuntimeChainTests {
         "Requires a dedicated isolated macOS runner because managed startup guards can bind loopback 8888 if regressed."
     ))
     func incorrectManagedStatusNeverStartsCompanion() async throws {
+        traceDesktopManagedRuntimeTest("incorrect-status.test.begin")
         let fixture = try DesktopManagedRuntimeFixture.make(
             statusMode: "readonly",
             includeRealCompanion: true,
         )
+        traceDesktopManagedRuntimeTest("incorrect-status.fixture.ready")
         defer { fixture.close() }
 
         #expect(fixture.store.mcpCompatibilityState.compatibilityStatus == .compatible)
+        traceDesktopManagedRuntimeTest("incorrect-status.callback.begin")
         fixture.lifecycle.onAuthorityChanged?(fixture.authority(includeManagedRuntime: true))
+        traceDesktopManagedRuntimeTest("incorrect-status.callback.returned")
 
+        traceDesktopManagedRuntimeTest("incorrect-status.wait-for-liveness.begin")
         let sawLiveness = await waitUntil(ticks: 150) { fixture.runtime.snapshot.liveness }
+        traceDesktopManagedRuntimeTest("incorrect-status.wait-for-liveness.completed result=\(sawLiveness)")
+        traceDesktopManagedRuntimeTest("incorrect-status.wait-for-failed.begin")
         let readinessFailed = await waitUntil(ticks: 240) { fixture.runtime.snapshot.state == .failed }
+        traceDesktopManagedRuntimeTest("incorrect-status.wait-for-failed.completed result=\(readinessFailed)")
 
         #expect(sawLiveness)
         #expect(readinessFailed)
@@ -203,13 +237,34 @@ private struct DesktopManagedRuntimeFixture {
         includeRealCompanion: Bool,
     ) throws -> Self {
         let fileManager = FileManager.default
-        let root = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+        guard let parentPath = ProcessInfo.processInfo.environment["PLANLOOP_TEST_FIXTURE_PARENT"],
+              parentPath.hasPrefix("/private/tmp/pl-dpc-case-"),
+              !parentPath.dropFirst("/private/tmp/".count).contains("/") else {
+            throw FixtureError.invalidFixtureParent
+        }
+        let parentURL = URL(fileURLWithPath: parentPath, isDirectory: true)
+        let parentValues = try parentURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        let parentAttributes = try fileManager.attributesOfItem(atPath: parentPath)
+        guard parentValues.isDirectory == true,
+              parentValues.isSymbolicLink != true,
+              let owner = parentAttributes[.ownerAccountID] as? NSNumber,
+              owner.uint32Value == getuid(),
+              let permissions = parentAttributes[.posixPermissions] as? NSNumber,
+              permissions.uint16Value & 0o077 == 0 else {
+            throw FixtureError.invalidFixtureParent
+        }
+        let root = parentURL
             .appendingPathComponent("pl-dpc-\(UUID().uuidString.prefix(8))", isDirectory: true)
         try fileManager.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        traceDesktopManagedRuntimeTest("fixture.root-created")
         do {
             let repository = root.appendingPathComponent("repo", isDirectory: true)
+            traceDesktopManagedRuntimeTest("fixture.git-init.begin")
             try makeGitRepository(at: repository, home: root)
+            traceDesktopManagedRuntimeTest("fixture.git-init.completed")
+            traceDesktopManagedRuntimeTest("fixture.repository-identity.begin")
             let repoRoot = try DesktopStore.materializeRepositoryRoot(alias: "planloop", path: repository.path)
+            traceDesktopManagedRuntimeTest("fixture.repository-identity.completed")
             let configuration = DesktopConfiguration(
                 roots: [repoRoot],
                 tunnelHostname: "mcp.example.com",
@@ -232,6 +287,7 @@ private struct DesktopManagedRuntimeFixture {
             let controlStore = ManagedMCPRuntimeConfigurationStore(
                 runtimeDirectory: root.appendingPathComponent("control", isDirectory: true)
             )
+            traceDesktopManagedRuntimeTest("fixture.managed-binding.materialize.begin")
             let managedRuntime = try controlStore.materialize(
                 configuration: configuration,
                 deviceId: deviceID,
@@ -242,6 +298,7 @@ private struct DesktopManagedRuntimeFixture {
                 repositoryBindings: [repositoryBinding],
                 provider: fixtureProvider(),
             )
+            traceDesktopManagedRuntimeTest("fixture.managed-binding.materialize.completed")
             let managedStartMarker = root.appendingPathComponent("managed-start.json")
             let companionStartMarker = root.appendingPathComponent("companion-started")
             let bundle = try makeRuntimeBundle(
@@ -252,6 +309,7 @@ private struct DesktopManagedRuntimeFixture {
                 managedStartMarker: managedStartMarker,
                 companionStartMarker: companionStartMarker,
             )
+            traceDesktopManagedRuntimeTest("fixture.bundle.created")
             let workspaceRoot = ManagedCompanionWorkspaceRoot(applicationSupportDirectory: root)
             let runtime = PlanLoopRuntimeService(bundle: bundle, companionWorkspaceRoot: workspaceRoot)
             let lifecycle = DesktopIdentityLifecycleService(lifecycleTraceFileChannel: nil)
@@ -280,7 +338,9 @@ private struct DesktopManagedRuntimeFixture {
                 ownerCapabilitySocketPath: root.appendingPathComponent("owner.sock"),
                 managedCompanionWorkspaceRoot: workspaceRoot,
             )
+            traceDesktopManagedRuntimeTest("fixture.desktop-store.created")
             store.configuration = configuration
+            traceDesktopManagedRuntimeTest("fixture.desktop-store.configured")
             return Self(
                 root: root,
                 bundle: bundle,
@@ -317,8 +377,11 @@ private struct DesktopManagedRuntimeFixture {
     }
 
     func close() {
+        traceDesktopManagedRuntimeTest("fixture.stop-everything.begin")
         store.stopEverything()
+        traceDesktopManagedRuntimeTest("fixture.stop-everything.completed")
         try? FileManager.default.removeItem(at: root)
+        traceDesktopManagedRuntimeTest("fixture.root-removed")
     }
 
     private static func makeRuntimeBundle(
@@ -601,9 +664,30 @@ private struct DesktopManagedRuntimeFixture {
         ]
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
+        let operation = arguments.first == "-C" && arguments.count > 2 ? arguments[2] : (arguments.first ?? "unknown")
+        traceDesktopManagedRuntimeTest("fixture.git-command.begin operation=\(operation)")
         try process.run()
-        process.waitUntilExit()
+        waitForExit(process, seconds: 10)
+        if process.isRunning {
+            traceDesktopManagedRuntimeTest("fixture.git-command.timeout operation=\(operation)")
+            process.terminate()
+            waitForExit(process, seconds: 3)
+            if process.isRunning {
+                kill(process.processIdentifier, SIGKILL)
+                waitForExit(process, seconds: 3)
+            }
+            guard !process.isRunning else { throw FixtureError.gitCleanupUnconfirmed }
+            throw FixtureError.gitTimedOut
+        }
         guard process.terminationStatus == 0 else { throw FixtureError.gitFailed }
+        traceDesktopManagedRuntimeTest("fixture.git-command.completed operation=\(operation)")
+    }
+
+    private static func waitForExit(_ process: Process, seconds: TimeInterval) {
+        let deadline = ProcessInfo.processInfo.systemUptime + seconds
+        while process.isRunning && ProcessInfo.processInfo.systemUptime < deadline {
+            _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+        }
     }
 
     private static func fixtureProvider() -> OAuthProviderMetadata {
@@ -661,9 +745,16 @@ private struct DesktopManagedRuntimeFixture {
     }
 
     private enum FixtureError: Error {
+        case invalidFixtureParent
         case missingNodeBinary
         case companionArtifactMissingOrMismatched
         case sourceRootMissingOrMismatched
         case gitFailed
+        case gitTimedOut
+        case gitCleanupUnconfirmed
     }
+}
+
+private func traceDesktopManagedRuntimeTest(_ stage: String) {
+    FileHandle.standardError.write(Data("[DesktopManagedRuntimeChainTests] \(stage)\n".utf8))
 }
