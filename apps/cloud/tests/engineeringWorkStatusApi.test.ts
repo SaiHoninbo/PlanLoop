@@ -759,7 +759,7 @@ describe("Engineering Work Status read-only API", () => {
           buildSummary,
           failureReason: null,
           terminalProofDigest,
-          evidenceReference: `writer-lease-terminal:${admission.writerLease.leaseId}:${terminalProofDigest}`,
+          evidenceReference: `writer-lease-release:${admission.writerLease.leaseId}:${terminalProofDigest}`,
           terminalAt,
         },
       });

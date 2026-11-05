@@ -545,6 +545,9 @@ final class DesktopIdentityLifecycleService: ObservableObject {
     /// Genesis admission consumes it inside this lifecycle owner.
     private var activeCloud: (any DesktopIdentityCloudAPI)?
     private var activeCredential: StoredOAuthCredential?
+    /// Retains exact signed no-change facts for idempotent retries after an
+    /// ambiguous HTTP result in this active Desktop process/session.
+    var pendingNoChangeClosureFacts: [String: WriterLeaseNoChangeObservationFactsV1] = [:]
     /// Short-lived Cloud capability held only while its exact authenticated
     /// authority session is active. It is never persisted or sent to a child.
     private var activeReadonlyCapabilityGrant: DesktopReadonlyCapabilityGrant?
@@ -1159,7 +1162,70 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
         }
 
-        let custody = try await fetchWriterLeaseCustodyReadback(for: ownerBinding, localObservation: localObservation, now: now)
+        func isExactNoChangeClosure(_ readback: DesktopWriterLeaseCustodyReadback) -> Bool {
+            guard terminalProof.status == "completed",
+                  terminalProof.candidateContentDigest == nil,
+                  localObservation.status == .fresh,
+                  localObservation.currentHead?.caseInsensitiveCompare(ownerBinding.expectedHead) == .orderedSame,
+                  let worktree = admission.repositoryObservation?.worktreeIdentity,
+                  let workspaceIdentity = terminalProof.workspaceObservation?.workspaceIdentity,
+                  Self.noChangeWorktreeIdentityMatches(root: localObservation.root, admitted: worktree, workspace: workspaceIdentity),
+                  let lease = readback.lease else { return false }
+            return readback.repositoryBindingId == ownerBinding.goalRepoBindingId
+                && readback.resolutionStatus == .fenced
+                && readback.writerAuthority == .released
+                && readback.reason == .noChangeClosed
+                && lease.leaseId == admission.writerLease.leaseId
+                && lease.executionRunId == admission.writerLease.executionRunId
+                && lease.repositoryBindingId == ownerBinding.goalRepoBindingId
+                && lease.epoch == admission.writerLease.epoch
+                && lease.fencingToken == admission.writerLease.fencingToken
+                && readback.noChangeClosure?.terminalProofDigest == terminalProof.terminalProofDigest
+                && (readback.currentEpoch ?? 0) > lease.epoch
+                && (readback.currentFencingToken ?? 0) > lease.fencingToken
+        }
+
+        func recoverCommittedNoChangeClosure(_ readback: DesktopWriterLeaseCustodyReadback) async throws -> DesktopWriterLeaseCustodyReadback {
+            let retryKey = Self.noChangeClosureRetryKey(jobId: admission.engineeringExecutionJobId, terminalProofDigest: terminalProof.terminalProofDigest)
+            guard activeAuthority == authority,
+                  activeCredential?.tokens.accessToken == credential.tokens.accessToken,
+                  activeLifecycleConfiguration?.workspaceId == ownerBinding.workspaceId,
+                  isExactNoChangeClosure(readback),
+                  let facts = pendingNoChangeClosureFacts[retryKey],
+                  facts.terminalProofDigest == terminalProof.terminalProofDigest,
+                  facts.requestId == readback.noChangeClosure?.requestId else {
+                throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+            }
+            let recovered = try await cloud.closeNoChangeWriterLease(accessToken: credential.tokens.accessToken, facts: facts)
+            guard activeAuthority == authority,
+                  activeCredential?.tokens.accessToken == credential.tokens.accessToken,
+                  activeLifecycleConfiguration?.workspaceId == ownerBinding.workspaceId,
+                  isExactNoChangeClosure(recovered),
+                  recovered.noChangeClosure?.eventId == readback.noChangeClosure?.eventId else {
+                throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+            }
+            return recovered
+        }
+
+        let custody: DesktopWriterLeaseCustodyReadback
+        do {
+            custody = try await fetchWriterLeaseCustodyReadback(for: ownerBinding, localObservation: localObservation, now: now)
+        } catch {
+            // An earlier closure may have committed while its response was
+            // lost. Only recover from the exact persisted terminal proof; no
+            // new request ID or nonce is minted on this path.
+            let priorReadback = try await cloud.fetchWriterLeaseAuthority(
+                accessToken: credential.tokens.accessToken,
+                workspaceId: ownerBinding.workspaceId,
+                repositoryBindingId: ownerBinding.goalRepoBindingId,
+            )
+            do { return try await recoverCommittedNoChangeClosure(priorReadback) } catch {
+                throw error
+            }
+        }
+        if custody.reason == .noChangeClosed {
+            return try await recoverCommittedNoChangeClosure(custody)
+        }
         guard custody.resolutionStatus == .active,
               custody.writerAuthority == .active,
               let lease = custody.lease,
@@ -1233,6 +1299,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                 testSummary: terminalProof.testSummary,
                 buildSummary: terminalProof.buildSummary,
                 failureReason: terminalStatus == "COMPLETED" ? nil : terminalProof.status,
+                workspaceObservation: terminalProof.workspaceObservation,
             )
             guard activeAuthority == authority,
                   activeCredential?.tokens.accessToken == credential.tokens.accessToken,
@@ -1244,6 +1311,133 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             }
         }
         return recorded
+    }
+
+    /// Completes a normal no-change terminal only after a new local Git status
+    /// read, purpose-bound device signature, Cloud event commit, and V2 custody
+    /// response. This is distinct from source-change integration release.
+    func closeNoChangeWriterLeaseAfterVerifiedTerminal(
+        for ownerBinding: DesktopCompanionOwnerBinding,
+        admission: DesktopExecutionAdmissionBinding,
+        localObservation: EngineeringRepositoryObservation,
+        terminalProof: DesktopExecutionOwnerProtocolV2.TerminalProof,
+        now: Date = Date(),
+    ) async throws -> DesktopWriterLeaseCustodyReadback? {
+        guard admission.matches(ownerBinding: ownerBinding),
+              terminalProof.status == "completed",
+              terminalProof.candidateContentDigest == nil,
+              let admittedObservation = admission.repositoryObservation,
+              let workspaceObservation = terminalProof.workspaceObservation,
+              let workspaceIdentity = workspaceObservation.workspaceIdentity,
+              let jobId = admission.engineeringExecutionJobId,
+              let intentId = admission.intentId,
+              let authority = activeAuthority,
+              authority.organizationId == ownerBinding.organizationId,
+              authority.workspaceId == ownerBinding.workspaceId,
+              authority.sessionId == ownerBinding.sessionId,
+              authority.deviceId == ownerBinding.deviceId,
+              authority.authorityRevision == ownerBinding.authorityRevision,
+              let credential = activeCredential,
+              credential.isReusable(),
+              let cloud = activeCloud as? any DesktopWriterLeaseAuthorityCloudAPI else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+        let root = localObservation.root
+        let worktree = admittedObservation.worktreeIdentity
+        let emptyChangedPathsDigest = ProviderContractV11.payloadDigest(canonicalJSON: "{\"changedPaths\":[]}")
+        let sourceStatus: WriterLeaseNoChangeSourceStatusV1
+        do {
+            sourceStatus = try WriterLeaseNoChangeObservationV1Producer.sourceStatus(root: root)
+        } catch WriterLeaseNoChangeObservationV1Error.repositoryDirty {
+            // Candidate-less but genuinely dirty or untracked source remains a
+            // terminal-only result. Keep the WriterLease active and do not
+            // claim this was a normal no-change completion.
+            return nil
+        }
+        guard localObservation.status == .fresh,
+              let branch = localObservation.currentBranch,
+              branch == workspaceObservation.branchRef,
+              let head = localObservation.currentHead,
+              head.caseInsensitiveCompare(terminalProof.canonicalHead) == .orderedSame,
+              head.caseInsensitiveCompare(admission.writerLease.expectedHead) == .orderedSame,
+              terminalProof.changedPathsDigest.caseInsensitiveCompare(emptyChangedPathsDigest) == .orderedSame,
+              workspaceObservation.currentHead.caseInsensitiveCompare(head) == .orderedSame,
+              workspaceObservation.indexState == "EMPTY",
+              workspaceObservation.worktreeState == "CLEAN",
+              workspaceObservation.worktreeStatusDigest?.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              Self.noChangeWorktreeIdentityMatches(root: root, admitted: worktree, workspace: workspaceIdentity),
+              root.observedHead?.caseInsensitiveCompare(head) == .orderedSame,
+              let observedStatusDigest = root.observedStatusDigest,
+              observedStatusDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              activeAuthority == authority,
+              activeCredential?.tokens.accessToken == credential.tokens.accessToken else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+
+        let statusDigest = try WriterLeaseNoChangeObservationV1Producer.statusDigest(sourceStatus)
+        let terminalWorkspaceObservationDigest = try WriterLeaseNoChangeObservationV1Producer.terminalWorkspaceObservationDigest(workspaceObservation)
+        let formatter = ISO8601DateFormatter()
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let facts = WriterLeaseNoChangeObservationFactsV1(
+            organizationId: ownerBinding.organizationId.lowercased(),
+            workspaceId: ownerBinding.workspaceId.lowercased(),
+            sessionId: ownerBinding.sessionId.lowercased(),
+            deviceId: ownerBinding.deviceId.lowercased(),
+            intentId: intentId,
+            repositoryId: ownerBinding.repositoryId.lowercased(),
+            goalId: ownerBinding.goalId.lowercased(),
+            goalVersionId: ownerBinding.goalVersionId.lowercased(),
+            repositoryBindingId: ownerBinding.goalRepoBindingId.lowercased(),
+            branch: branch,
+            head: head.lowercased(),
+            statusDigest: statusDigest,
+            worktreeIdentity: WriterLeaseNoChangeWorktreeIdentityV1(
+                pathDigest: worktree.pathDigest.lowercased(),
+                device: root.filesystemDeviceId!,
+                inode: root.filesystemInode!,
+                locationRevision: worktree.locationRevision,
+            ),
+            requestId: UUID().uuidString.lowercased(),
+            nonce: UUID().uuidString.lowercased(),
+            issuedAt: formatter.string(from: now),
+            engineeringExecutionJobId: jobId.lowercased(),
+            executionRunId: admission.writerLease.executionRunId.lowercased(),
+            writerLeaseId: admission.writerLease.leaseId,
+            writerEpoch: admission.writerLease.epoch,
+            writerFencingToken: admission.writerLease.fencingToken,
+            writerLeaseDigest: terminalProof.expectedLeaseDigest.lowercased(),
+            expectedHead: admission.writerLease.expectedHead.lowercased(),
+            terminalProofDigest: terminalProof.terminalProofDigest.lowercased(),
+            terminalStatus: "completed",
+            terminalChangedPathsDigest: terminalProof.changedPathsDigest.lowercased(),
+            terminalWorkspaceObservationDigest: terminalWorkspaceObservationDigest,
+            sourceStatus: sourceStatus,
+        )
+        pendingNoChangeClosureFacts[Self.noChangeClosureRetryKey(jobId: jobId, terminalProofDigest: terminalProof.terminalProofDigest)] = facts
+        guard activeAuthority == authority,
+              activeCredential?.tokens.accessToken == credential.tokens.accessToken,
+              activeLifecycleConfiguration?.workspaceId == ownerBinding.workspaceId else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+        let closed = try await cloud.closeNoChangeWriterLease(accessToken: credential.tokens.accessToken, facts: facts)
+        guard activeAuthority == authority,
+              activeCredential?.tokens.accessToken == credential.tokens.accessToken,
+              activeLifecycleConfiguration?.workspaceId == ownerBinding.workspaceId,
+              closed.repositoryBindingId == ownerBinding.goalRepoBindingId,
+              closed.resolutionStatus == .fenced,
+              closed.writerAuthority == .released,
+              closed.reason == .noChangeClosed,
+              closed.noChangeClosure?.requestId == facts.requestId,
+              closed.noChangeClosure?.terminalProofDigest == terminalProof.terminalProofDigest,
+              closed.noChangeClosure?.observationDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+        return closed
+    }
+
+    static func noChangeClosureRetryKey(jobId: String?, terminalProofDigest: String) -> String {
+        "\(jobId ?? "missing-job"):\(terminalProofDigest.lowercased())"
     }
 
     /// Releases only after Cloud has a current exact custody revision proving
@@ -2592,6 +2786,28 @@ final class DesktopIdentityLifecycleService: ObservableObject {
     private static func repositoryPathDigest(path: String) -> String {
         let canonicalPath = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
         return SHA256.hash(data: Data(canonicalPath.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Binds the fresh source-status observation to the durable registered
+    /// repository path. The terminal workspace can be an isolated worktree;
+    /// its identity is separately carried by the terminal proof. Device/inode
+    /// are point-in-time evidence and are not compared across remounts.
+    static func noChangeWorktreeIdentityMatches(
+        root: RepoRoot,
+        admitted: ExecutionAdmissionObservationV1WorktreeIdentity,
+        workspace: DesktopExecutionOwnerProtocolV2.WorkspaceIdentity,
+    ) -> Bool {
+        guard admitted.locationRevision > 0,
+              admitted.pathDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              workspace.pathDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              workspace.device.range(of: "^[0-9]{1,32}$", options: .regularExpression) != nil,
+              workspace.inode.range(of: "^[0-9]{1,32}$", options: .regularExpression) != nil,
+              root.filesystemDeviceId?.range(of: "^[0-9]{1,32}$", options: .regularExpression) != nil,
+              root.filesystemInode?.range(of: "^[0-9]{1,32}$", options: .regularExpression) != nil else {
+            return false
+        }
+        let observedPathDigest = repositoryPathDigest(path: root.path)
+        return observedPathDigest.caseInsensitiveCompare(admitted.pathDigest) == .orderedSame
     }
 
     /// Completes a clean-install binding from the Cloud-owned, human-

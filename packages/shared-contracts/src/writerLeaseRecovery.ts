@@ -14,6 +14,7 @@ export type WriterLeaseCustodyReason =
   | "LEASE_EXPIRED_AND_FENCED"
   | "LEASE_SUPERSEDED_AND_FENCED"
   | "LEASE_RELEASED"
+  | "NO_CHANGE_CLOSED"
   | "LEASE_NOT_FOUND"
   | "LEASE_ALREADY_FENCED";
 
@@ -51,6 +52,18 @@ export interface WriterLeaseRecoveryProjection {
   occurredAt: string;
 }
 
+export interface WriterLeaseNoChangeClosureProjection {
+  eventId: string;
+  closureDigest: string;
+  requestId: string;
+  requestDigest: string;
+  terminalAuditEventId: string;
+  terminalEventDigest: string;
+  terminalProofDigest: string;
+  observationDigest: string;
+  occurredAt: string;
+}
+
 export interface WriterLeaseCustodyReadback {
   contractVersion: typeof WRITER_LEASE_RECOVERY_CONTRACT_VERSION;
   messageType: "writer.lease.custody.readback";
@@ -66,6 +79,7 @@ export interface WriterLeaseCustodyReadback {
   predecessor: WriterLeasePredecessorProjection;
   nextGoalAdmission: "ALLOWED_AFTER_FRESH_BASELINE" | "HOLD";
   recovery: WriterLeaseRecoveryProjection | null;
+  noChangeClosure?: WriterLeaseNoChangeClosureProjection;
 }
 
 export interface WriterLeaseRecoveryReadback extends WriterLeaseCustodyReadback {
@@ -184,10 +198,11 @@ export function computeWriterLeaseDigest(lease: WriterLease): string {
 
 const READBACK_KEYS = new Set([
   "contractVersion", "messageType", "repositoryBindingId", "resolutionStatus", "lease", "writerAuthority", "reason", "currentEpoch", "currentFencingToken",
-  "authorityScope", "renewalAfterRenewByObserved", "predecessor", "nextGoalAdmission", "recovery", "status",
+  "authorityScope", "renewalAfterRenewByObserved", "predecessor", "nextGoalAdmission", "recovery", "noChangeClosure", "status",
 ]);
 const PREDECESSOR_KEYS = new Set(["completion", "pmPass", "disposition"]);
 const RECOVERY_KEYS = new Set(["recoveryId", "idempotencyKey", "requestDigest", "occurredAt"]);
+const NO_CHANGE_CLOSURE_KEYS = new Set(["eventId", "closureDigest", "requestId", "requestDigest", "terminalAuditEventId", "terminalEventDigest", "terminalProofDigest", "observationDigest", "occurredAt"]);
 
 export function parseWriterLeaseRecoveryReadback(input: unknown): WriterLeaseCustodyReadback | WriterLeaseRecoveryReadback {
   const value = record(input, "readback");
@@ -199,7 +214,7 @@ export function parseWriterLeaseRecoveryReadback(input: unknown): WriterLeaseCus
   if (value.authorityScope !== "CUSTODY_LEDGER_ONLY") throw new Error("Invalid writer recovery authority scope");
   if (typeof writerAuthority !== "string" || !(["ACTIVE", "RELEASED", "UNPROVEN"] as const).includes(writerAuthority as WriterLeaseAuthorityStatus)) throw new Error("Invalid writer recovery authority status");
   const reason = value.reason;
-  if (typeof reason !== "string" || !(["LEASE_ACTIVE", "LEASE_EXPIRED_REQUIRES_FENCING", "LEASE_EXPIRED_AND_FENCED", "LEASE_SUPERSEDED_AND_FENCED", "LEASE_RELEASED", "LEASE_NOT_FOUND", "LEASE_ALREADY_FENCED"] as const).includes(reason as WriterLeaseCustodyReason)) throw new Error("Invalid writer recovery reason");
+  if (typeof reason !== "string" || !(["LEASE_ACTIVE", "LEASE_EXPIRED_REQUIRES_FENCING", "LEASE_EXPIRED_AND_FENCED", "LEASE_SUPERSEDED_AND_FENCED", "LEASE_RELEASED", "NO_CHANGE_CLOSED", "LEASE_NOT_FOUND", "LEASE_ALREADY_FENCED"] as const).includes(reason as WriterLeaseCustodyReason)) throw new Error("Invalid writer recovery reason");
   const predecessor = record(value.predecessor, "predecessor");
   for (const key of Object.keys(predecessor)) if (!PREDECESSOR_KEYS.has(key)) throw new Error(`Invalid writer recovery predecessor: unknown field ${key}`);
   if (predecessor.completion !== "NOT_CLAIMED" || predecessor.pmPass !== "NOT_CLAIMED" || predecessor.disposition !== "INTERRUPTED_ORPHANED") throw new Error("Writer recovery predecessor must remain unclaimed");
@@ -211,19 +226,42 @@ export function parseWriterLeaseRecoveryReadback(input: unknown): WriterLeaseCus
     for (const key of Object.keys(item)) if (!RECOVERY_KEYS.has(key)) throw new Error(`Invalid writer recovery projection: unknown field ${key}`);
     return { recoveryId: identifier(item.recoveryId, "recoveryId"), idempotencyKey: identifier(item.idempotencyKey, "idempotencyKey"), requestDigest: digest(item.requestDigest, "requestDigest"), occurredAt: timestamp(item.occurredAt, "occurredAt") } satisfies WriterLeaseRecoveryProjection;
   })();
+  const noChangeClosure = value.noChangeClosure === undefined || value.noChangeClosure === null ? null : (() => {
+    const item = record(value.noChangeClosure, "noChangeClosure");
+    for (const key of Object.keys(item)) if (!NO_CHANGE_CLOSURE_KEYS.has(key)) throw new Error(`Invalid writer no-change closure projection: unknown field ${key}`);
+    if (Object.keys(item).length !== NO_CHANGE_CLOSURE_KEYS.size) throw new Error("Invalid writer no-change closure projection: missing field");
+    return {
+      eventId: identifier(item.eventId, "noChangeClosure.eventId"),
+      closureDigest: digest(item.closureDigest, "noChangeClosure.closureDigest"),
+      requestId: identifier(item.requestId, "noChangeClosure.requestId"),
+      requestDigest: digest(item.requestDigest, "noChangeClosure.requestDigest"),
+      terminalAuditEventId: identifier(item.terminalAuditEventId, "noChangeClosure.terminalAuditEventId"),
+      terminalEventDigest: digest(item.terminalEventDigest, "noChangeClosure.terminalEventDigest"),
+      terminalProofDigest: digest(item.terminalProofDigest, "noChangeClosure.terminalProofDigest"),
+      observationDigest: digest(item.observationDigest, "noChangeClosure.observationDigest"),
+      occurredAt: timestamp(item.occurredAt, "noChangeClosure.occurredAt"),
+    } satisfies WriterLeaseNoChangeClosureProjection;
+  })();
   const parsedLease = value.lease === null ? null : parseWriterLease(value.lease);
   if (parsedLease && parsedLease.repositoryBindingId !== value.repositoryBindingId) throw new Error("Writer recovery lease scope does not match readback");
   if (parsedLease && value.currentEpoch !== null && value.currentEpoch < parsedLease.epoch) throw new Error("Writer recovery current epoch precedes lease epoch");
   if (parsedLease && value.currentFencingToken !== null && value.currentFencingToken < parsedLease.fencingToken) throw new Error("Writer recovery current fencing token precedes lease token");
   if (value.status !== undefined && (value.status !== "RECOVERED" && value.status !== "ALREADY_APPLIED")) throw new Error("Invalid writer recovery status");
   if (value.status !== undefined && recovery === null) throw new Error("Recovered writer lease readback requires recovery metadata");
-  if (value.status !== undefined && (resolutionStatus !== "FENCED" || writerAuthority !== "RELEASED" || parsedLease === null || value.nextGoalAdmission !== "ALLOWED_AFTER_FRESH_BASELINE" || (reason !== "LEASE_EXPIRED_AND_FENCED" && reason !== "LEASE_SUPERSEDED_AND_FENCED" && reason !== "LEASE_ALREADY_FENCED"))) throw new Error("Inconsistent writer recovery result");
+  if (value.status !== undefined && (resolutionStatus !== "FENCED" || writerAuthority !== "RELEASED" || parsedLease === null || value.nextGoalAdmission !== "HOLD" || noChangeClosure !== null || (reason !== "LEASE_EXPIRED_AND_FENCED" && reason !== "LEASE_SUPERSEDED_AND_FENCED" && reason !== "LEASE_ALREADY_FENCED"))) throw new Error("Inconsistent writer recovery result");
   const nextGoalAdmission = value.nextGoalAdmission;
   if (nextGoalAdmission !== "ALLOWED_AFTER_FRESH_BASELINE" && nextGoalAdmission !== "HOLD") throw new Error("Invalid writer recovery admission state");
-  if (resolutionStatus === "NOT_FOUND" && (parsedLease !== null || writerAuthority !== "UNPROVEN" || reason !== "LEASE_NOT_FOUND" || value.currentEpoch !== null || value.currentFencingToken !== null || recovery !== null || nextGoalAdmission !== "HOLD")) throw new Error("Inconsistent missing writer lease readback");
-  if (resolutionStatus === "ACTIVE" && (parsedLease === null || writerAuthority !== "ACTIVE" || reason !== "LEASE_ACTIVE" || value.currentEpoch === null || value.currentFencingToken === null || recovery !== null || nextGoalAdmission !== "HOLD")) throw new Error("Inconsistent active writer lease readback");
-  if (resolutionStatus === "EXPIRED" && (parsedLease === null || writerAuthority !== "UNPROVEN" || reason !== "LEASE_EXPIRED_REQUIRES_FENCING" || value.currentEpoch === null || value.currentFencingToken === null || recovery !== null || nextGoalAdmission !== "HOLD")) throw new Error("Inconsistent expired writer lease readback");
-  if (resolutionStatus === "FENCED" && (parsedLease === null || writerAuthority !== "RELEASED" || value.currentEpoch === null || value.currentFencingToken === null || nextGoalAdmission !== "ALLOWED_AFTER_FRESH_BASELINE" || (reason !== "LEASE_EXPIRED_AND_FENCED" && reason !== "LEASE_SUPERSEDED_AND_FENCED" && reason !== "LEASE_RELEASED" && reason !== "LEASE_ALREADY_FENCED") || (reason === "LEASE_RELEASED" ? recovery !== null : recovery === null))) throw new Error("Inconsistent fenced writer lease readback");
+  if (resolutionStatus === "NOT_FOUND" && (parsedLease !== null || writerAuthority !== "UNPROVEN" || reason !== "LEASE_NOT_FOUND" || value.currentEpoch !== null || value.currentFencingToken !== null || recovery !== null || noChangeClosure !== null || nextGoalAdmission !== "HOLD")) throw new Error("Inconsistent missing writer lease readback");
+  if (resolutionStatus === "ACTIVE" && (parsedLease === null || writerAuthority !== "ACTIVE" || reason !== "LEASE_ACTIVE" || value.currentEpoch === null || value.currentFencingToken === null || recovery !== null || noChangeClosure !== null || nextGoalAdmission !== "HOLD")) throw new Error("Inconsistent active writer lease readback");
+  if (resolutionStatus === "EXPIRED" && (parsedLease === null || writerAuthority !== "UNPROVEN" || reason !== "LEASE_EXPIRED_REQUIRES_FENCING" || value.currentEpoch === null || value.currentFencingToken === null || recovery !== null || noChangeClosure !== null || nextGoalAdmission !== "HOLD")) throw new Error("Inconsistent expired writer lease readback");
+  if (resolutionStatus === "FENCED") {
+    const releaseReady = reason === "LEASE_RELEASED" && recovery === null && noChangeClosure === null && nextGoalAdmission === "ALLOWED_AFTER_FRESH_BASELINE";
+    const noChangeReady = reason === "NO_CHANGE_CLOSED" && recovery === null && noChangeClosure !== null && nextGoalAdmission === "ALLOWED_AFTER_FRESH_BASELINE";
+    const recoveryHeld = (reason === "LEASE_EXPIRED_AND_FENCED" || reason === "LEASE_SUPERSEDED_AND_FENCED" || reason === "LEASE_ALREADY_FENCED")
+      && recovery !== null && noChangeClosure === null && nextGoalAdmission === "HOLD";
+    if (parsedLease === null || writerAuthority !== "RELEASED" || value.currentEpoch === null || value.currentFencingToken === null
+      || (!releaseReady && !noChangeReady && !recoveryHeld)) throw new Error("Inconsistent fenced writer lease readback");
+  }
   if (resolutionStatus === "FENCED" && value.renewalAfterRenewByObserved) throw new Error("A fenced writer lease readback cannot contain a late renewal");
   if (resolutionStatus === "FENCED" && parsedLease && (value.currentEpoch === null || value.currentFencingToken === null || value.currentEpoch <= parsedLease.epoch || value.currentFencingToken <= parsedLease.fencingToken)) throw new Error("A fenced writer lease readback must carry advanced fence counters");
   if (resolutionStatus === "SUPERSEDED") throw new Error("SUPERSEDED writer lease readback is not emitted by this contract version");
@@ -242,6 +280,7 @@ export function parseWriterLeaseRecoveryReadback(input: unknown): WriterLeaseCus
     predecessor: { completion: "NOT_CLAIMED" as const, pmPass: "NOT_CLAIMED" as const, disposition: "INTERRUPTED_ORPHANED" as const },
     nextGoalAdmission: nextGoalAdmission as "ALLOWED_AFTER_FRESH_BASELINE" | "HOLD",
     recovery,
+    ...(noChangeClosure ? { noChangeClosure } : {}),
   };
   return value.status === undefined ? base : { ...base, status: value.status as "RECOVERED" | "ALREADY_APPLIED", recovery: recovery as WriterLeaseRecoveryProjection };
 }

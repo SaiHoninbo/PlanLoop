@@ -11,7 +11,7 @@ import { recordCandidateIntegrityEvidence } from "./candidateIntegrityEvidenceSe
 import { parseCandidateIntegrityEvidenceEnvelopeV1, type CandidateIntegrityApprovedRuntimeV1 } from "@planloop/shared-contracts";
 import { createGoalSuccessor, getGoalLifecycle, readGoalLifecycleByProviderIdentity, terminalizeBlockedGoal } from "./goalService.js";
 import { createGoalLifecycleCloseout } from "./goalLifecycleCloseoutService.js";
-import { readGoalGitCustody } from "./goalGitCustodyService.js";
+import { readGoalGitCustody, recordGoalGitCustodyRevision, recordGoalGitCustodyRevisionInTransaction, withSerializableGoalGitCustodyTransaction } from "./goalGitCustodyService.js";
 import { issueGoalGitCustodyPushAuthorityV1 } from "./goalGitCustodyPushAuthorityService.js";
 import { recordEngineeringExecutionPmAcceptance, readEngineeringExecutionPmAcceptance } from "./engineeringExecutionPmAcceptanceService.js";
 import { composeAcceptedCandidateEscrowAuthority, readAcceptedCandidateEscrowAuthority } from "./acceptedCandidateEscrowAuthorityService.js";
@@ -27,12 +27,12 @@ import { validateCloudflareAccessAssertion, type ProviderCandidateStore, type Va
 import { approveEnrollmentRequest, requestDeviceEnrollment, recordHeartbeat, type DeviceStore } from "./deviceService.js";
 import { issueAuthoritySnapshot, type AuthoritySnapshotStore } from "./authoritySnapshotService.js";
 import type { DesktopConcurrencyStore } from "./desktopConcurrencyService.js";
-import { parseAuthoritySnapshotRequest, parseControlAccessExchangeRequest, parseControlAuthoritySnapshotV2, parseExecutionAdmissionRequestV1, parseProviderGoalBindingAttestationRequest, parseGoalLifecycleCloseoutAttestationRequest, parseGoalGitCustodyObservationV1 } from "@planloop/shared-contracts";
-import { verifySignedRepositoryObservationV2, GOAL_GIT_CUSTODY_OBSERVATION_V1_PROFILE } from "./repositoryObservationV2.js";
+import { parseAuthoritySnapshotRequest, parseControlAccessExchangeRequest, parseControlAuthoritySnapshotV2, parseExecutionAdmissionRequestV1, parseProviderGoalBindingAttestationRequest, parseGoalLifecycleCloseoutAttestationRequest, parseGoalGitCustodyObservationV1, parseWriterLeaseNoChangeObservationV1, writerLeaseNoChangeObservationV1EnvelopeDigest } from "@planloop/shared-contracts";
+import { verifySignedRepositoryObservationV2, GOAL_GIT_CUSTODY_OBSERVATION_V1_PROFILE, WRITER_LEASE_NO_CHANGE_OBSERVATION_V1_PROFILE } from "./repositoryObservationV2.js";
 import { issueDeviceRepoDiscoveryExchange } from "./workspaceRepoDiscoveryService.js";
 import { bindDeclaredRepository, declareRepositoryForDevice, listDeclaredRepositories, resolveDeclaredRepositoryAlias } from "./repoLocalAuthorityService.js";
 import { executeOwnerSubjectReadback, executeOwnerSubjectRebind, type OwnerSubjectReadbackRuntime, type OwnerSubjectRebindRuntime } from "./ownerSubjectRebindService.js";
-import { readWriterLeaseCustody, recoverOrphanedWriter, recordWriterLeaseTerminal, releaseWriterLease, type WriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
+import { closeNoChangeWriterLease, PrismaWriterLeaseCustodyStore, readNoChangeWriterLeaseClosureReceipt, readWriterLeaseCustody, recoverOrphanedWriter, recordWriterLeaseTerminal, releaseWriterLease, withWriterLeaseScopeLockInTransaction, type WriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
 import { admitPlatformBootstrap, readPlatformMigrationHistory, type PlatformBootstrapRuntime, validatePlatformBootstrapOperatorKey } from "./platformBootstrapService.js";
 import { provisionNativeInitialAdmin } from "./nativeInitialAdminService.js";
 import { completeBootstrapOauth, startBootstrapOauth, type BootstrapOauthRuntime } from "./bootstrapOauthService.js";
@@ -435,6 +435,18 @@ const engineeringExecutionJobTerminalResultSchema = z.object({
   changedPaths: z.array(z.string().min(1).max(512)).max(10_000).optional(),
   changedPathsDigest: z.string().regex(/^[a-f0-9]{64}$/i),
   terminalProofDigest: z.string().regex(/^[a-f0-9]{64}$/i),
+  workspaceObservation: z.object({
+    branchRef: z.string().trim().min(1).max(255).nullable().optional(),
+    worktreeStatusDigest: z.string().regex(/^[a-f0-9]{64}$/i).nullable().optional(),
+    worktreeState: z.enum(["CLEAN", "DIRTY", "UNKNOWN"]),
+    indexState: z.enum(["EMPTY", "CONTAMINATED", "UNKNOWN"]),
+    currentHead: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i),
+    workspaceIdentity: z.object({
+      pathDigest: z.string().regex(/^[a-f0-9]{64}$/i),
+      device: z.string().regex(/^\d{1,32}$/),
+      inode: z.string().regex(/^[1-9]\d{0,31}$/),
+    }).strict().nullable().optional(),
+  }).strict().optional(),
   candidateContentDigest: z.string().regex(/^[a-f0-9]{64}$/i).optional(),
   testSummary: z.string().trim().min(1).max(512).nullable().optional(),
   buildSummary: z.string().trim().min(1).max(512).nullable().optional(),
@@ -3171,6 +3183,123 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.code(201).send(result);
     } catch (error) {
       const domain = asCloudError(error, "GOAL_GIT_CUSTODY_OBSERVATION_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post<{ Params: { goalId: string } }>("/v1/goals/:goalId/writer-lease/no-change-closures", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.goalBindingPrisma || !dependencies.controlPlaneStore || !dependencies.authoritySnapshotStore || !dependencies.writerLeaseCustody) {
+        throw new CloudDomainError("RUNTIME_NOT_READY", "signed WriterLease no-change closure is not configured", 503);
+      }
+      const params = goalLifecyclePathSchema.parse(request.params);
+      const envelope = parseWriterLeaseNoChangeObservationV1(request.body);
+      const facts = envelope.facts;
+      if (facts.goalId !== params.goalId.toLowerCase()) {
+        throw new CloudDomainError("GOAL_PATH_BINDING_MISMATCH", "the signed no-change observation does not match the request Goal", 400);
+      }
+      const session = await dependencies.controlPlaneStore.getSession(facts.sessionId);
+      if (!session || session.status !== "ACTIVE") throw new CloudDomainError("CONTROL_SESSION_NOT_ACTIVE", "an active signed no-change Control Session is required", 401);
+      if (session.organizationId !== facts.organizationId || session.workspaceId !== facts.workspaceId
+        || session.deviceId !== facts.deviceId || session.repositoryId !== facts.repositoryId
+        || session.currentGoalRepoBindingId !== facts.repositoryBindingId) {
+        throw new CloudDomainError("CONTROL_SESSION_BINDING_MISMATCH", "the signed no-change observation does not match the active Control Session", 401);
+      }
+      const device = await dependencies.deviceStore.getDevice(facts.deviceId);
+      if (!device || device.status !== "ACTIVE" || !device.membershipId
+        || device.organizationId !== facts.organizationId || device.workspaceId !== facts.workspaceId
+        || device.membershipId !== session.membershipId) {
+        throw new CloudDomainError("DEVICE_NOT_ACTIVE", "the signed no-change device is not active for the current membership", 403);
+      }
+      const preflight = await verifySignedRepositoryObservationV2({
+        profile: WRITER_LEASE_NO_CHANGE_OBSERVATION_V1_PROFILE,
+        envelope,
+        session,
+        deviceStore: { getDevice: async () => device } as unknown as DeviceStore,
+        nonceStore: dependencies.authoritySnapshotStore,
+        consumeNonce: false,
+        enforceFreshness: false,
+      });
+      const scope = {
+        organizationId: facts.organizationId,
+        workspaceId: facts.workspaceId,
+        repositoryBindingId: facts.repositoryBindingId,
+      };
+      const priorReceipt = await readNoChangeWriterLeaseClosureReceipt(
+        dependencies.writerLeaseCustody,
+        scope,
+        { ...envelope, facts: preflight.facts },
+      );
+      if (!priorReceipt) {
+        await requireActiveDesktopLease(dependencies, {
+          organizationId: facts.organizationId,
+          workspaceId: facts.workspaceId,
+          membershipId: device.membershipId,
+          deviceId: facts.deviceId,
+        });
+      }
+      if (!device.publicKeyHash) throw new CloudDomainError("DEVICE_KEY_HASH_UNAVAILABLE", "the verified Device key identity is unavailable", 503);
+      const verifiedDevicePublicKeyHash = device.publicKeyHash;
+      // Signature verification happens before the transaction; the transaction
+      // locks the Device row and compares this exact key hash before consuming
+      // the nonce and appending the closure.
+      const result = await withSerializableGoalGitCustodyTransaction(dependencies.goalBindingPrisma, async tx => {
+        // Closure, nonce consumption, fencing, and the exact V2 successor
+        // custody revision share one database transaction. A process exit or
+        // custody-write error cannot strand a committed closure without the
+        // Goal record required by successor admission.
+        const transactionalStore: WriterLeaseCustodyStore = {
+          listEvents: scope => new PrismaWriterLeaseCustodyStore(tx as unknown as PrismaClient).listEvents(scope),
+          appendEvent: event => new PrismaWriterLeaseCustodyStore(tx as unknown as PrismaClient).appendEvent(event),
+          withScopeLock: (lockedScope, work) => withWriterLeaseScopeLockInTransaction(tx, lockedScope, work),
+        };
+        const closureReadback = await closeNoChangeWriterLease(transactionalStore, {
+          observation: { ...envelope, facts: preflight.facts },
+          verifiedObservationDigest: writerLeaseNoChangeObservationV1EnvelopeDigest({ ...envelope, facts: preflight.facts }),
+          verifiedDevicePublicKeyHash,
+        });
+        const closure = closureReadback.noChangeClosure;
+        if (!closure) throw new CloudDomainError("WRITER_LEASE_CLOSURE_READBACK_INVALID", "the persisted no-change closure is missing its exact event reference", 500);
+        const custody = await recordGoalGitCustodyRevisionInTransaction(tx, {
+          organizationId: facts.organizationId,
+          workspaceId: facts.workspaceId,
+          idempotencyKey: `no-change-closure-${closure.eventId}`,
+          writerLeaseAuditEventId: closure.eventId,
+          evaluation: {
+            mode: "NO_SOURCE_CHANGE",
+            schemaVersion: 2,
+            repositoryBindingId: facts.repositoryBindingId,
+            goalId: facts.goalId,
+            goalVersionId: facts.goalVersionId,
+            explicitTerminalProof: true,
+            closureEventId: closure.eventId,
+            closureDigest: closure.closureDigest,
+            terminalAuditEventId: closure.terminalAuditEventId,
+            terminalEventDigest: closure.terminalEventDigest,
+            terminalProofDigest: closure.terminalProofDigest,
+            observationDigest: closure.observationDigest,
+            requestId: closure.requestId,
+            requestDigest: closure.requestDigest,
+            writerLeaseId: facts.writerLeaseId,
+            writerEpoch: facts.writerEpoch,
+            writerFencingToken: facts.writerFencingToken,
+            writerLeaseDigest: facts.writerLeaseDigest,
+            jobId: facts.engineeringExecutionJobId,
+            executionRunId: facts.executionRunId,
+            repositoryId: facts.repositoryId,
+            baselineHead: facts.expectedHead,
+          },
+        });
+        return { closure: closureReadback, custody };
+      });
+      return reply.code(priorReceipt ? 200 : 201).send(result);
+    } catch (error) {
+      // This route commits nonce consumption, Closure Event, fencing, and V2
+      // Goal custody in one serializable transaction. An unknown transaction
+      // failure rolls all of them back, so the exact signed request is safe to
+      // retry as a server failure.
+      const domain = asCloudError(error, "WRITER_LEASE_NO_CHANGE_CLOSURE_REJECTED", 500);
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });

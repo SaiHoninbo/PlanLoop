@@ -84,6 +84,17 @@ async function assertScope(tx: Tx, organizationId: string, workspaceId: string):
   }
 }
 
+/** Acquire scope rows before the Goal row so Goal lifecycle transactions share
+ * the WriterLease lock order (Organization, Workspace, then Goal). */
+async function lockScopedGoal(tx: Tx, goalId: string, workspaceId: string): Promise<any | null> {
+  const seed = await tx.goal.findUnique({ where: { id: goalId } });
+  if (!seed || seed.workspaceId !== workspaceId) return null;
+  await assertScope(tx, seed.organizationId, seed.workspaceId);
+  const goal = await lockGoal(tx, goalId);
+  if (!goal || goal.organizationId !== seed.organizationId || goal.workspaceId !== seed.workspaceId) return null;
+  return goal;
+}
+
 async function lockMembership(tx: Tx, membershipId: string, workspaceId: string): Promise<any | null> {
   await tx.$queryRaw`SELECT "id" FROM "Membership" WHERE "id" = ${membershipId}::uuid AND "workspaceId" = ${workspaceId}::uuid FOR UPDATE`;
   return tx.membership.findUnique({ where: { id_workspaceId: { id: membershipId, workspaceId } } });
@@ -199,9 +210,8 @@ export async function terminalizeBlockedGoal(prisma: PrismaClient, actorUserId: 
   requiredText(request.reason, "reason");
   requiredText(request.idempotencyKey, "idempotencyKey");
   return (prisma as any).$transaction(async (tx: Tx) => {
-    const goal = await lockGoal(tx, goalId);
-    if (!goal || goal.workspaceId !== request.workspaceId) deny("GOAL_NOT_FOUND", "goal was not found in workspace", 404);
-    await assertScope(tx, goal.organizationId, goal.workspaceId);
+    const goal = await lockScopedGoal(tx, goalId, request.workspaceId);
+    if (!goal) deny("GOAL_NOT_FOUND", "goal was not found in workspace", 404);
     if (goal.codexGoalId !== request.providerGoalId) deny("PROVIDER_GOAL_ID_MISMATCH", "provider Goal identity does not match the persisted Goal", 409);
     const membership = await lockMembership(tx, request.membershipId, goal.workspaceId);
     const device = await lockDevice(tx, request.deviceId, goal.organizationId, goal.workspaceId);
@@ -270,9 +280,8 @@ export async function createGoalSuccessor(prisma: PrismaClient, actorUserId: str
   const digest = requestDigest(request);
   if (request.predecessorProviderGoalId === request.successorProviderGoalId || request.predecessorProviderThreadId === request.successorProviderThreadId) deny("SUCCESSOR_IDENTITY_REUSED", "successor provider Goal and thread must be distinct");
   return (prisma as any).$transaction(async (tx: Tx) => {
-    const predecessor = await lockGoal(tx, goalId);
-    if (!predecessor || predecessor.workspaceId !== request.workspaceId) deny("GOAL_NOT_FOUND", "predecessor Goal was not found in workspace", 404);
-    await assertScope(tx, predecessor.organizationId, predecessor.workspaceId);
+    const predecessor = await lockScopedGoal(tx, goalId, request.workspaceId);
+    if (!predecessor) deny("GOAL_NOT_FOUND", "predecessor Goal was not found in workspace", 404);
     await assertActor(tx, actorUserId, predecessor.workspaceId);
     const disposition = await lockDisposition(tx, predecessor.id, predecessor.organizationId, predecessor.workspaceId);
     if (!disposition || predecessor.status !== "BLOCKED" || predecessor.runtimeDisposition !== "BLOCKED_MATERIAL" || disposition.disposition !== "BLOCKED_MATERIAL" || disposition.providerState !== "BLOCKED" || disposition.providerGoalId !== request.predecessorProviderGoalId || disposition.providerThreadId !== request.predecessorProviderThreadId) deny("GOAL_TERMINAL_DISPOSITION_REQUIRED", "a matching blocked terminal disposition is required");
@@ -285,7 +294,7 @@ export async function createGoalSuccessor(prisma: PrismaClient, actorUserId: str
           custodyId: request.goalGitCustodyId,
           revision: request.goalGitCustodyRevision!,
           identityDigest: request.goalGitCustodyIdentityDigest!,
-        });
+        }, { requireCurrentNoChangeClosure: true });
         return readback(tx, predecessor.id);
       }
       if (existing.idempotencyKey === request.idempotencyKey) deny("GOAL_IDEMPOTENCY_CONFLICT", "the idempotency key was reused with a different successor request");
@@ -295,7 +304,7 @@ export async function createGoalSuccessor(prisma: PrismaClient, actorUserId: str
       custodyId: request.goalGitCustodyId,
       revision: request.goalGitCustodyRevision!,
       identityDigest: request.goalGitCustodyIdentityDigest!,
-    });
+    }, { requireCurrentNoChangeClosure: true });
     const providerGoal = await tx.goal.findUnique({ where: { codexGoalId: request.successorProviderGoalId } });
     if (providerGoal) deny("SUCCESSOR_PROVIDER_GOAL_REUSED", "successor provider Goal identity is already bound");
     const providerThread = await lockProviderThread(tx, request.successorProviderThreadId);

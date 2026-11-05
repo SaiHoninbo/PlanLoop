@@ -17,7 +17,19 @@ function sameTerminalResult(value: unknown, expected: Record<string, unknown>): 
   const existing = value as Record<string, unknown>;
   const expectedKeys = Object.keys(expected);
   return Object.keys(existing).length === expectedKeys.length
-    && expectedKeys.every(key => JSON.stringify(existing[key]) === JSON.stringify(expected[key]));
+    && expectedKeys.every(key => canonicalJson(existing[key]) === canonicalJson(expected[key]));
+}
+
+/** PostgreSQL jsonb preserves values but not object-key order. */
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, item]) => item !== undefined)
+      .sort(([left], [right]) => left.localeCompare(right));
+    return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`).join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
 }
 
 function canonicalRequestedPaths(value: readonly string[]): string[] {
@@ -289,6 +301,14 @@ export interface EngineeringExecutionTerminalResultInput {
   changedPaths?: readonly string[];
   changedPathsDigest: string;
   terminalProofDigest: string;
+  workspaceObservation?: {
+    branchRef?: string | null;
+    worktreeStatusDigest?: string | null;
+    worktreeState: "CLEAN" | "DIRTY" | "UNKNOWN";
+    indexState: "EMPTY" | "CONTAMINATED" | "UNKNOWN";
+    currentHead: string;
+    workspaceIdentity?: { pathDigest: string; device: string; inode: string } | null;
+  };
   candidateContentDigest?: string;
   testSummary: string | null;
   buildSummary: string | null;
@@ -308,6 +328,16 @@ export async function persistEngineeringExecutionTerminalResult(input: {
   if (!DIGEST.test(result.changedPathsDigest) || !DIGEST.test(result.terminalProofDigest) || !HEAD.test(result.finalHead)
     || (result.candidateContentDigest !== undefined && !DIGEST.test(result.candidateContentDigest))) fail("EXECUTION_JOB_TERMINAL_PROOF_INVALID", "the terminal result does not contain valid proof digests and final HEAD", 400);
   if (result.changedPaths && result.changedPaths.some(path => typeof path !== "string" || path.length < 1 || path.length > 512 || path.startsWith("/") || path.split("/").some(part => part === ".." || part === "."))) fail("EXECUTION_JOB_TERMINAL_PROOF_INVALID", "changed paths are invalid", 400);
+  if (result.workspaceObservation !== undefined) {
+    const observation = result.workspaceObservation;
+    const identity = observation.workspaceIdentity;
+    if (observation.branchRef !== undefined && observation.branchRef !== null && (typeof observation.branchRef !== "string" || !/^[A-Za-z0-9._/-]{1,255}$/u.test(observation.branchRef))
+      || observation.worktreeStatusDigest !== undefined && observation.worktreeStatusDigest !== null && !DIGEST.test(observation.worktreeStatusDigest)
+      || !HEAD.test(observation.currentHead) || observation.currentHead.toLowerCase() !== result.finalHead.toLowerCase()
+      || identity !== undefined && identity !== null && (!DIGEST.test(identity.pathDigest) || !/^\d{1,32}$/u.test(identity.device) || !/^[1-9]\d{0,31}$/u.test(identity.inode))) {
+      fail("EXECUTION_JOB_TERMINAL_PROOF_INVALID", "the terminal workspace observation is malformed or does not match final HEAD", 400);
+    }
+  }
 
   const scope = { organizationId: result.organizationId, workspaceId: result.workspaceId, repositoryBindingId: result.repositoryBindingId };
   const events = await input.writerLeaseCustody.listEvents(scope);
@@ -359,8 +389,9 @@ export async function persistEngineeringExecutionTerminalResult(input: {
       buildSummary: result.buildSummary,
       failureReason: result.failureReason,
       terminalProofDigest: result.terminalProofDigest,
+      ...(result.workspaceObservation !== undefined ? { workspaceObservation: result.workspaceObservation } : {}),
       ...(result.candidateContentDigest !== undefined ? { candidateContentDigest: result.candidateContentDigest.toLowerCase() } : {}),
-      evidenceReference: `writer-lease-terminal:${result.writerLeaseId}:${result.terminalProofDigest}`,
+      evidenceReference: `writer-lease-release:${result.writerLeaseId}:${result.terminalProofDigest}`,
       terminalAt: terminalAt.toISOString(),
     };
     if (job.terminalResult !== null) {
@@ -370,7 +401,13 @@ export async function persistEngineeringExecutionTerminalResult(input: {
     if (job.status !== "RUNNING" || !TERMINAL.has(result.status)) fail("EXECUTION_JOB_TERMINAL_STATE_INVALID", "only the active Run may receive its first terminal result", 409);
     if (terminalAt.getTime() < new Date(job.startedAt).getTime() || terminalAt.getTime() > (input.now ?? new Date()).getTime()) fail("EXECUTION_JOB_TERMINAL_PROOF_INVALID", "terminalAt is outside the admitted execution interval", 409);
     const updated = await tx.engineeringExecutionJob.updateMany({
-      where: { id: job.id, executionRunId: result.executionRunId, writerLeaseId: result.writerLeaseId, status: "RUNNING", terminalResult: null },
+      where: {
+        id: job.id,
+        executionRunId: result.executionRunId,
+        writerLeaseId: result.writerLeaseId,
+        status: "RUNNING",
+        terminalResult: { equals: Prisma.DbNull },
+      },
       data: { status: result.status, terminalAt, terminalResult, updatedAt: input.now ?? new Date() },
     });
     if (updated.count !== 1) fail("EXECUTION_JOB_TERMINAL_RESULT_CONFLICT", "the Job changed before the terminal result could be stored", 409);

@@ -112,7 +112,7 @@ describe("Prisma WriterLease integration proof terminal identity", () => {
     const context = await fixture();
     expect(context.produced.terminalResult).toBe(context.job.terminalResult);
     expect(context.job.terminalResult).toMatchObject({
-      evidenceReference: `writer-lease-terminal:${context.lease.leaseId}:${context.request.terminalProofDigest}`,
+      evidenceReference: `writer-lease-release:${context.lease.leaseId}:${context.request.terminalProofDigest}`,
       candidateContentDigest: context.request.candidateContentDigest,
     });
     expect(context.job.terminalResult).not.toHaveProperty("writerLeaseId");

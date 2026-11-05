@@ -17,6 +17,7 @@ import {
 } from "@planloop/shared-contracts";
 import { CloudDomainError } from "./errors.js";
 import {
+  computeWriterLeaseTerminalEventDigest,
   PrismaWriterLeaseCustodyStore,
   readWriterLeaseCustody,
   WRITER_LEASE_LEDGER_ACTIONS,
@@ -156,6 +157,10 @@ function scopeOf(evaluation: GoalGitCustodyEvaluationInput): {
 
 function evaluationIdentityDigest(evaluation: GoalGitCustodyEvaluationInput): string {
   if (evaluation.mode === "SOURCE_CHANGE") return goalGitCustodyIdentityDigest(evaluation.acceptedIdentity);
+  if (evaluation.mode === "NO_SOURCE_CHANGE" && "schemaVersion" in evaluation && evaluation.schemaVersion === 2) return digest({
+    domain: "GOAL_GIT_CUSTODY_NO_SOURCE_CHANGE_CLOSED_V2",
+    ...evaluation,
+  });
   return digest({
     domain: "GOAL_GIT_CUSTODY_NO_SOURCE_CHANGE",
     mode: evaluation.mode,
@@ -215,7 +220,64 @@ function assertIdentityMatchesAggregate(aggregate: any, evaluation: GoalGitCusto
 async function assertWriterLeaseAuditEvent(tx: Tx, input: RecordGoalGitCustodyRevisionInput, evaluation: GoalGitCustodyEvaluationInput): Promise<void> {
   const eventId = input.writerLeaseAuditEventId ?? null;
   if (evaluation.mode === "NO_SOURCE_CHANGE") {
-    if (eventId !== null) fail("WRITER_LEASE_AUDIT_SCOPE_INVALID", "NO_SOURCE_CHANGE cannot reference a writer lease audit event");
+    if (!("schemaVersion" in evaluation) || evaluation.schemaVersion !== 2) {
+      if (eventId !== null) fail("WRITER_LEASE_AUDIT_SCOPE_INVALID", "legacy NO_SOURCE_CHANGE cannot reference a writer lease audit event");
+      return;
+    }
+    if (eventId === null || eventId !== evaluation.closureEventId) {
+      fail("WRITER_LEASE_AUDIT_REQUIRED", "closed NO_SOURCE_CHANGE custody must reference its exact closure AuditEvent");
+    }
+    if (!tx.auditEvent?.findUnique) fail("WRITER_LEASE_AUDIT_UNAVAILABLE", "writer lease audit authority is unavailable", 503);
+    const row = await tx.auditEvent.findUnique({ where: { id: eventId } });
+    if (!row || row.id !== evaluation.closureEventId || row.organizationId !== input.organizationId
+      || row.resourceType !== "WRITER_LEASE" || row.resourceId !== evaluation.repositoryBindingId
+      || row.action !== "WRITER_LEASE_NO_CHANGE_CLOSED") {
+      fail("WRITER_LEASE_AUDIT_INVALID", "the exact no-change closure AuditEvent is missing or outside the custody scope");
+    }
+    const scope: WriterLeaseCustodyScope = {
+      organizationId: input.organizationId,
+      workspaceId: input.workspaceId,
+      repositoryBindingId: evaluation.repositoryBindingId,
+    };
+    const store = new PrismaWriterLeaseCustodyStore(tx as PrismaClient);
+    const events = await store.listEvents(scope);
+    const closureEvents = events.filter(event => event.action === "WRITER_LEASE_NO_CHANGE_CLOSED"
+      && event.auditEventId === evaluation.closureEventId);
+    if (closureEvents.length !== 1) fail("WRITER_LEASE_AUDIT_INVALID", "the closure event is not uniquely present in the append-only ledger");
+    const closureEvent = closureEvents[0]!;
+    const closure = closureEvent.noChangeClosure;
+    const facts = closure?.observation.facts;
+    const terminalEvents = events.filter(event => event.auditEventId === evaluation.terminalAuditEventId);
+    const terminalEvent = terminalEvents.length === 1 ? terminalEvents[0] : null;
+    if (!closure || !facts || !terminalEvent || terminalEvent.action !== "WRITER_LEASE_TERMINAL_RECORDED"
+      || computeWriterLeaseTerminalEventDigest(terminalEvent) !== evaluation.terminalEventDigest
+      || terminalEvent.terminal?.terminalProofDigest !== evaluation.terminalProofDigest
+      || terminalEvent.terminal?.candidateContentDigest !== undefined
+      || terminalEvent.terminal?.executionStatus !== "completed"
+      || closureEvent.action !== "WRITER_LEASE_NO_CHANGE_CLOSED"
+      || closure.closureEventId !== evaluation.closureEventId || closure.closureDigest !== evaluation.closureDigest
+      || closure.terminalAuditEventId !== evaluation.terminalAuditEventId || closure.terminalEventDigest !== evaluation.terminalEventDigest
+      || closure.terminalProofDigest !== evaluation.terminalProofDigest || closure.observationDigest !== evaluation.observationDigest
+      || closure.requestId !== evaluation.requestId || closure.requestDigest !== evaluation.requestDigest
+      || facts.organizationId !== input.organizationId || facts.workspaceId !== input.workspaceId
+      || facts.goalId !== evaluation.goalId || facts.goalVersionId !== evaluation.goalVersionId
+      || facts.repositoryBindingId !== evaluation.repositoryBindingId || facts.repositoryId !== evaluation.repositoryId
+      || facts.engineeringExecutionJobId !== evaluation.jobId || facts.executionRunId !== evaluation.executionRunId
+      || facts.writerLeaseId !== evaluation.writerLeaseId || facts.writerEpoch !== evaluation.writerEpoch
+      || facts.writerFencingToken !== evaluation.writerFencingToken || facts.writerLeaseDigest !== evaluation.writerLeaseDigest
+      || facts.terminalProofDigest !== evaluation.terminalProofDigest || facts.expectedHead !== evaluation.baselineHead
+      || facts.head !== evaluation.baselineHead) {
+      fail("WRITER_LEASE_AUDIT_INVALID", "the closure event does not match the exact no-change custody identity");
+    }
+    const readOnlyStore = {
+      listEvents: (requestedScope: WriterLeaseCustodyScope) => store.listEvents(requestedScope),
+      appendEvent: async () => { fail("WRITER_LEASE_AUDIT_INVALID", "custody verification cannot append WriterLease events"); },
+    };
+    try {
+      await readWriterLeaseCustody(readOnlyStore, scope);
+    } catch {
+      fail("WRITER_LEASE_AUDIT_INVALID", "the WriterLease AuditEvent ledger is stale, ambiguous, or malformed");
+    }
     return;
   }
   const authorityStatus = evaluation.currentWriterAuthority.status;
@@ -578,6 +640,27 @@ export async function recordGoalGitCustodyRevision(prisma: PrismaClient, input: 
   return serializable(prisma as Db, (tx) => recordWithinTransaction(tx, input));
 }
 
+/**
+ * Appends a custody revision inside a caller-owned serializable transaction.
+ * Callers use this only when another authority transition must commit atomically
+ * with the exact custody revision it references.
+ */
+export async function recordGoalGitCustodyRevisionInTransaction(
+  tx: Prisma.TransactionClient,
+  input: RecordGoalGitCustodyRevisionInput,
+): Promise<GoalGitCustodyReadback> {
+  return recordWithinTransaction(tx as Tx, input);
+}
+
+/** Runs related Goal custody operations in one serializable transaction with
+ * the same bounded retry rules as a single custody revision write. */
+export async function withSerializableGoalGitCustodyTransaction<T>(
+  prisma: PrismaClient,
+  work: (tx: Prisma.TransactionClient) => Promise<T>,
+): Promise<T> {
+  return serializable(prisma as Db, (tx) => work(tx as Prisma.TransactionClient));
+}
+
 export async function readGoalGitCustody(prisma: PrismaClient, input: { organizationId: string; workspaceId: string; goalId: string; custodyId?: string; revision?: number }): Promise<GoalGitCustodyReadback> {
   return serializable(prisma as Db, async (tx) => {
     if (!hasModel(tx)) fail("RUNTIME_NOT_READY", "Goal Git custody persistence is not configured", 503);
@@ -744,6 +827,15 @@ export async function assertAuthoritativePredecessorAnchor(
       fail("GOAL_PREDECESSOR_HISTORICAL_STATE_MISMATCH", "the predecessor custody ledger is invalid", 500);
     }
     const evaluation = read.evaluation;
+    if (evaluation.mode === "NO_SOURCE_CHANGE" && "schemaVersion" in evaluation && evaluation.schemaVersion === 2) {
+      await assertWriterLeaseAuditEvent(tx, {
+        organizationId: goal.organizationId,
+        workspaceId: goal.workspaceId,
+        idempotencyKey: revision.idempotencyKey,
+        evaluation,
+        writerLeaseAuditEventId: revision.writerLeaseAuditEventId ?? null,
+      }, evaluation);
+    }
     const evaluationScope = evaluation.mode === "SOURCE_CHANGE"
       ? { goalId: evaluation.acceptedIdentity.goalId, goalVersionId: evaluation.acceptedIdentity.goalVersionId, repositoryBindingId: evaluation.acceptedIdentity.repositoryBindingId }
       : { goalId: evaluation.goalId, goalVersionId: evaluation.goalVersionId, repositoryBindingId: evaluation.repositoryBindingId };
@@ -769,7 +861,8 @@ export async function assertAuthoritativePredecessorAnchor(
 }
 
 function successorAllowed(read: GoalGitCustodyReadback): void {
-  if (read.evaluation.mode === "NO_SOURCE_CHANGE") {
+  if (read.evaluation.mode === "NO_SOURCE_CHANGE"
+    && (!("schemaVersion" in read.evaluation) || read.evaluation.schemaVersion !== 2)) {
     fail("RECONCILIATION_REQUIRED", "NO_SOURCE_CHANGE successor admission requires a verified Writer Lease no-change closure");
   }
   const decision = read.decision;
@@ -780,12 +873,50 @@ function successorAllowed(read: GoalGitCustodyReadback): void {
   }
 }
 
-export async function assertAuthoritativePredecessorCustody(prismaOrTx: PrismaClient | Tx, goalId: string, assertion?: GoalGitCustodyAssertion): Promise<void> {
+export function assertNoChangeClosureIsCurrent(
+  current: Awaited<ReturnType<typeof readWriterLeaseCustody>>,
+  evaluation: Extract<GoalGitCustodyEvaluationInput, { mode: "NO_SOURCE_CHANGE"; schemaVersion: 2 }>,
+): void {
+  const closure = current.noChangeClosure;
+  if (current.resolutionStatus !== "FENCED" || current.reason !== "NO_CHANGE_CLOSED"
+    || current.nextGoalAdmission !== "ALLOWED_AFTER_FRESH_BASELINE"
+    || !current.lease || current.lease.leaseId !== evaluation.writerLeaseId
+    || current.lease.epoch !== evaluation.writerEpoch || current.lease.fencingToken !== evaluation.writerFencingToken
+    || computeWriterLeaseDigest(current.lease) !== evaluation.writerLeaseDigest
+    || (current.currentEpoch ?? 0) <= evaluation.writerEpoch || (current.currentFencingToken ?? 0) <= evaluation.writerFencingToken
+    || !closure || closure.eventId !== evaluation.closureEventId || closure.closureDigest !== evaluation.closureDigest
+    || closure.terminalProofDigest !== evaluation.terminalProofDigest || closure.observationDigest !== evaluation.observationDigest) {
+    fail("WRITER_LEASE_NO_CHANGE_CLOSURE_STALE", "a later WriterLease event or active successor invalidated the referenced no-change closure");
+  }
+}
+
+export async function assertAuthoritativePredecessorCustody(
+  prismaOrTx: PrismaClient | Tx,
+  goalId: string,
+  assertion?: GoalGitCustodyAssertion,
+  options: { requireCurrentNoChangeClosure?: boolean } = {},
+): Promise<void> {
   const db = prismaOrTx as Db;
   const work = async (tx: Tx) => {
     if (!hasModel(tx)) fail("RUNTIME_NOT_READY", "Goal Git custody persistence is not configured", 503);
     if (!assertion) fail("GOAL_GIT_CUSTODY_REQUIRED", "authoritative predecessor custody is required for successor admission");
-    successorAllowed(await assertionForGoal(tx, goalId, assertion));
+    const read = await assertionForGoal(tx, goalId, assertion);
+    successorAllowed(read);
+    if (options.requireCurrentNoChangeClosure && read.evaluation.mode === "NO_SOURCE_CHANGE"
+      && "schemaVersion" in read.evaluation && read.evaluation.schemaVersion === 2) {
+      const scope: WriterLeaseCustodyScope = {
+        organizationId: read.organizationId,
+        workspaceId: read.workspaceId,
+        repositoryBindingId: read.repositoryBindingId,
+      };
+      const store = new PrismaWriterLeaseCustodyStore(tx as PrismaClient);
+      const readOnlyStore = {
+        listEvents: (requestedScope: WriterLeaseCustodyScope) => store.listEvents(requestedScope),
+        appendEvent: async () => { fail("WRITER_LEASE_AUDIT_INVALID", "closure freshness verification cannot append WriterLease events"); },
+      };
+      const current = await readWriterLeaseCustody(readOnlyStore, scope);
+      assertNoChangeClosureIsCurrent(current, read.evaluation);
+    }
   };
   if (typeof db.$transaction === "function") await serializable(db, work);
   else await work(db);

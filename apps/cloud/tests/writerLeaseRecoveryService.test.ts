@@ -289,7 +289,7 @@ describe("Writer lease orphan recovery authority", () => {
     const store = new InMemoryWriterLeaseCustodyStore();
     store.seedLease({ organizationId, workspaceId, lease });
     const result = await recoverOrphanedWriter(store, { ...baseRequest, actorUserId: "55555555-5555-4555-8555-555555555555", now: Date.parse("2026-08-28T00:00:00.000Z") });
-    expect(result).toMatchObject({ status: "RECOVERED", writerAuthority: "RELEASED", reason: "LEASE_EXPIRED_AND_FENCED", currentEpoch: 4, currentFencingToken: 8, nextGoalAdmission: "ALLOWED_AFTER_FRESH_BASELINE" });
+    expect(result).toMatchObject({ status: "RECOVERED", writerAuthority: "RELEASED", reason: "LEASE_EXPIRED_AND_FENCED", currentEpoch: 4, currentFencingToken: 8, nextGoalAdmission: "HOLD" });
     expect(result.predecessor.pmPass).toBe("NOT_CLAIMED");
   });
 
@@ -597,6 +597,60 @@ describe("Writer lease orphan recovery authority", () => {
     await expect(readWriterLeaseCustody(store, scope, now)).resolves.toMatchObject({ writerAuthority: "ACTIVE", resolutionStatus: "ACTIVE" });
     expect(transactionCount).toBeGreaterThan(0);
     expect(lockCount).toBeGreaterThan(0);
+  });
+
+  it("replays legacy V1 and V2 issued ledger rows from persisted audit metadata", async () => {
+    const now = Date.parse(lease.expiresAt) - 1_000;
+    const scope = { organizationId, workspaceId, repositoryBindingId };
+    for (const schemaVersion of [1, 2] as const) {
+      const metadata: Record<string, unknown> = {
+        schemaVersion,
+        action: "WRITER_LEASE_ISSUED",
+        organizationId,
+        workspaceId,
+        repositoryBindingId,
+        lease,
+        occurredAt: lease.issuedAt,
+        actorUserId: null,
+        currentEpoch: lease.epoch,
+        currentFencingToken: lease.fencingToken,
+        recovery: null,
+        ...(schemaVersion === 2 ? {
+          terminal: null,
+          admission: {
+            requestId: "legacy-v2-admission",
+            requestDigest: "b".repeat(64),
+            scopeApprovalId: "77777777-7777-4777-8777-777777777777",
+            scopeDigest: lease.scopeDigest,
+          },
+        } : {}),
+      };
+      const row = {
+        id: `legacy-event-v${schemaVersion}`,
+        organizationId,
+        actorUserId: null,
+        resourceType: "WRITER_LEASE",
+        resourceId: repositoryBindingId,
+        action: "WRITER_LEASE_ISSUED",
+        metadata,
+        createdAt: new Date(lease.issuedAt),
+      };
+      const tx = {
+        $queryRaw: async () => [],
+        organization: { findUnique: async () => ({ id: organizationId, active: true }) },
+        workspace: { findUnique: async () => ({ id: workspaceId, organizationId, active: true }) },
+        auditEvent: { findMany: async () => [row] },
+      };
+      const prisma = { ...tx, $transaction: async (work: (value: typeof tx) => Promise<unknown>) => work(tx) };
+      const store = new PrismaWriterLeaseCustodyStore(prisma as never);
+      await expect(readWriterLeaseCustody(store, scope, now)).resolves.toMatchObject({
+        lease,
+        writerAuthority: "ACTIVE",
+        resolutionStatus: "ACTIVE",
+        currentEpoch: lease.epoch,
+        currentFencingToken: lease.fencingToken,
+      });
+    }
   });
 
   it("records a normal terminal release and admits only a higher-token successor", async () => {

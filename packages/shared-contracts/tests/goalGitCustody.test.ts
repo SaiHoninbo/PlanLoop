@@ -166,6 +166,45 @@ describe("Goal-bound Git custody contract", () => {
     })).toThrow(/UNKNOWN_FIELD/);
   });
 
+  it("allows successors only from a versioned no-change closure identity", () => {
+    const evaluation = parseGoalGitCustodyEvaluationInput({
+      mode: "NO_SOURCE_CHANGE",
+      schemaVersion: 2,
+      repositoryBindingId: "99999999-9999-4999-8999-999999999999",
+      goalId: "77777777-7777-4777-8777-777777777777",
+      goalVersionId: "88888888-8888-4888-8888-888888888888",
+      explicitTerminalProof: true,
+      closureEventId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      closureDigest: HASH,
+      terminalAuditEventId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      terminalEventDigest: HASH_B,
+      terminalProofDigest: "e".repeat(64),
+      observationDigest: "f".repeat(64),
+      requestId: "no-change-request-1",
+      requestDigest: HASH,
+      writerLeaseId: "writer-lease-nochange-1",
+      writerEpoch: 5,
+      writerFencingToken: 8,
+      writerLeaseDigest: HASH_B,
+      jobId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+      executionRunId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+      repositoryId: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+      baselineHead: COMMIT,
+    });
+    expect(evaluation).toMatchObject({ mode: "NO_SOURCE_CHANGE", schemaVersion: 2 });
+    expect(evaluateGoalGitCustody(evaluation)).toMatchObject({
+      state: "SOURCE_CUSTODY_CLOSED",
+      sourceCustodyClosed: true,
+      successorAdmission: "ALLOWED",
+      commitEligible: false,
+      pushEligible: false,
+    });
+    expect(() => parseGoalGitCustodyEvaluationInput({
+      ...evaluation,
+      closureDigest: "not-a-digest",
+    })).toThrow(/SHA256/u);
+  });
+
   it("excludes branch and worktree metadata from the authoritative identity digest", () => {
     const left = sourceInput();
     const right = sourceInput({ observation: { branchRef: "renamed", worktreeRealpath: "/relocated/worktree" } });

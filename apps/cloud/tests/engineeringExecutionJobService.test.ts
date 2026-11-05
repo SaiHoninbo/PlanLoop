@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { PrismaClient } from "@prisma/client";
+import { Prisma, type PrismaClient } from "@prisma/client";
 import { EXECUTION_COMPANION_BRIDGE_CONTRACT_VERSION, engineeringIntentDigest, parseEngineeringIntent } from "@planloop/shared-contracts";
 import type { WriterLeaseLedgerEvent } from "../src/writerLeaseRecoveryService.js";
 import {
@@ -541,7 +541,7 @@ describe("EngineeringExecutionJob persistence", () => {
     const terminalAt = "2026-09-30T00:01:00.000Z";
     const testSummary = "Observed 1 test command completion(s): 1 exit 0, 0 non-zero or failed, 0 without an exit code.";
     const buildSummary = "Observed 1 build command completion(s): 1 exit 0, 0 non-zero or failed, 0 without an exit code.";
-    const job = {
+    const job: Record<string, any> = {
       id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
       organizationId,
       workspaceId,
@@ -605,12 +605,27 @@ describe("EngineeringExecutionJob persistence", () => {
       },
     };
     let persisted: Record<string, unknown> | undefined;
+    let persistedWhere: Record<string, unknown> | undefined;
+    let updateCount = 0;
     const tx = {
       $queryRaw: async () => [],
       engineeringExecutionJob: {
         findUnique: async () => job,
-        updateMany: async ({ data }: { data: Record<string, unknown> }) => {
+        updateMany: async ({ where, data }: { where: Record<string, unknown>; data: Record<string, unknown> }) => {
+          persistedWhere = where;
           persisted = data;
+          updateCount += 1;
+          const terminalResult = data.terminalResult as Record<string, unknown>;
+          const workspaceObservation = terminalResult.workspaceObservation as Record<string, unknown>;
+          const workspaceIdentity = workspaceObservation.workspaceIdentity as Record<string, unknown>;
+          const reorderedWorkspaceIdentity = Object.fromEntries(Object.entries(workspaceIdentity).reverse());
+          const reorderedWorkspaceObservation = Object.fromEntries(Object.entries({
+            ...workspaceObservation,
+            workspaceIdentity: reorderedWorkspaceIdentity,
+          }).reverse());
+          job.status = "COMPLETED";
+          job.terminalAt = data.terminalAt as Date;
+          job.terminalResult = { ...terminalResult, workspaceObservation: reorderedWorkspaceObservation };
           return { count: 1 };
         },
       },
@@ -637,6 +652,14 @@ describe("EngineeringExecutionJob persistence", () => {
         finalHead: head,
         changedPathsDigest,
         terminalProofDigest,
+        workspaceObservation: {
+          branchRef: "main",
+          worktreeStatusDigest: "a".repeat(64),
+          worktreeState: "CLEAN" as const,
+          indexState: "EMPTY" as const,
+          currentHead: head,
+          workspaceIdentity: { pathDigest: "b".repeat(64), device: "1", inode: "2" },
+        },
         testSummary,
         buildSummary,
         failureReason: null,
@@ -669,11 +692,19 @@ describe("EngineeringExecutionJob persistence", () => {
         finalHead: head,
         changedPathsDigest,
         terminalProofDigest,
+        workspaceObservation: input.result.workspaceObservation,
         testSummary,
         buildSummary,
         terminalAt,
       },
     });
     expect(persisted).toMatchObject({ status: "COMPLETED", terminalAt: new Date(terminalAt) });
+    expect(persistedWhere?.terminalResult).toEqual({ equals: Prisma.DbNull });
+    await expect(persistEngineeringExecutionTerminalResult(input)).resolves.toMatchObject({
+      id: job.id,
+      status: "COMPLETED",
+      terminalResult: { workspaceObservation: input.result.workspaceObservation },
+    });
+    expect(updateCount).toBe(1);
   });
 });

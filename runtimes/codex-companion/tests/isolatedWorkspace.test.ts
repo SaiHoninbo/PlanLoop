@@ -5,6 +5,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { ManagedExecutionWorkspaceLifecycle, type ManagedExecutionAuthorityPort, type ManagedExecutionRunBinding } from "../src/managedExecutionWorkspace.js";
 import { GitIsolatedWorkspaceProvider, type GitCommandRunner } from "../src/index.js";
 
 const execFile = promisify(nodeExecFile);
@@ -16,7 +17,7 @@ test("Git isolated workspace provider verifies baseline and never uses canonical
     calls.push({ args, cwd });
     if (args[0] === "rev-parse") return { stdout: "head-1\n", stderr: "" };
     if (args[0] === "worktree" && args[1] === "add") { created = true; return { stdout: "", stderr: "" }; }
-    if (args[0] === "status") return { stdout: " M src/file.ts\n?? src/new.ts\n", stderr: "" };
+    if (args[0] === "status") return { stdout: " M src/file.ts\0?? src/new.ts\0", stderr: "" };
     throw new Error(`unexpected git call: ${args.join(" ")}`);
   };
   const provider = new GitIsolatedWorkspaceProvider("/canonical/repo", "/tmp", run);
@@ -93,7 +94,7 @@ test("named branch retirement requires existing closed-custody evidence and exac
     { sourceCustodyClosed: true, integrationContainmentProven: true, retirementEligible: true },
   );
   assert.deepEqual(calls, [
-    "status --porcelain=v1 --untracked-files=all",
+    "status --porcelain=v1 --untracked-files=all -z",
     "symbolic-ref --quiet --short HEAD",
     "worktree remove /tmp/goal-v1",
     "branch -d planloop/goal-v1",
@@ -102,7 +103,7 @@ test("named branch retirement requires existing closed-custody evidence and exac
 
 test("named branch retirement never mutates when custody or cleanliness is unproven", async () => {
   let calls = 0;
-  const run: GitCommandRunner = async () => { calls += 1; return { stdout: "src/dirty.ts\n", stderr: "" }; };
+  const run: GitCommandRunner = async () => { calls += 1; return { stdout: "?? src/dirty.ts\0", stderr: "" }; };
   const provider = new GitIsolatedWorkspaceProvider("/canonical/repo", "/tmp", run);
   const workspace = { path: "/tmp/goal-v1", canonicalPath: "/canonical/repo", baselineHead: "head-1", branchRef: "planloop/goal-v1" };
   await assert.rejects(() => provider.retireNamed(workspace, { sourceCustodyClosed: false, integrationContainmentProven: true, retirementEligible: true }), /GOAL_BRANCH_RETIREMENT_NOT_ELIGIBLE/);
@@ -128,6 +129,121 @@ test("named Goal branch is created and retired against a disposable Git reposito
     await provider.retireNamed(workspace, { sourceCustodyClosed: true, integrationContainmentProven: true, retirementEligible: true });
     await assert.rejects(() => execFile("git", ["show-ref", "--verify", "refs/heads/planloop/goal-retire-v1"], { cwd: canonical }));
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("valid AppleDouble sidecars are excluded only when their tracked sibling exists", async () => {
+  const root = await mkdtemp(join(tmpdir(), "planloop-appledouble-worktree-test-"));
+  const canonical = join(root, "repo");
+  await mkdir(canonical);
+  const appleDoubleHeader = Buffer.alloc(26);
+  Buffer.from([0x00, 0x05, 0x16, 0x07, 0x00, 0x02, 0x00, 0x00]).copy(appleDoubleHeader);
+  try {
+    await execFile("git", ["init", "-b", "main"], { cwd: canonical });
+    await writeFile(join(canonical, "README.md"), "tracked source\n", "utf8");
+    await writeFile(join(canonical, "bad.md"), "tracked source\n", "utf8");
+    await execFile("git", ["add", "README.md", "bad.md"], { cwd: canonical });
+    await execFile("git", ["-c", "user.name=PlanLoop Test", "-c", "user.email=planloop@example.invalid", "commit", "-m", "fixture"], { cwd: canonical });
+    const provider = new GitIsolatedWorkspaceProvider(canonical, root);
+
+    await writeFile(join(canonical, "._README.md"), appleDoubleHeader);
+    assert.deepEqual(await provider.readChangedPaths(canonical), []);
+
+    await writeFile(join(canonical, "new-source.md"), "untracked source\n", "utf8");
+    await writeFile(join(canonical, "._new-source.md"), appleDoubleHeader);
+    assert.deepEqual(await provider.readChangedPaths(canonical), ["._new-source.md", "new-source.md"]);
+
+    await writeFile(join(canonical, "._bad.md"), Buffer.from("not AppleDouble"));
+    assert.deepEqual(await provider.readChangedPaths(canonical), ["._bad.md", "._new-source.md", "new-source.md"]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a mutation after terminal workspace observation prevents terminal proof return", async () => {
+  const root = await mkdtemp(join(tmpdir(), "planloop-post-observation-mutation-test-"));
+  const canonical = join(root, "repo");
+  await mkdir(canonical);
+  const branchRef = `planloop/post-observation-${Date.now()}`;
+  let workspacePath: string | undefined;
+  let capturedObservation = false;
+  await execFile("git", ["init", "-b", "main"], { cwd: canonical });
+  await writeFile(join(canonical, "README.md"), "baseline\n", "utf8");
+  await execFile("git", ["add", "README.md"], { cwd: canonical });
+  await execFile("git", ["-c", "user.name=PlanLoop Test", "-c", "user.email=planloop@example.invalid", "commit", "-m", "fixture"], { cwd: canonical });
+  const expectedHead = (await execFile("git", ["rev-parse", "HEAD"], { cwd: canonical })).stdout.trim();
+  const execution = {
+    goalVersionId: "goal-post-observation-test",
+    repositoryBindingId: "repo-post-observation-test",
+    executionRunId: "run-post-observation-test",
+    expectedHead,
+    leaseId: "lease-post-observation-test",
+    epoch: 1,
+    fencingToken: 1,
+  };
+  const binding: ManagedExecutionRunBinding = {
+    goalVersionId: execution.goalVersionId,
+    repositoryBindingId: execution.repositoryBindingId,
+    expectedBranch: branchRef,
+    branchRef,
+    execution,
+    writerLeaseScope: {
+      executionRunId: execution.executionRunId,
+      leaseId: execution.leaseId,
+      repositoryBindingId: execution.repositoryBindingId,
+      expectedHead,
+      scopeDigest: "d".repeat(64),
+      allowedRelativePaths: ["README.md"],
+    },
+  };
+  const provider = new GitIsolatedWorkspaceProvider(canonical, root);
+  const authority: ManagedExecutionAuthorityPort = {
+    async read(admitted, workspace, expectedBranch) {
+      return {
+        binding: {
+          goalVersionId: admitted.goalVersionId,
+          repositoryBindingId: admitted.repositoryBindingId,
+          canonicalPath: workspace.canonicalPath,
+          worktreePath: workspace.path,
+          branch: expectedBranch,
+          head: admitted.expectedHead,
+          worktreeIdentity: "PROVEN",
+        },
+        repository: { head: admitted.expectedHead, changedPaths: [] },
+        custody: {
+          writerAuthority: "ACTIVE",
+          lease: {
+            status: "ACTIVE",
+            leaseId: admitted.leaseId,
+            epoch: admitted.epoch,
+            fencingToken: admitted.fencingToken,
+          },
+        },
+      };
+    },
+  };
+
+  try {
+    await assert.rejects(
+      () => new ManagedExecutionWorkspaceLifecycle({ provider, authority }).run(
+        binding,
+        async context => { workspacePath = context.repositoryPath; return "completed"; },
+        async () => {
+          capturedObservation = true;
+          assert.ok(workspacePath);
+          await writeFile(join(workspacePath, "README.md"), "changed after observation\n", "utf8");
+        },
+      ),
+      /ISOLATED_WORKSPACE_DISPOSAL_BLOCKED/u,
+    );
+    assert.equal(capturedObservation, true);
+  } finally {
+    if (workspacePath) {
+      await execFile("git", ["reset", "--hard", "HEAD"], { cwd: workspacePath }).catch(() => undefined);
+      await execFile("git", ["-C", canonical, "worktree", "remove", workspacePath]).catch(() => undefined);
+    }
+    await execFile("git", ["branch", "-D", branchRef], { cwd: canonical }).catch(() => undefined);
     await rm(root, { recursive: true, force: true });
   }
 });

@@ -1,9 +1,30 @@
+import CryptoKit
 import Foundation
 import Testing
 @testable import PlanLoopDesktop
 
 @Suite(.serialized)
 struct CloudDeviceClientTests {
+    private struct DesktopNoChangeE2EFixture: Decodable {
+        let facts: WriterLeaseNoChangeObservationFactsV1
+        let terminalWorkspaceObservation: DesktopExecutionOwnerProtocolV2.WorkspaceObservation
+        let accessToken: String
+        let devicePrivateKeySeed: String
+    }
+
+    private struct DesktopNoChangeE2EDeviceSigner: DeviceProofSigner {
+        let key: Curve25519.Signing.PrivateKey
+
+        func publicKeyPEM() throws -> String {
+            let prefix = Data([0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00])
+            return "-----BEGIN PUBLIC KEY-----\n\((prefix + key.publicKey.rawRepresentation).base64EncodedString())\n-----END PUBLIC KEY-----"
+        }
+
+        func sign(_ data: Data) throws -> String {
+            try key.signature(for: data).base64URL
+        }
+    }
+
     @Test
     func freshSessionNon2xxEmitsOrderedBoundedCloudStages() async throws {
         let accessToken = "FRESH_SESSION_ACCESS_TOKEN_CANARY"
@@ -2251,6 +2272,319 @@ struct CloudDeviceClientTests {
          "terminalProofDigest": String(repeating: "a", count: 64), "changedPathsDigest": String(repeating: "b", count: 64), "candidateContentDigest": String(repeating: "c", count: 64), "contractDigest": String(repeating: "d", count: 64), "contractSchemaVersion": 1, "verificationCriteria": []]
     }
 
+    @Test
+    func noChangeClosureSignsAndPostsExactPurposeBoundObservation() async throws {
+        let accessToken = "NO_CHANGE_ACCESS_TOKEN_CANARY"
+        let facts = try Self.noChangeFactsFixture()
+        let eventId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+        let digest = String(repeating: "d", count: 64)
+        let closure = [
+            "contractVersion": 1,
+            "messageType": "writer.lease.custody.readback",
+            "repositoryBindingId": facts.repositoryBindingId,
+            "resolutionStatus": "FENCED",
+            "lease": [
+                "contractVersion": 1,
+                "messageType": "writer.lease",
+                "leaseId": facts.writerLeaseId,
+                "ownerId": facts.deviceId,
+                "repositoryBindingId": facts.repositoryBindingId,
+                "executionRunId": facts.executionRunId,
+                "scopeDigest": String(repeating: "e", count: 64),
+                "expectedHead": facts.expectedHead,
+                "allowedRelativePaths": ["apps/cloud/src"],
+                "issuedAt": "2026-11-04T00:00:00.000Z",
+                "expiresAt": "2026-11-04T01:00:00.000Z",
+                "renewBy": "2026-11-04T00:50:00.000Z",
+                "epoch": facts.writerEpoch,
+                "fencingToken": facts.writerFencingToken,
+            ] as [String: Any],
+            "writerAuthority": "RELEASED",
+            "authorityScope": "CUSTODY_LEDGER_ONLY",
+            "reason": "NO_CHANGE_CLOSED",
+            "currentEpoch": facts.writerEpoch + 1,
+            "currentFencingToken": facts.writerFencingToken + 1,
+            "renewalAfterRenewByObserved": false,
+            "predecessor": ["completion": "NOT_CLAIMED", "pmPass": "NOT_CLAIMED", "disposition": "INTERRUPTED_ORPHANED"],
+            "nextGoalAdmission": "ALLOWED_AFTER_FRESH_BASELINE",
+            "recovery": NSNull(),
+            "noChangeClosure": [
+                "eventId": eventId,
+                "closureDigest": digest,
+                "requestId": facts.requestId,
+                "requestDigest": String(repeating: "1", count: 64),
+                "terminalAuditEventId": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+                "terminalEventDigest": String(repeating: "2", count: 64),
+                "terminalProofDigest": facts.terminalProofDigest,
+                "observationDigest": String(repeating: "3", count: 64),
+                "occurredAt": "2026-11-04T00:00:01.000Z",
+            ] as [String: Any],
+        ] as [String: Any]
+        let custody: [String: Any] = [
+            "mode": "NO_SOURCE_CHANGE",
+            "goalId": facts.goalId,
+            "repositoryBindingId": facts.repositoryBindingId,
+            "revision": 1,
+            "currentRevision": 1,
+            "identityDigest": String(repeating: "4", count: 64),
+            "writerLeaseAuditEventId": eventId,
+            "evaluation": [
+                "mode": "NO_SOURCE_CHANGE",
+                "schemaVersion": 2,
+                "closureEventId": eventId,
+                "closureDigest": digest,
+                "terminalAuditEventId": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+                "terminalEventDigest": String(repeating: "2", count: 64),
+                "terminalProofDigest": facts.terminalProofDigest,
+                "observationDigest": String(repeating: "3", count: 64),
+                "requestId": facts.requestId,
+                "requestDigest": String(repeating: "1", count: 64),
+                "writerLeaseId": facts.writerLeaseId,
+                "writerEpoch": facts.writerEpoch,
+                "writerFencingToken": facts.writerFencingToken,
+                "writerLeaseDigest": facts.writerLeaseDigest,
+                "jobId": facts.engineeringExecutionJobId,
+                "executionRunId": facts.executionRunId,
+                "repositoryId": facts.repositoryId,
+                "goalVersionId": facts.goalVersionId,
+                "baselineHead": facts.expectedHead,
+            ],
+        ]
+        TraceURLProtocol.reset(statusCodes: [500, 201], payload: try JSONSerialization.data(withJSONObject: ["closure": closure, "custody": custody]))
+        let signer = NoChangeRecordingDeviceIdentity()
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [TraceURLProtocol.self]
+        let client = CloudDeviceClient(baseURL: URL(string: "https://cloud.example")!, session: URLSession(configuration: configuration), identity: signer)
+
+        let result = try await client.closeNoChangeWriterLease(accessToken: accessToken, facts: facts)
+
+        #expect(result.reason == .noChangeClosed)
+        #expect(result.noChangeClosure?.eventId == eventId)
+        #expect(signer.signedBytes == [ProviderContractV11.writerLeaseNoChangeObservationV1Bytes(facts: facts)])
+        #expect(TraceURLProtocol.requestCount == 2)
+        #expect(TraceURLProtocol.requestBodies.count == 2)
+        #expect(TraceURLProtocol.requestBodies[0] == TraceURLProtocol.requestBodies[1])
+        let request = try #require(TraceURLProtocol.lastRequest)
+        #expect(request.httpMethod == "POST")
+        #expect(request.url?.path == "/v1/goals/\(facts.goalId)/writer-lease/no-change-closures")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer \(accessToken)")
+        #expect(request.value(forHTTPHeaderField: "Cache-Control") == "no-store")
+        #expect(request.url?.absoluteString.contains(accessToken) == false)
+        let bodyData = try #require(TraceURLProtocol.lastRequestBody)
+        let body = try #require(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+        #expect(Set(body.keys) == Set(["requestVersion", "purpose", "facts", "signature"]))
+        #expect(body["requestVersion"] as? Int == 1)
+        #expect(body["purpose"] as? String == "WRITER_LEASE_NO_CHANGE_OBSERVATION")
+        #expect(body["signature"] as? String == String(repeating: "A", count: 86))
+        let signedFacts = try #require(body["facts"] as? [String: Any])
+        #expect(signedFacts["requestId"] as? String == facts.requestId)
+        #expect(signedFacts["nonce"] as? String == facts.nonce)
+        #expect(signedFacts["engineeringExecutionJobId"] as? String == facts.engineeringExecutionJobId)
+        #expect(String(decoding: bodyData, as: UTF8.self).contains("candidateContentDigest") == false)
+        #expect(String(decoding: bodyData, as: UTF8.self).contains(accessToken) == false)
+    }
+
+    @Test
+    func terminalJobResultPersistsTheExactManagedWorkspaceObservation() async throws {
+        let jobId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        let runId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+        let workspaceId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+        let deviceId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+        let bindingId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+        let observation = DesktopExecutionOwnerProtocolV2.WorkspaceObservation(
+            branchRef: "main",
+            worktreeStatusDigest: String(repeating: "a", count: 64),
+            worktreeState: "CLEAN",
+            indexState: "EMPTY",
+            currentHead: String(repeating: "b", count: 40),
+            workspaceIdentity: DesktopExecutionOwnerProtocolV2.WorkspaceIdentity(
+                pathDigest: String(repeating: "c", count: 64),
+                device: "17",
+                inode: "30419",
+            ),
+        )
+        TraceURLProtocol.reset(statusCode: 200, payload: try JSONSerialization.data(withJSONObject: [
+            "jobId": jobId,
+            "executionRunId": runId,
+            "status": "COMPLETED",
+            "terminalAt": "2026-11-04T00:00:00.000Z",
+        ]))
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [TraceURLProtocol.self]
+        let client = CloudDeviceClient(baseURL: URL(string: "https://cloud.example")!, session: URLSession(configuration: configuration), identity: NoChangeRecordingDeviceIdentity())
+
+        _ = try await client.persistEngineeringExecutionJobResult(
+            accessToken: "terminal-workspace-e2e-token",
+            jobId: jobId,
+            workspaceId: workspaceId,
+            deviceId: deviceId,
+            repositoryBindingId: bindingId,
+            executionRunId: runId,
+            writerLeaseId: "writer-lease-terminal-workspace",
+            status: "COMPLETED",
+            finalHead: String(repeating: "b", count: 40),
+            changedPathsDigest: ProviderContractV11.payloadDigest(canonicalJSON: "{\"changedPaths\":[]}"),
+            terminalProofDigest: String(repeating: "e", count: 64),
+            candidateContentDigest: nil,
+            testSummary: nil,
+            buildSummary: nil,
+            failureReason: nil,
+            workspaceObservation: observation,
+        )
+
+        let request = try #require(TraceURLProtocol.lastRequest)
+        #expect(request.url?.path == "/v1/engineering-execution-jobs/\(jobId)/result")
+        let bodyData = try #require(TraceURLProtocol.lastRequestBody)
+        let body = try #require(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+        #expect((body["changedPaths"] as? [String]) == [])
+        let persistedObservation = try #require(body["workspaceObservation"] as? [String: Any])
+        #expect(persistedObservation["branchRef"] as? String == "main")
+        #expect(persistedObservation["currentHead"] as? String == String(repeating: "b", count: 40))
+        #expect(persistedObservation["worktreeState"] as? String == "CLEAN")
+        #expect(persistedObservation["indexState"] as? String == "EMPTY")
+        let identity = try #require(persistedObservation["workspaceIdentity"] as? [String: Any])
+        #expect(identity["pathDigest"] as? String == String(repeating: "c", count: 64))
+        #expect(identity["device"] as? String == "17")
+        #expect(identity["inode"] as? String == "30419")
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["PLANLOOP_DESKTOP_E2E_FIXTURE"] != nil, "Requires the isolated Cloud/PostgreSQL E2E fixture"))
+    func desktopProducerAndClientCloseLeaseThroughLiveCloudRoute() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        let fixturePath = try #require(environment["PLANLOOP_DESKTOP_E2E_FIXTURE"])
+        let repositoryPath = try #require(environment["PLANLOOP_DESKTOP_E2E_REPOSITORY"])
+        let baseURL = try #require(environment["PLANLOOP_DESKTOP_E2E_BASE_URL"])
+        let fixture = try JSONDecoder().decode(
+            DesktopNoChangeE2EFixture.self,
+            from: Data(contentsOf: URL(fileURLWithPath: fixturePath)),
+        )
+        let rootURL = URL(fileURLWithPath: repositoryPath).standardizedFileURL.resolvingSymlinksInPath()
+        let head = try Self.gitOutput(["rev-parse", "HEAD"], root: rootURL).lowercased()
+        let branch = try Self.gitOutput(["symbolic-ref", "--short", "HEAD"], root: rootURL)
+        #expect(head == fixture.facts.expectedHead)
+        #expect(branch == fixture.facts.branch)
+
+        let attributes = try FileManager.default.attributesOfItem(atPath: rootURL.path)
+        let device = try #require((attributes[.systemNumber] as? NSNumber)?.stringValue)
+        let inode = try #require((attributes[.systemFileNumber] as? NSNumber)?.stringValue)
+        let root = RepoRoot(
+            alias: "planloop",
+            path: rootURL.path,
+            observedHead: head,
+            observedStatusDigest: String(repeating: "0", count: 64),
+            filesystemDeviceId: device,
+            filesystemInode: inode,
+        )
+        let sourceStatus = try WriterLeaseNoChangeObservationV1Producer.sourceStatus(root: root)
+        let statusDigest = try WriterLeaseNoChangeObservationV1Producer.statusDigest(sourceStatus)
+        let registeredPathDigest = SHA256.hash(data: Data(rootURL.path.utf8)).map { String(format: "%02x", Int($0)) }.joined()
+        #expect(registeredPathDigest == fixture.facts.worktreeIdentity.pathDigest)
+        #expect(fixture.terminalWorkspaceObservation.workspaceIdentity?.pathDigest != registeredPathDigest)
+        #expect(try WriterLeaseNoChangeObservationV1Producer.terminalWorkspaceObservationDigest(fixture.terminalWorkspaceObservation)
+            == fixture.facts.terminalWorkspaceObservationDigest)
+
+        let facts = WriterLeaseNoChangeObservationFactsV1(
+            organizationId: fixture.facts.organizationId,
+            workspaceId: fixture.facts.workspaceId,
+            sessionId: fixture.facts.sessionId,
+            deviceId: fixture.facts.deviceId,
+            intentId: fixture.facts.intentId,
+            repositoryId: fixture.facts.repositoryId,
+            goalId: fixture.facts.goalId,
+            goalVersionId: fixture.facts.goalVersionId,
+            repositoryBindingId: fixture.facts.repositoryBindingId,
+            branch: branch,
+            head: head,
+            statusDigest: statusDigest,
+            worktreeIdentity: WriterLeaseNoChangeWorktreeIdentityV1(
+                pathDigest: registeredPathDigest,
+                device: device,
+                inode: inode,
+                locationRevision: fixture.facts.worktreeIdentity.locationRevision,
+            ),
+            requestId: fixture.facts.requestId,
+            nonce: fixture.facts.nonce,
+            issuedAt: fixture.facts.issuedAt,
+            engineeringExecutionJobId: fixture.facts.engineeringExecutionJobId,
+            executionRunId: fixture.facts.executionRunId,
+            writerLeaseId: fixture.facts.writerLeaseId,
+            writerEpoch: fixture.facts.writerEpoch,
+            writerFencingToken: fixture.facts.writerFencingToken,
+            writerLeaseDigest: fixture.facts.writerLeaseDigest,
+            expectedHead: fixture.facts.expectedHead,
+            terminalProofDigest: fixture.facts.terminalProofDigest,
+            terminalStatus: fixture.facts.terminalStatus,
+            terminalChangedPathsDigest: fixture.facts.terminalChangedPathsDigest,
+            terminalWorkspaceObservationDigest: fixture.facts.terminalWorkspaceObservationDigest,
+            sourceStatus: sourceStatus,
+        )
+        let seed = try #require(Data(base64Encoded: fixture.devicePrivateKeySeed))
+        let signer = DesktopNoChangeE2EDeviceSigner(key: try Curve25519.Signing.PrivateKey(rawRepresentation: seed))
+        let client = CloudDeviceClient(baseURL: try #require(URL(string: baseURL)), identity: signer)
+
+        let recordedTerminal = try await client.recordWriterLeaseTerminal(
+            accessToken: fixture.accessToken,
+            workspaceId: facts.workspaceId,
+            repositoryBindingId: facts.repositoryBindingId,
+            leaseId: facts.writerLeaseId,
+            expectedEpoch: facts.writerEpoch,
+            expectedFencingToken: facts.writerFencingToken,
+            expectedLeaseDigest: facts.writerLeaseDigest,
+            terminalProofDigest: facts.terminalProofDigest,
+            candidateContentDigest: nil,
+            canonicalHead: facts.expectedHead,
+            changedPathsDigest: facts.terminalChangedPathsDigest,
+            executionStatus: "completed",
+            testSummary: nil,
+            buildSummary: nil,
+        )
+        #expect(recordedTerminal.resolutionStatus == .active)
+        #expect(recordedTerminal.writerAuthority == .active)
+
+        func persistTerminalResult() async throws -> EngineeringExecutionJobResultReadback {
+            try await client.persistEngineeringExecutionJobResult(
+                accessToken: fixture.accessToken,
+                jobId: facts.engineeringExecutionJobId,
+                workspaceId: facts.workspaceId,
+                deviceId: facts.deviceId,
+                repositoryBindingId: facts.repositoryBindingId,
+                executionRunId: facts.executionRunId,
+                writerLeaseId: facts.writerLeaseId,
+                status: "COMPLETED",
+                finalHead: facts.expectedHead,
+                changedPathsDigest: facts.terminalChangedPathsDigest,
+                terminalProofDigest: facts.terminalProofDigest,
+                candidateContentDigest: nil,
+                testSummary: nil,
+                buildSummary: nil,
+                failureReason: nil,
+                workspaceObservation: fixture.terminalWorkspaceObservation,
+            )
+        }
+        let terminal = try await persistTerminalResult()
+        let terminalReplay = try await persistTerminalResult()
+        #expect(terminal.jobId == facts.engineeringExecutionJobId)
+        #expect(terminal.status == "COMPLETED")
+        #expect(terminalReplay.jobId == facts.engineeringExecutionJobId)
+        #expect(terminalReplay.status == "COMPLETED")
+
+        let issuedFormatter = ISO8601DateFormatter()
+        issuedFormatter.timeZone = TimeZone(secondsFromGMT: 0)
+        issuedFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let closureFacts = facts.reissuedForNoChangeClosure(
+            requestId: UUID().uuidString.lowercased(),
+            nonce: "nonce_\(UUID().uuidString.lowercased())",
+            issuedAt: issuedFormatter.string(from: Date()),
+        )
+        let readback = try await client.closeNoChangeWriterLease(accessToken: fixture.accessToken, facts: closureFacts)
+
+        #expect(readback.resolutionStatus == .fenced)
+        #expect(readback.writerAuthority == .released)
+        #expect(readback.reason == .noChangeClosed)
+        #expect(readback.noChangeClosure?.terminalProofDigest == closureFacts.terminalProofDigest)
+        #expect(readback.noChangeClosure?.observationDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil)
+    }
+
     private func traceClient(collector: LockedTraceCollector) -> CloudDeviceClient {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [TraceURLProtocol.self]
@@ -2261,6 +2595,92 @@ struct CloudDeviceClientTests {
         )
         client.setTraceHandler { event in collector.append(event) }
         return client
+    }
+
+    private static func gitOutput(_ arguments: [String], root: URL) throws -> String {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        process.arguments = ["--no-pager", "--no-optional-locks", "-C", root.path] + arguments
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = Pipe()
+        try process.run()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0,
+              let value = String(data: data, encoding: .utf8) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        return value.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func sha256Hex(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", Int($0)) }.joined()
+    }
+
+    private static func noChangeFactsFixture() throws -> WriterLeaseNoChangeObservationFactsV1 {
+        let emptyChangedPathsDigest = ProviderContractV11.payloadDigest(canonicalJSON: "{\"changedPaths\":[]}")
+        let sourceStatus = WriterLeaseNoChangeSourceStatusV1(
+            policyVersion: "PLANLOOP_WRITER_LEASE_NO_CHANGE_SOURCE_STATUS_V1",
+            gitStatusOutputDigest: String(repeating: "a", count: 64),
+            indexState: "EMPTY",
+            worktreeState: "CLEAN",
+            changedPaths: [],
+            changedPathsDigest: emptyChangedPathsDigest,
+            generatedMetadataPaths: [],
+            generatedMetadataPathsDigest: ProviderContractV11.payloadDigest(canonicalJSON: "{\"generatedMetadataPaths\":[]}"),
+            untrackedState: "NONE",
+            untrackedPaths: [],
+            untrackedPathsDigest: ProviderContractV11.payloadDigest(canonicalJSON: "{\"untrackedPaths\":[]}"),
+            ignoredPaths: [],
+            ignoredPathsDigest: ProviderContractV11.payloadDigest(canonicalJSON: "{\"ignoredPaths\":[]}"),
+            submoduleState: "CLEAN",
+            submoduleStatusDigest: String(repeating: "b", count: 64),
+        )
+        let terminalWorkspaceObservation = DesktopExecutionOwnerProtocolV2.WorkspaceObservation(
+            branchRef: "main",
+            worktreeStatusDigest: String(repeating: "b", count: 64),
+            worktreeState: "CLEAN",
+            indexState: "EMPTY",
+            currentHead: String(repeating: "c", count: 40),
+            workspaceIdentity: DesktopExecutionOwnerProtocolV2.WorkspaceIdentity(
+                pathDigest: String(repeating: "c", count: 64),
+                device: "1",
+                inode: "42",
+            ),
+        )
+        return WriterLeaseNoChangeObservationFactsV1(
+            organizationId: "11111111-1111-4111-8111-111111111111",
+            workspaceId: "22222222-2222-4222-8222-222222222222",
+            sessionId: "33333333-3333-4333-8333-333333333333",
+            deviceId: "44444444-4444-4444-8444-444444444444",
+            intentId: "intent-no-change",
+            repositoryId: "55555555-5555-4555-8555-555555555555",
+            goalId: "66666666-6666-4666-8666-666666666666",
+            goalVersionId: "77777777-7777-4777-8777-777777777777",
+            repositoryBindingId: "88888888-8888-4888-8888-888888888888",
+            branch: "main",
+            head: String(repeating: "c", count: 40),
+            statusDigest: try WriterLeaseNoChangeObservationV1Producer.statusDigest(sourceStatus),
+            worktreeIdentity: WriterLeaseNoChangeWorktreeIdentityV1(
+                pathDigest: String(repeating: "d", count: 64), device: "1", inode: "2", locationRevision: 1,
+            ),
+            requestId: "99999999-9999-4999-8999-999999999999",
+            nonce: "nonce-12345678",
+            issuedAt: "2026-11-04T00:00:00.000Z",
+            engineeringExecutionJobId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            executionRunId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+            writerLeaseId: "lease-no-change",
+            writerEpoch: 2,
+            writerFencingToken: 3,
+            writerLeaseDigest: String(repeating: "e", count: 64),
+            expectedHead: String(repeating: "c", count: 40),
+            terminalProofDigest: String(repeating: "f", count: 64),
+            terminalStatus: "completed",
+            terminalChangedPathsDigest: emptyChangedPathsDigest,
+            terminalWorkspaceObservationDigest: try WriterLeaseNoChangeObservationV1Producer.terminalWorkspaceObservationDigest(terminalWorkspaceObservation),
+            sourceStatus: sourceStatus,
+        )
     }
 
     private static func acceptedEscrowAuthorityObject() -> [String: Any] {
@@ -3064,6 +3484,26 @@ struct EngineeringWorkStatusCloudClientTests {
     }
 }
 
+private final class NoChangeRecordingDeviceIdentity: DeviceProofSigner, @unchecked Sendable {
+    private let lock = NSLock()
+    private var storedSignedBytes: [Data] = []
+
+    var signedBytes: [Data] {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedSignedBytes
+    }
+
+    func publicKeyPEM() throws -> String { "public-key" }
+
+    func sign(_ data: Data) throws -> String {
+        lock.lock()
+        storedSignedBytes.append(data)
+        lock.unlock()
+        return String(repeating: "A", count: 86)
+    }
+}
+
 private final class RecordingDeviceIdentity: DeviceProofSigner, @unchecked Sendable {
     private let lock = NSLock()
     private var storedSignedBytes: [Data] = []
@@ -3439,8 +3879,10 @@ private final class LockedTraceCollector: @unchecked Sendable {
 private final class TraceURLProtocol: URLProtocol {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var storedStatusCode = 403
+    nonisolated(unsafe) private static var storedStatusCodes: [Int] = []
     nonisolated(unsafe) private static var storedPayload = Data("{\"error\":\"MEMBERSHIP_NOT_AUTHORIZED\"}".utf8)
     nonisolated(unsafe) private static var storedRequestCount = 0
+    nonisolated(unsafe) private static var storedRequestBodies: [Data?] = []
     nonisolated(unsafe) private static var storedLastRequest: URLRequest?
     nonisolated(unsafe) private static var storedLastRequestBody: Data?
 
@@ -3462,11 +3904,31 @@ private final class TraceURLProtocol: URLProtocol {
         return storedLastRequestBody
     }
 
+    static var requestBodies: [Data?] {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedRequestBodies
+    }
+
     static func reset(statusCode: Int, payload: Data) {
         lock.lock()
         storedStatusCode = statusCode
+        storedStatusCodes = [statusCode]
         storedPayload = payload
         storedRequestCount = 0
+        storedRequestBodies = []
+        storedLastRequest = nil
+        storedLastRequestBody = nil
+        lock.unlock()
+    }
+
+    static func reset(statusCodes: [Int], payload: Data) {
+        lock.lock()
+        storedStatusCode = statusCodes.last ?? 403
+        storedStatusCodes = statusCodes.isEmpty ? [storedStatusCode] : statusCodes
+        storedPayload = payload
+        storedRequestCount = 0
+        storedRequestBodies = []
         storedLastRequest = nil
         storedLastRequestBody = nil
         lock.unlock()
@@ -3495,7 +3957,9 @@ private final class TraceURLProtocol: URLProtocol {
         Self.storedRequestCount += 1
         Self.storedLastRequest = request
         Self.storedLastRequestBody = Self.bodyData(for: request)
-        let statusCode = Self.storedStatusCode
+        Self.storedRequestBodies.append(Self.storedLastRequestBody)
+        let statusIndex = min(Self.storedRequestCount - 1, Self.storedStatusCodes.count - 1)
+        let statusCode = Self.storedStatusCodes.indices.contains(statusIndex) ? Self.storedStatusCodes[statusIndex] : Self.storedStatusCode
         let payload = Self.storedPayload
         Self.lock.unlock()
 
@@ -3707,5 +4171,40 @@ private final class AsyncCloudIdentity: DeviceProofSigner, AsyncDeviceProofSigne
     func signAsync(_ data: Data) async throws -> String {
         asyncSignCount += 1
         return "async-signature"
+    }
+}
+
+private extension WriterLeaseNoChangeObservationFactsV1 {
+    func reissuedForNoChangeClosure(requestId: String, nonce: String, issuedAt: String) -> Self {
+        Self(
+            organizationId: organizationId,
+            workspaceId: workspaceId,
+            sessionId: sessionId,
+            deviceId: deviceId,
+            intentId: intentId,
+            repositoryId: repositoryId,
+            goalId: goalId,
+            goalVersionId: goalVersionId,
+            repositoryBindingId: repositoryBindingId,
+            branch: branch,
+            head: head,
+            statusDigest: statusDigest,
+            worktreeIdentity: worktreeIdentity,
+            requestId: requestId,
+            nonce: nonce,
+            issuedAt: issuedAt,
+            engineeringExecutionJobId: engineeringExecutionJobId,
+            executionRunId: executionRunId,
+            writerLeaseId: writerLeaseId,
+            writerEpoch: writerEpoch,
+            writerFencingToken: writerFencingToken,
+            writerLeaseDigest: writerLeaseDigest,
+            expectedHead: expectedHead,
+            terminalProofDigest: terminalProofDigest,
+            terminalStatus: terminalStatus,
+            terminalChangedPathsDigest: terminalChangedPathsDigest,
+            terminalWorkspaceObservationDigest: terminalWorkspaceObservationDigest,
+            sourceStatus: sourceStatus,
+        )
     }
 }
