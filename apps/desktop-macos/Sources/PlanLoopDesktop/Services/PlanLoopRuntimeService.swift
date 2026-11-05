@@ -9,6 +9,7 @@ final class PlanLoopRuntimeService: ObservableObject {
     private let process = ManagedProcess()
     private let companionProcess = CompanionChildProcess()
     private let locator: BundleRuntimeLocator
+    var runtimeBundle: Bundle { locator.bundle }
     private let companionWorkspaceRoot: ManagedCompanionWorkspaceRoot
     private let environmentBuilder = RuntimeEnvironmentBuilder()
     private var healthTask: Task<Void, Never>?

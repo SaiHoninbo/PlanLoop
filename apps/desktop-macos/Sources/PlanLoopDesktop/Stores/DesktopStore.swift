@@ -661,7 +661,7 @@ final class DesktopStore: ObservableObject {
 
     func refreshMCPCompatibility() {
         desktopBuildIdentity = nil
-        let locator = BundleRuntimeLocator(bundle: .main)
+        let locator = BundleRuntimeLocator(bundle: runtimeService.runtimeBundle)
         guard let stagedArtifact = locator.readRuntimeResource(relativePath: "planloop-mcp/dist/index.js", maximumBytes: 128 * 1024 * 1024),
               let stagedLock = locator.readRuntimeResource(relativePath: "planloop-mcp/package-lock.json", maximumBytes: 8 * 1024 * 1024),
               let stagedPackage = locator.readRuntimeResource(relativePath: "planloop-mcp/package.json", maximumBytes: 1_048_576),
@@ -696,7 +696,7 @@ final class DesktopStore: ObservableObject {
             return
         }
         do {
-            let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+            let appVersion = runtimeService.runtimeBundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
             mcpCompatibilityState = try mcpCompatibilityService.observeRuntimeToolsList(data, appVersion: appVersion)
             if mcpCompatibilityState.compatibilityStatus != .compatible {
                 failMCPCompatibility("MCP compatibility artifact 未達到 frozen readonly contract，已 fail closed。")

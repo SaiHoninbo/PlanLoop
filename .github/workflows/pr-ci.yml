@@ -204,14 +204,98 @@ jobs:
         run: npm --prefix runtimes/codex-companion test
 
   desktop:
-    name: Desktop Swift contracts
+    name: Desktop Swift contracts and managed Companion chain
     runs-on: macos-15
     timeout-minutes: 20
     steps:
       - name: Check out pull request
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js for Companion build
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            packages/shared-contracts/package-lock.json
+            runtimes/codex-companion/package-lock.json
+
+      - name: Install and build Shared Contracts
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund --prefix packages/shared-contracts
+          npm --prefix packages/shared-contracts run build
+
+      - name: Install and build Companion
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund --prefix runtimes/codex-companion
+          npm --prefix runtimes/codex-companion run build
+
+      - name: Bind test inputs to checked-out source and build outputs
+        env:
+          SOURCE_ROOT: ${{ github.workspace }}
+        run: |
+          node --version
+          NODE_BINARY="$(node -p 'process.execPath')"
+          NODE_BINARY="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$NODE_BINARY")"
+          python3 - "$SOURCE_ROOT" "$NODE_BINARY" "$GITHUB_ENV" <<'PY'
+          import hashlib
+          import os
+          import pathlib
+          import sys
+
+          root = pathlib.Path(sys.argv[1]).resolve(strict=True)
+          node = pathlib.Path(sys.argv[2]).resolve(strict=True)
+          env_file = pathlib.Path(sys.argv[3])
+
+          def sha256(path):
+              return hashlib.sha256(path.read_bytes()).hexdigest()
+
+          def tree_digest(directory):
+              rows = []
+              for path in directory.rglob("*"):
+                  if path.is_symlink():
+                      raise SystemExit(f"unexpected symlink in test input tree: {path}")
+                  if path.is_file():
+                      rows.append((path.relative_to(directory).as_posix(), sha256(path)))
+                  elif not path.is_dir():
+                      raise SystemExit(f"unexpected special file in test input tree: {path}")
+              listing = "".join(f"{digest}  {name}\n" for name, digest in sorted(rows))
+              return hashlib.sha256(listing.encode()).hexdigest()
+
+          companion = root / "runtimes/codex-companion"
+          shared = root / "packages/shared-contracts"
+          values = {
+              "PLANLOOP_TEST_SOURCE_ROOT": str(root),
+              "PLANLOOP_TEST_NODE_BINARY": str(node),
+              "PLANLOOP_TEST_NODE_SHA256": sha256(node),
+              "PLANLOOP_TEST_COMPANION_SHA256": sha256(companion / "dist/src/companionProcess.js"),
+              "PLANLOOP_TEST_COMPANION_DIST_SHA256": tree_digest(companion / "dist/src"),
+              "PLANLOOP_TEST_COMPANION_PACKAGE_SHA256": sha256(companion / "package.json"),
+              "PLANLOOP_TEST_SHARED_DIST_SHA256": tree_digest(shared / "dist"),
+              "PLANLOOP_TEST_SHARED_PACKAGE_SHA256": sha256(shared / "package.json"),
+          }
+          with env_file.open("a", encoding="utf-8") as output:
+              for key, value in values.items():
+                  output.write(f"{key}={value}\n")
+          summary = pathlib.Path(os.environ["GITHUB_STEP_SUMMARY"])
+          with summary.open("a", encoding="utf-8") as output:
+              output.write("### Desktop isolated test inputs\n")
+              for key, value in values.items():
+                  output.write(f"- `{key}`: `{value}`\n")
+          PY
+
+      - name: Confirm dedicated runner port is free
+        run: |
+          if /usr/sbin/lsof -nP -iTCP:8888 -sTCP:LISTEN >/dev/null 2>&1; then
+            echo "Loopback port 8888 is already occupied; refusing to run the isolated managed-runtime suite." >&2
+            exit 1
+          fi
 
       - name: Run Desktop Swift tests
+        env:
+          PLANLOOP_ISOLATED_8888_TEST: "1"
         run: swift test --package-path apps/desktop-macos
 
   repository-integrity:
