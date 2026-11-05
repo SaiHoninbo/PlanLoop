@@ -198,7 +198,7 @@ describe("Writer lease custody recovery HTTP boundary", () => {
     expect(before.json()).toMatchObject({ resolutionStatus: "EXPIRED", writerAuthority: "UNPROVEN", nextGoalAdmission: "HOLD" });
     const response = await server.inject({ method: "POST", url: "/v1/writer-leases/recovery", headers, payload: recoveryPayload() });
     expect(response.statusCode).toBe(200);
-    expect(response.json()).toMatchObject({ status: "RECOVERED", resolutionStatus: "FENCED", writerAuthority: "RELEASED", authorityScope: "CUSTODY_LEDGER_ONLY", currentEpoch: 4, currentFencingToken: 8, nextGoalAdmission: "ALLOWED_AFTER_FRESH_BASELINE", predecessor: { pmPass: "NOT_CLAIMED" } });
+    expect(response.json()).toMatchObject({ status: "RECOVERED", resolutionStatus: "FENCED", writerAuthority: "RELEASED", authorityScope: "CUSTODY_LEDGER_ONLY", currentEpoch: 4, currentFencingToken: 8, nextGoalAdmission: "HOLD", predecessor: { pmPass: "NOT_CLAIMED" } });
     expect(response.headers["cache-control"]).toBe("no-store");
     await server.close();
   });

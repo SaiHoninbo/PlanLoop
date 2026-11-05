@@ -5,6 +5,7 @@ import { statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { SignJWT } from "jose";
+import { Prisma } from "@prisma/client";
 import { describe, expect, it } from "vitest";
 import { canonicalEngineeringWorkStatusObservationBytes, canonicalEngineeringWorkStatusObservationV2Bytes, canonicalExecutionAdmissionObservationV1Bytes, canonicalGoalVersionBytes, computeWriterLeaseDigest, engineeringIntentDigest, engineeringIntentToGoalContractPayloadV2, GOAL_CONTRACT_SCHEMA_VERSION_V2, type ExecutionAdmissionObservationV1ProofPayload, type GoalContractPayload, type EngineeringWorkStatusObservationV2ProofPayload } from "@planloop/shared-contracts";
 import { buildCloudApp } from "../src/app.js";
@@ -136,6 +137,12 @@ function persistence() {
         for (const [key, expected] of Object.entries(where)) {
           if (key === "status" && typeof expected === "object" && expected !== null && "in" in expected) {
             if (!(expected as any).in.includes(row.status)) return { count: 0 };
+          } else if (key === "terminalResult"
+            && typeof expected === "object"
+            && expected !== null
+            && "equals" in expected
+            && (expected as { equals?: unknown }).equals === Prisma.DbNull) {
+            if (row[key] !== null) return { count: 0 };
           } else if (row[key] !== expected) return { count: 0 };
         }
         Object.assign(row, data);
