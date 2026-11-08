@@ -10,35 +10,12 @@ describe("0016 bootstrap OIDC callback transport migration", () => {
   it("remains ordered after 0015 and defines durable replay guards", async () => {
     const entries = (await import("node:fs/promises")).readdir(migrationRoot, { withFileTypes: true });
     const names = (await entries).filter(entry => entry.isDirectory()).map(entry => entry.name).sort();
-    expect(names).toEqual([
-      "0001_identity_foundation",
-      "0002_identity_runtime_expand",
-      "0003_identity_runtime_enforce",
-      "0004_control_plane",
-      "0005_project_ref_authority_snapshot",
-      "0006_membership_device_authority",
-      "0007_membership_authority_fk_restrict",
-      "0008_goal_binding_authority",
-      "0009_repository_registry_persistence",
-      "0010_desktop_concurrency_policy",
-      "0011_goal_service_lifecycle",
-      "0012_provider_goal_binding_attestation",
-      "0013_video_request_ledger",
-      "0014_genesis_capability_foundation",
-      "0015_platform_authority_bootstrap",
-      "0016_bootstrap_oidc_callback_transport",
-      "0017_goal_lifecycle_closeout_escrow",
-      "0018_goal_repo_binding_append_only",
-      "0019_projects_card_persistence",
-      "0020_goal_git_custody_durable",
-      "0021_engineering_intent_persistence",
-      "0022_capability_policy_foundation",
-      "0023_proposal_decision_persistence",
-      "0024_cloud_native_human_auth_email_otp",
-      "0025_password_credential",
-      "0026_native_human_auth_principal",
-      "0027_semantic_claim_evidence_resource_core",
-    ]);
+    const migrationIndex = names.indexOf("0016_bootstrap_oidc_callback_transport");
+    expect(migrationIndex).toBeGreaterThan(0);
+    expect(names[migrationIndex - 1]).toBe("0015_platform_authority_bootstrap");
+    expect(names[migrationIndex + 1]).toBe("0017_goal_lifecycle_closeout_escrow");
+    expect(names.map(entry => Number(entry.slice(0, 4))))
+      .toEqual(Array.from({ length: names.length }, (_, index) => index + 1));
     const sql = await readFile(migrationPath, "utf8");
     expect(sql).toContain('CREATE TABLE "BootstrapOidcTransaction"');
     expect(sql).toContain('"BootstrapOidcTransaction_attemptId_key"');

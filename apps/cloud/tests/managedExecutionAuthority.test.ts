@@ -1,13 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { computeWriterLeaseDigest } from "@planloop/shared-contracts";
+import { candidateContentIdentityV1Digest, computePayloadDigest, computeWriterLeaseDigest } from "@planloop/shared-contracts";
 import { createManagedExecutionAuthority } from "../src/managedExecutionAuthority.js";
-import { InMemoryWriterLeaseCustodyStore } from "../src/writerLeaseRecoveryService.js";
+import { InMemoryWriterLeaseCustodyStore, recordWriterLeaseTerminal, type WriterLeaseIntegrationProofRequest } from "../src/writerLeaseRecoveryService.js";
 
 describe("managed execution Cloud authority port", () => {
-  it("reads the authoritative lease and records terminal release without a second store", async () => {
+  it("reads and releases the authoritative lease only with exact candidate and integration proof", async () => {
     const now = Date.now();
-    const organizationId = "org-managed-authority";
-    const workspaceId = "workspace-managed-authority";
+    const organizationId = "11111111-1111-4111-8111-111111111111";
+    const workspaceId = "22222222-2222-4222-8222-222222222222";
     const repositoryBindingId = "binding-managed-authority";
     const lease = {
       contractVersion: 1 as const,
@@ -15,7 +15,7 @@ describe("managed execution Cloud authority port", () => {
       leaseId: "lease-managed-authority",
       ownerId: "owner-managed-authority",
       repositoryBindingId,
-      executionRunId: "run-managed-authority",
+      executionRunId: "99999999-9999-4999-8999-999999999999",
       scopeDigest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       expectedHead: "596d4c567197159cf66e525292a3c659f05e0871",
       allowedRelativePaths: ["src"],
@@ -36,7 +36,85 @@ describe("managed execution Cloud authority port", () => {
     const fresh = await authority.read(binding);
     expect(fresh.custody.writerAuthority).toBe("ACTIVE");
     expect(fresh.custody.lease?.leaseId).toBe(lease.leaseId);
-    await authority.release(binding, { threadId: "thread-managed-authority", turnId: "turn-managed-authority", status: "completed" });
+
+    const threadId = "thread-managed-authority";
+    const turnId = "turn-managed-authority";
+    const status = "completed" as const;
+    const candidateBytes = Buffer.from("export const fixture = true;\n");
+    const candidatePatch = Buffer.from([
+      "diff --git a/src/feature.ts b/src/feature.ts",
+      "--- a/src/feature.ts",
+      "+++ b/src/feature.ts",
+      "@@ -1 +1 @@",
+      "-export const fixture = false;",
+      "+export const fixture = true;",
+      "",
+    ].join("\n"));
+    const candidateContentDigest = candidateContentIdentityV1Digest({
+      baselineCommit: lease.expectedHead,
+      binaryPatch: candidatePatch,
+      files: [{ path: "src/feature.ts", bytes: candidateBytes }],
+    });
+    const terminalProofDigest = computePayloadDigest({ threadId, turnId, status });
+    const changedPathsDigest = computePayloadDigest({ changedPaths: ["src/feature.ts"] });
+    const integrationProofRequest: WriterLeaseIntegrationProofRequest = {
+      organizationId,
+      workspaceId,
+      repositoryBindingId,
+      goalId: "33333333-3333-4333-8333-333333333333",
+      jobId: "44444444-4444-4444-8444-444444444444",
+      executionRunId: lease.executionRunId,
+      leaseId: lease.leaseId,
+      expectedEpoch: lease.epoch,
+      expectedFencingToken: lease.fencingToken,
+      expectedLeaseDigest: computeWriterLeaseDigest(lease),
+      terminalProofDigest,
+      candidateContentDigest,
+      integrationCustodyRevision: 1,
+    };
+    await recordWriterLeaseTerminal(store, {
+      organizationId,
+      workspaceId,
+      repositoryBindingId,
+      leaseId: lease.leaseId,
+      expectedEpoch: lease.epoch,
+      expectedFencingToken: lease.fencingToken,
+      expectedLeaseDigest: computeWriterLeaseDigest(lease),
+      terminalProofDigest,
+      canonicalHead: lease.expectedHead,
+      changedPathsDigest,
+      occurredAt: new Date(now).toISOString(),
+      terminalAt: new Date(now).toISOString(),
+      executionStatus: status,
+      candidateContentDigest,
+      now,
+    });
+    const integrationObservedAt = new Date().toISOString();
+    store.setIntegrationProofForTests({
+      organizationId,
+      workspaceId,
+      repositoryBindingId,
+      goalId: integrationProofRequest.goalId,
+      jobId: integrationProofRequest.jobId,
+      executionRunId: lease.executionRunId,
+      writerLeaseId: lease.leaseId,
+      writerEpoch: lease.epoch,
+      writerFencingToken: lease.fencingToken,
+      terminalProofDigest,
+      candidateContentDigest,
+      custodyId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      revision: integrationProofRequest.integrationCustodyRevision,
+      decisionDigest: "b".repeat(64),
+      observedAt: integrationObservedAt,
+    });
+
+    await authority.release(binding, {
+      threadId,
+      turnId,
+      status,
+      candidateContentDigest,
+      integrationProofRequest,
+    });
     const after = await authority.read(binding);
     expect(after.custody.writerAuthority).toBe("RELEASED");
     expect(after.custody.resolutionStatus).toBe("FENCED");

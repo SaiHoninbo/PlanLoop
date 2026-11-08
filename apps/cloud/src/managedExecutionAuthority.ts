@@ -2,6 +2,7 @@ import { computePayloadDigest, computeWriterLeaseDigest, type WriterLease } from
 import {
   readWriterLeaseCustody,
   releaseWriterLease,
+  type WriterLeaseIntegrationProofRequest,
   type WriterLeaseCustodyScope,
   type WriterLeaseCustodyStore,
 } from "./writerLeaseRecoveryService.js";
@@ -24,6 +25,14 @@ export interface ManagedExecutionAuthorityContext {
   scope: WriterLeaseCustodyScope;
   store: WriterLeaseCustodyStore;
   readRepository: () => Promise<ManagedExecutionRepositoryReadback>;
+}
+
+export interface ManagedExecutionReleaseProof {
+  threadId: string;
+  turnId: string;
+  status: "completed";
+  candidateContentDigest: string;
+  integrationProofRequest: WriterLeaseIntegrationProofRequest;
 }
 
 function leaseForCompanion(lease: WriterLease | null, authority: "ACTIVE" | "RELEASED" | "UNPROVEN") {
@@ -56,7 +65,7 @@ export function createManagedExecutionAuthority(context: ManagedExecutionAuthori
         },
       };
     },
-    async release(binding: ManagedExecutionBinding, proof: { threadId: string; turnId: string; status: string }) {
+    async release(binding: ManagedExecutionBinding, proof: ManagedExecutionReleaseProof) {
       const repository = await context.readRepository();
       const custody = await readWriterLeaseCustody(context.store, context.scope);
       if (!custody.lease || custody.lease.leaseId !== binding.leaseId) throw new Error("WRITER_RELEASE_BLOCKED: current Cloud lease is missing or changed.");
@@ -72,6 +81,9 @@ export function createManagedExecutionAuthority(context: ManagedExecutionAuthori
         terminalProofDigest,
         canonicalHead: repository.head,
         changedPathsDigest,
+        executionStatus: proof.status,
+        candidateContentDigest: proof.candidateContentDigest,
+        integrationProofRequest: proof.integrationProofRequest,
       });
     },
   };
