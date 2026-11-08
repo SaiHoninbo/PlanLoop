@@ -3811,7 +3811,9 @@ struct DesktopIdentityLifecycleServiceTests {
             tokenStore: try Self.boundTokenStore(organizationId: configuration.organizationId),
             cloudFactory: { _, _ in cloud },
             oauthFactory: { _ in MockLifecycleOAuth() },
-            heartbeatIntervalNanoseconds: 30_000_000_000,
+            // These tests drive queue refresh explicitly; a recurring
+            // heartbeat can race those assertions under CI suite parallelism.
+            heartbeatIntervalNanoseconds: 3_600_000_000_000,
         )
         service.start(configuration: configuration)
         do {
