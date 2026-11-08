@@ -13,7 +13,12 @@ struct DesktopIdentityLifecycleServiceTests {
     }
 
     private func persistedStages(from channel: LifecycleTraceFileChannel) throws -> [String] {
-        try String(contentsOf: channel.fileURL, encoding: .utf8)
+        if !FileManager.default.fileExists(atPath: channel.fileURL.path) {
+            let directoryExists = FileManager.default.fileExists(atPath: channel.directoryURL.path)
+            let entryCount = (try? FileManager.default.contentsOfDirectory(atPath: channel.directoryURL.path).count) ?? 0
+            print("TEST_DIAGNOSTIC lifecycle trace missing; directoryExists=\(directoryExists) entryCount=\(entryCount)")
+        }
+        return try String(contentsOf: channel.fileURL, encoding: .utf8)
             .split(separator: "\n")
             .compactMap { line in
                 let record = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any]
@@ -3997,8 +4002,18 @@ struct DesktopIdentityLifecycleServiceTests {
     }
 
     private func runGitFixture(_ arguments: [String]) throws -> Data {
-        let result = try GoalGitCustodyLocalGitProcessRunnerV1().run(arguments: arguments)
+        let commandIndex = arguments.firstIndex(of: "-C").map { $0 + 2 }
+        let subcommand = commandIndex.flatMap { arguments.indices.contains($0) ? arguments[$0] : nil } ?? "unknown"
+        let systemGitIsExecutable = FileManager.default.isExecutableFile(atPath: "/usr/bin/git")
+        let result: GoalGitCustodyLocalGitCommandResultV1
+        do {
+            result = try GoalGitCustodyLocalGitProcessRunnerV1().run(arguments: arguments)
+        } catch {
+            print("TEST_DIAGNOSTIC git fixture launch failed; subcommand=\(subcommand) systemGitExecutable=\(systemGitIsExecutable)")
+            throw error
+        }
         guard result.exitStatus == 0 else {
+            print("TEST_DIAGNOSTIC git fixture exited; subcommand=\(subcommand) status=\(result.exitStatus) systemGitExecutable=\(systemGitIsExecutable)")
             throw GoalGitCustodyLocalCommitAdapterV1Error.gitCommandFailed
         }
         return result.standardOutput
