@@ -621,6 +621,7 @@ describe("Engineering Work Status read-only API", () => {
       },
     });
     expect(persistedResult).toMatchObject({ id: pendingJob.id, executionRunId: admission.executionRunId, status: "COMPLETED" });
+    expect(persistedResult.terminalResult).toMatchObject({ candidateContentDigest });
 
     const repoLocalAuthorityPrisma = {
       $transaction: async (callback: (tx: any) => unknown) => callback({
@@ -759,11 +760,11 @@ describe("Engineering Work Status read-only API", () => {
           buildSummary,
           failureReason: null,
           terminalProofDigest,
-          candidateContentDigest,
           evidenceReference: `writer-lease-terminal:${admission.writerLease.leaseId}:${terminalProofDigest}`,
           terminalAt,
         },
       });
+      expect(readback?.data.executionJob.terminalResult).not.toHaveProperty("candidateContentDigest");
 
       const requiredCloudRequests = [
         "POST /v1/control-access/exchange",
