@@ -75,7 +75,7 @@ struct AcceptedCandidateEscrowLocalReadbackV1 {
         terminalContext: DesktopVerifiedTerminalExecutionContext,
         expectedCandidateContentDigest: String,
         expectedChangedPathsDigest: String,
-        consume: (AcceptedCandidateEscrowLocalCandidateV1, Data, [(path: String, bytes: Data)]) async throws -> T,
+        consume: @MainActor (AcceptedCandidateEscrowLocalCandidateV1, Data, [(path: String, bytes: Data)]) async throws -> T,
     ) async throws -> T {
         var bytes = try readBytes(rootURL: rootURL, terminalContext: terminalContext, expectedCandidateContentDigest: expectedCandidateContentDigest, expectedChangedPathsDigest: expectedChangedPathsDigest)
         defer { bytes.clear() }

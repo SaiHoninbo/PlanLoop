@@ -1376,7 +1376,8 @@ struct DesktopIdentityLifecycleServiceTests {
         let cloud = MockLifecycleCloud()
         cloud.readonlyCapabilityExpiryOffsets = [30, 300]
         cloud.readonlyCapabilityTokenOverrides = ["initial-capability-token", "replacement-capability-token"]
-        cloud.readonlyCapabilityIssueDelaysNanoseconds = [2: 250_000_000]
+        let (replacementGate, releaseReplacement) = AsyncStream<Void>.makeStream()
+        cloud.readonlyCapabilityIssueGates = [2: replacementGate]
         let service = DesktopIdentityLifecycleService(
             identity: FixedLifecycleIdentity(),
             tokenStore: try Self.boundTokenStore(),
@@ -1384,7 +1385,10 @@ struct DesktopIdentityLifecycleServiceTests {
             oauthFactory: { _ in MockLifecycleOAuth() },
             heartbeatIntervalNanoseconds: 10_000_000,
         )
-        defer { service.stop() }
+        defer {
+            releaseReplacement.finish()
+            service.stop()
+        }
 
         service.start(configuration: Self.configuration())
         try await waitUntil {
@@ -1405,6 +1409,7 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(retainedWhilePending.expiresAt == initialGrant.expiresAt)
         #expect(retainedWhilePending.expiresAt > Date())
 
+        _ = releaseReplacement.yield(())
         try await waitUntil {
             cloud.readonlyCapabilityIssueCompletedCount >= 2
                 && service.currentReadonlyCapabilityGrant()?.token == "replacement-capability-token"
@@ -4531,6 +4536,7 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
     var readonlyCapabilityExpiryOffsets: [TimeInterval] = []
     var readonlyCapabilityTokenOverrides: [String] = []
     var readonlyCapabilityIssueFailures: Set<Int> = []
+    var readonlyCapabilityIssueGates: [Int: AsyncStream<Void>] = [:]
     var readonlyCapabilityIssueDelaysNanoseconds: [Int: UInt64] = [:]
     var readonlyCapabilityIssueCompletedCount = 0
     var engineeringWorkStatusReadback: EngineeringWorkStatusCloudReadback?
@@ -4596,6 +4602,9 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
         readonlyCapabilityIssueCount += 1
         if readonlyCapabilityIssueFailures.contains(readonlyCapabilityIssueCount) {
             throw CloudDeviceClientError.invalidResponse
+        }
+        if let gate = readonlyCapabilityIssueGates[readonlyCapabilityIssueCount] {
+            for await _ in gate { break }
         }
         if let delay = readonlyCapabilityIssueDelaysNanoseconds[readonlyCapabilityIssueCount] {
             try await Task.sleep(nanoseconds: delay)
