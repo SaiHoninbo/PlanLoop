@@ -4013,10 +4013,61 @@ struct DesktopIdentityLifecycleServiceTests {
             throw error
         }
         guard result.exitStatus == 0 else {
-            print("TEST_DIAGNOSTIC git fixture exited; subcommand=\(subcommand) status=\(result.exitStatus) systemGitExecutable=\(systemGitIsExecutable)")
+            let retryDetail = subcommand == "init"
+                ? diagnosticGitFixtureFailure(arguments).map { " retryStatus=\($0.status) stderr=\($0.stderr)" } ?? ""
+                : ""
+            print("TEST_DIAGNOSTIC git fixture exited; subcommand=\(subcommand) status=\(result.exitStatus) systemGitExecutable=\(systemGitIsExecutable)\(retryDetail)")
             throw GoalGitCustodyLocalCommitAdapterV1Error.gitCommandFailed
         }
         return result.standardOutput
+    }
+
+    private func diagnosticGitFixtureFailure(_ arguments: [String]) -> (status: Int32, stderr: String)? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        process.arguments = [
+            "-c", "credential.helper=",
+            "-c", "core.askPass=/usr/bin/false",
+            "-c", "core.fsmonitor=false",
+        ] + arguments
+
+        var environment = ProcessInfo.processInfo.environment
+        environment["GIT_OPTIONAL_LOCKS"] = "0"
+        environment["GIT_TERMINAL_PROMPT"] = "0"
+        environment["GIT_CONFIG_NOSYSTEM"] = "1"
+        environment["GIT_CONFIG_GLOBAL"] = "/dev/null"
+        environment["GIT_ASKPASS"] = "/usr/bin/false"
+        environment["SSH_ASKPASS"] = "/usr/bin/false"
+        environment["GIT_SSH_COMMAND"] = "/usr/bin/ssh -F /dev/null -o BatchMode=yes -o IdentityAgent=none -o IdentitiesOnly=yes -o PubkeyAuthentication=no -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o GSSAPIAuthentication=no"
+        for key in Array(environment.keys) where key.hasPrefix("GIT_CONFIG_") && key != "GIT_CONFIG_NOSYSTEM" && key != "GIT_CONFIG_GLOBAL" {
+            environment.removeValue(forKey: key)
+        }
+        for key in ["GIT_TRACE", "GIT_TRACE_SETUP", "GIT_TRACE_PACKET", "GIT_CURL_VERBOSE"] {
+            environment.removeValue(forKey: key)
+        }
+        for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"] {
+            environment.removeValue(forKey: key)
+        }
+        process.environment = environment
+
+        let errorPipe = Pipe()
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = errorPipe
+        do {
+            try process.run()
+        } catch {
+            return nil
+        }
+        let errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        var stderr = String(decoding: errorData, as: UTF8.self)
+        if let changeDirectoryIndex = arguments.firstIndex(of: "-C"), arguments.indices.contains(changeDirectoryIndex + 1) {
+            stderr = stderr.replacingOccurrences(of: arguments[changeDirectoryIndex + 1], with: "[fixture]")
+        }
+        let argumentsText = stderr
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (process.terminationStatus, String(argumentsText.prefix(240)))
     }
 
     private func makePmAcceptanceReadback(
