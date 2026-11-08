@@ -468,7 +468,7 @@ struct CandidateBoundVerifierExecutionV1Tests {
     }
 
     @Test @MainActor
-    func exactCurrentCloudCandidateIntegrityEvidenceActivatesOnlyBoundedReuseAfterAcc35Review() async throws {
+    func exactCurrentCloudCandidateIntegrityEvidenceRemainsShadowAndRunsNormalQemu() async throws {
         let parent = temporaryDirectory("candidate-integrity-reuse")
         defer { try? FileManager.default.removeItem(at: parent) }
         let fixture = try makeProductFixture(parent: parent, entries: [CandidateVerifierEntryV1(path: "README.md", bytes: Data("candidate".utf8))])
@@ -504,18 +504,27 @@ struct CandidateBoundVerifierExecutionV1Tests {
         let shadowRun = try await fixture.product.verify(context: fixture.context, repository: fixture.repository,
             candidateBytesRoot: fixture.escrowRoot, scratchRoot: parent,
             readAuthority: { reads += 1; return reuseAuthority })
-        #expect(reads == 2)
-        #expect(shadowRun.executedResults.isEmpty)
+        #expect(reads == 3) // Initial, pre-review, and post-Normal authority reads.
+        #expect(shadowRun.executedResults.count == 1)
         #expect(shadowRun.proposedReuseEvidence.count == 1)
         #expect(shadowRun.proposedReuseEvidence.first?.obligationId == "candidate-obligation")
         #expect(shadowRun.proposedReuseEvidence.first?.candidateContentDigest == fixture.context.candidateContentDigest)
-        #expect(shadowRun.reusedEvidence.count == 1)
+        #expect(shadowRun.reusedEvidence.isEmpty)
+        let shadowResult = try #require(shadowRun.executedResults.first)
+        #expect(shadowResult.result.executionResult == completed.result.executionResult)
+        #expect(shadowResult.result.candidateContentDigest == completed.result.candidateContentDigest)
         #expect(shadowRun.reuseReviews.count == 1)
         #expect(shadowRun.reuseReviews.first?.semanticEquivalence == "EQUIVALENT")
         #expect(shadowRun.reuseReviews.first?.acc2Participation == "NOT_ACTIVATED")
-        #expect(shadowRun.reuseReviews.first?.activationDisposition == .eligible)
+        #expect(shadowRun.reuseReviews.first?.activationDisposition == .notProven)
         #expect(shadowRun.reuseReviews.first?.latencyDisposition == "NOT_PROVEN")
-        #expect(fixture.process.startCount == 1)
+        #expect(shadowRun.reuseReviews.first?.verificationQuality == "NOT_PROVEN")
+        #expect(shadowRun.reuseReviews.first?.regressionEscapeDisposition == "NOT_PROVEN")
+        #expect(shadowRun.reuseReviews.first?.falseFastPathAdmissionCount == nil)
+        #expect(shadowRun.reuseReviews.first?.falseEvidenceReuseCount == nil)
+        #expect(shadowRun.reuseReviews.first?.falseStrategyBlockCount == nil)
+        #expect(shadowRun.reuseReviews.first?.executionControl == "NONE")
+        #expect(fixture.process.startCount == 2)
     }
 
     @Test @MainActor
@@ -852,10 +861,11 @@ struct CandidateBoundVerifierExecutionV1Tests {
             })
         let reuseElapsedMs = (ProcessInfo.processInfo.systemUptime - reuseStarted) * 1_000
         let review = try #require(reused.reuseReviews.first)
-        #expect(reuseReads == 2) // initial read plus immediate pre-skip fresh read
-        #expect(reused.executedResults.isEmpty)
-        #expect(reused.reusedEvidence.count == 1)
-        #expect(reused.reusedEvidence[0].evidenceId == review.evidenceId)
+        #expect(reuseReads == 3) // Initial, pre-review, and post-Normal authority reads.
+        #expect(reused.executedResults.count == 1)
+        #expect(reused.reusedEvidence.isEmpty)
+        #expect(reused.proposedReuseEvidence.count == 1)
+        #expect(reused.proposedReuseEvidence[0].evidenceId == review.evidenceId)
         #expect(review.normalSemanticOutputs != nil && review.shadowSemanticOutputs != nil)
         #expect(review.semanticComparison.state == .equivalent)
         #expect(review.normalSemanticOutputs?.readyLaneSet == ["verifier:candidate-obligation"])
@@ -874,21 +884,21 @@ struct CandidateBoundVerifierExecutionV1Tests {
         #expect(reuseProof.candidateContentDigest == fixture.context.candidateContentDigest)
         #expect(reuseProof.currentCandidateContentDigest == reuseProof.candidateContentDigest)
         #expect(reuseProof.runtimeIdentityDigest == reuseProof.currentRuntimeIdentityDigest)
-        #expect(reuseProof.normalVerifierOutcome.status == "PASS")
-        #expect(!reuseProof.normalVerifierOutcome.necessaryNewEvidence)
         #expect(review.impactScopedVerification.disposition == "PROPOSED_EXACT_CANDIDATE_INTEGRITY_OMISSION")
         #expect(review.impactScopedVerification.proposedOmissions == [
             .init(verifierLaneId: "verifier:candidate-obligation", obligationIds: ["candidate-obligation"], evidenceId: review.evidenceId)
         ])
         #expect(review.evidenceCoverage == "AVAILABLE")
-        #expect(review.verificationQuality == "PASS")
-        #expect(review.regressionEscapeDisposition == "PASS")
+        #expect(review.verificationQuality == "NOT_PROVEN")
+        #expect(review.regressionEscapeDisposition == "NOT_PROVEN")
         #expect(review.latencyDisposition == "NOT_PROVEN")
         #expect(review.acc2Participation == "NOT_ACTIVATED")
-        #expect(review.falseStrategyBlockCount == 0)
-        #expect(review.activationDisposition == .eligible)
+        #expect(review.falseFastPathAdmissionCount == nil)
+        #expect(review.falseEvidenceReuseCount == nil)
+        #expect(review.falseStrategyBlockCount == nil)
+        #expect(review.activationDisposition == .notProven)
         #expect(review.executionControl == "NONE")
-        #expect(fixture.process.startCount == expectedFakeProcessStarts) // Reuse added no verifier execution.
+        #expect(fixture.process.startCount == expectedFakeProcessStarts * 2) // The shadow proposal did not suppress Normal QEMU.
 
         if expectedFakeProcessStarts == 0,
            let evidencePath = ProcessInfo.processInfo.environment["PLANLOOP_VERIFIER_RUNTIME_PRODUCT_REUSE_EVIDENCE_PATH"] {
@@ -896,7 +906,7 @@ struct CandidateBoundVerifierExecutionV1Tests {
             let evidenceCandidateDigest = try #require(fixture.context.candidateContentDigest)
             let evidence: [String: Any] = [
                 "schemaVersion": 1,
-                "claim": "REAL_LOCAL_PRODUCT_QEMU_NORMAL_AND_EXACT_CANDIDATE_REUSE",
+                "claim": "REAL_LOCAL_PRODUCT_QEMU_NORMAL_WITH_CANDIDATE_REUSE_SHADOW",
                 "authoritySource": "LOCAL_FIXTURE_NOT_LIVE_CLOUD",
                 "candidateContentDigest": evidenceCandidateDigest,
                 "runtimeIdentityDigest": reuseProof.runtimeIdentityDigest,
@@ -906,11 +916,11 @@ struct CandidateBoundVerifierExecutionV1Tests {
                     "productElapsedMs": Int(normalElapsedMs.rounded()),
                     "authorityReadbacks": normalReads,
                 ],
-                "reuse": [
-                    "qemuInvocationCount": 0,
-                    "zeroInvocationBasis": "Exact reusable evidence was returned with no executedResults; the product reuse branch continues before verifier execution.",
+                "shadowProposal": [
+                    "qemuInvocationCount": reused.executedResults.count,
                     "executedResultCount": reused.executedResults.count,
                     "reusedEvidenceCount": reused.reusedEvidence.count,
+                    "proposedReuseEvidenceCount": reused.proposedReuseEvidence.count,
                     "candidateIdentityMatched": reuseProof.currentCandidateContentDigest == reuseProof.candidateContentDigest,
                     "runtimeIdentityMatched": reuseProof.runtimeIdentityDigest == reuseProof.currentRuntimeIdentityDigest,
                     "semanticComparison": "EQUIVALENT",
@@ -920,9 +930,9 @@ struct CandidateBoundVerifierExecutionV1Tests {
                 "acc35": [
                     "verificationQuality": review.verificationQuality,
                     "regressionEscapeDisposition": review.regressionEscapeDisposition,
-                    "falseEvidenceReuseCountInSample": review.falseEvidenceReuseCount,
-                    "falseFastPathAdmissionCountInSample": review.falseFastPathAdmissionCount,
-                    "falseStrategyBlockCountInSample": review.falseStrategyBlockCount,
+                    "falseEvidenceReuseCountInSample": review.falseEvidenceReuseCount.map { $0 as Any } ?? NSNull(),
+                    "falseFastPathAdmissionCountInSample": review.falseFastPathAdmissionCount.map { $0 as Any } ?? NSNull(),
+                    "falseStrategyBlockCountInSample": review.falseStrategyBlockCount.map { $0 as Any } ?? NSNull(),
                     "authoritySemanticDriftCountInSample": review.semanticComparison.state == .equivalent ? 0 : 1,
                     "acc2Participation": review.acc2Participation,
                     "executionControl": review.executionControl,
@@ -987,7 +997,7 @@ struct CandidateBoundVerifierExecutionV1Tests {
     }
 
     @Test @MainActor
-    func authorityDriftImmediatelyBeforeSkipRunsQemuThenRejectsResult() async throws {
+    func authorityDriftBeforeReuseProposalRunsNormalQemuThenRejectsResult() async throws {
         let parent = temporaryDirectory("candidate-integrity-fast-path-authority-drift")
         defer { try? FileManager.default.removeItem(at: parent) }
         let fixture = try makeProductFixture(parent: parent, entries: [CandidateVerifierEntryV1(path: "README.md", bytes: Data("candidate".utf8))])
@@ -1017,8 +1027,8 @@ struct CandidateBoundVerifierExecutionV1Tests {
         } catch let error as CandidateBoundVerifierProductV1Error {
             #expect(error == .authorityMismatch)
         }
-        #expect(reads == 3) // initial, pre-skip, and post-Normal-run checks
-        #expect(fixture.process.startCount == 2) // drift fell back to Normal QEMU before rejecting
+        #expect(reads == 3) // initial, pre-review, and post-Normal-run checks
+        #expect(fixture.process.startCount == 2) // Normal QEMU ran before the changed authority rejected the result.
     }
 
     @Test @MainActor

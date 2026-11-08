@@ -76,16 +76,9 @@ struct CandidateIntegrityReuseProductReviewV1: Equatable, Sendable {
         let divergedOutputs: [String]
     }
 
-    struct NormalVerifierOutcome: Equatable, Sendable {
-        let status: String
-        let necessaryNewEvidence: Bool
-        let candidateContentDigest: String
-        let runtimeIdentityDigest: String
-        let sourceRefs: [String]
-    }
-
     /// ACC-3.5 candidate-only proof shape. This is a projection of the exact
     /// authenticated Cloud readback and the locally rechecked QEMU identity.
+    /// It contains no synthetic Normal outcome or independent quality result.
     struct CandidateReuseProof: Equatable, Sendable {
         let evidenceId: String
         let goalId: String
@@ -111,7 +104,6 @@ struct CandidateIntegrityReuseProductReviewV1: Equatable, Sendable {
         let currentRuntimeIdentityDigest: String
         let applicabilityDigest: String
         let freshnessExpiresAt: String
-        let normalVerifierOutcome: NormalVerifierOutcome
         let sourceRefs: [String]
     }
 
@@ -139,9 +131,10 @@ struct CandidateIntegrityReuseProductReviewV1: Equatable, Sendable {
     let acc2Participation: String
     let acc3Disposition: String
     let verificationQuality: String
-    let falseFastPathAdmissionCount: Int
-    let falseEvidenceReuseCount: Int
-    let falseStrategyBlockCount: Int
+    /// Nil means no independent product observation supports a count.
+    let falseFastPathAdmissionCount: Int?
+    let falseEvidenceReuseCount: Int?
+    let falseStrategyBlockCount: Int?
     let regressionEscapeDisposition: String
     let latencyDisposition: String
     let evidenceCoverage: String
@@ -199,24 +192,9 @@ struct CandidateIntegrityReuseProductReviewV1: Equatable, Sendable {
             comparison = SemanticComparison(state: .notComparable, divergedOutputs: [])
         }
         let acc3 = Self.projectImpactScopedVerification(proof: reuseProof)
-        let falseEvidenceReuseCount = reuseProof.map {
-            $0.normalVerifierOutcome.status == "PASS" && !$0.normalVerifierOutcome.necessaryNewEvidence ? 0 : 1
-        } ?? 0
-        let qualityPass = exactProof && candidateOnlyScope && reuseProof?.normalVerifierOutcome.status == "PASS"
-            && reuseProof?.currentCandidateContentDigest == context.candidateContentDigest
-            && reuseProof?.currentRuntimeIdentityDigest == reuseProof?.runtimeIdentityDigest
-        let regressionPass = exactProof && candidateOnlyScope && reuseProof != nil
-            && evidence.matches(authority: freshAuthority, criterion: criterion, now: now)
-            && evidence.candidateContentDigest == context.candidateContentDigest
-            && evidence.runtimeIdentity == currentRuntimeIdentity
-        let eligible = exactProof && candidateOnlyScope && reuseProof != nil
-            && acc3.proposedOmissions.count == 1
-            && comparison.state == .equivalent
-            && qualityPass && regressionPass && falseEvidenceReuseCount == 0
         let evidenceAvailable = exactProof && candidateOnlyScope && reuseProof != nil
             && acc3.proposedOmissions.count == 1
             && comparison.state != .notComparable
-        let activationDisposition: Disposition = eligible ? .eligible : (evidenceAvailable ? .ineligible : .notProven)
         let productSourceRefs = Self.productSourceRefs(evidenceId: evidence.evidenceId)
 
         return Self(
@@ -231,15 +209,17 @@ struct CandidateIntegrityReuseProductReviewV1: Equatable, Sendable {
             impactScopedVerification: acc3,
             acc2Participation: "NOT_ACTIVATED",
             acc3Disposition: acc3.disposition,
-            verificationQuality: qualityPass ? "PASS" : "NOT_PROVEN",
-            falseFastPathAdmissionCount: 0,
-            falseEvidenceReuseCount: falseEvidenceReuseCount,
-            falseStrategyBlockCount: 0,
-            regressionEscapeDisposition: regressionPass ? "PASS" : "NOT_PROVEN",
+            verificationQuality: "NOT_PROVEN",
+            falseFastPathAdmissionCount: nil,
+            falseEvidenceReuseCount: nil,
+            falseStrategyBlockCount: nil,
+            regressionEscapeDisposition: "NOT_PROVEN",
             latencyDisposition: "NOT_PROVEN",
-            evidenceCoverage: exactProof && candidateOnlyScope && reuseProof != nil ? "AVAILABLE" : "NOT_PROVEN",
+            evidenceCoverage: evidenceAvailable ? "AVAILABLE" : "NOT_PROVEN",
             sourceRefs: productSourceRefs,
-            activationDisposition: activationDisposition,
+            // Candidate evidence availability is not an independent product
+            // quality result and cannot establish fast-path eligibility.
+            activationDisposition: .notProven,
             executionControl: "NONE"
         )
     }
@@ -289,7 +269,6 @@ struct CandidateIntegrityReuseProductReviewV1: Equatable, Sendable {
     ) -> CandidateReuseProof? {
         guard let runtimeDigest = digest(runtimeIdentity) else { return nil }
         let laneId = "verifier:\(evidence.obligationId)"
-        let evidenceRef = "cloud:candidate-integrity-evidence:\(evidence.evidenceId)"
         let sourceRefs = productSourceRefs(evidenceId: evidence.evidenceId)
         return CandidateReuseProof(
             evidenceId: evidence.evidenceId,
@@ -316,13 +295,6 @@ struct CandidateIntegrityReuseProductReviewV1: Equatable, Sendable {
             currentRuntimeIdentityDigest: runtimeDigest,
             applicabilityDigest: evidence.applicabilityDigest,
             freshnessExpiresAt: evidence.freshnessExpiresAt,
-            normalVerifierOutcome: NormalVerifierOutcome(
-                status: "PASS",
-                necessaryNewEvidence: false,
-                candidateContentDigest: evidence.candidateContentDigest,
-                runtimeIdentityDigest: runtimeDigest,
-                sourceRefs: [evidenceRef],
-            ),
             sourceRefs: sourceRefs,
         )
     }
@@ -476,7 +448,6 @@ final class CandidateBoundVerifierProductV1 {
             )
             var results: [CandidateBoundVerifierProductResultV1] = []
             var pendingReuse: [(criterion: GoalAcceptanceCriterion, evidence: CandidateVerifierReusableCandidateIntegrityEvidenceV1, runtimeIdentity: CandidateIntegrityRuntimeIdentityV1)] = []
-            var reused: [CandidateVerifierReusableCandidateIntegrityEvidenceV1] = []
             var reviews: [CandidateIntegrityReuseProductReviewV1] = []
             for criterion in criteria {
                 try Task.checkCancellation()
@@ -497,8 +468,9 @@ final class CandidateBoundVerifierProductV1 {
                     // restricted to this exact Cloud-projected Candidate
                     // Integrity proof; no generic obligation mapping is used.
                     // ACC-2 strategy blocking is explicitly not activated.
-                    // Revalidate Cloud authority immediately before suppressing
-                    // QEMU; a missing/expired row falls through to normal QEMU.
+                    // Revalidate Cloud authority before recording a shadow
+                    // reuse proposal; a missing/expired row falls through to
+                    // the unchanged Normal QEMU execution below.
                     var currentAuthority: CandidateVerifierCloudAuthorityV1?
                     do {
                         let current = try await readAuthority()
@@ -523,10 +495,6 @@ final class CandidateBoundVerifierProductV1 {
                             now: Date(),
                         )
                         reviews.append(review)
-                        if review.activationDisposition == .eligible {
-                            reused.append(evidence)
-                            continue
-                        }
                     }
                 }
                 let result = try await self.execution.execute(candidate: candidate, registeredRepository: repository, scratchRoot: scratchRoot, verification: criterion.verification)
@@ -538,14 +506,6 @@ final class CandidateBoundVerifierProductV1 {
                     claimId: authority.proofObligationBindings?.first(where: { $0.obligationId.utf8.elementsEqual(criterion.criterionId.utf8) })?.claimId,
                     result: result,
                 ))
-            }
-            if results.isEmpty, reused.count == criteria.count {
-                return CandidateBoundVerifierProductRunV1(
-                    executedResults: [],
-                    proposedReuseEvidence: reused,
-                    reusedEvidence: reused,
-                    reuseReviews: reviews,
-                )
             }
             // The applicability projection is refreshed after normal QEMU
             // verification. Authority changes reject the whole product result.
@@ -570,7 +530,6 @@ final class CandidateBoundVerifierProductV1 {
                 refreshedAuthority = nil
             }
             var proposedReuse: [CandidateVerifierReusableCandidateIntegrityEvidenceV1] = []
-            proposedReuse.append(contentsOf: reused)
             for pending in pendingReuse where !proposedReuse.contains(where: { $0.evidenceId == pending.evidence.evidenceId }) {
                 let refreshed = refreshedAuthority.map { current in
                     (current.reusableCandidateIntegrityEvidence ?? []).filter {
@@ -589,7 +548,7 @@ final class CandidateBoundVerifierProductV1 {
             return CandidateBoundVerifierProductRunV1(
                 executedResults: results,
                 proposedReuseEvidence: proposedReuse,
-                reusedEvidence: reused,
+                reusedEvidence: [],
                 reuseReviews: reviews,
             )
         }

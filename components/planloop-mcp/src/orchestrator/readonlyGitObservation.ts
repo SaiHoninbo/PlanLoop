@@ -251,6 +251,25 @@ export function clearCapabilityProbeCacheForTests(): void { probeSuccessCache.cl
 export interface ProcessBudget { timeoutMs: number; stdoutBytes: number; stderrBytes: number; killGraceMs: number; }
 export const SCALAR_BUDGET: ProcessBudget = { timeoutMs: 5_000, stdoutBytes: 8 * 1024, stderrBytes: 64 * 1024, killGraceMs: 500 };
 export const PATH_SET_BUDGET: ProcessBudget = { timeoutMs: 15_000, stdoutBytes: 1024 * 1024, stderrBytes: 64 * 1024, killGraceMs: 500 };
+export const DEFAULT_GIT_STATUS_TIMEOUT_MS = 45_000;
+export const MIN_GIT_STATUS_TIMEOUT_MS = 5_000;
+export const MAX_GIT_STATUS_TIMEOUT_MS = 60_000;
+
+/** Read once at startup; invalid values fall back and valid values are bounded. */
+export function resolveGitStatusTimeoutMs(value: string | undefined): number {
+  const normalized = value?.trim();
+  if (!normalized || !/^[0-9]+$/u.test(normalized)) return DEFAULT_GIT_STATUS_TIMEOUT_MS;
+  const parsed = Number(normalized);
+  if (!Number.isSafeInteger(parsed)) return DEFAULT_GIT_STATUS_TIMEOUT_MS;
+  return Math.min(MAX_GIT_STATUS_TIMEOUT_MS, Math.max(MIN_GIT_STATUS_TIMEOUT_MS, parsed));
+}
+
+// Full untracked-path status measured 17.85s on SMBFS; reserve margin without
+// changing the separate path-set budgets used for unstaged and staged diffs.
+export const GIT_STATUS_BUDGET: ProcessBudget = {
+  ...PATH_SET_BUDGET,
+  timeoutMs: resolveGitStatusTimeoutMs(process.env.MCP_GIT_STATUS_TIMEOUT_MS),
+};
 export const FIXED_GIT_PREFIX = ["--no-pager", "--no-optional-locks", "--no-lazy-fetch", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"] as const;
 
 type SpawnGit = (executable: string, argv: readonly string[], options: { env: NodeJS.ProcessEnv }) => ChildProcess;
@@ -340,11 +359,14 @@ export async function readReadonlyGitValue(input: {
 }
 
 /**
- * Read only the bounded Git anchors needed to describe a source-read
- * observation.  The status bytes are hashed exactly as returned by Git; the
- * digest is an observation anchor, not a content revision.
+ * Read bounded Git anchors for a source-read observation when requested.
+ * Content-only callers retain the proven worktree identity but intentionally
+ * defer HEAD and full status; callers must keep that result PARTIAL.
  */
-export async function observeReadAnchors(rootPath: string): Promise<ReadObservationAnchors> {
+export async function observeReadAnchors(
+  rootPath: string,
+  options: { includeGitStatus?: boolean } = {},
+): Promise<ReadObservationAnchors> {
   const observedAt = new Date().toISOString();
   let canonicalRoot: string | null = null;
   let worktreeIdentity: ReadObservationAnchors["worktreeIdentity"] = {
@@ -367,6 +389,20 @@ export async function observeReadAnchors(rootPath: string): Promise<ReadObservat
     return { observedAt, headAnchor: null, statusDigest: null, observationId: null, observationCoherence: "NOT_PROVEN", worktreeIdentity };
   }
 
+  // Content reads prove file bytes and the containing worktree path without
+  // spawning HEAD or repository-wide status commands. Full Git state remains
+  // available through observeReadonlyGit and repo_git_snapshot_get.
+  if (options.includeGitStatus === false) {
+    return {
+      observedAt,
+      headAnchor: null,
+      statusDigest: null,
+      observationId: null,
+      observationCoherence: "PARTIAL",
+      worktreeIdentity,
+    };
+  }
+
   // Avoid spawning Git for ordinary non-repository roots.  A linked
   // worktree still has a `.git` entry (usually a file), so this remains a
   // conservative preflight rather than an authority decision.
@@ -379,7 +415,7 @@ export async function observeReadAnchors(rootPath: string): Promise<ReadObservat
   try {
     const [headBefore, status, headAfter] = await Promise.all([
       runGit(canonicalRoot, ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"], SCALAR_BUDGET),
-      runGit(canonicalRoot, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], PATH_SET_BUDGET),
+      runGit(canonicalRoot, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], GIT_STATUS_BUDGET),
       runGit(canonicalRoot, ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"], SCALAR_BUDGET),
     ]);
     const headBeforeValue = validScalar(headBefore);
@@ -471,7 +507,7 @@ export async function observeReadonlyGit(input: { rootPath: string; comparisonRe
   const refArgs=["rev-parse","--verify","--end-of-options",`${input.comparisonRef}^{commit}`] as const;
   const [branch,headBefore,comparisonBeforeRaw,statusBase,unstagedBase,stagedBase]=await Promise.all([
     runGit(rootPath,["branch","--show-current"],SCALAR_BUDGET),runGit(rootPath,["rev-parse","--verify","--end-of-options","HEAD^{commit}"],SCALAR_BUDGET),runGit(rootPath,refArgs,SCALAR_BUDGET),
-    runGit(rootPath,["status","--porcelain=v1","-z","--untracked-files=all"],PATH_SET_BUDGET),runGit(rootPath,["diff","--no-ext-diff","--no-textconv","--no-color","--name-status","-z"],PATH_SET_BUDGET),runGit(rootPath,["diff","--cached","--no-ext-diff","--no-textconv","--no-color","--name-status","-z"],PATH_SET_BUDGET),
+    runGit(rootPath,["status","--porcelain=v1","-z","--untracked-files=all"],GIT_STATUS_BUDGET),runGit(rootPath,["diff","--no-ext-diff","--no-textconv","--no-color","--name-status","-z"],PATH_SET_BUDGET),runGit(rootPath,["diff","--cached","--no-ext-diff","--no-textconv","--no-color","--name-status","-z"],PATH_SET_BUDGET),
   ]);
   const [headAfter,comparisonAfterRaw,relationship]=await Promise.all([
     runGit(rootPath,["rev-parse","--verify","--end-of-options","HEAD^{commit}"],SCALAR_BUDGET),

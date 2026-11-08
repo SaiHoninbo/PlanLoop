@@ -11,9 +11,13 @@ import {
   acceptsNativeGitBinaryHeader,
   clearCapabilityProbeCacheForTests,
   ensureGitCapability,
+  GIT_STATUS_BUDGET,
+  observeReadAnchors,
   observeReadonlyGit,
+  PATH_SET_BUDGET,
   REMOVED_GIT_ENVIRONMENT_NAMES,
   runBoundedProcess,
+  resolveGitStatusTimeoutMs,
   parseNameStatusZ,
   parsePorcelainStatusV1Z,
   sanitizedEnvironment,
@@ -117,7 +121,58 @@ test("bounded runner preserves stdout-first limit and independent stderr fact", 
 
 test("bounded runner times out and never exposes semantic output", async () => {
   const result=await runBoundedProcess({executable:process.execPath,argv:["-e","setTimeout(()=>{},1000)"],env:process.env,budget:{timeoutMs:20,stdoutBytes:64,stderrBytes:64,killGraceMs:20}});
-  assert.equal(result.primaryOutcome,"TIMED_OUT"); assert.equal(result.timeoutTriggered,true); assert.equal(result.semanticOutputUsable,false);
+  assert.equal(result.primaryOutcome,"TIMED_OUT"); assert.equal(result.semanticOutcome,"COMMAND_TIMED_OUT");
+  assert.equal(result.timeoutTriggered,true); assert.equal(result.semanticOutputUsable,false);
+});
+
+test("full Git status timeout is startup-configurable and bounded", () => {
+  assert.equal(resolveGitStatusTimeoutMs(undefined),45_000);
+  assert.equal(resolveGitStatusTimeoutMs("25000"),25_000);
+  assert.equal(resolveGitStatusTimeoutMs("1000"),5_000);
+  assert.equal(resolveGitStatusTimeoutMs("90000"),60_000);
+  assert.equal(resolveGitStatusTimeoutMs("invalid"),45_000);
+  assert.equal(GIT_STATUS_BUDGET.timeoutMs,resolveGitStatusTimeoutMs(process.env.MCP_GIT_STATUS_TIMEOUT_MS));
+  assert.equal(PATH_SET_BUDGET.timeoutMs,15_000);
+});
+
+test("content-only read anchors stay partial when Git status is omitted", async () => {
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), "readonly-git-content-anchor-"));
+  try {
+    const anchor = await observeReadAnchors(temp, { includeGitStatus: false });
+    assert.equal(anchor.worktreeIdentity.status, "PROVEN");
+    assert.equal(anchor.headAnchor, null);
+    assert.equal(anchor.statusDigest, null);
+    assert.equal(anchor.observationCoherence, "PARTIAL");
+  } finally {
+    await fs.rm(temp, { recursive: true, force: true });
+  }
+});
+
+test("full readonly Git snapshot still returns all untracked status records", async () => {
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), "readonly-git-full-snapshot-"));
+  try {
+    const repo = path.join(temp, "repo");
+    await fs.mkdir(repo);
+    await execFile("git", ["init", "-b", "main"], { cwd: repo });
+    await execFile("git", ["config", "user.name", "Test"], { cwd: repo });
+    await execFile("git", ["config", "user.email", "test@example.com"], { cwd: repo });
+    await fs.writeFile(path.join(repo, "tracked.txt"), "tracked\n");
+    await execFile("git", ["add", "tracked.txt"], { cwd: repo });
+    await execFile("git", ["commit", "-m", "initial"], { cwd: repo });
+    await fs.writeFile(path.join(repo, "untracked.txt"), "untracked\n");
+
+    const contentAnchor = await observeReadAnchors(repo, { includeGitStatus: false });
+    const snapshot = await observeReadonlyGit({ rootPath: repo, comparisonRef: "HEAD" });
+    assert.equal(contentAnchor.observationCoherence, "PARTIAL");
+    assert.equal(contentAnchor.statusDigest, null);
+    assert.equal(snapshot.completeness, "COMPLETE");
+    assert.equal(snapshot.cleanliness, "DIRTY");
+    assert.ok(snapshot.status.records?.some(record =>
+      record.indexStatus === "?" && record.worktreeStatus === "?" && record.pathBytes.toString("utf8") === "untracked.txt",
+    ));
+  } finally {
+    await fs.rm(temp, { recursive: true, force: true });
+  }
 });
 
 test("bounded runner preserves stderr-first terminal cause", async () => {

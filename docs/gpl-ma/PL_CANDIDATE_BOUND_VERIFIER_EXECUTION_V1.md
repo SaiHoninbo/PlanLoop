@@ -92,18 +92,29 @@ remain non-executable: absent explicit bindings still produce
 ## Deliberate proof ceiling
 
 This phase does not download, install, package, update, or distribute QEMU or
-guest images. It does not create a Cloud evidence producer, enable ACC-2 or
-ACC-3 reduction, activate a fast path, or touch Custody, schema, dependencies,
-push, deploy, or production state. If the required QEMU or guest image is not
+guest images. It does not enable ACC-2 or general ACC-3 reduction, activate a
+fast path, or touch Custody, schema, dependencies, push, deploy, or production
+state. The current local source contains a Desktop caller and a Cloud
+Candidate Integrity Evidence producer/readback path. The producer requires an
+approved runtime configuration and signed Desktop proof; source wiring does
+not establish a live Cloud write or receipt.
+If the required QEMU or guest image is not
 already present in the product bundle with the exact packaging-owned digest, the runtime lane remains
 blocked at `RUNTIME_DISTRIBUTION_MATERIAL_GATE`.
 
-The formal caller and Cloud GET are source-wired, with local HTTP injection,
-source-mapped type checking, isolated Git/E1 and mocked QEMU regression tests.
-No authenticated live Cloud join, approved packaged QEMU/image, bootable guest,
-real product execution, TEST Evidence production, ACC evidence reuse, device
-signing, Custody POST, or production result is claimed. No runtime artifacts
-are installed by this phase. Missing package artifacts fail before candidate
+The candidate review retains exact evidence as a shadow reuse proposal. It
+does not suppress Normal QEMU execution. The review reports
+activationDisposition = NOT_PROVEN and executionControl = NONE; candidate
+evidence availability alone does not establish reuse quality, regression
+safety, or an ACC Fast Path. Candidate Integrity proof does not create general
+product TEST Evidence.
+
+The Desktop caller and Cloud GET/POST routes are source-wired, with fixture
+coverage for HTTP, authority, E1, and mocked QEMU behavior. No authenticated
+live Cloud join, approved packaged QEMU/image, bootable guest, real product
+execution, live Candidate Integrity receipt, general TEST Evidence production,
+Custody POST, or production result is claimed. No runtime artifacts are
+installed by this phase. Missing package artifacts fail before candidate
 materialization. Fixture PASS cannot promote product runtime proof.
 
 The canonical Cloud workspace typecheck resolves an incomplete installed

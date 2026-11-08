@@ -210,6 +210,10 @@ existing public connector.
 - absolute paths, traversal, symlink escape, binary reads, oversize output, and
   credential leaves fail closed.
 - search and directory traversal have global work/output budgets.
+- Full Git status enumerates all untracked paths. Its startup timeout may be
+  configured with MCP_GIT_STATUS_TIMEOUT_MS (default 45000 ms, bounded to
+  5000–60000 ms); timeout outcomes remain explicit in command_status. Diff
+  path-set budgets remain unchanged.
 - accepted `.mcp-runtime` PM evidence remains readable, while exact credential
   leaves such as tunnel-token files remain denied.
 
