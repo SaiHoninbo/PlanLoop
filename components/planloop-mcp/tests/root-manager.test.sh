@@ -136,4 +136,22 @@ if [[ -e "$MISSING_CONFIG" ]]; then
   exit 1
 fi
 
+# A directory read scope is a Root, but is not a Git repository. Keep the
+# manager's Root listing label accurate when it displays D15 entries.
+WORKTREES_ROOT="$TEMP_DIR/Worktrees"
+WORKTREES_CONFIG="$TEMP_DIR/worktrees-roots.conf"
+WORKTREES_OUTPUT="$TEMP_DIR/worktrees-roots-output.txt"
+mkdir -p "$WORKTREES_ROOT"
+printf 'worktrees=%s\n' "$WORKTREES_ROOT" > "$WORKTREES_CONFIG"
+MCP_ROOT_MANAGER_SOURCE_ONLY=1 MCP_ROOTS_FILE="$WORKTREES_CONFIG" bash -c '
+  source "$1"
+  list_roots
+' bash "$MANAGER" > "$WORKTREES_OUTPUT"
+grep -q '目前 Root 清單：' "$WORKTREES_OUTPUT"
+grep -Fq "worktrees -> $WORKTREES_ROOT" "$WORKTREES_OUTPUT"
+if grep -q '目前 repo 清單：' "$WORKTREES_OUTPUT"; then
+  echo "Root listing must not label a Directory Read Scope as a Git repository list." >&2
+  exit 1
+fi
+
 echo "root manager authority model test passed."
