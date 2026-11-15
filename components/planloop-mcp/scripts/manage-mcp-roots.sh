@@ -153,7 +153,7 @@ load_roots() {
 
 list_roots() {
   load_roots
-  echo "目前 repo 清單："
+  echo "目前 Root 清單："
   if [[ "${#ROOT_ALIASES[@]}" -eq 0 ]]; then
     echo "(空)"
   else
