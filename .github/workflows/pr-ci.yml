@@ -111,6 +111,23 @@ jobs:
     name: Cloud contracts and canonical migrations
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: planloop_test
+          POSTGRES_PASSWORD: planloop_test
+          POSTGRES_DB: planloop_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U planloop_test -d planloop_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgresql://planloop_test:planloop_test@localhost:5432/planloop_test
+      TEST_DATABASE_URL: postgresql://planloop_test:planloop_test@localhost:5432/planloop_test
     steps:
       - name: Check out pull request
         uses: actions/checkout@v4
@@ -157,11 +174,15 @@ jobs:
 
       - name: Validate Prisma schema
         env:
-          DATABASE_URL: postgresql://planloop:planloop@localhost:5432/planloop
+          DATABASE_URL: postgresql://planloop_test:planloop_test@localhost:5432/planloop_test
         run: npm --prefix apps/cloud run prisma:validate
 
-      - name: Run Cloud regression and capability-policy tests
-        run: npm --prefix apps/cloud test
+      - name: Apply canonical migrations to the isolated PostgreSQL service
+        run: npm --prefix apps/cloud run prisma:migrate:deploy
+
+      - name: Run Cloud and PostgreSQL integration tests
+        # Several Prisma integration fixtures truncate shared tables. Keep DB-backed test files sequential.
+        run: npm --prefix apps/cloud test -- --no-file-parallelism
 
       - name: Guard canonical migration lineage
         run: |

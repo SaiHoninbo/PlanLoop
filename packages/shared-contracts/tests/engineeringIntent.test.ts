@@ -2,15 +2,19 @@ import { describe, expect, it } from "vitest";
 import {
   ENGINEERING_INTENT_KIND,
   ENGINEERING_INTENT_VERSION,
+  ENGINEERING_INTENT_VERSION_V3,
   PM_OPERATING_CONTRACT,
   buildEngineeringReadonlyConsultRequest,
+  createGoalContinuationSuccessorIntentV3,
   engineeringIntentDigest,
   engineeringIntentToGoalContractPayload,
+  engineeringIntentToGoalContractPayloadV2,
   getPmOperatingContract,
   isEngineeringIntentReady,
   parseEngineeringIntent,
   parseEngineeringIntentByVersion,
   parseEngineeringIntentV2,
+  parseEngineeringIntentV3,
   parseEngineeringReadonlyConsultReadback,
   parseEngineeringReadonlyConsultRequest,
   parsePmOperatingContract,
@@ -20,6 +24,11 @@ import {
   validateEngineeringIntentRevision,
   type EngineeringIntent,
 } from "../src/engineeringIntent.js";
+import {
+  createGoalContinuationSuccessorLineageV1,
+  disabledGoalContinuationSuccessorAuthorizationV1,
+  goalContinuationSuccessorAuthorizationDigestV1,
+} from "../src/goalContinuationSuccessorV1.js";
 
 const criterion = {
   criterionId: "criterion-1",
@@ -309,5 +318,85 @@ describe("PM operating contract and Engineering Intent", () => {
     expect(() => validateEngineeringIntentRevision(previous, upgraded)).not.toThrow();
     const downgrade = intent({ revisionIdentity: { revisionId: "revision-3-v1", revisionNumber: 3, reason: "VERIFICATION_GAP" } });
     expect(() => validateEngineeringIntentRevision(upgraded, downgrade)).toThrow(/downgrade/i);
+  });
+
+  it("binds a V3 successor Intent to its Cloud lineage while preserving the exact root GoalVersion contract", () => {
+    const rootV2 = parseEngineeringIntentV2({
+      ...intent(),
+      version: 2,
+      semanticRequirements: [{ semanticId: "goal.invariant", statement: "The accepted Goal remains unchanged.", semanticClass: "INVARIANT", closureBlocking: true }],
+    });
+    expect(engineeringIntentToGoalContractPayloadV2(rootV2).verificationPolicy).not.toHaveProperty("successorExecutionV1");
+    const successorExecutionV1 = {
+      contractVersion: 1 as const,
+      mode: "SAME_GOAL_BOUNDED" as const,
+      expiresAt: "2026-12-01T00:00:00.000Z",
+      maxSuccessorJobs: 8,
+      allowedCapabilities: ["AUTO_REPAIR", "LOCAL_SOURCE_WRITE", "TEST_BUILD"],
+    };
+    const root = parseEngineeringIntentV3({ ...rootV2, version: ENGINEERING_INTENT_VERSION_V3, successorExecutionV1 });
+    const lineage = createGoalContinuationSuccessorLineageV1({
+      rootIntentId: root.intentId,
+      rootIntentRevisionId: root.revisionIdentity.revisionId,
+      rootIntentPayloadDigest: engineeringIntentDigest(root),
+      predecessorJobId: "job-predecessor",
+      predecessorRunId: "run-predecessor",
+      predecessorTerminalProofDigest: "b".repeat(64),
+      goalId: "goal-1",
+      goalVersionId: "goal-version-1",
+      goalVersionDigest: "c".repeat(64),
+      repositoryId: "repository-1",
+      repositoryBindingId: "binding-1",
+      authorityRevision: 7,
+      executionScopeApprovalId: "scope-approval-1",
+      scopeDigest: "d".repeat(64),
+      authorizationDigest: goalContinuationSuccessorAuthorizationDigestV1(successorExecutionV1),
+      sourceGraphDigest: "a".repeat(64),
+      dispatchPlan: [{ laneId: "verify:goal", mode: "VERIFIER", strategyId: "strategy:verify", dependencies: [], scope: ["src"], requiredCapabilities: ["INDEPENDENT_VERIFIER", "LOCAL_REPO_READONLY"], materialGate: false }],
+    });
+    expect(engineeringIntentToGoalContractPayloadV2(root).verificationPolicy.successorExecutionV1).toEqual(successorExecutionV1);
+    const successor = createGoalContinuationSuccessorIntentV3(root, lineage);
+
+    expect(successor.successorV1).toEqual(lineage);
+    expect(parseEngineeringIntentByVersion(JSON.parse(JSON.stringify(successor)))).toEqual(successor);
+    expect(() => parseEngineeringIntentV2(successor)).toThrow();
+    expect(engineeringIntentToGoalContractPayloadV2(successor)).toEqual(engineeringIntentToGoalContractPayloadV2(root));
+    expect(() => parseEngineeringIntentV3({ ...successor, successorV1: { ...lineage, rootIntentId: "different-root" } })).toThrow();
+    expect(successor.revisionIdentity.revisionId).toBe(`successor-revision-v1-${lineage.dispatchDigest}`);
+  });
+
+  it("does not let a V3 lineage activate a disabled GoalVersion grant", () => {
+    const rootV2 = parseEngineeringIntentV2({
+      ...intent(),
+      version: 2,
+      semanticRequirements: [{ semanticId: "goal.invariant", statement: "The root contract remains fixed.", semanticClass: "INVARIANT", closureBlocking: true }],
+    });
+    const disabled = disabledGoalContinuationSuccessorAuthorizationV1();
+    const root = parseEngineeringIntentV3({ ...rootV2, version: ENGINEERING_INTENT_VERSION_V3, successorExecutionV1: disabled });
+    const lineage = createGoalContinuationSuccessorLineageV1({
+      rootIntentId: root.intentId,
+      rootIntentRevisionId: root.revisionIdentity.revisionId,
+      rootIntentPayloadDigest: engineeringIntentDigest(root),
+      predecessorJobId: "job-predecessor",
+      predecessorRunId: "run-predecessor",
+      predecessorTerminalProofDigest: "b".repeat(64),
+      goalId: "goal-1",
+      goalVersionId: "goal-version-1",
+      goalVersionDigest: "c".repeat(64),
+      repositoryId: "repository-1",
+      repositoryBindingId: "binding-1",
+      authorityRevision: 7,
+      executionScopeApprovalId: "scope-approval-1",
+      scopeDigest: "d".repeat(64),
+      authorizationDigest: goalContinuationSuccessorAuthorizationDigestV1(disabled),
+      sourceGraphDigest: "a".repeat(64),
+      dispatchPlan: [{ laneId: "verify:goal", mode: "VERIFIER", strategyId: "strategy:verify", dependencies: [], scope: ["src"], requiredCapabilities: ["INDEPENDENT_VERIFIER", "LOCAL_REPO_READONLY"], materialGate: false }],
+    });
+    expect(() => parseEngineeringIntentV3({
+      ...root,
+      intentId: lineage.successorIntentId,
+      revisionIdentity: { revisionId: "successor-revision-1", revisionNumber: 1, reason: "VERIFICATION_GAP" },
+      successorV1: lineage,
+    })).toThrow(/enabled GoalVersion authorization/);
   });
 });

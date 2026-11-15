@@ -12,8 +12,15 @@ const schemaPath = join(cloudDir, "prisma", "schema.prisma");
 describe("0027 semantic Claim/Evidence/Resource core migration", () => {
   it("is the additive migration after the frozen 0026 lineage", () => {
     const migrations = readdirSync(migrationsDir).filter((entry) => /^\d{4}_/.test(entry)).sort();
-    expect(migrations.at(-2)).toBe("0026_native_human_auth_principal");
-    expect(migrations.at(-1)).toBe("0027_semantic_claim_evidence_resource_core");
+    const migrationIndex = migrations.indexOf("0027_semantic_claim_evidence_resource_core");
+    expect(migrationIndex).toBeGreaterThan(0);
+    expect(migrations.slice(migrationIndex - 1, migrationIndex + 2)).toEqual([
+      "0026_native_human_auth_principal",
+      "0027_semantic_claim_evidence_resource_core",
+      "0028_execution_scope_approval_version",
+    ]);
+    const versions = migrations.map(entry => Number(entry.slice(0, 4)));
+    expect(versions).toEqual(Array.from({ length: versions.length }, (_, index) => index + 1));
   });
 
   it("persists only bounded semantic metadata and append-only facts", () => {

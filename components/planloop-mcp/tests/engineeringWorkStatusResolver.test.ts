@@ -92,3 +92,24 @@ test("engineering work status fails closed when the fresh-session context is amb
   assert.equal(result.structuredContent.errors[0].code, "AMBIGUOUS");
   assert.equal(statusCalls, 0);
 });
+
+test("engineering work status reports missing local authority prerequisites separately", async () => {
+  const cases = [
+    { name: "authority context", ctx: { ...context(), authority: undefined }, clientAvailable: true, expected: "ENGINEERING_WORK_STATUS_AUTHORITY_CONTEXT_UNAVAILABLE" },
+    { name: "capability token", ctx: { ...context(), capabilityToken: undefined }, clientAvailable: true, expected: "ENGINEERING_WORK_STATUS_CAPABILITY_UNAVAILABLE" },
+    { name: "client", ctx: context(), clientAvailable: false, expected: "ENGINEERING_WORK_STATUS_CLIENT_UNAVAILABLE" },
+  ];
+
+  for (const row of cases) {
+    let handler: ((input: Record<string, unknown>) => Promise<any>) | undefined;
+    let statusCalls = 0;
+    const server = { registerTool(_name: string, _definition: unknown, callback: (input: Record<string, unknown>) => Promise<any>) { handler = callback; } };
+    const client = row.clientAvailable ? { getEngineeringWorkStatus: async () => { statusCalls += 1; return statusReadback(); } } : undefined;
+    registerEngineeringWorkStatusTool(server as never, row.ctx as any, client as never);
+    assert.ok(handler, row.name);
+    const result = await handler!({ repository_alias: "planloop", intent_id: "intent-unique" });
+    assert.equal(result.isError, true, row.name);
+    assert.equal(result.structuredContent.errors[0].code, row.expected, row.name);
+    assert.equal(statusCalls, 0, `${row.name} failure must occur before the Cloud readback call`);
+  }
+});

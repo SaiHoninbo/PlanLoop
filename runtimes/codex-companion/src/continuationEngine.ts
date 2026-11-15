@@ -28,6 +28,10 @@ import {
   observeContinuationImpactScopedVerificationShadowV1,
   type ContinuationImpactScopedVerificationInputV1,
 } from "./continuationImpactScopedVerificationShadowV1.js";
+import {
+  validatePersistedExecutorIdentityEvidenceV1,
+  type PersistedExecutorIdentityEvidenceV1,
+} from "./orphanDispositionEvidence.js";
 export type { ContinuationImpactScopedVerificationInputV1 } from "./continuationImpactScopedVerificationShadowV1.js";
 
 /**
@@ -233,6 +237,8 @@ export interface ContinuationLane {
   status: LaneStatus;
   dependencies: readonly string[];
   scope: readonly string[];
+  /** Stable ACC-2 identity emitted by the versioned Goal DAG compiler. */
+  semanticStrategyIdV1?: string;
   requiredCapabilities?: readonly ContinuationCapability[];
   repairable?: boolean;
   materialGate?: boolean;
@@ -299,7 +305,7 @@ export interface ContinuationEvaluation {
 }
 
 export interface ContinuationCheckpoint {
-  checkpointVersion: typeof CONTINUATION_ENGINE_CONTRACT_VERSION;
+  checkpointVersion: typeof CONTINUATION_ENGINE_CONTRACT_VERSION | 2;
   goalId: string;
   repositoryId: string;
   authorityRecordId: string;
@@ -309,6 +315,8 @@ export interface ContinuationCheckpoint {
   updatedAt: string;
   materialAuthorization?: MaterialAuthorizationGrant | null;
   executionResilience?: ExecutionResilienceState | null;
+  /** Versioned process identity evidence; observational only, never execution authority. */
+  executorEvidence?: PersistedExecutorIdentityEvidenceV1 | null;
 }
 
 export interface LaneRunResult {
@@ -326,6 +334,8 @@ export interface ContinuationCoordinatorInput {
   operation?: ContinuationOperation;
   successor?: SuccessorCandidate | null;
   executionResilience?: ExecutionResilienceState | null;
+  /** Same-checkpoint executor identity evidence; observational only. */
+  executorEvidence?: PersistedExecutorIdentityEvidenceV1 | null;
   /** Optional ACC-1 comparison inputs are projections only and never enter evaluation/checkpoints. */
   accelerationV1?: ContinuationAccelerationInputV1;
   /** ACC-2 is an optional observation sidecar, never governance or checkpoint state. */
@@ -669,7 +679,7 @@ function requiredKeys(value: Record<string, unknown>, required: readonly string[
 
 const AUTHORITY_KEYS = ["contractVersion", "recordId", "goalId", "workspaceId", "repositoryId", "approvedScope", "allowedCapabilities", "authorityRevision", "approvedBy", "approvalEvidenceRef", "approvedAt", "validUntil", "materialBoundaryPolicy", "supersessionState", "invalidationReason", "sourceAuthority", "executionContextId"] as const;
 const REQUEST_KEYS = ["goalId", "workspaceId", "repositoryId", "scope", "capabilities", "authorityRevision", "scopeDigest", "targetDigest", "planDigest"] as const;
-const LANE_KEYS = ["laneId", "mode", "status", "dependencies", "scope", "requiredCapabilities", "repairable", "materialGate"] as const;
+const LANE_KEYS = ["laneId", "mode", "status", "dependencies", "scope", "semanticStrategyIdV1", "requiredCapabilities", "repairable", "materialGate"] as const;
 const CRITERION_KEYS = ["criterionId", "status", "required", "materialGate"] as const;
 const MATERIAL_AUTHORIZATION_KEYS = ["contractVersion", "approvalRef", "goalId", "operation", "scopeDigest", "targetDigest", "planDigest", "authorityRevision", "approvedAt", "expiresAt", "status", "replayPolicy", "replayCount", "lastReplayedAt", "consumedAt", "consumedBy", "consumptionRef"] as const;
 
@@ -1006,7 +1016,7 @@ export function scheduleReadyLanes(lanes: readonly ContinuationLane[]): ReadyDag
     const rawLane = lane as unknown as Record<string, unknown>;
     exactKeys(rawLane, LANE_KEYS, "lane");
     requiredKeys(rawLane, ["laneId", "mode", "status", "dependencies", "scope"], "lane");
-    if (!IDENTIFIER.test(lane.laneId) || !("READONLY" === lane.mode || "WRITER" === lane.mode || "VERIFIER" === lane.mode || "REPAIR" === lane.mode) || !("READY" === lane.status || "RUNNING" === lane.status || "PASS" === lane.status || "FAIL" === lane.status || "BLOCKED" === lane.status || "WAITING" === lane.status) || !Array.isArray(lane.dependencies) || !Array.isArray(lane.scope) || (lane.materialGate !== undefined && typeof lane.materialGate !== "boolean") || (lane.repairable !== undefined && typeof lane.repairable !== "boolean") || (lane.requiredCapabilities !== undefined && !Array.isArray(lane.requiredCapabilities))) throw new Error("INVALID_SCHEDULER_STATE: malformed lane");
+    if (!IDENTIFIER.test(lane.laneId) || !("READONLY" === lane.mode || "WRITER" === lane.mode || "VERIFIER" === lane.mode || "REPAIR" === lane.mode) || !("READY" === lane.status || "RUNNING" === lane.status || "PASS" === lane.status || "FAIL" === lane.status || "BLOCKED" === lane.status || "WAITING" === lane.status) || !Array.isArray(lane.dependencies) || !Array.isArray(lane.scope) || (lane.semanticStrategyIdV1 !== undefined && (typeof lane.semanticStrategyIdV1 !== "string" || !/^acc2-v1-[a-f0-9]{64}$/u.test(lane.semanticStrategyIdV1))) || (lane.materialGate !== undefined && typeof lane.materialGate !== "boolean") || (lane.repairable !== undefined && typeof lane.repairable !== "boolean") || (lane.requiredCapabilities !== undefined && !Array.isArray(lane.requiredCapabilities))) throw new Error("INVALID_SCHEDULER_STATE: malformed lane");
     scope(lane.scope, `lane ${lane.laneId} scope`);
     if (lane.requiredCapabilities) capabilities(lane.requiredCapabilities, `lane ${lane.laneId} capabilities`);
     for (const dependency of lane.dependencies) if (typeof dependency !== "string" || !IDENTIFIER.test(dependency)) throw new Error("INVALID_SCHEDULER_STATE: malformed dependency");
@@ -1323,17 +1333,23 @@ export class FileContinuationCheckpointStore {
   constructor(private readonly filePath: string) {}
 
   async write(checkpoint: ContinuationCheckpoint): Promise<void> {
-    exactKeys(checkpoint as unknown as Record<string, unknown>, ["checkpointVersion", "goalId", "repositoryId", "authorityRecordId", "lanes", "criteria", "lastOutcome", "updatedAt", "materialAuthorization", "executionResilience"], "continuation checkpoint");
-    if (checkpoint.checkpointVersion !== CONTINUATION_ENGINE_CONTRACT_VERSION) throw new Error("CONTINUATION_CHECKPOINT_VERSION_UNSUPPORTED");
+    exactKeys(checkpoint as unknown as Record<string, unknown>, ["checkpointVersion", "goalId", "repositoryId", "authorityRecordId", "lanes", "criteria", "lastOutcome", "updatedAt", "materialAuthorization", "executionResilience", "executorEvidence"], "continuation checkpoint");
+    if (checkpoint.checkpointVersion !== CONTINUATION_ENGINE_CONTRACT_VERSION && checkpoint.checkpointVersion !== 2) throw new Error("CONTINUATION_CHECKPOINT_VERSION_UNSUPPORTED");
+    if (checkpoint.executorEvidence !== undefined && checkpoint.executorEvidence !== null && checkpoint.checkpointVersion !== 2) {
+      throw new Error("EXECUTOR_EVIDENCE_REQUIRES_CHECKPOINT_V2");
+    }
     validateCheckpointState(checkpoint);
+    const persistenceLanes = checkpoint.lanes.map(({ semanticStrategyIdV1: _strategyId, ...lane }) => lane);
     const normalized = {
       ...checkpoint,
+      lanes: persistenceLanes,
       goalId: identifier(checkpoint.goalId, "goalId"),
       repositoryId: identifier(checkpoint.repositoryId, "repositoryId"),
       authorityRecordId: identifier(checkpoint.authorityRecordId, "authorityRecordId"),
       updatedAt: timestamp(checkpoint.updatedAt, "updatedAt"),
       ...(checkpoint.materialAuthorization === undefined ? {} : { materialAuthorization: checkpoint.materialAuthorization }),
       ...(checkpoint.executionResilience === undefined ? {} : { executionResilience: checkpoint.executionResilience }),
+      ...(checkpoint.executorEvidence === undefined ? {} : { executorEvidence: checkpoint.executorEvidence }),
     };
     await fs.mkdir(path.dirname(this.filePath), { recursive: true, mode: 0o700 });
     const temporaryPath = `${this.filePath}.${process.pid}.${Date.now()}.tmp`;
@@ -1353,17 +1369,23 @@ export class FileContinuationCheckpointStore {
     try {
       const value = JSON.parse(await fs.readFile(this.filePath, "utf8")) as ContinuationCheckpoint;
       if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("INVALID_CONTINUATION_CHECKPOINT");
-      exactKeys(value as unknown as Record<string, unknown>, ["checkpointVersion", "goalId", "repositoryId", "authorityRecordId", "lanes", "criteria", "lastOutcome", "updatedAt", "materialAuthorization", "executionResilience"], "continuation checkpoint");
-      if (value.checkpointVersion !== CONTINUATION_ENGINE_CONTRACT_VERSION) throw new Error("CONTINUATION_CHECKPOINT_VERSION_UNSUPPORTED");
+      exactKeys(value as unknown as Record<string, unknown>, ["checkpointVersion", "goalId", "repositoryId", "authorityRecordId", "lanes", "criteria", "lastOutcome", "updatedAt", "materialAuthorization", "executionResilience", "executorEvidence"], "continuation checkpoint");
+      if (value.checkpointVersion !== CONTINUATION_ENGINE_CONTRACT_VERSION && value.checkpointVersion !== 2) throw new Error("CONTINUATION_CHECKPOINT_VERSION_UNSUPPORTED");
+      if (value.executorEvidence !== undefined && value.executorEvidence !== null && value.checkpointVersion !== 2) {
+        throw new Error("EXECUTOR_EVIDENCE_REQUIRES_CHECKPOINT_V2");
+      }
       validateCheckpointState(value);
+      const checkpointLanes = value.lanes.map(({ semanticStrategyIdV1: _strategyId, ...lane }) => lane);
       return {
         ...value,
+        lanes: checkpointLanes,
         goalId: identifier(value.goalId, "goalId"),
         repositoryId: identifier(value.repositoryId, "repositoryId"),
         authorityRecordId: identifier(value.authorityRecordId, "authorityRecordId"),
         updatedAt: timestamp(value.updatedAt, "updatedAt"),
         ...(value.materialAuthorization === undefined ? {} : { materialAuthorization: value.materialAuthorization === null ? null : normalizeMaterialAuthorizationGrant(value.materialAuthorization) }),
         ...(value.executionResilience === undefined ? {} : { executionResilience: value.executionResilience }),
+        ...(value.executorEvidence === undefined ? {} : { executorEvidence: value.executorEvidence }),
       };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
@@ -1374,6 +1396,7 @@ export class FileContinuationCheckpointStore {
 
 function validateCheckpointState(checkpoint: ContinuationCheckpoint): void {
   if (!checkpoint || typeof checkpoint !== "object" || Array.isArray(checkpoint) || !Array.isArray(checkpoint.lanes) || !Array.isArray(checkpoint.criteria)) throw new Error("INVALID_CONTINUATION_CHECKPOINT: malformed shape");
+  if (checkpoint.checkpointVersion !== CONTINUATION_ENGINE_CONTRACT_VERSION && checkpoint.checkpointVersion !== 2) throw new Error("CONTINUATION_CHECKPOINT_VERSION_UNSUPPORTED");
   identifier(checkpoint.goalId, "goalId");
   identifier(checkpoint.repositoryId, "repositoryId");
   identifier(checkpoint.authorityRecordId, "authorityRecordId");
@@ -1391,6 +1414,13 @@ function validateCheckpointState(checkpoint: ContinuationCheckpoint): void {
   }
   if (checkpoint.materialAuthorization !== undefined && checkpoint.materialAuthorization !== null && !normalizeMaterialAuthorizationGrant(checkpoint.materialAuthorization)) throw new Error("INVALID_CONTINUATION_CHECKPOINT: material authorization");
   if (checkpoint.executionResilience !== undefined && checkpoint.executionResilience !== null) validateExecutionResilienceState(checkpoint.executionResilience);
+  if (checkpoint.executorEvidence !== undefined && checkpoint.executorEvidence !== null) {
+    if (checkpoint.checkpointVersion !== 2) throw new Error("EXECUTOR_EVIDENCE_REQUIRES_CHECKPOINT_V2");
+    validatePersistedExecutorIdentityEvidenceV1(checkpoint.executorEvidence);
+    if (checkpoint.executorEvidence.goalId !== checkpoint.goalId || checkpoint.executorEvidence.repositoryId !== checkpoint.repositoryId) {
+      throw new Error("EXECUTOR_EVIDENCE_CHECKPOINT_IDENTITY_MISMATCH");
+    }
+  }
   if (!(CONTINUATION_OUTCOMES as readonly string[]).includes(checkpoint.lastOutcome)) throw new Error("INVALID_CONTINUATION_CHECKPOINT: last outcome");
 }
 
@@ -1535,6 +1565,7 @@ export class ContinuationCoordinator {
             executionRunId: traceRunId,
             authorityRevision: effectiveInput.request.authorityRevision,
             laneId: lane.laneId,
+            ...(lane.semanticStrategyIdV1 ? { strategyId: lane.semanticStrategyIdV1 } : {}),
             turn,
             attemptOrdinal,
             completionOrdinal,
@@ -1639,17 +1670,23 @@ export class ContinuationCoordinator {
     updatedAt: Date,
     authority: AuthoritySatisfactionRecord,
   ): ContinuationCheckpoint {
+    // ACC-2 strategy identity is derived from fresh Goal/Repo/Authority inputs.
+    // Keep it out of the strict V1/V2 checkpoint payload so older readers stay
+    // compatible; after restart, missing identity correctly remains NOT_PROVEN
+    // until the Goal DAG is freshly compiled again.
+    const checkpointLanes = lanes.map(({ semanticStrategyIdV1: _strategyId, ...lane }) => lane);
     return {
-      checkpointVersion: CONTINUATION_ENGINE_CONTRACT_VERSION,
+      checkpointVersion: input.executorEvidence ? 2 : CONTINUATION_ENGINE_CONTRACT_VERSION,
       goalId: input.request.goalId,
       repositoryId: input.request.repositoryId,
       authorityRecordId: authority.recordId,
-      lanes,
+      lanes: checkpointLanes,
       criteria,
       lastOutcome,
       updatedAt: updatedAt.toISOString(),
       ...(input.materialAuthorization === undefined ? {} : { materialAuthorization: input.materialAuthorization }),
       ...(input.executionResilience === undefined ? {} : { executionResilience: input.executionResilience }),
+      ...(input.executorEvidence === undefined ? {} : { executorEvidence: input.executorEvidence }),
     };
   }
 
@@ -1735,6 +1772,6 @@ export class ContinuationCoordinator {
     if (checkpoint.goalId !== request.goalId || checkpoint.repositoryId !== request.repositoryId || !authority || checkpoint.authorityRecordId !== authority.recordId) {
       throw new Error("CONTINUATION_REBIND_MISMATCH");
     }
-    return this.runUntilStop({ authority, request, materialAuthorization: checkpoint.materialAuthorization, executionResilience: checkpoint.executionResilience, lanes: checkpoint.lanes, criteria: checkpoint.criteria }, runner, now);
+    return this.runUntilStop({ authority, request, materialAuthorization: checkpoint.materialAuthorization, executionResilience: checkpoint.executionResilience, executorEvidence: checkpoint.executorEvidence, lanes: checkpoint.lanes, criteria: checkpoint.criteria }, runner, now);
   }
 }

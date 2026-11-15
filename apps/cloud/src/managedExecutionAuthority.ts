@@ -1,7 +1,7 @@
 import { computePayloadDigest, computeWriterLeaseDigest, type WriterLease } from "@planloop/shared-contracts";
 import {
   readWriterLeaseCustody,
-  releaseWriterLease,
+  recordWriterLeaseTerminal,
   type WriterLeaseCustodyScope,
   type WriterLeaseCustodyStore,
 } from "./writerLeaseRecoveryService.js";
@@ -56,14 +56,19 @@ export function createManagedExecutionAuthority(context: ManagedExecutionAuthori
         },
       };
     },
-    async release(binding: ManagedExecutionBinding, proof: { threadId: string; turnId: string; status: string }) {
+    async recordTerminal(
+      binding: ManagedExecutionBinding,
+      proof: { threadId: string; turnId: string; status: "completed" | "interrupted" | "failed" | "cancelled" },
+    ) {
       const repository = await context.readRepository();
       const custody = await readWriterLeaseCustody(context.store, context.scope);
       if (!custody.lease || custody.lease.leaseId !== binding.leaseId) throw new Error("WRITER_RELEASE_BLOCKED: current Cloud lease is missing or changed.");
       if (repository.head !== binding.expectedHead) throw new Error("WRITER_RELEASE_BLOCKED: repository HEAD changed before release.");
       const changedPathsDigest = computePayloadDigest({ changedPaths: [...(repository.changedPaths ?? [])].sort() });
       const terminalProofDigest = computePayloadDigest({ threadId: proof.threadId, turnId: proof.turnId, status: proof.status });
-      await releaseWriterLease(context.store, {
+      // A Companion turn only supplies terminal facts. It cannot release the
+      // WriterLease: durable candidate custody/readback is a later boundary.
+      return recordWriterLeaseTerminal(context.store, {
         ...context.scope,
         leaseId: binding.leaseId,
         expectedEpoch: binding.epoch,
@@ -72,6 +77,7 @@ export function createManagedExecutionAuthority(context: ManagedExecutionAuthori
         terminalProofDigest,
         canonicalHead: repository.head,
         changedPathsDigest,
+        executionStatus: proof.status,
       });
     },
   };

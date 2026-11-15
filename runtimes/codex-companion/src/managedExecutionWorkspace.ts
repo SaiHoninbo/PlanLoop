@@ -1,5 +1,5 @@
 import { resolve } from "node:path";
-import { isRelativePathWithinAllowedPath } from "@planloop/shared-contracts";
+import { computePayloadDigest, isRelativePathWithinAllowedPath } from "@planloop/shared-contracts";
 import {
   assertCandidateBytesSnapshotV1Integrity,
   captureCandidateBytesSnapshotV1,
@@ -8,6 +8,13 @@ import {
 } from "./candidateBytesSnapshotV1.js";
 import { createExecutionBinding, type AuthorityLeaseSnapshot, type CodexExecutionBinding, type CodexExecutionBindingInput, type RepositoryReadback } from "./executionBinding.js";
 import type { ChangedPathSnapshot, IsolatedWorkspace, IsolatedWorkspaceProvider } from "./isolatedWorkspace.js";
+import {
+  executionRunRecoveryIdentityMatchesV1,
+  type ExecutionRunRecoveryIdentityV1,
+  type ExecutionRunRecoveryRecordV1,
+  type FileExecutionRunRecoveryStoreV1,
+} from "./executionRunRecoveryStore.js";
+import { verifyLocalWriterProcessGroupStoppedV1 } from "./localProcessRecoverySafety.js";
 
 /**
  * Owner-held lease scope passed only after the trusted directive executor has
@@ -33,6 +40,8 @@ export interface ManagedExecutionRunBinding {
   /** Required by write-capable ingress; names the Goal-owned branch. */
   branchRef?: string;
   execution: CodexExecutionBindingInput;
+  /** Cloud-derived immutable identity for local-only recovery metadata. */
+  recoveryIdentity?: ExecutionRunRecoveryIdentityV1;
   /** Internal post-run scope check input, populated by the trusted V2 executor. */
   writerLeaseScope?: ManagedExecutionWriterLeaseScope;
 }
@@ -81,7 +90,14 @@ export interface ManagedExecutionWorkspaceContext extends IsolatedWorkspace {
   readonly repository: RepositoryReadback;
   readonly lease: AuthorityLeaseSnapshot;
   readonly authorityReadback: ManagedExecutionAuthorityReadback;
+  readonly recoveryStore?: FileExecutionRunRecoveryStoreV1;
+  readonly recoveryRecord?: ExecutionRunRecoveryRecordV1;
+  readonly resumedFromRecovery: boolean;
 }
+
+export type ManagedExecutionRecoverySafetyVerifier = (
+  record: ExecutionRunRecoveryRecordV1,
+) => Promise<"SAFE_TO_RESUME" | "WRITER_STILL_ACTIVE" | "NOT_PROVEN">;
 
 export interface VerifiedWriterLeaseTerminalEvidence {
   readonly canonicalHead: string;
@@ -99,6 +115,9 @@ export interface VerifiedWriterLeaseTerminalEvidence {
 export interface ManagedExecutionWorkspaceLifecycleOptions {
   provider: IsolatedWorkspaceProvider;
   authority: ManagedExecutionAuthorityPort;
+  recoveryStore?: FileExecutionRunRecoveryStoreV1;
+  /** Trusted OS/Supervisor check. Missing adapter keeps in-flight recovery fail-closed. */
+  recoverySafetyVerifier?: ManagedExecutionRecoverySafetyVerifier;
 }
 
 function nonEmpty(value: string, name: string): void {
@@ -225,16 +244,88 @@ export class ManagedExecutionWorkspaceLifecycle {
     let result!: T;
     let runFailure: unknown;
     let disposalFailure: unknown;
+    let releaseWriterLock: (() => Promise<void>) | undefined;
     let callbackStarted = false;
     let verifiedTerminalEvidence: VerifiedWriterLeaseTerminalEvidence | undefined;
     let terminalHead: string | undefined;
+    const configuredRecoveryStore = this.options.recoveryStore;
+    const recoveryIdentity = bindingInput.recoveryIdentity;
+    if (recoveryIdentity && !configuredRecoveryStore) {
+      throw new Error("MANAGED_RECOVERY_STORE_BINDING_REQUIRED: recovery identity has no local store.");
+    }
+    const recoveryStore = recoveryIdentity ? configuredRecoveryStore : undefined;
+    let recoveryRecord: ExecutionRunRecoveryRecordV1 | undefined;
+    let resumedFromRecovery = false;
     try {
       const expectedHead = bindingInput.execution.expectedHead;
-      if (bindingInput.branchRef !== undefined) {
-        if (typeof this.options.provider.createNamed !== "function") throw new Error("GOAL_BRANCH_REQUIRED: managed write ingress requires a named Goal branch provider.");
-        workspace = await this.options.provider.createNamed(expectedHead, bindingInput.branchRef);
+      if (recoveryIdentity && (recoveryIdentity.goalVersionId !== bindingInput.goalVersionId
+          || recoveryIdentity.repositoryBindingId !== bindingInput.repositoryBindingId
+          || recoveryIdentity.executionRunId !== bindingInput.execution.executionRunId
+          || recoveryIdentity.leaseId !== bindingInput.execution.leaseId
+          || recoveryIdentity.leaseEpoch !== bindingInput.execution.epoch
+          || recoveryIdentity.fencingToken !== bindingInput.execution.fencingToken
+          || recoveryIdentity.expectedHead !== bindingInput.execution.expectedHead
+          || (bindingInput.engineeringExecutionJobId !== undefined && recoveryIdentity.jobId !== bindingInput.engineeringExecutionJobId)
+          || (bindingInput.writerLeaseScope !== undefined && recoveryIdentity.scopeDigest !== bindingInput.writerLeaseScope.scopeDigest)
+          || (bindingInput.writerLeaseScope !== undefined
+            && recoveryIdentity.allowedPathsDigest !== computePayloadDigest([...bindingInput.writerLeaseScope.allowedRelativePaths].sort())))) {
+        throw new Error("MANAGED_RECOVERY_BINDING_NOT_EXACT: persisted identity inputs do not match the admitted Run/Lease/scope.");
+      }
+      if (recoveryStore && recoveryIdentity) {
+        releaseWriterLock = await recoveryStore.acquireWriterLock(recoveryIdentity.executionRunId);
+      }
+      const previousRecovery = recoveryStore && recoveryIdentity
+        ? await recoveryStore.read(recoveryIdentity.executionRunId)
+        : null;
+      if (previousRecovery) {
+        let approvedRecovery = previousRecovery;
+        if (!executionRunRecoveryIdentityMatchesV1(previousRecovery.identity, recoveryIdentity!)) {
+          throw new Error("MANAGED_RECOVERY_AUTHORITY_MISMATCH: persisted Run identity does not match current Cloud admission.");
+        }
+        if (previousRecovery.phase === "TERMINAL") {
+          throw new Error("MANAGED_RECOVERY_RUN_ALREADY_TERMINAL: an immutable terminal Run cannot be resumed.");
+        }
+        if (previousRecovery.phase === "PROCESS_STARTING" && previousRecovery.localProcess === null) {
+          throw new Error("MANAGED_RECOVERY_PROCESS_IDENTITY_NOT_PROVEN: startup was interrupted before the process group identity was durably recorded.");
+        }
+        if (previousRecovery.threadId !== null || previousRecovery.process !== null || previousRecovery.localProcess !== null
+          || previousRecovery.phase === "PROCESS_STARTING") {
+          if (previousRecovery.threadId !== null && !previousRecovery.localProcess) {
+            throw new Error("MANAGED_RECOVERY_PROCESS_IDENTITY_NOT_PROVEN: saved Thread has no exact local process-group identity.");
+          }
+          const verifySafety = this.options.recoverySafetyVerifier ?? verifyLocalWriterProcessGroupStoppedV1;
+          const processState = await verifySafety(previousRecovery);
+          if (processState !== "SAFE_TO_RESUME") {
+            throw new Error(processState === "WRITER_STILL_ACTIVE"
+              ? "MANAGED_RECOVERY_WRITER_STILL_ACTIVE: the previous Writer process tree is still alive."
+              : "MANAGED_RECOVERY_PROCESS_TREE_NOT_PROVEN: previous Writer process termination is unknown.");
+          }
+          approvedRecovery = await recoveryStore!.write({
+            ...previousRecovery,
+            revision: previousRecovery.revision + 1,
+            phase: "RECOVERY_APPROVED",
+            recoveryOriginPhase: previousRecovery.recoveryOriginPhase ?? previousRecovery.phase,
+            ...(previousRecovery.phase === "THREAD_STARTING" ? { threadId: null, turnId: null } : {}),
+            updatedAt: new Date().toISOString(),
+          });
+        }
+        if (!bindingInput.branchRef || !this.options.provider.resumeNamed) {
+          throw new Error("MANAGED_RECOVERY_WORKTREE_RESUME_NOT_CONNECTED: existing named worktree cannot be reattached.");
+        }
+        workspace = await this.options.provider.resumeNamed(
+          approvedRecovery.workspace.workspacePath,
+          expectedHead,
+          bindingInput.branchRef,
+        );
+        resumedFromRecovery = true;
+        recoveryRecord = approvedRecovery;
       } else {
-        workspace = await this.options.provider.create(expectedHead);
+        if (bindingInput.branchRef !== undefined) {
+          if (typeof this.options.provider.createNamed !== "function") throw new Error("GOAL_BRANCH_REQUIRED: managed write ingress requires a named Goal branch provider.");
+          workspace = await this.options.provider.createNamed(expectedHead, bindingInput.branchRef);
+        } else {
+          workspace = await this.options.provider.create(expectedHead);
+        }
       }
       this.workspace = workspace;
       assertWorkspaceIdentity(workspace, expectedHead);
@@ -242,7 +333,7 @@ export class ManagedExecutionWorkspaceLifecycle {
       // The provider has returned a validated non-canonical workspace. It is
       // safe to dispose this fresh fixture on a pre-callback admission error;
       // later execution/custody failures explicitly revoke this flag.
-      safeToDispose = true;
+      safeToDispose = !resumedFromRecovery && recoveryStore === undefined;
       canonicalKey = resolve(workspace.canonicalPath);
       if (activeCanonicalWriters.has(canonicalKey)) throw new Error("MANAGED_WORKSPACE_OVERLAP: another managed execution writer is active for this canonical repository.");
       activeCanonicalWriters.add(canonicalKey);
@@ -255,11 +346,62 @@ export class ManagedExecutionWorkspaceLifecycle {
       const observedHead = await this.options.provider.readHead(workspace.path);
       if (observedHead !== expectedHead) throw new Error("ISOLATED_WORKSPACE_BASELINE_STALE: workspace HEAD changed before managed execution started.");
       const inheritedChanges = await this.options.provider.readChangedPaths(workspace.path);
-      if (inheritedChanges.length > 0) throw new Error("ISOLATED_WORKSPACE_NOT_CLEAN: managed execution workspace contains inherited changes.");
+      if (!resumedFromRecovery && inheritedChanges.length > 0) throw new Error("ISOLATED_WORKSPACE_NOT_CLEAN: managed execution workspace contains inherited changes.");
+      if (resumedFromRecovery) {
+        const leaseScope = bindingInput.writerLeaseScope;
+        if (!leaseScope || inheritedChanges.some(changedPath => !leaseScope.allowedRelativePaths.some(allowed => isRelativePathWithinAllowedPath(changedPath, allowed)))) {
+          throw new Error("MANAGED_RECOVERY_WORKTREE_SCOPE_MISMATCH: retained changes exceed the current Cloud WriterLease scope.");
+        }
+        if (!recoveryRecord || !this.options.provider.readWorkspaceIdentity) {
+          throw new Error("MANAGED_RECOVERY_WORKTREE_IDENTITY_NOT_PROVEN: current path identity cannot be revalidated.");
+        }
+        const currentIdentity = await this.options.provider.readWorkspaceIdentity(workspace.path);
+        if (currentIdentity.pathDigest !== recoveryRecord.workspace.workspacePathDigest
+          || currentIdentity.device !== recoveryRecord.workspace.filesystemDeviceId
+          || currentIdentity.inode !== recoveryRecord.workspace.filesystemInode) {
+          throw new Error("MANAGED_RECOVERY_WORKTREE_IDENTITY_MISMATCH: saved worktree path or inode changed.");
+        }
+      }
 
       const binding = createExecutionBinding(bindingInput.execution);
       const authorityReadback = await this.options.authority.read(binding, workspace, bindingInput.expectedBranch);
       assertAuthorityReadback(authorityReadback, binding, workspace, bindingInput.expectedBranch);
+
+      if (recoveryStore && recoveryIdentity) {
+        if (!this.options.provider.readWorkspaceIdentity || !this.options.provider.readWorktreeStatusDigest) {
+          throw new Error("MANAGED_RECOVERY_WORKTREE_READBACK_REQUIRED: path identity and status digest are required.");
+        }
+        const workspaceIdentity = await this.options.provider.readWorkspaceIdentity(workspace.path);
+        const currentStatusDigest = await this.options.provider.readWorktreeStatusDigest(workspace.path);
+        const recoveryWorkspace = {
+          canonicalRepositoryPath: workspace.canonicalPath,
+          workspacePath: workspace.path,
+          branchRef: bindingInput.branchRef ?? bindingInput.expectedBranch,
+          baselineHead: expectedHead,
+          currentHead: observedHead,
+          workspacePathDigest: workspaceIdentity.pathDigest,
+          filesystemDeviceId: workspaceIdentity.device,
+          filesystemInode: workspaceIdentity.inode,
+          baselineStatusDigest: recoveryRecord?.workspace.baselineStatusDigest ?? currentStatusDigest,
+          currentStatusDigest,
+        };
+        recoveryRecord = await recoveryStore.write({
+          revision: (recoveryRecord?.revision ?? 0) + 1,
+          phase: recoveryRecord?.phase ?? "WORKSPACE_READY",
+          recoveryOriginPhase: recoveryRecord?.recoveryOriginPhase ?? null,
+          identity: recoveryIdentity,
+          workspace: recoveryWorkspace,
+          threadId: recoveryRecord?.threadId ?? null,
+          turnId: recoveryRecord?.turnId ?? null,
+          process: recoveryRecord?.process ?? null,
+          localProcess: recoveryRecord?.localProcess ?? null,
+          pendingTerminalProof: recoveryRecord?.pendingTerminalProof ?? null,
+          updatedAt: new Date().toISOString(),
+        });
+        // Once a Run has a durable recovery locator, preserve its worktree on
+        // every exit. A separate verified retirement action owns disposal.
+        safeToDispose = false;
+      }
 
       callbackStarted = true;
       result = await callback({
@@ -271,6 +413,9 @@ export class ManagedExecutionWorkspaceLifecycle {
         repository: authorityReadback.repository,
         lease: authorityReadback.custody.lease,
         authorityReadback,
+        ...(recoveryStore ? { recoveryStore } : {}),
+        ...(recoveryRecord ? { recoveryRecord } : {}),
+        resumedFromRecovery,
       });
 
       const finalHead = await this.options.provider.readHead(workspace.path);
@@ -388,6 +533,14 @@ export class ManagedExecutionWorkspaceLifecycle {
     if (verifiedTerminalEvidence && onWriterLeaseScopeVerified && runFailure === undefined) {
       try {
         await onWriterLeaseScopeVerified(verifiedTerminalEvidence);
+        if (recoveryStore && recoveryRecord && recoveryRecord.phase === "TURN_FINISHED_AWAITING_CLOUD") {
+          recoveryRecord = await recoveryStore.write({
+            ...recoveryRecord,
+            revision: recoveryRecord.revision + 1,
+            phase: "TERMINAL",
+            updatedAt: new Date().toISOString(),
+          });
+        }
       } catch (error) {
         safeToDispose = false;
         runFailure = error;
@@ -404,6 +557,11 @@ export class ManagedExecutionWorkspaceLifecycle {
     if (canonicalKey) activeCanonicalWriters.delete(canonicalKey);
     this.workspace = undefined;
     this.busy = false;
+    if (releaseWriterLock) {
+      try { await releaseWriterLock(); } catch (error) {
+        disposalFailure = disposalFailure ? aggregateFailures(disposalFailure, error) : error;
+      }
+    }
 
     if (runFailure && disposalFailure) throw aggregateFailures(runFailure, disposalFailure);
     if (runFailure) throw runFailure;

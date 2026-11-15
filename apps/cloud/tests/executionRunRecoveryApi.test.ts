@@ -1,0 +1,208 @@
+import { createSecretKey } from "node:crypto";
+import { describe, expect, it } from "vitest";
+import {
+  canonicalizeApprovedRelativePaths,
+  canonicalizeExecutionPlanPayload,
+  executionPlanDigest,
+  executionScopeDigest,
+} from "../src/executionScopeApprovalService.js";
+import { buildCloudApp } from "../src/app.js";
+import { createNativeApiTestRuntime, issueNativeApiTestBearer } from "./helpers/nativeApiAuthFixture.js";
+import { InMemoryProviderCandidateStore, type ProviderCandidate } from "../src/providerBinding.js";
+import { InMemoryWriterLeaseCustodyStore } from "../src/writerLeaseRecoveryService.js";
+import { computeWriterLeaseDigest } from "@planloop/shared-contracts";
+
+const organizationId = "11111111-1111-4111-8111-111111111111";
+const workspaceId = "22222222-2222-4222-8222-222222222222";
+const sessionId = "33333333-3333-4333-8333-333333333333";
+const deviceId = "44444444-4444-4444-8444-444444444444";
+const membershipId = "55555555-5555-4555-8555-555555555555";
+const userId = "66666666-6666-4666-8666-666666666666";
+const goalId = "77777777-7777-4777-8777-777777777777";
+const goalVersionId = "88888888-8888-4888-8888-888888888888";
+const repositoryId = "99999999-9999-4999-8999-999999999999";
+const repositoryBindingId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const intentId = "intent-recovery-api";
+const intentRevisionId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+const jobId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+const executionRunId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+const leaseId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+const requestId = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+const scopeApprovalId = "12121212-1212-4212-8212-121212121212";
+const planVersionId = "13131313-1313-4313-8313-131313131313";
+const secret = createSecretKey(Buffer.from("execution-recovery-api-test-secret-32"));
+const provider: ProviderCandidate = {
+  id: "execution-recovery-provider",
+  organizationId,
+  normalizedIssuer: "https://idp.example",
+  canonicalAudience: "planloop-cloud",
+  resolutionMode: "ISSUER_AUDIENCE_UNIQUE",
+  tenantClaimName: null,
+  canonicalTenantClaimValue: null,
+  jwksUri: "https://idp.example/.well-known/jwks.json",
+  allowedAlgorithms: ["HS256"],
+  enabled: true,
+  verificationKey: secret,
+};
+
+const paths = ["Sources/Feature.swift", "Tests/FeatureTests.swift"];
+const planPayload = { steps: [{ id: "verify", command: "swift test" }] };
+const planBytes = canonicalizeExecutionPlanPayload(planPayload).bytes;
+const planDigest = executionPlanDigest(planBytes);
+const scopeDigest = executionScopeDigest({
+  organizationId,
+  workspaceId,
+  goalId,
+  goalVersionId,
+  repositoryBindingId,
+  planVersionId,
+  planDigest,
+  scopeVersion: 1,
+  allowedRelativePaths: canonicalizeApprovedRelativePaths(paths),
+});
+const head = "a".repeat(40);
+const statusDigest = "b".repeat(64);
+const requestDigest = "c".repeat(64);
+
+function makeLease(overrides: Record<string, unknown> = {}) {
+  const now = Date.now();
+  return {
+    contractVersion: 1 as const,
+    messageType: "writer.lease" as const,
+    leaseId,
+    ownerId: deviceId,
+    repositoryBindingId,
+    executionRunId,
+    scopeDigest,
+    expectedHead: head,
+    allowedRelativePaths: paths,
+    issuedAt: new Date(now - 60_000).toISOString(),
+    expiresAt: new Date(now + 600_000).toISOString(),
+    renewBy: new Date(now + 300_000).toISOString(),
+    epoch: 1,
+    fencingToken: 1,
+    ...overrides,
+  };
+}
+
+async function makeFixture(options: { sessionId?: string; jobStatus?: string; leaseOverrides?: Record<string, unknown>; receiptSessionId?: string | null } = {}) {
+  const currentSessionId = options.sessionId ?? sessionId;
+  const lease = makeLease(options.leaseOverrides);
+  const admission = {
+    requestId,
+    requestDigest,
+    scopeApprovalId,
+    scopeDigest,
+    ...(options.receiptSessionId === null ? {} : { sessionId: options.receiptSessionId ?? currentSessionId }),
+  };
+  const ledger = new InMemoryWriterLeaseCustodyStore();
+  await ledger.appendEvent({
+    action: "WRITER_LEASE_ISSUED",
+    organizationId,
+    workspaceId,
+    repositoryBindingId,
+    lease,
+    occurredAt: lease.issuedAt,
+    actorUserId: userId,
+    currentEpoch: lease.epoch,
+    currentFencingToken: lease.fencingToken,
+    recovery: null,
+    terminal: null,
+    admission,
+  });
+
+  const session = {
+    id: currentSessionId, organizationId, workspaceId, membershipId, deviceId,
+    projectRef: intentId, status: "ACTIVE", authorityRevision: 7,
+    repositoryId, activeGoalRef: "goal-ref-recovery", currentGoalRepoBindingId: repositoryBindingId,
+  };
+  const job = {
+    id: jobId, organizationId, workspaceId, intentId, intentRevisionId, goalId, goalVersionId,
+    repositoryBindingId, repositoryId, targetDeviceId: deviceId, executionRunId, status: options.jobStatus ?? "RUNNING",
+    repositoryObservationId: requestId, repositoryObservationDigest: requestDigest,
+    repositoryObservationHead: head, repositoryObservationBranch: "main", writerLeaseId: leaseId,
+  };
+  const scope = {
+    id: scopeApprovalId, organizationId, workspaceId, goalId, goalVersionId, repositoryBindingId,
+    planVersionId, planPayload, planDigest, scopeVersion: 1, allowedRelativePaths: paths, scopeDigest,
+    status: "ACTIVE", approvedByUserId: userId,
+  };
+  const prisma = {
+    engineeringExecutionJob: { findUnique: async ({ where }: any) => where.id === jobId ? job : null },
+    goalRepoBinding: { findUnique: async () => ({
+      id: repositoryBindingId, organizationId, workspaceId, sessionId: currentSessionId, repositoryId,
+      goalId, goalVersionId, goalVersion: 4, branch: "main", authorityRevision: 7,
+    }) },
+    engineeringIntent: { findUnique: async () => ({ id: intentId, organizationId, workspaceId, goalId, currentRevision: 3, currentState: "INTENT_READY" }) },
+    engineeringIntentRevision: { findUnique: async () => ({ id: intentRevisionId, intentId, revision: 3 }) },
+    goal: { findUnique: async () => ({ id: goalId, organizationId, workspaceId, status: "ACTIVE" }) },
+    goalVersion: { findUnique: async () => ({ id: goalVersionId, organizationId, workspaceId, goalId, version: 4, status: "ACTIVE" }) },
+    executionScopeApprovalVersion: {
+      findUnique: async () => scope,
+      findMany: async () => [{ id: scopeApprovalId }],
+    },
+  };
+  const app = buildCloudApp({
+    nativeHumanAuth: createNativeApiTestRuntime(organizationId),
+    providerStore: new InMemoryProviderCandidateStore([provider]),
+    deviceStore: { getDevice: async () => ({ id: deviceId, organizationId, workspaceId, membershipId, status: "ACTIVE" }) } as any,
+    controlPlaneStore: { getSession: async (id: string) => id === currentSessionId ? session : null } as any,
+    engineeringIntentPrisma: prisma as any,
+    writerLeaseCustody: ledger,
+    desktopConcurrencyStore: { listDevices: async () => [{ deviceId, status: "ACTIVE", leaseActive: true }] } as any,
+    resolveMembership: async () => ({ membershipActive: true, membershipId, userId, role: "workspace_member" }),
+  } as any);
+  const token = await issueNativeApiTestBearer(organizationId, userId);
+  return { app, ledger, token, currentSessionId };
+}
+
+describe("original RUNNING execution recovery readback API", () => {
+  it("returns the original admission receipt and current lease without mutating custody", async () => {
+    const fixture = await makeFixture();
+    const before = await fixture.ledger.listEvents({ organizationId, workspaceId, repositoryBindingId });
+    const response = await fixture.app.inject({
+      method: "GET",
+      url: `/v1/engineering-execution-jobs/${jobId}/recovery-readback?workspaceId=${workspaceId}&sessionId=${sessionId}&executionRunId=${executionRunId}`,
+      headers: { authorization: `Bearer ${fixture.token}` },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.headers["cache-control"]).toBe("no-store");
+    expect(response.json()).toMatchObject({
+      messageType: "execution.run.recovery.readback",
+      status: "RECOVERABLE",
+      job: { jobId, status: "RUNNING", executionRunId, writerLeaseId: leaseId },
+      scopeApproval: { id: scopeApprovalId, status: "ACTIVE", allowedRelativePaths: paths },
+      admission: { requestId, executionRunId, engineeringExecutionJobId: jobId, reused: true },
+      executionAuthority: false,
+      automaticContinuation: false,
+      noRunOrLeaseCreated: true,
+    });
+    expect(await fixture.ledger.listEvents({ organizationId, workspaceId, repositoryBindingId })).toEqual(before);
+    await fixture.app.close();
+  });
+
+  it("fails closed for an old receipt missing Session identity", async () => {
+    const fixture = await makeFixture({ receiptSessionId: null });
+    const response = await fixture.app.inject({
+      method: "GET",
+      url: `/v1/engineering-execution-jobs/${jobId}/recovery-readback?workspaceId=${workspaceId}&sessionId=${sessionId}&executionRunId=${executionRunId}`,
+      headers: { authorization: `Bearer ${fixture.token}` },
+    });
+    expect(response.statusCode).toBe(409);
+    expect(response.json()).toEqual({ error: "RECOVERY_ADMISSION_SESSION_BINDING_UNAVAILABLE" });
+    await fixture.app.close();
+  });
+
+  it("rejects a request from a different current control session", async () => {
+    const fixture = await makeFixture();
+    const otherSessionId = "15151515-1515-4515-8515-151515151515";
+    const response = await fixture.app.inject({
+      method: "GET",
+      url: `/v1/engineering-execution-jobs/${jobId}/recovery-readback?workspaceId=${workspaceId}&sessionId=${otherSessionId}&executionRunId=${executionRunId}`,
+      headers: { authorization: `Bearer ${fixture.token}` },
+    });
+    expect(response.statusCode).toBe(403);
+    expect(response.json()).toEqual({ error: "RECOVERY_SESSION_BINDING_MISMATCH" });
+    await fixture.app.close();
+  });
+});

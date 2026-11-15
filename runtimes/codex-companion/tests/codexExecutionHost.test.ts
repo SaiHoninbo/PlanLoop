@@ -2,13 +2,19 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   CodexExecutionHost,
+  FileExecutionRunRecoveryStoreV1,
   FailClosedAdmission,
+  executionRunRecoveryRequestedPathsDigestV1,
   type CodexAppServerTransport,
   type JsonRpcMessage,
   createExecutionBinding,
   type AuthorityLeaseSnapshot,
   type RepositoryReadback,
+  type ExecutorProcessIdentityV1,
+  type ExecutionRunRecoveryRecordV1,
+  type ExecutionRunRecoveryPendingTerminalProofV1,
 } from "../src/index.js";
+import type { LocalExecutorProcessIdentityV1 } from "../src/localProcessRecoverySafety.js";
 
 const repository: RepositoryReadback = { head: "head-1" };
 const lease: AuthorityLeaseSnapshot = { status: "ACTIVE", leaseId: "lease-1", epoch: 2, fencingToken: 7 };
@@ -17,12 +23,15 @@ const binding = { goalVersionId: "goal-v1", repositoryBindingId: "repo-1", execu
 class FakeTransport implements CodexAppServerTransport {
   readonly requests: Array<{ method: string; params: Record<string, unknown> }> = [];
   constructor(private readonly emitEarlyTerminal = false) {}
+  resumeThread: { status: unknown; turns: readonly Record<string, unknown>[] } = { status: "idle", turns: [] };
+  localProcessIdentity: LocalExecutorProcessIdentityV1 | null = null;
   private readonly notifications = new Set<(message: JsonRpcMessage) => void>();
   private readonly exits = new Set<(code: number | null, signal: NodeJS.Signals | null) => void>();
 
   async request(method: string, params: Record<string, unknown>): Promise<JsonRpcMessage> {
     this.requests.push({ method, params });
     if (method === "thread/start") return { thread: { id: "thread-1" } };
+    if (method === "thread/resume") return { thread: { id: params.threadId, ...this.resumeThread } };
     if (method === "turn/start") {
       if (this.emitEarlyTerminal) this.emit({ method: "turn/completed", params: { threadId: "thread-1", turn: { id: "turn-1", status: "completed" } } });
       return { turn: { id: "turn-1", status: "inProgress" } };
@@ -35,6 +44,7 @@ class FakeTransport implements CodexAppServerTransport {
   }
 
   notify(): void { /* not used by the host fake */ }
+  async readLocalExecutorProcessIdentity(): Promise<LocalExecutorProcessIdentityV1 | null> { return this.localProcessIdentity; }
   onNotification(handler: (message: JsonRpcMessage) => void): () => void { this.notifications.add(handler); return () => this.notifications.delete(handler); }
   onExit(handler: (code: number | null, signal: NodeJS.Signals | null) => void): () => void { this.exits.add(handler); return () => this.exits.delete(handler); }
   close(): void { /* no-op */ }
@@ -69,9 +79,397 @@ test("fresh exact ACTIVE lease and HEAD are required before thread and turn star
 
   const accepted = host();
   await accepted.host.start();
+  assert.deepEqual(accepted.transport.requests[0], {
+    method: "thread/start",
+    params: { cwd: "/private/tmp/disposable", ephemeral: false },
+  });
   const turnId = await accepted.host.startTurn([{ type: "text", text: "read-only" }]);
   assert.equal(turnId, "turn-1");
   assert.deepEqual(accepted.transport.requests.map(request => request.method), ["thread/start", "turn/start"]);
+});
+
+test("a recovered Run resumes only its exact persisted Codex Thread", async () => {
+  const transport = new FakeTransport();
+  const resumed = new CodexExecutionHost({
+    binding,
+    resumeThreadId: "thread-persisted-1",
+    repository,
+    lease,
+    transport,
+    admission: new FailClosedAdmission(),
+    repositoryPath: "/private/tmp/disposable",
+  });
+
+  const recoveredBinding = await resumed.start();
+
+  assert.equal(recoveredBinding.threadId, "thread-persisted-1");
+  assert.deepEqual(transport.requests, [{
+    method: "thread/resume",
+    params: { threadId: "thread-persisted-1", cwd: "/private/tmp/disposable", excludeTurns: false },
+  }]);
+});
+
+function recoveryRecord(phase: "TURN_ACTIVE" = "TURN_ACTIVE"): ExecutionRunRecoveryRecordV1 {
+  const localProcess: LocalExecutorProcessIdentityV1 = {
+    schemaVersion: 1,
+    pid: 1234,
+    processGroupId: 1234,
+    leaderStartTime: "Sat Nov 14 00:00:00 2026",
+    hostBootId: "boot-1",
+    workspacePathDigest: "d".repeat(64),
+    identityDigest: "e".repeat(64),
+    observedAt: new Date().toISOString(),
+  };
+  return {
+    schemaVersion: 1,
+    revision: 4,
+    phase,
+    recoveryOriginPhase: null,
+    identity: {
+      goalId: "goal-1", goalVersionId: binding.goalVersionId, jobId: "job-1",
+      executionRunId: binding.executionRunId, repositoryId: "repository-1",
+      repositoryBindingId: binding.repositoryBindingId, deviceId: "device-1", sessionId: "session-1",
+      authorityRevision: 1, leaseId: binding.leaseId, leaseEpoch: binding.epoch,
+      fencingToken: binding.fencingToken, expectedHead: binding.expectedHead,
+      scopeDigest: "a".repeat(64), allowedPathsDigest: "b".repeat(64),
+      requestedPaths: ["src/file.ts"], requestedPathsDigest: executionRunRecoveryRequestedPathsDigestV1(["src/file.ts"]),
+    },
+    workspace: {
+      canonicalRepositoryPath: "/private/tmp/canonical",
+      workspacePath: "/private/tmp/disposable",
+      branchRef: "goal/run-1",
+      baselineHead: binding.expectedHead,
+      currentHead: binding.expectedHead,
+      workspacePathDigest: localProcess.workspacePathDigest,
+      filesystemDeviceId: "1", filesystemInode: "2",
+      baselineStatusDigest: "f".repeat(64), currentStatusDigest: "f".repeat(64),
+    },
+    threadId: "thread-persisted-1",
+    turnId: "turn-interrupted-1",
+    process: null,
+    localProcess,
+    updatedAt: new Date().toISOString(),
+    recordDigest: "c".repeat(64),
+  };
+}
+
+function mockRecoveryStore(initial: ExecutionRunRecoveryRecordV1) {
+  let current = initial;
+  const writes: ExecutionRunRecoveryRecordV1[] = [];
+  return {
+    store: {
+      async write(next: ExecutionRunRecoveryRecordV1) { current = next; writes.push(next); return current; },
+    } as unknown as FileExecutionRunRecoveryStoreV1,
+    read: () => current,
+    writes,
+  };
+}
+
+test("resumed interrupted turn reuses the exact Thread and starts continuation on that Thread", async () => {
+  const transport = new FakeTransport();
+  transport.localProcessIdentity = recoveryRecord().localProcess;
+  transport.resumeThread = { status: "idle", turns: [{ id: "turn-interrupted-1", status: "interrupted" }] };
+  const recovery = mockRecoveryStore(recoveryRecord());
+  const resumed = new CodexExecutionHost({
+    binding,
+    resumeThreadId: "thread-persisted-1",
+    executionRecovery: { store: recovery.store, record: recovery.read() },
+    repository,
+    lease,
+    transport,
+    admission: new FailClosedAdmission(),
+    repositoryPath: "/private/tmp/disposable",
+  });
+
+  await resumed.start();
+  assert.equal(recovery.read().phase, "TURN_INTERRUPTED");
+  assert.equal(await resumed.startTurn([{ type: "text", text: "Continue the interrupted Run from the retained workspace." }]), "turn-1");
+  assert.deepEqual(transport.requests.map(item => item.method), ["thread/resume", "turn/start"]);
+  assert.equal(transport.requests[1]?.params.threadId, "thread-persisted-1");
+});
+
+test("resumed active turn reattaches and waits without issuing a second turn/start", async () => {
+  const transport = new FakeTransport();
+  transport.localProcessIdentity = recoveryRecord().localProcess;
+  transport.resumeThread = { status: { type: "active", activeFlags: [] }, turns: [{ id: "turn-interrupted-1", status: "inProgress" }] };
+  const recovery = mockRecoveryStore(recoveryRecord());
+  const resumed = new CodexExecutionHost({
+    binding,
+    resumeThreadId: "thread-persisted-1",
+    executionRecovery: { store: recovery.store, record: recovery.read() },
+    repository,
+    lease,
+    transport,
+    admission: new FailClosedAdmission(),
+    repositoryPath: "/private/tmp/disposable",
+  });
+
+  await resumed.start();
+  assert.equal(resumed.currentState, "RUNNING");
+  const terminal = resumed.waitForTerminal(1_000);
+  transport.emit({ method: "turn/completed", params: { threadId: "thread-persisted-1", turn: { id: "turn-interrupted-1", status: "completed" } } });
+  assert.equal((await terminal).turnId, "turn-interrupted-1");
+  assert.equal(recovery.read().phase, "TURN_FINISHED_AWAITING_CLOUD");
+  assert.deepEqual(transport.requests.map(item => item.method), ["thread/resume"]);
+});
+
+test("pending terminal recovery replays its exact proof before persisting terminal disposition", async () => {
+  const pendingTerminalProof = {
+    threadId: "thread-persisted-1",
+    turnId: "turn-interrupted-1",
+    status: "completed" as const,
+    testSummary: "Observed 1 test command completion(s): 1 exit 0, 0 non-zero or failed, 0 without an exit code.",
+    buildSummary: null,
+    candidateContentDigest: "c".repeat(64),
+    terminalEvidence: {
+      canonicalHead: binding.expectedHead,
+      changedPaths: ["src/file.ts"],
+      workspaceObservation: {
+        branchRef: "goal/run-1",
+        worktreeStatusDigest: "f".repeat(64),
+        worktreeState: "DIRTY" as const,
+        indexState: "EMPTY" as const,
+        currentHead: binding.expectedHead,
+        workspaceIdentity: { pathDigest: "d".repeat(64), device: "1", inode: "2" },
+      },
+    },
+  } satisfies ExecutionRunRecoveryPendingTerminalProofV1;
+  const initial: ExecutionRunRecoveryRecordV1 = {
+    ...recoveryRecord(),
+    phase: "RECOVERY_APPROVED",
+    recoveryOriginPhase: "TURN_FINISHED_AWAITING_CLOUD",
+    pendingTerminalProof,
+  };
+  const recovery = mockRecoveryStore(initial);
+  const transport = new FakeTransport();
+  transport.localProcessIdentity = initial.localProcess;
+  transport.resumeThread = {
+    status: "idle",
+    turns: [{ id: pendingTerminalProof.turnId, status: pendingTerminalProof.status }],
+  };
+  let cloudProof: import("../src/admission.js").TerminalReleaseProof | undefined;
+  const admission = Object.assign(new FailClosedAdmission(), {
+    async recordTerminalAfterTurn(_terminalBinding: unknown, proof: import("../src/admission.js").TerminalReleaseProof): Promise<void> {
+      assert.equal(recovery.read().phase, "TURN_FINISHED_AWAITING_CLOUD");
+      assert.deepEqual(recovery.read().pendingTerminalProof, pendingTerminalProof);
+      cloudProof = proof;
+    },
+  });
+  const resumed = new CodexExecutionHost({
+    binding,
+    resumeThreadId: pendingTerminalProof.threadId,
+    executionRecovery: { store: recovery.store, record: initial },
+    repository,
+    lease,
+    transport,
+    admission,
+    repositoryPath: "/private/tmp/disposable",
+  });
+
+  await resumed.start();
+
+  assert.equal(resumed.currentState, "TERMINAL");
+  assert.equal(resumed.currentRecoveredTerminalProof?.threadId, pendingTerminalProof.threadId);
+  assert.equal(resumed.currentRecoveredTerminalProof?.turnId, pendingTerminalProof.turnId);
+  assert.equal(resumed.currentRecoveredTerminalProof?.testSummary, pendingTerminalProof.testSummary);
+  assert.deepEqual(transport.requests.map(item => item.method), ["thread/resume"]);
+  await resumed.recordTerminalAfterTurn(resumed.currentRecoveredTerminalProof);
+  assert.equal(cloudProof?.threadId, pendingTerminalProof.threadId);
+  assert.equal(cloudProof?.turnId, pendingTerminalProof.turnId);
+  assert.equal(cloudProof?.testSummary, pendingTerminalProof.testSummary);
+  assert.equal(recovery.read().phase, "TERMINAL");
+  assert.equal(recovery.read().pendingTerminalProof, null);
+});
+
+test("recovery durably checkpoints process startup and local identity before App Server initialization work", async () => {
+  const initial: ExecutionRunRecoveryRecordV1 = {
+    ...recoveryRecord(),
+    revision: 1,
+    phase: "WORKSPACE_READY",
+    threadId: null,
+    turnId: null,
+    process: null,
+    localProcess: null,
+  };
+  const recovery = mockRecoveryStore(initial);
+  const events: string[] = [];
+  const processIdentity: ExecutorProcessIdentityV1 = {
+    contractVersion: 1,
+    pid: 4321,
+    processGroupId: 4321,
+    processStartIdentityDigest: "1".repeat(64),
+    processGroupIdentityDigest: "2".repeat(64),
+    hostBootId: "boot-1",
+    supervisorId: "supervisor-1",
+    attestationDigest: "3".repeat(64),
+    observedAt: new Date().toISOString(),
+  };
+  const localProcess = recoveryRecord().localProcess!;
+  class SpawnHookTransport extends FakeTransport {
+    async start(afterSpawn?: () => Promise<void>): Promise<void> {
+      events.push("spawn");
+      await afterSpawn?.();
+      events.push("initialize");
+    }
+    async readExecutorProcessIdentity(): Promise<ExecutorProcessIdentityV1> {
+      events.push("read-process-identity");
+      return processIdentity;
+    }
+    override async readLocalExecutorProcessIdentity(): Promise<LocalExecutorProcessIdentityV1> {
+      events.push("read-local-process-identity");
+      return localProcess;
+    }
+    override async request(method: string, params: Record<string, unknown>): Promise<JsonRpcMessage> {
+      events.push(method);
+      return super.request(method, params);
+    }
+  }
+  const transport = new SpawnHookTransport();
+  const resumed = new CodexExecutionHost({
+    binding,
+    repository,
+    lease,
+    transport,
+    admission: new FailClosedAdmission(),
+    repositoryPath: "/private/tmp/disposable",
+    executionRecovery: { store: recovery.store, record: initial },
+  });
+
+  await resumed.start();
+
+  assert.equal(recovery.writes[0]?.phase, "PROCESS_STARTING");
+  assert.equal(recovery.writes[0]?.localProcess, null);
+  assert.equal(recovery.writes[1]?.phase, "PROCESS_STARTING");
+  assert.equal(recovery.writes[1]?.localProcess?.identityDigest, localProcess.identityDigest);
+  assert.ok(events.indexOf("read-local-process-identity") < events.indexOf("initialize"));
+  assert.ok(events.indexOf("initialize") < events.indexOf("thread/start"));
+  assert.equal(recovery.read().phase, "THREAD_STARTING");
+});
+
+test("startup failure without a local process identity leaves an explicit non-resumable checkpoint", async () => {
+  const initial: ExecutionRunRecoveryRecordV1 = {
+    ...recoveryRecord(),
+    revision: 1,
+    phase: "WORKSPACE_READY",
+    threadId: null,
+    turnId: null,
+    process: null,
+    localProcess: null,
+  };
+  const recovery = mockRecoveryStore(initial);
+  const transport = new FakeTransport();
+  const failed = new CodexExecutionHost({
+    binding,
+    repository,
+    lease,
+    transport,
+    admission: new FailClosedAdmission(),
+    repositoryPath: "/private/tmp/disposable",
+    executionRecovery: { store: recovery.store, record: initial },
+  });
+
+  await assert.rejects(() => failed.start(), /EXECUTION_RUN_RECOVERY_LOCAL_PROCESS_IDENTITY_NOT_PROVEN/);
+
+  assert.equal(recovery.read().phase, "PROCESS_STARTING");
+  assert.equal(recovery.read().localProcess, null);
+  assert.deepEqual(transport.requests, []);
+});
+
+test("managed executor identity is checkpointed before thread/start, and missing persistence denies the turn", async () => {
+  const processIdentity: ExecutorProcessIdentityV1 = {
+    contractVersion: 1,
+    pid: 1234,
+    processGroupId: 1234,
+    processStartIdentityDigest: "a".repeat(64),
+    processGroupIdentityDigest: "b".repeat(64),
+    hostBootId: "boot-1",
+    supervisorId: "supervisor-1",
+    attestationDigest: "a".repeat(64),
+    observedAt: "2026-11-12T03:00:00.000Z",
+  };
+  const events: string[] = [];
+  class EvidenceTransport extends FakeTransport {
+    async start(): Promise<void> { events.push("process-start"); }
+    async readExecutorProcessIdentity(): Promise<ExecutorProcessIdentityV1> { events.push("process-identity-read"); return processIdentity; }
+    override async request(method: string, params: Record<string, unknown>): Promise<JsonRpcMessage> {
+      events.push(method);
+      return super.request(method, params);
+    }
+    override close(): void { events.push("process-close"); }
+  }
+  const capture = {
+    recordStarting: async () => { events.push("checkpoint-starting"); },
+    recordProcessIdentity: async () => { events.push("checkpoint-identity"); },
+  };
+  const transport = new EvidenceTransport();
+  const managed = new CodexExecutionHost({
+    binding,
+    repository,
+    lease,
+    transport,
+    admission: new FailClosedAdmission(),
+    repositoryPath: "/private/tmp/disposable",
+    executorEvidencePolicy: { mode: "CAPTURE_REQUIRED", capture },
+  });
+  await managed.start();
+  assert.deepEqual(events, ["checkpoint-starting", "process-start", "process-identity-read", "checkpoint-identity", "thread/start"]);
+
+  const missingIdentityTransport = new FakeTransport();
+  const missingIdentity = new CodexExecutionHost({
+    binding,
+    repository,
+    lease,
+    transport: missingIdentityTransport,
+    admission: new FailClosedAdmission(),
+    repositoryPath: "/private/tmp/disposable",
+    executorEvidencePolicy: { mode: "CAPTURE_REQUIRED", capture },
+  });
+  await assert.rejects(() => missingIdentity.start(), /EXECUTOR_PROCESS_IDENTITY_NOT_PROVEN/);
+  assert.deepEqual(missingIdentityTransport.requests, []);
+
+  const failedEvents: string[] = [];
+  const failingCapture = {
+    recordStarting: async () => { failedEvents.push("checkpoint-starting"); },
+    recordProcessIdentity: async () => { failedEvents.push("checkpoint-identity"); throw new Error("checkpoint unavailable"); },
+  };
+  class FailingEvidenceTransport extends EvidenceTransport {
+    override async start(): Promise<void> { failedEvents.push("process-start"); }
+    override async readExecutorProcessIdentity(): Promise<ExecutorProcessIdentityV1> { failedEvents.push("process-identity-read"); return processIdentity; }
+    override async request(method: string, params: Record<string, unknown>): Promise<JsonRpcMessage> {
+      failedEvents.push(method);
+      return super.request(method, params);
+    }
+    override close(): void { failedEvents.push("process-close"); }
+  }
+  const failed = new CodexExecutionHost({
+    binding,
+    repository,
+    lease,
+    transport: new FailingEvidenceTransport(),
+    admission: new FailClosedAdmission(),
+    repositoryPath: "/private/tmp/disposable",
+    executorEvidencePolicy: { mode: "CAPTURE_REQUIRED", capture: failingCapture },
+  });
+  await assert.rejects(() => failed.start(), /checkpoint unavailable/);
+  assert.deepEqual(failedEvents, ["checkpoint-starting", "process-start", "process-identity-read", "checkpoint-identity", "process-close"]);
+  assert.equal(failedEvents.includes("thread/start"), false);
+});
+
+test("legacy execution remains available only with an explicit NOT_PROVEN evidence policy", async () => {
+  const transport = new FakeTransport();
+  const legacy = new CodexExecutionHost({
+    binding,
+    repository,
+    lease,
+    transport,
+    admission: new FailClosedAdmission(),
+    repositoryPath: "/private/tmp/disposable",
+    executorEvidencePolicy: { mode: "UNAVAILABLE", reasonCode: "SUPERVISOR_ADAPTER_NOT_CONNECTED" },
+  });
+  await legacy.start();
+  assert.equal(legacy.currentExecutorEvidenceStatus, "NOT_PROVEN");
+  assert.equal(legacy.currentExecutorEvidenceReasonCode, "SUPERVISOR_ADAPTER_NOT_CONNECTED");
+  assert.equal(transport.requests.some(request => request.method === "thread/start"), true);
 });
 
 test("a changed lease epoch or fencing token fails closed before any thread request", async () => {

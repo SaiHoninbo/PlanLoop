@@ -4,6 +4,7 @@ import { EXECUTION_COMPANION_BRIDGE_CONTRACT_VERSION, engineeringIntentDigest, p
 import type { WriterLeaseLedgerEvent } from "../src/writerLeaseRecoveryService.js";
 import {
   bindEngineeringExecutionJobToAdmission,
+  assertEngineeringExecutionJobAdmissionEligible,
   claimPendingEngineeringExecutionJob,
   createEngineeringExecutionJobForLinkedIntent,
   persistEngineeringExecutionTerminalResult,
@@ -28,6 +29,106 @@ const changedPathsDigest = "c".repeat(64);
 const terminalProofDigest = "d".repeat(64);
 
 describe("EngineeringExecutionJob persistence", () => {
+  it("admits only a claimed Job pinned to the current READY Intent revision", async () => {
+    const payload = parseEngineeringIntent({
+      kind: "planloop.engineering-intent", version: 1, intentId, state: "INTENT_READY",
+      originalHumanIntentReference: "request-1", problem: "A bounded job is ready.",
+      desiredOutcome: "The exact revision is admitted.", currentReality: "A job is claimed.",
+      targetCapability: "Bounded execution.", engineeringDelta: "Execute the approved change.",
+      requestedPaths: ["src/Feature.swift"], nonGoals: [], acceptance: [{ criterionId: "criterion-1",
+        description: "The requested change is verified.", required: true, verification: { verifierId: "verifier",
+          verifierVersion: "1", verifierPolicyVersion: "1", typedParameters: {}, expectedResult: { outcome: "PASS" }, freeFormCommand: false } }],
+      assumptions: [], unresolvedMaterialDecisions: [], engineeringQuestions: [],
+      revisionIdentity: { revisionId: "intent-revision-2", revisionNumber: 2, reason: "HUMAN_REQUIREMENT_CHANGED" },
+    });
+    const currentIntent = {
+      id: intentId,
+      organizationId,
+      workspaceId,
+      goalId,
+      currentRevision: 2,
+      currentState: "INTENT_READY",
+    };
+    const currentRevision = {
+      id: "intent-revision-2",
+      intentId,
+      organizationId,
+      workspaceId,
+      revisionNumber: 2,
+      payload,
+      payloadDigest: engineeringIntentDigest(payload),
+    };
+    const job = {
+      id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      organizationId,
+      workspaceId,
+      intentId,
+      intentRevisionId: currentRevision.id,
+      goalId,
+      repositoryBindingId,
+      targetDeviceId: deviceId,
+      executionRunId: null,
+      status: "CLAIMED",
+    };
+    const input = {
+      organizationId,
+      workspaceId,
+      intentId,
+      goalId,
+      repositoryBindingId,
+      deviceId,
+      sessionId: "99999999-9999-4999-8999-999999999999",
+      writerLeaseCustody: { listEvents: async () => [] },
+      now: new Date("2026-09-30T00:00:00.000Z"),
+      requestId: "observation-1",
+      requestDigest: observationDigest,
+    };
+    const tx = {
+      $queryRaw: async () => [],
+      engineeringExecutionJob: { findUnique: async () => job },
+      engineeringIntent: { findUnique: async () => currentIntent },
+      engineeringIntentRevision: { findUnique: async () => currentRevision },
+      controlSession: { findUnique: async () => ({ id: "99999999-9999-4999-8999-999999999999", status: "ACTIVE", organizationId, workspaceId, deviceId, currentGoalRepoBindingId: repositoryBindingId, projectRef: intentId }) },
+    };
+
+    await expect(assertEngineeringExecutionJobAdmissionEligible(tx, input)).resolves.toBeUndefined();
+    await expect(assertEngineeringExecutionJobAdmissionEligible({
+      ...tx,
+      engineeringExecutionJob: { findUnique: async () => ({ ...job, intentRevisionId: intentRevisionId }) },
+      engineeringIntentRevision: { findUnique: async () => ({ ...currentRevision, id: intentRevisionId, revisionNumber: 1 }) },
+    }, input)).rejects.toMatchObject({ code: "EXECUTION_JOB_INTENT_REVISION_MISMATCH" });
+    await expect(assertEngineeringExecutionJobAdmissionEligible({
+      ...tx,
+      engineeringExecutionJob: { findUnique: async () => null },
+    }, input)).resolves.toBeUndefined();
+    await expect(assertEngineeringExecutionJobAdmissionEligible({
+      ...tx,
+      engineeringExecutionJob: { findUnique: async () => null },
+      controlSession: { findUnique: async () => ({ id: input.sessionId, status: "ACTIVE", organizationId, workspaceId, deviceId, currentGoalRepoBindingId: repositoryBindingId, projectRef: "different-root-intent" }) },
+    }, input)).rejects.toMatchObject({ code: "EXECUTION_JOB_SUCCESSOR_LINEAGE_REJECTED" });
+    await expect(assertEngineeringExecutionJobAdmissionEligible({
+      ...tx,
+      engineeringExecutionJob: { findUnique: async () => ({
+        ...job,
+        executionRunId,
+        status: "RUNNING",
+        repositoryObservationId: input.requestId,
+        repositoryObservationDigest: input.requestDigest,
+      }) },
+      engineeringIntent: { findUnique: async () => { throw new Error("an exact admission retry must not rebind to a newer Intent revision"); } },
+    }, input)).resolves.toBeUndefined();
+    await expect(assertEngineeringExecutionJobAdmissionEligible({
+      ...tx,
+      engineeringExecutionJob: { findUnique: async () => ({
+        ...job,
+        executionRunId,
+        status: "RUNNING",
+        repositoryObservationId: "different-request",
+        repositoryObservationDigest: "e".repeat(64),
+      }) },
+    }, input)).rejects.toMatchObject({ code: "EXECUTION_JOB_RUN_REBIND_REJECTED" });
+  });
+
   it("requires explicit bounded requested paths before Workify creates an execution Job", async () => {
     await expect(createEngineeringExecutionJobForLinkedIntent({}, {
       organizationId,
@@ -391,7 +492,7 @@ describe("EngineeringExecutionJob persistence", () => {
             repositoryId,
             authorityRevision: 3,
           }) },
-          $queryRaw: async () => [],
+          $queryRaw: async () => [{ id: job.id }],
           engineeringExecutionJob: {
             findFirst: async () => job,
             updateMany: async () => { updated = true; job.status = "CLAIMED"; job.claimedAt = new Date("2026-09-30T00:00:01.000Z"); return { count: 1 }; },
@@ -411,6 +512,32 @@ describe("EngineeringExecutionJob persistence", () => {
       status: "CLAIMED",
       requestedPaths: ["src/Feature.ts", "tests/Feature.test.ts"],
     });
+  });
+
+  it("does not claim a Job when the selected row was skipped by the row lock", async () => {
+    const sessionId = "99999999-9999-4999-8999-999999999999";
+    const selectedJobId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let updateCalls = 0;
+    const result = await claimPendingEngineeringExecutionJob({
+      prisma: {
+        $transaction: async (callback: (tx: any) => unknown) => callback({
+          controlSession: { findUnique: async () => ({ id: sessionId, organizationId, workspaceId, deviceId,
+            repositoryId, authorityRevision: 3, projectRef: intentId, currentGoalRepoBindingId: repositoryBindingId, status: "ACTIVE" }) },
+          goalRepoBinding: { findUnique: async () => ({ id: repositoryBindingId, organizationId, workspaceId,
+            sessionId, goalId, goalVersionId, repositoryId, authorityRevision: 3 }) },
+          // Simulate a different row having been locked: the selected Job may
+          // be owned by another transaction and must not be updated.
+          $queryRaw: async () => [{ id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" }],
+          engineeringExecutionJob: {
+            findFirst: async () => ({ id: selectedJobId, intentId, targetDeviceId: deviceId, status: "PENDING" }),
+            updateMany: async () => { updateCalls += 1; return { count: 1 }; },
+          },
+        }),
+      } as unknown as PrismaClient,
+      organizationId, workspaceId, sessionId, deviceId,
+    });
+    expect(result).toBeNull();
+    expect(updateCalls).toBe(0);
   });
 
   it("does not claim a job through a repository binding owned by another session", async () => {
@@ -605,12 +732,15 @@ describe("EngineeringExecutionJob persistence", () => {
       },
     };
     let persisted: Record<string, unknown> | undefined;
+    let updateCount = 0;
     const tx = {
       $queryRaw: async () => [],
       engineeringExecutionJob: {
         findUnique: async () => job,
         updateMany: async ({ data }: { data: Record<string, unknown> }) => {
           persisted = data;
+          updateCount += 1;
+          Object.assign(job, data);
           return { count: 1 };
         },
       },
@@ -637,11 +767,17 @@ describe("EngineeringExecutionJob persistence", () => {
         finalHead: head,
         changedPathsDigest,
         terminalProofDigest,
+        evidenceReference: `writer-lease-release:${writerLeaseId}:${terminalProofDigest}`,
         testSummary,
         buildSummary,
         failureReason: null,
       },
     };
+
+    await expect(persistEngineeringExecutionTerminalResult({
+      ...input,
+      result: { ...input.result, changedPaths: ["apps/cloud/src/changed-after-signing.ts"] },
+    })).rejects.toMatchObject({ code: "EXECUTION_JOB_TERMINAL_PROOF_INVALID" });
 
     await expect(persistEngineeringExecutionTerminalResult({
       ...input,
@@ -675,5 +811,12 @@ describe("EngineeringExecutionJob persistence", () => {
       },
     });
     expect(persisted).toMatchObject({ status: "COMPLETED", terminalAt: new Date(terminalAt) });
+    await expect(persistEngineeringExecutionTerminalResult(input)).resolves.toMatchObject({
+      id: job.id,
+      executionRunId,
+      status: "COMPLETED",
+      terminalResult: persisted?.terminalResult,
+    });
+    expect(updateCount).toBe(1);
   });
 });

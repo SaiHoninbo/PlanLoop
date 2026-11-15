@@ -4,6 +4,8 @@ import { Prisma } from "@prisma/client";
 import { describe, expect, it } from "vitest";
 import {
   canonicalExecutionAdmissionObservationV1Bytes,
+  engineeringIntentDigest,
+  parseEngineeringIntent,
   type ExecutionAdmissionObservationV1ProofPayload,
 } from "@planloop/shared-contracts";
 import {
@@ -32,6 +34,17 @@ const actorUserId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
 const head = "a".repeat(40);
 const statusDigest = "b".repeat(64);
 const pathDigest = "c".repeat(64);
+const admissionIntentPayload = parseEngineeringIntent({
+  kind: "planloop.engineering-intent", version: 1, intentId, state: "INTENT_READY",
+  originalHumanIntentReference: "human-request-1", problem: "An execution request needs admission.",
+  desiredOutcome: "A bounded execution can be admitted.", currentReality: "The intent is ready.",
+  targetCapability: "Device-bound execution.", engineeringDelta: "Execute the approved change.",
+  requestedPaths: ["src/example.ts"], nonGoals: [], acceptance: [{ criterionId: "criterion-1",
+    description: "The change is verified.", required: true, verification: { verifierId: "verifier", verifierVersion: "1",
+      verifierPolicyVersion: "1", typedParameters: {}, expectedResult: { outcome: "PASS" }, freeFormCommand: false } }],
+  assumptions: [], unresolvedMaterialDecisions: [], engineeringQuestions: [],
+  revisionIdentity: { revisionId: "admission-revision-1", revisionNumber: 1, reason: "HUMAN_REQUIREMENT_CHANGED" },
+});
 const { publicKey, privateKey } = generateKeyPairSync("ed25519");
 const publicKeyPem = publicKey.export({ type: "spki", format: "pem" }).toString();
 const humanAuthSecret = createSecretKey(Buffer.from("execution-admission-api-test-secret-32"));
@@ -132,13 +145,16 @@ function createAdmissionDatabase(scope = makeScope()) {
     $queryRaw: async () => [],
     organization: { findUnique: async () => ({ id: organizationId, active: true }) },
     workspace: { findUnique: async () => ({ id: workspaceId, organizationId, active: true }) },
-    membership: { findUnique: async () => ({ userId: actorUserId, workspaceId, status: "ACTIVE", role: "member" }) },
+    membership: { findUnique: async () => ({ id: actorUserId, userId: actorUserId, workspaceId, status: "ACTIVE", role: "member" }) },
     goal: { findUnique: async () => ({ id: goalId, organizationId, workspaceId, status: "ACTIVE" }) },
     controlSession: { findUnique: async () => session },
     goalRepoBinding: { findUnique: async () => binding },
     device: { findUnique: async () => device },
-    engineeringIntent: { findUnique: async () => ({ id: intentId, organizationId, workspaceId, goalId, currentState: "INTENT_READY" }) },
-    goalVersion: { findUnique: async () => ({ id: goalVersionId, organizationId, workspaceId, goalId, version: 1, status: "ACTIVE" }) },
+    engineeringExecutionJob: { findUnique: async () => null },
+    engineeringIntent: { findUnique: async () => ({ id: intentId, organizationId, workspaceId, goalId, currentState: "INTENT_READY", currentRevision: 1 }) },
+    engineeringIntentRevision: { findUnique: async () => ({ id: admissionIntentPayload.revisionIdentity.revisionId,
+      intentId, organizationId, workspaceId, revisionNumber: 1, payload: admissionIntentPayload, payloadDigest: engineeringIntentDigest(admissionIntentPayload) }) },
+    goalVersion: { findUnique: async () => ({ id: goalVersionId, organizationId, workspaceId, goalId, version: 1, contractSchemaVersion: 2, contractPayload: { verificationPolicy: {} }, status: "ACTIVE" }) },
     executionScopeApprovalVersion: {
       findFirst: async () => scope,
       findUnique: async ({ where }: { where: { id: string } }) => where.id === scope.id ? scope : null,
@@ -192,7 +208,7 @@ function createAdmissionDatabase(scope = makeScope()) {
       }
     },
   };
-  return { prisma, events, nonces };
+  return { prisma, events, nonces, session, device };
 }
 
 function signedRequest(input: { requestId: string; nonce: string; now: number; head?: string }) {
@@ -222,7 +238,58 @@ function signedRequest(input: { requestId: string; nonce: string; now: number; h
 const writerLeaseCustody = {} as any;
 
 describe("Cloud execution admission service", () => {
-  it("recovers the exact committed run and lease before freshness and nonce checks", async () => {
+  it("rejects a signed device belonging to a different workspace member", async () => {
+    const database = createAdmissionDatabase();
+    const otherMembershipId = randomUUID();
+    database.session.membershipId = otherMembershipId;
+    database.device.membershipId = otherMembershipId;
+    const now = Date.now();
+    const request = signedRequest({ requestId: "admission-other-member", nonce: "nonce-other-member", now });
+    await expect(admitExecutionAndIssueWriterLease({ prisma: database.prisma, writerLeaseCustody,
+      organizationId, actorUserId, request, now })).rejects.toMatchObject({ code: "DEVICE_SESSION_BINDING_MISMATCH" });
+    expect(database.events).toHaveLength(0);
+    expect(database.nonces).toHaveLength(0);
+  });
+
+  it("rejects an execution scope opt-in that is not bound to the exact GoalVersion", async () => {
+    const now = Date.now();
+    const scope = makeScope();
+    const authorization = {
+      contractVersion: 1,
+      mode: "SAME_GOAL_BOUNDED",
+      expiresAt: "2026-12-01T00:00:00.000Z",
+      maxSuccessorJobs: 4,
+      allowedCapabilities: ["LOCAL_SOURCE_WRITE"],
+    };
+    const plan = canonicalizeExecutionPlanPayload({ ...scope.planPayload, successorExecutionV1: authorization });
+    scope.planPayload = plan.payload;
+    scope.planDigest = executionPlanDigest(plan.bytes);
+    scope.scopeDigest = executionScopeDigest({
+      organizationId,
+      workspaceId,
+      goalId,
+      goalVersionId,
+      repositoryBindingId,
+      planVersionId: scope.planVersionId,
+      planDigest: scope.planDigest,
+      scopeVersion: scope.scopeVersion,
+      allowedRelativePaths: scope.allowedRelativePaths,
+    });
+    const database = createAdmissionDatabase(scope);
+    const request = signedRequest({ requestId: "admission-successor-mismatch", nonce: "nonce-successor-mismatch", now });
+    await expect(admitExecutionAndIssueWriterLease({
+      prisma: database.prisma,
+      writerLeaseCustody,
+      organizationId,
+      actorUserId,
+      request,
+      now,
+    })).rejects.toMatchObject({ code: "SUCCESSOR_AUTHORIZATION_GOAL_VERSION_MISMATCH" });
+    expect(database.events).toHaveLength(0);
+    expect(database.nonces).toHaveLength(0);
+  });
+
+  it("reuses the exact expired admission receipt without issuing or renewing a lease", async () => {
     const database = createAdmissionDatabase();
     const now = Date.now();
     const request = signedRequest({ requestId: "admission-retry-1", nonce: "nonce-admission-1", now });
@@ -240,11 +307,12 @@ describe("Cloud execution admission service", () => {
       organizationId,
       actorUserId,
       request,
-      now: now + 6 * 60_000,
+      now: now + 20 * 60_000,
     });
 
     expect(first).toMatchObject({ reused: false, writerLease: { expectedHead: head, allowedRelativePaths: ["src/example.ts"], epoch: 1, fencingToken: 1 } });
     expect(retry).toEqual({ ...first, reused: true });
+    expect(Date.parse(retry.writerLease.expiresAt)).toBeLessThan(now + 20 * 60_000);
     expect(database.nonces).toHaveLength(1);
     expect(database.events).toHaveLength(1);
     expect(database.events[0].metadata.schemaVersion).toBe(3);

@@ -1,6 +1,7 @@
 import { createNativeApiTestRuntime, issueNativeApiTestBearer } from "./helpers/nativeApiAuthFixture.js";
 import { createSecretKey } from "node:crypto";
 import { describe, expect, it } from "vitest";
+import { readGoalContinuationSuccessorAuthorizationV1 } from "@planloop/shared-contracts";
 import { buildCloudApp } from "../src/app.js";
 import { InMemoryDeviceStore } from "../src/deviceService.js";
 import { canonicalizeApprovedRelativePaths, canonicalizeExecutionPlanPayload, executionPlanDigest, executionScopeDigest, freezeExecutionScope } from "../src/executionScopeApprovalService.js";
@@ -41,7 +42,7 @@ function makePersistence(change: (state: any) => void = () => {}) {
     user: { id: actorUserId, active: true },
     membership: { id: "99999999-9999-4999-8999-999999999999", userId: actorUserId, workspaceId, status: "ACTIVE", role: "workspace_admin" },
     goal: { id: goalId, organizationId, workspaceId, status: "ACTIVE" },
-    goalVersion: { id: goalVersionId, organizationId, workspaceId, goalId, version: 3, status: "ACTIVE" },
+    goalVersion: { id: goalVersionId, organizationId, workspaceId, goalId, version: 3, contractSchemaVersion: 2, status: "ACTIVE", contractPayload: { verificationPolicy: {} } },
     binding: { id: repositoryBindingId, organizationId, workspaceId, goalId, goalVersionId, goalVersion: 3, sessionId, repositoryId },
     session: { id: sessionId, organizationId, workspaceId, status: "ACTIVE", currentGoalRepoBindingId: repositoryBindingId, currentGoalRepoBindingOrganizationId: organizationId, currentGoalRepoBindingWorkspaceId: workspaceId },
     scopes: [] as any[],
@@ -146,6 +147,75 @@ describe("freezeExecutionScope", () => {
     expect(second.scopeVersion).toBe(2);
     expect(persistence.state.scopes.map((row: any) => row.status)).toEqual(["SUPERSEDED", "ACTIVE"]);
     expect(persistence.state.scopes.filter((row: any) => row.status === "ACTIVE")).toHaveLength(1);
+  });
+
+  it("keeps historical scope approvals continuation-disabled and binds an explicit opt-in to the exact immutable scope", async () => {
+    const successorPolicy = {
+      contractVersion: 1,
+      mode: "SAME_GOAL_BOUNDED",
+      expiresAt: "2026-12-01T00:00:00.000Z",
+      maxSuccessorJobs: 8,
+      allowedCapabilities: ["AUTO_REPAIR", "LOCAL_SOURCE_WRITE", "TEST_BUILD"],
+    };
+    const persistence = makePersistence(state => {
+      state.goalVersion.contractPayload.verificationPolicy.successorExecutionV1 = successorPolicy;
+    });
+    const historical = await freezeExecutionScope(persistence.prisma, validInput);
+    expect(readGoalContinuationSuccessorAuthorizationV1(historical.planPayload).mode).toBe("DISABLED");
+
+    const approved = await freezeExecutionScope(persistence.prisma, {
+      ...validInput,
+      planPayload: { ...validInput.planPayload, successorExecutionV1: successorPolicy },
+      allowedRelativePaths: ["src/login.ts"],
+    });
+
+    expect(readGoalContinuationSuccessorAuthorizationV1(approved.planPayload)).toEqual(successorPolicy);
+    expect(approved).toMatchObject({ goalVersionId, repositoryBindingId, allowedRelativePaths: ["src/login.ts"], approvedByUserId: actorUserId });
+    expect(approved.scopeDigest).not.toBe(historical.scopeDigest);
+    expect(approved.planDigest).not.toBe(historical.planDigest);
+  });
+
+  it("rejects malformed continuation authorization before persisting a scope", async () => {
+    const persistence = makePersistence();
+    await expect(freezeExecutionScope(persistence.prisma, {
+      ...validInput,
+      planPayload: {
+        ...validInput.planPayload,
+        successorExecutionV1: {
+          contractVersion: 1,
+          mode: "SAME_GOAL_BOUNDED",
+          expiresAt: "not-a-time",
+          maxSuccessorJobs: 3,
+          allowedCapabilities: ["LOCAL_SOURCE_WRITE"],
+        },
+      },
+    })).rejects.toThrow();
+    expect(persistence.state.scopes).toHaveLength(0);
+  });
+
+  it("does not retrofit successor authority onto a historical GoalVersion", async () => {
+    const retroactivePolicy = {
+      contractVersion: 1,
+      mode: "SAME_GOAL_BOUNDED",
+      expiresAt: "2026-12-01T00:00:00.000Z",
+      maxSuccessorJobs: 8,
+      allowedCapabilities: ["LOCAL_SOURCE_WRITE"],
+    };
+    const oldV2 = makePersistence();
+    const requestedPlan = { ...validInput.planPayload, successorExecutionV1: retroactivePolicy };
+    await expect(freezeExecutionScope(oldV2.prisma, { ...validInput, planPayload: requestedPlan }))
+      .rejects.toMatchObject({ code: "SUCCESSOR_AUTHORIZATION_NOT_BOUND_TO_GOAL_VERSION" });
+
+    const legacyV1 = makePersistence(state => {
+      state.goalVersion.contractSchemaVersion = 1;
+      state.goalVersion.contractPayload.verificationPolicy.successorExecutionV1 = retroactivePolicy;
+    });
+    await expect(freezeExecutionScope(legacyV1.prisma, {
+      ...validInput,
+      planPayload: requestedPlan,
+    })).rejects.toMatchObject({ code: "SUCCESSOR_AUTHORIZATION_NOT_BOUND_TO_GOAL_VERSION" });
+    expect(oldV2.state.scopes).toHaveLength(0);
+    expect(legacyV1.state.scopes).toHaveLength(0);
   });
 
   it("locks authority rows in the shared organization, workspace, membership order", async () => {

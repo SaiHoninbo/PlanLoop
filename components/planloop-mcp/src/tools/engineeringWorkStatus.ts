@@ -56,7 +56,9 @@ export function registerEngineeringWorkStatusTool(server: McpServer, context: Po
     let workContext: FreshSessionWorkContextReadback | undefined;
     try {
       const authority = context.authority;
-      if (!authority || !context.capabilityToken || !client?.getEngineeringWorkStatus) throw new PolicyError("ENGINEERING_WORK_STATUS_UNAVAILABLE", "The request-scoped Cloud engineering work-status projection is unavailable.");
+      if (!authority) throw new PolicyError("ENGINEERING_WORK_STATUS_AUTHORITY_CONTEXT_UNAVAILABLE", "The request-scoped Cloud authority context is unavailable.");
+      if (!context.capabilityToken) throw new PolicyError("ENGINEERING_WORK_STATUS_CAPABILITY_UNAVAILABLE", "The request-scoped Cloud capability is unavailable.");
+      if (!client?.getEngineeringWorkStatus) throw new PolicyError("ENGINEERING_WORK_STATUS_CLIENT_UNAVAILABLE", "The Cloud work-status client is unavailable.");
       const alias = requireRepositoryAlias(context, repository_alias);
       if (!alias) throw new PolicyError("REPOSITORY_SELECTION_REQUIRED", "repository_alias is required.");
       let resolvedIntentId = intent_id;

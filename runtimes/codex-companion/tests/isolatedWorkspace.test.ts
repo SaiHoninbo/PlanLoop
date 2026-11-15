@@ -131,3 +131,40 @@ test("named Goal branch is created and retired against a disposable Git reposito
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("named Goal recovery reattaches the exact retained worktree without replacing dirty Writer state", async () => {
+  const root = await mkdtemp(join(tmpdir(), "planloop-named-recovery-test-"));
+  const canonical = join(root, "repo");
+  await mkdir(canonical);
+  try {
+    await execFile("git", ["init", "-b", "main"], { cwd: canonical });
+    await writeFile(join(canonical, "README.md"), "baseline\n", "utf8");
+    await execFile("git", ["add", "README.md"], { cwd: canonical });
+    await execFile("git", ["-c", "user.name=PlanLoop Test", "-c", "user.email=planloop@example.invalid", "commit", "-m", "fixture"], { cwd: canonical });
+    const head = (await execFile("git", ["rev-parse", "HEAD"], { cwd: canonical })).stdout.trim();
+    const provider = new GitIsolatedWorkspaceProvider(canonical, root);
+    const original = await provider.createNamed(head, "planloop/goal-recovery-v1");
+    await mkdir(join(original.path, "src"));
+    await writeFile(join(original.path, "src", "partial.ts"), "const checkpoint = 'retained';\n", "utf8");
+    const beforeStatus = await provider.readWorktreeStatusDigest(original.path);
+    const beforePaths = await provider.readChangedPaths(original.path);
+    const originalIdentity = await provider.readWorkspaceIdentity(original.path);
+
+    const resumed = await provider.resumeNamed(original.path, head, "planloop/goal-recovery-v1");
+
+    assert.equal(resumed.path, original.path);
+    assert.equal(resumed.canonicalPath, canonical);
+    assert.equal(resumed.branchRef, "planloop/goal-recovery-v1");
+    assert.equal(await provider.readHead(resumed.path), head);
+    assert.deepEqual(await provider.readChangedPaths(resumed.path), beforePaths);
+    assert.equal(await provider.readWorktreeStatusDigest(resumed.path), beforeStatus);
+    assert.equal(await readFile(join(resumed.path, "src", "partial.ts"), "utf8"), "const checkpoint = 'retained';\n");
+    assert.deepEqual(await provider.readWorkspaceIdentity(resumed.path), originalIdentity);
+    await assert.rejects(
+      () => provider.resumeNamed(original.path, head, "planloop/other-goal-v1"),
+      /ISOLATED_WORKSPACE_RECOVERY_BINDING_MISMATCH/,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

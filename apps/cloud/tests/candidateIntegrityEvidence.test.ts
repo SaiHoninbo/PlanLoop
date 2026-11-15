@@ -6,7 +6,10 @@ import { readGoalClaimGraph, recordGoalEvidence, recordGoalVerification, linkGoa
 import { loadRuntimeConfig } from "../src/runtimeConfig.js";
 import { buildCloudApp } from "../src/app.js";
 import { makeCandidateIntegrityFixture, ids } from "./helpers/candidateIntegrityFixture.js";
-import { projectReusableCandidateIntegrityEvidenceV1 } from "../src/candidateVerifierEvidenceReuseProjectionV1.js";
+import {
+  projectCandidateIntegrityRunEvidenceReadbackV1,
+  projectReusableCandidateIntegrityEvidenceV1,
+} from "../src/candidateVerifierEvidenceReuseProjectionV1.js";
 
 async function admit(f: ReturnType<typeof makeCandidateIntegrityFixture>) { return recordCandidateIntegrityEvidence(f.prisma, { envelope: f.envelope, approvedRuntime: f.approved, now: f.now }); }
 describe("Cloud-owned candidate integrity evidence producer", () => {
@@ -129,6 +132,16 @@ describe("Cloud-owned candidate integrity evidence producer", () => {
     expect(graph.evidenceDependencyApplicability[0].applicability).not.toBe("REUSABLE");
     expect(graph.claimEvidenceApplicability[0].applicability).not.toBe("REUSABLE");
     expect(graph.goalClaimCoverage.projection?.unresolvedObligationIds).toContain("obligation-1");
+    const runAuthority = {
+      schemaVersion: 1,
+      ...f.facts,
+      contractSchemaVersion: 2,
+      verificationCriteria: [{ criterionId: "obligation-1", verification: {
+        ...CANDIDATE_INTEGRITY_VERIFIER_V1, typedParameters: { timeoutMs: 2_000 }, expectedResult: { status: "PASS" }, freeFormCommand: false,
+      } }],
+      proofObligationBindings: [{ obligationId: "obligation-1", claimId: "claim-1", semanticScope: "CANDIDATE_INTEGRITY_V1" }],
+    };
+    expect(projectCandidateIntegrityRunEvidenceReadbackV1(runAuthority, graph, f.now + 1).state).toBe("NOT_PROVEN");
   });
   it("expired proof becomes STALE without deleting durable receipt or falling back to an older supported candidate", async () => {
     const f = makeCandidateIntegrityFixture(); await admit(f);
@@ -158,6 +171,13 @@ describe("Cloud-owned candidate integrity evidence producer", () => {
     expect(projected[0]).not.toHaveProperty("signature");
     expect(projected[0]).not.toHaveProperty("proof");
 
+    // A matching evidence row is not transferable across GoalVersion, Job,
+    // Run, or RepoBinding identities, even when the proof itself is fresh.
+    expect(projectReusableCandidateIntegrityEvidenceV1({ ...authority, goalVersionId: "other-goal-version" }, graph, f.now + 1)).toEqual([]);
+    expect(projectReusableCandidateIntegrityEvidenceV1({ ...authority, jobId: "other-job" }, graph, f.now + 1)).toEqual([]);
+    expect(projectReusableCandidateIntegrityEvidenceV1({ ...authority, executionRunId: "other-run" }, graph, f.now + 1)).toEqual([]);
+    expect(projectReusableCandidateIntegrityEvidenceV1({ ...authority, repositoryBindingId: "other-binding" }, graph, f.now + 1)).toEqual([]);
+
     expect(projectReusableCandidateIntegrityEvidenceV1({ ...authority, candidateContentDigest: "0".repeat(64) }, graph, f.now + 1)).toEqual([]);
     expect(projectReusableCandidateIntegrityEvidenceV1({ ...authority, authorityRevision: authority.authorityRevision + 1 }, graph, f.now + 1)).toEqual([]);
     expect(projectReusableCandidateIntegrityEvidenceV1({ ...authority, proofObligationBindings: [{ obligationId: "obligation-1", claimId: "claim-1", semanticScope: "FUNCTIONAL_TEST" }] }, graph, f.now + 1)).toEqual([]);
@@ -176,6 +196,10 @@ describe("Cloud-owned candidate integrity evidence producer", () => {
     const expiredAt = f.now + 300_001;
     const expiredGraph = await readGoalClaimGraph(f.prisma, { ...f.readInput, now: expiredAt });
     expect(projectReusableCandidateIntegrityEvidenceV1(authority, expiredGraph, expiredAt)).toEqual([]);
+    const expiredRunEvidence = projectCandidateIntegrityRunEvidenceReadbackV1(authority, expiredGraph, expiredAt);
+    expect(expiredRunEvidence.state).toBe("PROVEN_COMPLETE");
+    expect(expiredRunEvidence.evidence[0].applicability).toBe("STALE");
+    expect(expiredRunEvidence.attemptAttribution).toBe("NOT_PROVEN");
     const graph = await readGoalClaimGraph(f.prisma, f.readInput);
     expect(projectReusableCandidateIntegrityEvidenceV1({ ...authority, proofObligationBindings: [
       ...authority.proofObligationBindings,
@@ -216,16 +240,129 @@ describe("Cloud-owned candidate integrity evidence producer", () => {
       expect(body.reusableCandidateIntegrityEvidence[0]).not.toHaveProperty("signature");
       expect(body.reusableCandidateIntegrityEvidence[0]).not.toHaveProperty("sourcePaths");
       expect(body.reusableCandidateIntegrityEvidence[0]).not.toHaveProperty("payload");
+      expect(body.candidateIntegrityRunEvidenceReadbackV1).toMatchObject({
+        schemaVersion: 1,
+        state: "PROVEN_COMPLETE",
+        scope: {
+          goalId: ids.goalId,
+          goalVersionId: ids.goalVersionId,
+          repositoryBindingId: f.facts.repositoryBindingId,
+          jobId: f.facts.jobId,
+          executionRunId: f.facts.executionRunId,
+        },
+        candidateIntegrityEvidenceCount: 1,
+        matchingRunEvidenceCount: 1,
+        producerCompletion: "NOT_PROVEN",
+        attemptAttribution: "NOT_PROVEN",
+        evidence: [{
+          evidenceId: f.state.evidence[0].id,
+          requestId: f.facts.requestId,
+          laneId: `verifier:${f.facts.obligationId}`,
+          obligationId: f.facts.obligationId,
+          verifierId: f.facts.verifierId,
+          verifierVersion: f.facts.verifierVersion,
+          eventStartedAt: f.facts.startedAt,
+          eventCompletedAt: f.facts.completedAt,
+          sourceRef: f.state.evidence[0].sourceRef,
+          applicability: "REUSABLE",
+          attemptAttribution: "NOT_PROVEN",
+        }],
+      });
+      const runEvidence = body.candidateIntegrityRunEvidenceReadbackV1.evidence[0];
+      expect(runEvidence.cloudAcceptedAt).toBe(new Date(f.state.evidence[0].observedAt).toISOString());
+      expect(runEvidence.readbackAt).toBe(body.candidateIntegrityRunEvidenceReadbackV1.readbackAt);
+      expect(body.candidateIntegrityRunEvidenceReadbackV1.sourceSnapshotDigest).toMatch(/^[a-f0-9]{64}$/u);
+      const wrongRun = await app.inject({ method: "GET",
+        url: `/v1/control-capabilities/goal-repo-bindings/current/${ids.sessionId}/candidate-verifier?jobId=${f.facts.jobId}&executionRunId=eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee`,
+        headers: { authorization: "Bearer candidate-verifier-readonly-capability-fixture" } });
+      expect(wrongRun.statusCode).toBe(409);
     } finally { clock.mockRestore(); await app.close(); }
   });
   it("product POST authenticates the exact device proof and returns no-store producer receipt, rejecting raw bytes", async () => {
     const f = makeCandidateIntegrityFixture(); const clock = vi.spyOn(Date, "now").mockReturnValue(f.now);
-    const app = buildCloudApp({ providerStore: {} as any, deviceStore: {} as any, controlPlaneStore: {} as any,
-      goalBindingPrisma: f.prisma, resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner" }), candidateIntegrityApprovedRuntime: f.approved });
+    const capability = { sessionId: ids.sessionId, workspaceId: ids.workspaceId, repositoryId: ids.repositoryId,
+      deviceId: ids.deviceId, authorityRevision: f.facts.authorityRevision, activeGoalRef: "candidate-goal", scope: ["readonly_filesystem"] };
+    const app = buildCloudApp({ providerStore: {} as any, deviceStore: {} as any,
+      controlPlaneStore: { introspectCapability: vi.fn(async () => capability) } as any,
+      goalBindingPrisma: f.prisma,
+      writerLeaseCustody: { listEvents: vi.fn(async () => [f.state.audit.metadata]) } as any,
+      resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner" }), candidateIntegrityApprovedRuntime: f.approved });
     try {
       const response = await app.inject({ method: "POST", url: `/v1/goals/${ids.goalId}/candidate-integrity-evidence`, payload: f.envelope });
       expect(response.statusCode).toBe(201); expect(response.headers["cache-control"]).toBe("no-store");
-      expect(response.json()).toMatchObject({ evidenceClass: "CANDIDATE_INTEGRITY", candidateContentDigest: f.facts.candidateContentDigest });
+      const receipt = response.json();
+      expect(receipt).toMatchObject({ evidenceClass: "CANDIDATE_INTEGRITY", candidateContentDigest: f.facts.candidateContentDigest });
+      expect(f.state.evidence).toHaveLength(1);
+      expect(f.state.verifications).toHaveLength(1);
+      expect(f.state.edges).toHaveLength(1);
+
+      // Recreate the Cloud app/route composition after POST. The shared fixture
+      // persistence seam proves the reader does not depend on producer-instance
+      // memory; it is not a real PostgreSQL process-restart test.
+      clock.mockReturnValue(f.now + 1);
+      const readbackApp = buildCloudApp({ providerStore: {} as any, deviceStore: {} as any,
+        controlPlaneStore: { introspectCapability: vi.fn(async () => capability) } as any,
+        goalBindingPrisma: f.prisma,
+        writerLeaseCustody: { listEvents: vi.fn(async () => [f.state.audit.metadata]) } as any,
+        resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner" }), candidateIntegrityApprovedRuntime: f.approved });
+      try {
+        const readback = await readbackApp.inject({ method: "GET",
+          url: `/v1/control-capabilities/goal-repo-bindings/current/${ids.sessionId}/candidate-verifier?jobId=${f.facts.jobId}&executionRunId=${f.facts.executionRunId}`,
+          headers: { authorization: "Bearer candidate-verifier-readonly-capability-fixture" } });
+        expect(readback.statusCode).toBe(200);
+        expect(readback.headers["cache-control"]).toBe("no-store");
+        const projected = readback.json();
+        expect(projected.reusableCandidateIntegrityEvidence).toHaveLength(1);
+        expect(projected.reusableCandidateIntegrityEvidence[0]).toMatchObject({
+          evidenceId: receipt.evidenceId,
+          obligationId: f.facts.obligationId,
+          candidateContentDigest: f.facts.candidateContentDigest,
+          verifierId: f.facts.verifierId,
+          freshnessExpiresAt: new Date(Date.parse(f.facts.completedAt) + 300_000).toISOString(),
+        });
+        expect(projected.candidateIntegrityRunEvidenceReadbackV1).toMatchObject({
+          state: "PROVEN_COMPLETE",
+          scope: { goalVersionId: f.facts.goalVersionId, jobId: f.facts.jobId, executionRunId: f.facts.executionRunId },
+          producerCompletion: "NOT_PROVEN",
+          attemptAttribution: "NOT_PROVEN",
+        });
+        expect(projected.candidateIntegrityRunEvidenceReadbackV1.evidence[0]).toMatchObject({
+          evidenceId: receipt.evidenceId,
+          cloudAcceptedAt: new Date(f.state.evidence[0].observedAt).toISOString(),
+          applicability: "REUSABLE",
+          attemptAttribution: "NOT_PROVEN",
+        });
+        expect(projected.postWriteGoalCoverageReadbackV1.scope).toMatchObject({
+          goalVersionId: f.facts.goalVersionId,
+          jobId: f.facts.jobId,
+          executionRunId: f.facts.executionRunId,
+        });
+        expect(projected.postWriteGoalCoverageReadbackV1.state).toBe("PROJECTED");
+        expect(projected.postWriteGoalDagReevaluationV1).toMatchObject({
+          executionAuthority: "NONE",
+          scope: { goalVersionId: f.facts.goalVersionId, jobId: f.facts.jobId, executionRunId: f.facts.executionRunId },
+        });
+
+        const wrongJob = await readbackApp.inject({ method: "GET",
+          url: `/v1/control-capabilities/goal-repo-bindings/current/${ids.sessionId}/candidate-verifier?jobId=ffffffff-ffff-4fff-8fff-ffffffffffff&executionRunId=${f.facts.executionRunId}`,
+          headers: { authorization: "Bearer candidate-verifier-readonly-capability-fixture" } });
+        expect(wrongJob.statusCode).toBe(409);
+        const wrongRun = await readbackApp.inject({ method: "GET",
+          url: `/v1/control-capabilities/goal-repo-bindings/current/${ids.sessionId}/candidate-verifier?jobId=${f.facts.jobId}&executionRunId=ffffffff-ffff-4fff-8fff-ffffffffffff`,
+          headers: { authorization: "Bearer candidate-verifier-readonly-capability-fixture" } });
+        expect(wrongRun.statusCode).toBe(409);
+
+        const boundGoalVersionId = f.state.job.goalVersionId;
+        f.state.job.goalVersionId = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+        try {
+          const wrongGoalVersion = await readbackApp.inject({ method: "GET",
+            url: `/v1/control-capabilities/goal-repo-bindings/current/${ids.sessionId}/candidate-verifier?jobId=${f.facts.jobId}&executionRunId=${f.facts.executionRunId}`,
+            headers: { authorization: "Bearer candidate-verifier-readonly-capability-fixture" } });
+          expect(wrongGoalVersion.statusCode).toBe(409);
+        } finally {
+          f.state.job.goalVersionId = boundGoalVersionId;
+        }
+      } finally { await readbackApp.close(); }
       const invalid = await app.inject({ method: "POST", url: `/v1/goals/${ids.goalId}/candidate-integrity-evidence`, payload: { ...f.envelope, binaryPatch: "raw-bytes-canary" } });
       expect(invalid.statusCode).toBe(400); expect(f.state.evidence).toHaveLength(1);
     } finally { clock.mockRestore(); await app.close(); }

@@ -17,7 +17,8 @@ import { CloudDomainError } from "./errors.js";
 import { readEngineeringIntent, type EngineeringIntentReadback } from "./engineeringIntentService.js";
 import { getAuthoritativeGoalRepoBindingReadback } from "./goalBindingService.js";
 import { assertAuthoritativePredecessorAnchor, readGoalGitCustody, type GoalGitCustodyReadback } from "./goalGitCustodyService.js";
-import { readWriterLeaseCustody, type WriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
+import { createWriterLeaseLedgerReaderInTransaction, readWriterLeaseCustody, type WriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
+import { verifyGoalContinuationSuccessorJobLineageV1 } from "./engineeringExecutionJobService.js";
 import type { ControlPlaneStore, ControlSessionRecord } from "./controlPlaneService.js";
 import type { DeviceStore } from "./deviceService.js";
 import type { AuthoritySnapshotStore } from "./authoritySnapshotService.js";
@@ -524,15 +525,43 @@ export async function readAuthoritativeEngineeringWorkStatus(
   if (input.deviceId !== undefined && input.deviceId !== session.deviceId) {
     throw new CloudDomainError("SESSION_BINDING_MISMATCH", "the requested device does not match the control session", 409);
   }
-  // Desktop sends its immutable projectRef as the Engineering Intent identity.
-  // Do not compose a session with a caller-selected Intent from another
-  // project; a missing legacy projectRef remains explicitly unproven.
-  if (session.projectRef !== null && session.projectRef !== undefined && session.projectRef !== input.intentId) {
-    throw new CloudDomainError("INTENT_SESSION_BINDING_MISMATCH", "the requested Engineering Intent does not match the control session project binding", 409);
-  }
+  // The root projectRef stays immutable. A distinct Intent is accepted only
+  // when Cloud revalidates its exact successor lineage under this Session.
   const intent = await readEngineeringIntent(dependencies.engineeringIntentPrisma, input.intentId, input.organizationId, input.workspaceId);
   const jobDelegate = (dependencies.engineeringIntentPrisma as any).engineeringExecutionJob;
   const jobRow = jobDelegate?.findUnique ? await jobDelegate.findUnique({ where: { intentId: input.intentId } }) : null;
+  if (session.projectRef !== null && session.projectRef !== undefined && session.projectRef !== input.intentId) {
+    if (!jobRow || !dependencies.writerLeaseCustody || !session.currentGoalRepoBindingId
+      || typeof (dependencies.engineeringIntentPrisma as any).$transaction !== "function") {
+      throw new CloudDomainError("INTENT_SESSION_BINDING_MISMATCH", "the requested Intent is not a Cloud-verified successor of this Session projectRef", 409);
+    }
+    const successorRootIntentId = await (dependencies.engineeringIntentPrisma as any).$transaction(async (tx: any) => {
+      const [exactJob, revision, binding, currentSession] = await Promise.all([
+        tx.engineeringExecutionJob.findUnique({ where: { intentId: input.intentId } }),
+        tx.engineeringIntentRevision.findUnique({ where: { id: jobRow.intentRevisionId } }),
+        tx.goalRepoBinding.findUnique({ where: { id: session.currentGoalRepoBindingId } }),
+        tx.controlSession.findUnique({ where: { id: session.id } }),
+      ]);
+      if (!exactJob || !revision || !binding || !currentSession || currentSession.status !== "ACTIVE"
+        || currentSession.id !== session.id || currentSession.organizationId !== input.organizationId
+        || currentSession.workspaceId !== input.workspaceId || currentSession.projectRef !== session.projectRef
+        || currentSession.deviceId !== session.deviceId || currentSession.currentGoalRepoBindingId !== session.currentGoalRepoBindingId) return null;
+      return verifyGoalContinuationSuccessorJobLineageV1({
+        tx,
+        organizationId: input.organizationId,
+        workspaceId: input.workspaceId,
+        session: currentSession,
+        binding,
+        job: exactJob,
+        revision,
+        writerLeaseCustody: createWriterLeaseLedgerReaderInTransaction(tx),
+        now: new Date(),
+      });
+    }, { isolationLevel: "Serializable" });
+    if (successorRootIntentId !== session.projectRef) {
+      throw new CloudDomainError("INTENT_SESSION_BINDING_MISMATCH", "the requested Intent is not a Cloud-verified successor of this Session projectRef", 409);
+    }
+  }
   if (jobRow && (jobRow.organizationId !== input.organizationId || jobRow.workspaceId !== input.workspaceId || jobRow.intentId !== intent.intent.id || jobRow.goalId !== intent.goal.linkedGoalId)) {
     throw new CloudDomainError("EXECUTION_JOB_STATUS_BINDING_MISMATCH", "the persisted execution job does not match the requested Intent scope", 409);
   }

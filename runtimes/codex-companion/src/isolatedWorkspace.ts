@@ -1,8 +1,8 @@
 import { execFile as nodeExecFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstat, mkdtemp, readFile, readlink, rm } from "node:fs/promises";
+import { lstat, mkdtemp, readFile, readlink, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 
 const execFile = promisify(nodeExecFile);
@@ -32,6 +32,8 @@ export interface IsolatedWorkspaceProvider {
   create(expectedHead: string): Promise<IsolatedWorkspace>;
   /** Write-capable managed ingress must use a Goal-owned named branch. */
   createNamed?(expectedHead: string, branchRef: string): Promise<IsolatedWorkspace & { branchRef: string }>;
+  /** Read-only lookup of one previously retained named worktree; never creates or cleans it. */
+  resumeNamed?(workspacePath: string, expectedHead: string, branchRef: string): Promise<IsolatedWorkspace & { branchRef: string }>;
   readHead(workspacePath: string): Promise<string>;
   /** Read-only terminal metadata from the exact isolated workspace. */
   readBranch?(workspacePath: string): Promise<string | null>;
@@ -177,6 +179,50 @@ export class GitIsolatedWorkspaceProvider implements IsolatedWorkspaceProvider {
       await rm(path, { recursive: true, force: true });
       throw error;
     }
+  }
+
+  async resumeNamed(workspacePath: string, expectedHead: string, branchRef: string): Promise<IsolatedWorkspace & { branchRef: string }> {
+    assertBranchRef(branchRef);
+    const canonical = resolve(this.canonicalPath);
+    const workspace = resolve(workspacePath);
+    const root = resolve(this.root);
+    const [canonicalRealPath, workspaceRealPath, rootRealPath] = await Promise.all([
+      realpath(canonical), realpath(workspace), realpath(root),
+    ]);
+    const relativeWorkspacePath = relative(rootRealPath, workspaceRealPath);
+    if (!relativeWorkspacePath || relativeWorkspacePath === "." || relativeWorkspacePath.startsWith("..") || isAbsolute(relativeWorkspacePath)
+      || workspaceRealPath === canonicalRealPath) {
+      throw new Error("ISOLATED_WORKSPACE_RECOVERY_PATH_REJECTED: saved workspace is outside the managed worktree root.");
+    }
+    const workspaceInfo = await lstat(workspace);
+    if (!workspaceInfo.isDirectory() || workspaceInfo.isSymbolicLink()) {
+      throw new Error("ISOLATED_WORKSPACE_RECOVERY_PATH_INVALID: saved worktree is not a real directory.");
+    }
+    const listed = (await this.run(["worktree", "list", "--porcelain"], canonical)).stdout;
+    let currentPath: string | null = null;
+    let currentBranch: string | null = null;
+    let matched = false;
+    for (const line of listed.split("\n")) {
+      if (line.startsWith("worktree ")) {
+        try {
+          currentPath = await realpath(resolve(line.slice("worktree ".length)));
+        } catch {
+          currentPath = null;
+        }
+        currentBranch = null;
+      } else if (line.startsWith("branch ")) {
+        currentBranch = line.slice("branch ".length);
+      } else if (line === "") {
+        if (currentPath === workspaceRealPath && currentBranch === `refs/heads/${branchRef}`) matched = true;
+        currentPath = null;
+        currentBranch = null;
+      }
+    }
+    if (currentPath === workspaceRealPath && currentBranch === `refs/heads/${branchRef}`) matched = true;
+    if (!matched) throw new Error("ISOLATED_WORKSPACE_RECOVERY_BINDING_MISMATCH: saved path is not attached to the admitted Goal branch.");
+    const head = (await this.run(["rev-parse", "HEAD"], workspace)).stdout.trim();
+    if (head !== expectedHead) throw new Error("ISOLATED_WORKSPACE_RECOVERY_HEAD_MISMATCH: saved worktree HEAD differs from the Run baseline.");
+    return { path: workspace, baselineHead: expectedHead, canonicalPath: canonical, branchRef };
   }
 
   async readHead(workspacePath: string): Promise<string> {

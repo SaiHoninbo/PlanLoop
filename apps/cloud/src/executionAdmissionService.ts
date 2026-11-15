@@ -2,7 +2,10 @@ import { createHash, randomUUID } from "node:crypto";
 import { Prisma, type PrismaClient } from "@prisma/client";
 import {
   canonicalExecutionAdmissionObservationV1Bytes,
+  goalContinuationSuccessorAuthorizationDigestV1,
   parseExecutionAdmissionRequestV1,
+  readGoalContinuationSuccessorAuthorizationFromGoalContractV1,
+  readGoalContinuationSuccessorAuthorizationV1,
   type ExecutionAdmissionRequestV1,
   type WriterLease,
 } from "@planloop/shared-contracts";
@@ -85,10 +88,11 @@ function deviceFromPrismaRow(row: any): DeviceRecord | null {
 
 function assertScopeIntegrity(scope: any, facts: ExecutionAdmissionRequestV1["facts"]): void {
   let paths: string[];
-  let plan: { bytes: string };
+  let plan: ReturnType<typeof canonicalizeExecutionPlanPayload>;
   try {
     paths = canonicalizeApprovedRelativePaths(scope.allowedRelativePaths);
     plan = canonicalizeExecutionPlanPayload(scope.planPayload);
+    readGoalContinuationSuccessorAuthorizationV1(plan.payload);
   } catch {
     fail("EXECUTION_SCOPE_INTEGRITY_FAILURE", "approved execution scope could not be canonicalized", 500);
   }
@@ -151,7 +155,7 @@ export async function admitExecutionAndIssueWriterLease(input: AdmitExecutionInp
       await tx.$queryRaw`SELECT "id" FROM "Membership" WHERE "userId" = ${input.actorUserId}::uuid AND "workspaceId" = ${facts.workspaceId}::uuid FOR UPDATE`;
       const membership = await tx.membership.findUnique({
         where: { userId_workspaceId: { userId: input.actorUserId, workspaceId: facts.workspaceId } },
-        select: { userId: true, workspaceId: true, status: true },
+        select: { id: true, userId: true, workspaceId: true, status: true },
       });
       if (!membership || membership.status !== "ACTIVE") fail("MEMBERSHIP_NOT_AUTHORIZED", "an active workspace membership is required", 403);
 
@@ -170,8 +174,8 @@ export async function admitExecutionAndIssueWriterLease(input: AdmitExecutionInp
       if (!device || device.status !== "ACTIVE" || device.organizationId !== input.organizationId || device.workspaceId !== facts.workspaceId || device.id !== facts.deviceId) {
         fail("DEVICE_NOT_ACTIVE", "the repository observation device is not active in this workspace", 403);
       }
-      if (session.membershipId && device.membershipId !== session.membershipId) {
-        fail("DEVICE_SESSION_BINDING_MISMATCH", "device and active session membership do not match", 409);
+      if (!membership.id || session.membershipId !== membership.id || device.membershipId !== membership.id) {
+        fail("DEVICE_SESSION_BINDING_MISMATCH", "the caller, device and active session must share the same membership", 403);
       }
       const sessionBinding = {
         id: session.id,
@@ -206,6 +210,9 @@ export async function admitExecutionAndIssueWriterLease(input: AdmitExecutionInp
         deviceId: facts.deviceId,
         requestId: facts.requestId,
         requestDigest,
+        sessionId: facts.sessionId,
+        writerLeaseCustody: ledger,
+        now: new Date(now),
       });
 
       const prior = await ledger.findAdmissionIssue?.({ organizationId: input.organizationId, requestId: facts.requestId });
@@ -290,6 +297,14 @@ export async function admitExecutionAndIssueWriterLease(input: AdmitExecutionInp
       }
       if (!scope || scope.status !== "ACTIVE" || scope.organizationId !== input.organizationId || scope.workspaceId !== facts.workspaceId || scope.goalId !== facts.goalId || scope.goalVersionId !== facts.goalVersionId || scope.repositoryBindingId !== facts.repositoryBindingId) {
         fail("EXECUTION_SCOPE_NOT_ACTIVE", "an active approved execution scope is required", 409);
+      }
+      const goalContinuationAuthorization = readGoalContinuationSuccessorAuthorizationFromGoalContractV1(goalVersion.contractPayload, goalVersion.contractSchemaVersion ?? 1);
+      const scopeContinuationAuthorization = readGoalContinuationSuccessorAuthorizationV1(scope.planPayload);
+      if (scopeContinuationAuthorization.mode === "SAME_GOAL_BOUNDED"
+        && (goalContinuationAuthorization.mode !== "SAME_GOAL_BOUNDED"
+          || goalContinuationSuccessorAuthorizationDigestV1(scopeContinuationAuthorization)
+            !== goalContinuationSuccessorAuthorizationDigestV1(goalContinuationAuthorization))) {
+        fail("SUCCESSOR_AUTHORIZATION_GOAL_VERSION_MISMATCH", "the successor authorization does not match the active GoalVersion", 409);
       }
       assertScopeIntegrity(scope, facts);
 

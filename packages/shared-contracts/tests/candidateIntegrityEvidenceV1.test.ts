@@ -3,6 +3,7 @@ import { describe, it, expect } from "vitest";
 import {
   admitCandidateIntegrityObligationV1, canonicalCandidateIntegrityEvidenceV1Bytes, candidateIntegrityEvidenceRequestDigestV1,
   parseCandidateIntegrityEvidenceEnvelopeV1, parseCandidateIntegrityEvidenceFactsV1, parseCandidateIntegrityApprovedRuntimeV1,
+  parseCandidateIntegrityRunEvidenceReadbackV1,
 } from "../src/candidateIntegrityEvidenceV1.js";
 const golden = JSON.parse(readFileSync(new URL("../fixtures/candidate-integrity-evidence-v1.json", import.meta.url), "utf8"));
 function policy() {
@@ -59,5 +60,76 @@ describe("candidate integrity evidence semantic boundary and canonical proof", (
     const runtime = { schemaVersion: 1, approvalRef: "product-runtime-fixture-v1", ...Object.fromEntries(Object.entries(golden.facts.runtimeIdentity).filter(([key]) => ["qemuExecutableSha256", "qemuDependencyManifestSha256", "guestKernelSha256", "guestInitrdSha256"].includes(key))) };
     expect(parseCandidateIntegrityApprovedRuntimeV1(runtime).approvalRef).toBe("product-runtime-fixture-v1");
     expect(() => parseCandidateIntegrityApprovedRuntimeV1({ ...runtime, qemuExecutablePath: "/tmp/evil" })).toThrow();
+  });
+
+  it("parses a complete exact Run readback without promoting producer completion or Attempt attribution", () => {
+    const run = {
+      schemaVersion: 1,
+      state: "PROVEN_COMPLETE",
+      scope: {
+        organizationId: golden.facts.organizationId,
+        workspaceId: golden.facts.workspaceId,
+        sessionId: golden.facts.sessionId,
+        goalId: golden.facts.goalId,
+        goalVersionId: golden.facts.goalVersionId,
+        repositoryId: golden.facts.repositoryId,
+        repositoryBindingId: golden.facts.repositoryBindingId,
+        authorityRevision: golden.facts.authorityRevision,
+        jobId: golden.facts.jobId,
+        executionRunId: golden.facts.executionRunId,
+      },
+      readbackAt: "2026-10-04T00:00:05.000Z",
+      sourceSnapshotDigest: "a".repeat(64),
+      candidateIntegrityEvidenceCount: 1,
+      matchingRunEvidenceCount: 1,
+      producerCompletion: "NOT_PROVEN",
+      attemptAttribution: "NOT_PROVEN",
+      evidence: [{
+        evidenceId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        requestId: golden.facts.requestId,
+        laneId: `verifier:${golden.facts.obligationId}`,
+        obligationId: golden.facts.obligationId,
+        claimId: golden.facts.claimId,
+        verifierId: golden.facts.verifierId,
+        verifierVersion: golden.facts.verifierVersion,
+        verifierPolicyVersion: golden.facts.verifierPolicyVersion,
+        candidateContentDigest: golden.facts.candidateContentDigest,
+        payloadDigest: golden.requestDigest,
+        eventStartedAt: golden.facts.startedAt,
+        eventCompletedAt: golden.facts.completedAt,
+        cloudAcceptedAt: "2026-10-04T00:00:03.000Z",
+        readbackAt: "2026-10-04T00:00:04.000Z",
+        sourceRef: `CandidateIntegrityProof:${golden.requestDigest}`,
+        freshnessExpiresAt: "2026-10-04T00:05:02.000Z",
+        applicability: "REUSABLE",
+        applicabilityReasons: ["DECLARED_DEPENDENCIES_MATCH"],
+        applicabilityDigest: "b".repeat(64),
+        attemptAttribution: "NOT_PROVEN",
+      }],
+    };
+    const parsed = parseCandidateIntegrityRunEvidenceReadbackV1(run);
+    expect(parsed.state).toBe("PROVEN_COMPLETE");
+    expect(parsed.evidence[0].laneId).toBe(`verifier:${golden.facts.obligationId}`);
+    expect(parsed.producerCompletion).toBe("NOT_PROVEN");
+    expect(parsed.attemptAttribution).toBe("NOT_PROVEN");
+  });
+
+  it("rejects incomplete, mismatched, or causally overclaimed Run snapshots", () => {
+    const base = {
+      schemaVersion: 1,
+      state: "PROVEN_COMPLETE",
+      scope: {
+        organizationId: golden.facts.organizationId, workspaceId: golden.facts.workspaceId, sessionId: golden.facts.sessionId,
+        goalId: golden.facts.goalId, goalVersionId: golden.facts.goalVersionId, repositoryId: golden.facts.repositoryId,
+        repositoryBindingId: golden.facts.repositoryBindingId, authorityRevision: golden.facts.authorityRevision,
+        jobId: golden.facts.jobId, executionRunId: golden.facts.executionRunId,
+      },
+      readbackAt: "2026-10-04T00:00:05.000Z", sourceSnapshotDigest: "a".repeat(64),
+      candidateIntegrityEvidenceCount: 0, matchingRunEvidenceCount: 0,
+      producerCompletion: "NOT_PROVEN", attemptAttribution: "NOT_PROVEN", evidence: [],
+    };
+    expect(() => parseCandidateIntegrityRunEvidenceReadbackV1({ ...base, sourceSnapshotDigest: null })).toThrow();
+    expect(() => parseCandidateIntegrityRunEvidenceReadbackV1({ ...base, attemptAttribution: "PROVEN" })).toThrow();
+    expect(() => parseCandidateIntegrityRunEvidenceReadbackV1({ ...base, matchingRunEvidenceCount: 1 })).toThrow();
   });
 });

@@ -5,9 +5,11 @@ import { fileURLToPath } from "node:url";
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const testsRoot = path.join(packageRoot, "tests");
-const excludedIntegrationTests = new Set([
+const excludedArtifactLocalTests = new Set([
   "controlPlaneClient.cloud.integration.test.ts",
   "controlledAuthorityCrossLane.e2e.test.ts",
+  // This monorepo test imports a Shared Contracts test fixture outside the packaged MCP closure.
+  "orchestrator.crossRepoAccelerationCandidatePack.test.ts",
 ]);
 const outsideClosurePatterns = [
   /(?:^|\/)apps\/cloud(?:\/|$)/u,
@@ -32,7 +34,7 @@ function isOutsideDeclaredClosure(testFile, specifier) {
 }
 
 const testFiles = (await readdir(testsRoot, { withFileTypes: true }))
-  .filter(entry => entry.isFile() && entry.name.endsWith(".test.ts") && !excludedIntegrationTests.has(entry.name))
+  .filter(entry => entry.isFile() && entry.name.endsWith(".test.ts") && !excludedArtifactLocalTests.has(entry.name))
   .map(entry => path.join(testsRoot, entry.name))
   .sort();
 
@@ -57,7 +59,7 @@ if (violations.length > 0) {
   process.exit(1);
 }
 
-console.log(`Artifact-local test boundary: PASS (${testFiles.length} files; Cloud integration excluded)`);
+console.log(`Artifact-local test boundary: PASS (${testFiles.length} files; ${excludedArtifactLocalTests.size} monorepo tests excluded)`);
 const result = await new Promise(resolve => {
   const child = spawn(process.execPath, ["--import", "tsx", "--test", ...testFiles], {
     cwd: packageRoot,

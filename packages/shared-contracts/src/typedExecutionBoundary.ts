@@ -6,7 +6,7 @@ import {
   type ExecutionRequestMaterialGate,
   type ExecutionRequestSource,
 } from "./executionRequestAdmission.js";
-import type { EngineeringIntent } from "./engineeringIntent.js";
+import type { EngineeringIntentPayload } from "./engineeringIntent.js";
 import { parseGoalContractV2Payload } from "./goalContractV2.js";
 
 export const TYPED_EXECUTION_BOUNDARY_V1 = 1 as const;
@@ -59,7 +59,7 @@ export interface CreateTypedExecutionBoundaryV1Input {
     contractSchemaVersion: number;
     contractPayload: unknown;
   };
-  intent: EngineeringIntent;
+  intent: EngineeringIntentPayload;
   admissionInput: unknown;
   admission: ExecutionRequestAdmissionResult;
   execution: {

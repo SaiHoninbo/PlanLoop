@@ -1,7 +1,21 @@
 import { createHash, randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { canonicalGoalVersionBytes, engineeringIntentDigest, engineeringIntentToGoalContractPayload, engineeringIntentToGoalContractPayloadV2, GOAL_CONTRACT_SCHEMA_VERSION_V2, parseEngineeringIntentV2, type EngineeringIntent } from "@planloop/shared-contracts";
 import {
+  canonicalGoalVersionBytes,
+  createGoalContinuationSuccessorIntentV3,
+  createGoalContinuationSuccessorLineageV1,
+  engineeringIntentDigest,
+  engineeringIntentToGoalContractPayload,
+  engineeringIntentToGoalContractPayloadV2,
+  ENGINEERING_INTENT_VERSION_V3,
+  goalContinuationSuccessorAuthorizationDigestV1,
+  GOAL_CONTRACT_SCHEMA_VERSION_V2,
+  parseEngineeringIntentV2,
+  parseEngineeringIntentV3,
+  type EngineeringIntent,
+} from "@planloop/shared-contracts";
+import {
+  assertExistingGoalContinuationSuccessorContentV1,
   appendEngineeringIntentRevision,
   createEngineeringIntent,
   linkEngineeringIntentGoal,
@@ -120,6 +134,98 @@ function seedExecutionTarget(prisma: any, intentId: string, goalId: string, goal
 }
 
 describe("Engineering Intent Cloud persistence", () => {
+  it("rejects caller-authored successor lineage before persistence", async () => {
+    const rootV2 = parseEngineeringIntentV2({
+      ...payload({ state: "INTENT_READY" }),
+      version: 2,
+      semanticRequirements: [{ semanticId: "goal.invariant", statement: "The authorized Goal remains unchanged.", semanticClass: "INVARIANT", closureBlocking: true }],
+    });
+    const successorExecutionV1 = {
+      contractVersion: 1 as const,
+      mode: "SAME_GOAL_BOUNDED" as const,
+      expiresAt: "2026-12-01T00:00:00.000Z",
+      maxSuccessorJobs: 2,
+      allowedCapabilities: ["LOCAL_SOURCE_WRITE"],
+    };
+    const root = parseEngineeringIntentV3({ ...rootV2, version: ENGINEERING_INTENT_VERSION_V3, successorExecutionV1 });
+    const lineage = createGoalContinuationSuccessorLineageV1({
+      rootIntentId: root.intentId,
+      rootIntentRevisionId: root.revisionIdentity.revisionId,
+      rootIntentPayloadDigest: engineeringIntentDigest(root),
+      predecessorJobId: randomUUID(),
+      predecessorRunId: randomUUID(),
+      predecessorTerminalProofDigest: "b".repeat(64),
+      goalId: randomUUID(),
+      goalVersionId: randomUUID(),
+      goalVersionDigest: "c".repeat(64),
+      repositoryId: randomUUID(),
+      repositoryBindingId: randomUUID(),
+      authorityRevision: 1,
+      executionScopeApprovalId: randomUUID(),
+      scopeDigest: "d".repeat(64),
+      authorizationDigest: goalContinuationSuccessorAuthorizationDigestV1(successorExecutionV1),
+      sourceGraphDigest: "a".repeat(64),
+      dispatchPlan: [{ laneId: "writer:goal", mode: "WRITER", strategyId: "strategy:writer", dependencies: [], scope: ["apps"], requiredCapabilities: ["LOCAL_SOURCE_WRITE", "TEST_BUILD"], materialGate: false }],
+    });
+    const successor = createGoalContinuationSuccessorIntentV3(root, lineage);
+    await expect(createEngineeringIntent({} as any, actorUserId, {
+      organizationId,
+      workspaceId,
+      payload: successor,
+      payloadDigest: engineeringIntentDigest(successor),
+    })).rejects.toMatchObject({ code: "SUCCESSOR_INTENT_CLOUD_AUTHORED_ONLY" });
+  });
+
+  it("reuses only exact successor dispatch content for a stable idempotency key", () => {
+    const rootV2 = parseEngineeringIntentV2({
+      ...payload({ state: "INTENT_READY" }),
+      version: 2,
+      semanticRequirements: [{ semanticId: "goal.invariant", statement: "The authorized Goal remains unchanged.", semanticClass: "INVARIANT", closureBlocking: true }],
+    });
+    const successorExecutionV1 = {
+      contractVersion: 1 as const,
+      mode: "SAME_GOAL_BOUNDED" as const,
+      expiresAt: "2026-12-01T00:00:00.000Z",
+      maxSuccessorJobs: 4,
+      allowedCapabilities: ["INDEPENDENT_VERIFIER", "LOCAL_REPO_READONLY", "LOCAL_SOURCE_WRITE", "TEST_BUILD"],
+    };
+    const root = parseEngineeringIntentV3({ ...rootV2, version: ENGINEERING_INTENT_VERSION_V3, successorExecutionV1 });
+    const common = {
+      rootIntentId: root.intentId,
+      rootIntentRevisionId: root.revisionIdentity.revisionId,
+      rootIntentPayloadDigest: engineeringIntentDigest(root),
+      predecessorJobId: randomUUID(),
+      predecessorRunId: randomUUID(),
+      predecessorTerminalProofDigest: "b".repeat(64),
+      goalId: randomUUID(),
+      goalVersionId: randomUUID(),
+      goalVersionDigest: "c".repeat(64),
+      repositoryId: randomUUID(),
+      repositoryBindingId: randomUUID(),
+      authorityRevision: 1,
+      executionScopeApprovalId: randomUUID(),
+      scopeDigest: "d".repeat(64),
+      authorizationDigest: goalContinuationSuccessorAuthorizationDigestV1(successorExecutionV1),
+      sourceGraphDigest: "a".repeat(64),
+    };
+    const firstLineage = createGoalContinuationSuccessorLineageV1({
+      ...common,
+      dispatchPlan: [{ laneId: "writer:goal", mode: "WRITER", strategyId: "strategy:writer", dependencies: [], scope: ["apps/cloud/src"], requiredCapabilities: ["LOCAL_SOURCE_WRITE", "TEST_BUILD"], materialGate: false }],
+    });
+    const changedPlanLineage = createGoalContinuationSuccessorLineageV1({
+      ...common,
+      dispatchPlan: [{ laneId: "verify:goal", mode: "VERIFIER", strategyId: "strategy:verify", dependencies: [], scope: ["apps/cloud/src"], requiredCapabilities: ["LOCAL_REPO_READONLY", "INDEPENDENT_VERIFIER"], materialGate: false }],
+    });
+    const persistedPayload = createGoalContinuationSuccessorIntentV3(root, firstLineage);
+    const exactRetry = createGoalContinuationSuccessorIntentV3(root, firstLineage);
+    const changedDispatch = createGoalContinuationSuccessorIntentV3(root, changedPlanLineage);
+
+    expect(changedDispatch.intentId).toBe(persistedPayload.intentId);
+    expect(() => assertExistingGoalContinuationSuccessorContentV1(persistedPayload, exactRetry)).not.toThrow();
+    expect(() => assertExistingGoalContinuationSuccessorContentV1(persistedPayload, changedDispatch))
+      .toThrow(expect.objectContaining({ code: "SUCCESSOR_INTENT_IDENTITY_CONFLICT" }));
+  });
+
   it("creates revision one, appends a revision, and projects PM bootstrap", async () => {
     const prisma = store();
     const first = payload();

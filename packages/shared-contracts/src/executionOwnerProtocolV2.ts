@@ -1,7 +1,18 @@
+import { createHash } from "node:crypto";
 import {
   parseExecutionRequestAdmissionInput,
   type ExecutionRequestAdmissionInput,
 } from "./executionRequestAdmission.js";
+import { parseCandidateIntegrityRunEvidenceReadbackV1 } from "./candidateIntegrityEvidenceV1.js";
+import {
+  goalContinuationSuccessorAuthorizationDigestV1,
+  goalContinuationSuccessorPlanDigestV1,
+  parseGoalContinuationSuccessorLineageV1,
+  readGoalContinuationSuccessorAuthorizationFromGoalContractV1,
+  type GoalContinuationSuccessorLineageV1,
+} from "./goalContinuationSuccessorV1.js";
+import { canonicalGoalVersionBytes, canonicalJson } from "./goalBinding.js";
+import { parseGoalContractV2Payload } from "./goalContractV2.js";
 
 /**
  * Secret-free local Desktop owner callback used by the Companion source
@@ -13,6 +24,7 @@ export const EXECUTION_OWNER_PROTOCOL_V2 = 2 as const;
 export const EXECUTION_OWNER_V2_OPERATIONS = [
   "execution.runtime-context.read",
   "execution.authority.read",
+  "execution.candidate-integrity.readback",
   "execution.authority.terminal",
   "execution.authority.release",
 ] as const;
@@ -74,6 +86,7 @@ export interface ExecutionOwnerV2WorkspaceObservation {
 export type ExecutionOwnerV2Request =
   | (ExecutionOwnerV2RequestBase & { readonly operation: "execution.runtime-context.read"; readonly requestedPaths: readonly string[] })
   | (ExecutionOwnerV2RequestBase & { readonly operation: "execution.authority.read" })
+  | (ExecutionOwnerV2RequestBase & { readonly operation: "execution.candidate-integrity.readback"; readonly jobId: string })
   | (ExecutionOwnerV2RequestBase & {
       readonly operation: "execution.authority.terminal";
       readonly terminalProof: ExecutionOwnerV2TerminalProof;
@@ -103,7 +116,11 @@ const IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u;
 const DIGEST = /^[a-f0-9]{64}$/u;
 const HEAD = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
-const REQUEST_KEYS = new Set(["protocolVersion", "requestId", "operation", "requestedAt", "requestExpiresAt", "identity", "requestedPaths", "terminalProof"]);
+const REQUEST_KEYS = new Set(["protocolVersion", "requestId", "operation", "requestedAt", "requestExpiresAt", "identity", "requestedPaths", "terminalProof", "jobId"]);
+const COMMON_REQUEST_KEYS = new Set(["protocolVersion", "requestId", "operation", "requestedAt", "requestExpiresAt", "identity"]);
+const RUNTIME_CONTEXT_REQUEST_KEYS = new Set([...COMMON_REQUEST_KEYS, "requestedPaths"]);
+const TERMINAL_REQUEST_KEYS = new Set([...COMMON_REQUEST_KEYS, "terminalProof"]);
+const CANDIDATE_INTEGRITY_READBACK_REQUEST_KEYS = new Set(["protocolVersion", "requestId", "operation", "requestedAt", "requestExpiresAt", "identity", "jobId"]);
 const IDENTITY_KEYS = new Set([
   "bindingId", "admissionRequestId", "workspaceId", "sessionId", "repositoryId", "goalId", "authorityRevision",
   "deviceId", "executionRunId", "goalVersionId", "planVersionId", "repositoryBindingId", "leaseId", "scopeDigest", "expectedHead", "epoch", "fencingToken",
@@ -201,15 +218,21 @@ export function parseExecutionOwnerV2Request(input: unknown, now = Date.now()): 
   };
 
   if (value.operation === "execution.runtime-context.read") {
-    if (Object.keys(value).length !== REQUEST_KEYS.size - 1 || !Array.isArray(value.requestedPaths) || value.requestedPaths.length < 1 || value.requestedPaths.length > 64 || value.requestedPaths.some(path => typeof path !== "string" || path.length === 0 || path.length > 512)) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
+    exactKeys(value, RUNTIME_CONTEXT_REQUEST_KEYS);
+    if (!Array.isArray(value.requestedPaths) || value.requestedPaths.length < 1 || value.requestedPaths.length > 64 || value.requestedPaths.some(path => typeof path !== "string" || path.length === 0 || path.length > 512)) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
     return { protocolVersion: 2, requestId, operation: value.operation, requestedAt, requestExpiresAt, identity, requestedPaths: [...value.requestedPaths] as string[] };
   }
   if (value.operation === "execution.authority.read") {
-    if (Object.keys(value).length !== REQUEST_KEYS.size - 2 || "requestedPaths" in value || "terminalProof" in value) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
+    exactKeys(value, COMMON_REQUEST_KEYS);
     return { protocolVersion: 2, requestId, operation: value.operation, requestedAt, requestExpiresAt, identity };
   }
+  if (value.operation === "execution.candidate-integrity.readback") {
+    exactKeys(value, CANDIDATE_INTEGRITY_READBACK_REQUEST_KEYS);
+    const jobId = typeof value.jobId === "string" && UUID.test(value.jobId) ? value.jobId.toLowerCase() : (() => { throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST"); })();
+    return { protocolVersion: 2, requestId, operation: value.operation, requestedAt, requestExpiresAt, identity, jobId };
+  }
   if (value.operation !== "execution.authority.terminal" && value.operation !== "execution.authority.release") throw new Error("EXECUTION_OWNER_V2_UNSUPPORTED_OPERATION");
-  if (Object.keys(value).length !== REQUEST_KEYS.size - 1 || "requestedPaths" in value) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
+  exactKeys(value, TERMINAL_REQUEST_KEYS);
   const proof = record(value.terminalProof);
   if (!(proof.status === "completed" || proof.status === "interrupted" || proof.status === "failed" || proof.status === "cancelled")) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
   const terminalStatus = proof.status as ExecutionOwnerV2TerminalProof["status"];
@@ -281,6 +304,192 @@ export interface ExecutionOwnerV2TrustedIntentProjection {
   readonly action: string;
   readonly operationClass: "SOURCE_MUTATION";
   readonly executionRequest: ExecutionRequestAdmissionInput;
+  readonly continuationAuthority?: ExecutionOwnerV2ContinuationAuthorityV1;
+}
+
+export interface ExecutionOwnerV2ContinuationAuthorityV1 {
+  readonly contractVersion: 1;
+  readonly approvedByUserId: string;
+  readonly approvedAt: string;
+  readonly goalVersionId: string;
+  readonly goalVersionDigest: string;
+  readonly acceptanceCriteria: readonly { readonly criterionId: string; readonly required: boolean }[];
+  readonly goalDagCompilerInput?: {
+    readonly contractVersion: 1;
+    readonly payloadDigest: string;
+    readonly payloadBase64: string;
+  };
+  readonly successorLineageV1?: {
+    readonly contractVersion: 1;
+    readonly payloadDigest: string;
+    readonly payloadBase64: string;
+  };
+}
+
+/** The owner transports a digest-bound Cloud projection, not a new grant.
+ * Validate its provenance fields here before making it available to the
+ * Companion; the compiler and live admission perform their own checks. */
+function parseContinuationAuthorityV1(
+  input: unknown,
+  identity: ExecutionOwnerV2Identity,
+  projection: { organizationId: string; action: string; scopeApprovalId: string; requestedPaths: readonly string[] },
+): ExecutionOwnerV2ContinuationAuthorityV1 {
+  try {
+    const value = record(input);
+    const hasEnvelope = Object.prototype.hasOwnProperty.call(value, "goalDagCompilerInput");
+    const hasSuccessorLineageEnvelope = Object.prototype.hasOwnProperty.call(value, "successorLineageV1");
+    exactKeys(value, new Set([
+      "contractVersion", "approvedByUserId", "approvedAt", "goalVersionId", "goalVersionDigest", "acceptanceCriteria",
+      ...(hasEnvelope ? ["goalDagCompilerInput"] : []),
+      ...(hasSuccessorLineageEnvelope ? ["successorLineageV1"] : []),
+    ]));
+    if (value.contractVersion !== 1 || typeof value.approvedByUserId !== "string" || !UUID.test(value.approvedByUserId)
+      || typeof value.goalVersionId !== "string" || value.goalVersionId !== identity.goalVersionId
+      || typeof value.approvedAt !== "string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/u.test(value.approvedAt)
+      || !Number.isFinite(Date.parse(value.approvedAt)) || new Date(Date.parse(value.approvedAt)).toISOString() !== value.approvedAt
+      || !Array.isArray(value.acceptanceCriteria) || value.acceptanceCriteria.length > 256) throw new Error("invalid continuation authority");
+    const goalVersionDigest = digest(value.goalVersionDigest);
+    const acceptanceCriteria = value.acceptanceCriteria.map(raw => {
+      const criterion = record(raw);
+      exactKeys(criterion, new Set(["criterionId", "required"]));
+      if (typeof criterion.required !== "boolean") throw new Error("invalid continuation criterion");
+      return { criterionId: identifier(criterion.criterionId), required: criterion.required };
+    });
+    if (new Set(acceptanceCriteria.map(criterion => criterion.criterionId)).size !== acceptanceCriteria.length) {
+      throw new Error("duplicate continuation criterion");
+    }
+
+    let goalDagCompilerInput: ExecutionOwnerV2ContinuationAuthorityV1["goalDagCompilerInput"];
+    let compilerSuccessorLineage: GoalContinuationSuccessorLineageV1 | undefined;
+    if (hasEnvelope) {
+      const envelope = record(value.goalDagCompilerInput);
+      exactKeys(envelope, new Set(["contractVersion", "payloadDigest", "payloadBase64"]));
+      if (envelope.contractVersion !== 1 || typeof envelope.payloadBase64 !== "string"
+        || envelope.payloadBase64.length > 1_398_104) throw new Error("invalid compiler envelope");
+      const payloadDigest = digest(envelope.payloadDigest);
+      const bytes = Buffer.from(envelope.payloadBase64, "base64");
+      if (bytes.length === 0 || bytes.length > 1_048_576 || bytes.toString("base64") !== envelope.payloadBase64
+        || createHash("sha256").update(bytes).digest("hex") !== payloadDigest) throw new Error("invalid compiler envelope");
+      const text = bytes.toString("utf8");
+      if (!Buffer.from(text, "utf8").equals(bytes)) throw new Error("invalid compiler UTF-8");
+      const parsed: unknown = JSON.parse(text);
+      if (canonicalJson(parsed) !== text) throw new Error("noncanonical compiler input");
+      const compilerInput = record(parsed);
+      const hasSuccessorLineage = Object.prototype.hasOwnProperty.call(compilerInput, "successorV1");
+      exactKeys(compilerInput, new Set([
+        "boundary", "goalVersion", "repositoryIdentity", "contractPayload", "coverageIdentity", "coverage",
+        "claimBindings", "obligationEvidence", "repairableClaimIds", "authority", "sourceReadbackV1",
+        ...(hasSuccessorLineage ? ["successorV1"] : []),
+      ]));
+      const goalVersion = record(compilerInput.goalVersion);
+      const repository = record(compilerInput.repositoryIdentity);
+      const coverage = record(compilerInput.coverageIdentity);
+      const boundary = record(compilerInput.boundary);
+      const boundaryGoal = record(boundary.goal);
+      const boundaryIntent = record(boundary.intent);
+      const boundaryRequest = record(boundary.request);
+      const authority = record(compilerInput.authority);
+      const readback = record(compilerInput.sourceReadbackV1);
+      exactKeys(goalVersion, new Set(["goalId", "goalVersionId", "contractDigest", "contractSchemaVersion"]));
+      exactKeys(repository, new Set(["repositoryId", "repositoryBindingId", "expectedHead"]));
+      exactKeys(coverage, new Set(["goalVersionId", "goalVersionDigest", "semanticRevision"]));
+      exactKeys(boundary, new Set(["contractVersion", "goal", "intent", "request", "executionClass", "reviewDepth", "deliverable", "sourceOfTruthPolicy", "scope", "mutationAllowed", "materialActionAllowed", "stopConditions", "executionAuthorized"]));
+      exactKeys(boundaryGoal, new Set(["goalId", "goalVersionId", "goalVersionDigest", "contractSchemaVersion"]));
+      exactKeys(boundaryIntent, new Set(["intentId", "revisionId", "revisionNumber", "state"]));
+      exactKeys(boundaryRequest, new Set(["action", "source", "authorityKind", "authorityRef", "admissionDecision", "materialGate"]));
+      exactKeys(authority, new Set(["valid", "authorityRevision", "sourceWriterId", "allowedScope", "allowedCapabilities", "materialOperation"]));
+      exactKeys(readback, new Set(["contractVersion", "source", "observedAt", "organizationId", "workspaceId", "sessionId", "deviceId", "repositoryId", "goalId", "goalVersionId", "goalVersionDigest", "repositoryBindingId", "executionJobId", "executionRunId", "writerLeaseId", "authorityRevision"]));
+      const contract = parseGoalContractV2Payload(compilerInput.contractPayload);
+      const actualGoalDigest = createHash("sha256").update(canonicalGoalVersionBytes(contract, 2)).digest("hex");
+      if (actualGoalDigest !== goalVersionDigest
+        || canonicalJson(acceptanceCriteria) !== canonicalJson(contract.acceptanceClaims.map(claim => ({ criterionId: claim.claimId, required: claim.required })))
+        || goalVersion.goalId !== identity.goalId || goalVersion.goalVersionId !== identity.goalVersionId
+        || goalVersion.contractDigest !== goalVersionDigest || goalVersion.contractSchemaVersion !== 2
+        || boundaryGoal.goalId !== identity.goalId || boundaryGoal.goalVersionId !== identity.goalVersionId
+        || boundaryGoal.goalVersionDigest !== goalVersionDigest || boundaryGoal.contractSchemaVersion !== 2
+        || typeof boundaryIntent.intentId !== "string" || !IDENTIFIER.test(boundaryIntent.intentId)
+        || typeof boundaryIntent.revisionId !== "string" || !IDENTIFIER.test(boundaryIntent.revisionId)
+        || !Number.isSafeInteger(boundaryIntent.revisionNumber) || Number(boundaryIntent.revisionNumber) < 1
+        || boundaryIntent.state !== "INTENT_READY"
+        || boundary.contractVersion !== 1 || boundary.executionAuthorized !== false || boundary.executionClass !== "WRITER"
+        || boundary.mutationAllowed !== true || boundary.materialActionAllowed !== false
+        || boundaryRequest.action !== projection.action || boundaryRequest.source !== "USER"
+        || boundaryRequest.authorityKind !== "USER_DELEGATION" || boundaryRequest.authorityRef !== projection.scopeApprovalId
+        || boundaryRequest.admissionDecision !== "ADMITTED_TO_EXECUTION_LANE" || boundaryRequest.materialGate !== "NONE"
+        || !Array.isArray(boundary.scope) || canonicalJson(boundary.scope) !== canonicalJson(projection.requestedPaths)
+        || repository.repositoryId !== identity.repositoryId || repository.repositoryBindingId !== identity.repositoryBindingId
+        || repository.expectedHead !== identity.expectedHead
+        || coverage.goalVersionId !== identity.goalVersionId || coverage.goalVersionDigest !== goalVersionDigest
+        || !Number.isSafeInteger(coverage.semanticRevision) || Number(coverage.semanticRevision) < 0
+        || authority.valid !== true || authority.authorityRevision !== identity.authorityRevision
+        || authority.sourceWriterId !== identity.leaseId || authority.materialOperation !== null
+        || readback.contractVersion !== 1 || readback.source !== "CLOUD_GOAL_CLAIM_GRAPH"
+        || readback.organizationId !== projection.organizationId || readback.workspaceId !== identity.workspaceId
+        || readback.sessionId !== identity.sessionId || readback.deviceId !== identity.deviceId
+        || readback.repositoryId !== identity.repositoryId || readback.goalId !== identity.goalId
+        || readback.goalVersionId !== identity.goalVersionId || readback.goalVersionDigest !== goalVersionDigest
+        || readback.repositoryBindingId !== identity.repositoryBindingId || readback.executionRunId !== identity.executionRunId
+        || readback.writerLeaseId !== identity.leaseId || readback.authorityRevision !== identity.authorityRevision
+        || typeof readback.executionJobId !== "string" || !IDENTIFIER.test(readback.executionJobId)
+        || typeof readback.observedAt !== "string" || !Number.isFinite(Date.parse(readback.observedAt))) {
+        throw new Error("compiler input identity mismatch");
+      }
+      if (hasSuccessorLineage) {
+        const lineage = parseGoalContinuationSuccessorLineageV1(compilerInput.successorV1);
+        const continuationAuthorization = readGoalContinuationSuccessorAuthorizationFromGoalContractV1(contract, 2);
+        const dispatchedPaths = [...new Set(lineage.dispatchPlan.flatMap(lane => lane.scope))].sort();
+        if (lineage.successorIntentId !== boundaryIntent.intentId
+          || lineage.rootIntentId !== contract.verificationPolicy.intentId
+          || lineage.rootIntentRevisionId !== contract.verificationPolicy.intentRevisionId
+          || lineage.goalId !== identity.goalId || lineage.goalVersionId !== identity.goalVersionId
+          || lineage.goalVersionDigest.toLowerCase() !== goalVersionDigest
+          || lineage.repositoryId !== identity.repositoryId || lineage.repositoryBindingId !== identity.repositoryBindingId
+          || lineage.authorityRevision !== identity.authorityRevision
+          || lineage.executionScopeApprovalId !== projection.scopeApprovalId
+          || lineage.scopeDigest !== identity.scopeDigest
+          || lineage.predecessorJobId === readback.executionJobId || lineage.predecessorRunId === readback.executionRunId
+          || dispatchedPaths.length !== projection.requestedPaths.length
+          || dispatchedPaths.some((path, index) => path !== [...projection.requestedPaths].sort()[index])
+          || goalContinuationSuccessorAuthorizationDigestV1(continuationAuthorization) !== lineage.authorizationDigest
+          || goalContinuationSuccessorPlanDigestV1(lineage.dispatchPlan) !== lineage.dispatchPlanDigest) {
+          throw new Error("successor dispatch lineage mismatch");
+        }
+        compilerSuccessorLineage = lineage;
+      }
+      goalDagCompilerInput = { contractVersion: 1, payloadDigest, payloadBase64: envelope.payloadBase64 };
+    }
+    let successorLineageV1: ExecutionOwnerV2ContinuationAuthorityV1["successorLineageV1"];
+    if (hasSuccessorLineageEnvelope) {
+      const envelope = record(value.successorLineageV1);
+      exactKeys(envelope, new Set(["contractVersion", "payloadDigest", "payloadBase64"]));
+      if (envelope.contractVersion !== 1 || typeof envelope.payloadBase64 !== "string"
+        || envelope.payloadBase64.length > 87_384) throw new Error("invalid successor lineage envelope");
+      const payloadDigest = digest(envelope.payloadDigest);
+      const bytes = Buffer.from(envelope.payloadBase64, "base64");
+      if (bytes.length === 0 || bytes.length > 65_536 || bytes.toString("base64") !== envelope.payloadBase64
+        || createHash("sha256").update(bytes).digest("hex") !== payloadDigest) throw new Error("invalid successor lineage envelope");
+      const text = bytes.toString("utf8");
+      if (!Buffer.from(text, "utf8").equals(bytes)) throw new Error("invalid successor lineage utf8");
+      const parsed = parseGoalContinuationSuccessorLineageV1(JSON.parse(text));
+      if (canonicalJson(parsed) !== text || !compilerSuccessorLineage
+        || canonicalJson(parsed) !== canonicalJson(compilerSuccessorLineage)) throw new Error("successor lineage envelope mismatch");
+      successorLineageV1 = { contractVersion: 1, payloadDigest, payloadBase64: envelope.payloadBase64 };
+    } else if (compilerSuccessorLineage) {
+      throw new Error("owner projection omitted successor lineage transport");
+    }
+    return {
+      contractVersion: 1,
+      approvedByUserId: value.approvedByUserId,
+      approvedAt: value.approvedAt,
+      goalVersionId: value.goalVersionId,
+      goalVersionDigest,
+      acceptanceCriteria,
+      ...(goalDagCompilerInput ? { goalDagCompilerInput } : {}),
+      ...(successorLineageV1 ? { successorLineageV1 } : {}),
+    };
+  } catch {
+    throw new Error("EXECUTION_OWNER_V2_INVALID_RESPONSE");
+  }
 }
 
 function parseTrustedIntentProjection(
@@ -289,10 +498,12 @@ function parseTrustedIntentProjection(
   expectedPaths: readonly string[],
 ): ExecutionOwnerV2TrustedIntentProjection {
   const value = record(input);
+  const hasContinuationAuthority = Object.prototype.hasOwnProperty.call(value, "continuationAuthority");
   exactKeys(value, new Set([
     "organizationId", "workspaceId", "goalId", "goalVersionId", "planVersionId", "repositoryBindingId",
     "executionRunId", "writerLeaseId", "scopeApprovalId", "scopeDigest", "expectedHead",
     "requestedPaths", "action", "operationClass", "executionRequest",
+    ...(hasContinuationAuthority ? ["continuationAuthority"] : []),
   ]));
 
   const organizationId = identifier(value.organizationId);
@@ -344,12 +555,16 @@ function parseTrustedIntentProjection(
     || expectedHead !== identity.expectedHead
     || executionRequest.goal !== goalId
     || executionRequest.action !== value.action
+    || executionRequest.source !== "USER"
     || executionRequest.authority.kind !== "USER_DELEGATION"
     || executionRequest.authority.authorityRef !== scopeApprovalId
     || executionRequest.scope.length !== requestedPaths.length
     || executionRequest.scope.some((path, index) => path !== requestedPaths[index])) {
     throw new Error("EXECUTION_OWNER_V2_INVALID_RESPONSE");
   }
+  const continuationAuthority = hasContinuationAuthority
+    ? parseContinuationAuthorityV1(value.continuationAuthority, identity, { organizationId, action: value.action, scopeApprovalId, requestedPaths })
+    : undefined;
 
   return {
     organizationId,
@@ -367,6 +582,7 @@ function parseTrustedIntentProjection(
     action: value.action,
     operationClass: "SOURCE_MUTATION",
     executionRequest,
+    ...(continuationAuthority ? { continuationAuthority } : {}),
   };
 }
 
@@ -403,6 +619,24 @@ export function parseExecutionOwnerV2Response(input: unknown, expectedRequest: E
       || payload.branchRef.split("/").some(part => part === "." || part === "..")
       || !record(payload.capabilityPolicyV2)) throw new Error("EXECUTION_OWNER_V2_INVALID_RESPONSE");
     payload.trustedIntent = intent as unknown as Record<string, unknown>;
+  } else if (value.operation === "execution.candidate-integrity.readback") {
+    exactKeys(payload, new Set(["candidateIntegrityRunEvidenceReadbackV1"]));
+    const readback = parseCandidateIntegrityRunEvidenceReadbackV1(payload.candidateIntegrityRunEvidenceReadbackV1);
+    const scope = readback.scope;
+    const readbackMillis = Date.parse(readback.readbackAt);
+    if (expectedRequest.operation !== "execution.candidate-integrity.readback"
+      || readbackMillis < Date.parse(expectedRequest.requestedAt)
+      || readbackMillis > Date.parse(expectedRequest.requestExpiresAt)
+      || scope.workspaceId !== expectedRequest.identity.workspaceId
+      || scope.sessionId !== expectedRequest.identity.sessionId
+      || scope.goalId !== expectedRequest.identity.goalId
+      || scope.goalVersionId !== expectedRequest.identity.goalVersionId
+      || scope.repositoryId !== expectedRequest.identity.repositoryId
+      || scope.repositoryBindingId !== expectedRequest.identity.repositoryBindingId
+      || scope.authorityRevision !== expectedRequest.identity.authorityRevision
+      || scope.jobId !== expectedRequest.jobId
+      || scope.executionRunId !== expectedRequest.identity.executionRunId) throw new Error("EXECUTION_OWNER_V2_INVALID_RESPONSE");
+    payload.candidateIntegrityRunEvidenceReadbackV1 = readback as unknown as Record<string, unknown>;
   } else if (value.operation === "execution.authority.read") {
     exactKeys(payload, new Set(["workContextBodyBase64", "repository", "custody"]));
     if (typeof payload.workContextBodyBase64 !== "string" || payload.workContextBodyBase64.length === 0 || payload.workContextBodyBase64.length > 40 * 1024) throw new Error("EXECUTION_OWNER_V2_INVALID_RESPONSE");

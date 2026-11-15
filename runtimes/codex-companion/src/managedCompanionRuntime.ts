@@ -19,11 +19,12 @@ import {
   type LaneRunResult,
   type ContinuationLane,
 } from "./continuationEngine.js";
-import { isAbsolute } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { resolveVerifiedBundledCodexRuntime, type BundledCodexRuntimeErrorCode } from "./bundledCodexRuntime.js";
-import { CodexAppServerProcess, type CodexAppServerTransport } from "./codexAppServerProcess.js";
+import { CodexAppServerProcess, type CodexAppServerProcessOptions, type CodexAppServerTransport } from "./codexAppServerProcess.js";
 import { GitIsolatedWorkspaceProvider, type GitCommandRunner } from "./isolatedWorkspace.js";
 import type { ManagedExecutionWorkspaceContext } from "./managedExecutionWorkspace.js";
+import { FileExecutionRunRecoveryStoreV1 } from "./executionRunRecoveryStore.js";
 
 /**
  * Owner-supplied continuation wiring for the real Companion execution path.
@@ -77,7 +78,7 @@ export interface ManagedCompanionRuntimeInput extends LiveManagedCodexExecutionI
  */
 export type ManagedSourceMutationRuntimeInput = Pick<
   LiveManagedCodexExecutionIngressOptions,
-  "provider" | "reader" | "delegate" | "createTransport" | "now"
+  "provider" | "reader" | "delegate" | "createTransport" | "createExecutorEvidenceCapture" | "recoveryStore" | "recoverySafetyVerifier" | "now"
 >;
 
 export interface ManagedSourceMutationRuntime {
@@ -101,6 +102,8 @@ export interface ProductionManagedCompanionRuntimeInput extends Omit<ManagedComp
   /** Bundle Runtime root. The Codex path is fixed and manifest/digest verified; no PATH override exists. */
   readonly runtimeDirectory: string;
   readonly codexAppServerTimeoutMs?: number;
+  /** Trusted OS/Supervisor adapter; omitted means no executor identity evidence is produced. */
+  readonly executorProcessIdentityReader?: NonNullable<CodexAppServerProcessOptions["executorProcessIdentityReader"]>;
   /** Injectable only for deterministic tests; production uses the existing Git runner. */
   readonly gitCommandRunner?: GitCommandRunner;
 }
@@ -118,6 +121,8 @@ export interface ProductionManagedSourceMutationRuntimeInput extends Omit<
   /** Bundle Runtime root. The Codex path is fixed and manifest/digest verified; no PATH override exists. */
   readonly runtimeDirectory: string;
   readonly codexAppServerTimeoutMs?: number;
+  /** Trusted OS/Supervisor adapter; absent leaves this run explicitly NOT_PROVEN. */
+  readonly executorProcessIdentityReader?: NonNullable<CodexAppServerProcessOptions["executorProcessIdentityReader"]>;
   /** Injectable only for deterministic tests; production uses the existing Git runner. */
   readonly gitCommandRunner?: GitCommandRunner;
 }
@@ -177,16 +182,19 @@ export function createProductionManagedCompanionRuntime(
     );
   }
   const provider = new GitIsolatedWorkspaceProvider(canonicalRepositoryPath, isolatedWorkspaceRoot, input.gitCommandRunner);
+  const recoveryStore = input.recoveryStore ?? new FileExecutionRunRecoveryStoreV1(join(codexHomePath, "planloop-execution-recovery-v1"));
   const createTransport = (context: ManagedExecutionWorkspaceContext): CodexAppServerTransport => new CodexAppServerProcess({
     binaryPath: codexBinaryPath,
     cwd: context.path,
     env: managedCodexAppServerEnvironment(codexHomePath),
     ...(input.codexAppServerTimeoutMs === undefined ? {} : { timeoutMs: input.codexAppServerTimeoutMs }),
+    ...(input.executorProcessIdentityReader ? { executorProcessIdentityReader: input.executorProcessIdentityReader } : {}),
   });
   return createManagedCompanionRuntime({
     ...input,
     provider,
     createTransport,
+    recoveryStore,
   });
 }
 
@@ -216,17 +224,22 @@ export function createProductionManagedSourceMutationRuntime(
     );
   }
   const provider = new GitIsolatedWorkspaceProvider(canonicalRepositoryPath, isolatedWorkspaceRoot, input.gitCommandRunner);
+  const recoveryStore = input.recoveryStore ?? new FileExecutionRunRecoveryStoreV1(join(codexHomePath, "planloop-execution-recovery-v1"));
   const createTransport = (context: ManagedExecutionWorkspaceContext): CodexAppServerTransport => new CodexAppServerProcess({
     binaryPath: codexBinaryPath,
     cwd: context.path,
     env: managedCodexAppServerEnvironment(codexHomePath),
     ...(input.codexAppServerTimeoutMs === undefined ? {} : { timeoutMs: input.codexAppServerTimeoutMs }),
+    ...(input.executorProcessIdentityReader ? { executorProcessIdentityReader: input.executorProcessIdentityReader } : {}),
   });
   return createManagedSourceMutationRuntime({
     provider,
     reader: input.reader,
     delegate: input.delegate,
     createTransport,
+    recoveryStore,
+    ...(input.recoverySafetyVerifier ? { recoverySafetyVerifier: input.recoverySafetyVerifier } : {}),
+    ...(input.createExecutorEvidenceCapture ? { createExecutorEvidenceCapture: input.createExecutorEvidenceCapture } : {}),
     ...(input.now ? { now: input.now } : {}),
   });
 }

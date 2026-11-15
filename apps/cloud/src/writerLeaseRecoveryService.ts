@@ -150,6 +150,9 @@ export interface WriterLeaseLedgerStore {
   readIntegrationProof?(input: WriterLeaseIntegrationProofRequest): Promise<WriterLeaseIntegrationProof | null>;
 }
 export type WriterLeaseCustodyStore = WriterLeaseLedgerStore;
+export type WriterLeaseCustodyReadStore = Pick<WriterLeaseLedgerStore, "listEvents"> & {
+  withScopeLock?: WriterLeaseLedgerStore["withScopeLock"];
+};
 
 function requireScopeLock(store: WriterLeaseLedgerStore): NonNullable<WriterLeaseLedgerStore["withScopeLock"]> {
   if (!store.withScopeLock) throw domain("WRITER_LEASE_SERIALIZATION_REQUIRED", "writer lease mutation requires a serializable custody scope lock", 503);
@@ -558,11 +561,19 @@ function sameTerminalFacts(
   left: WriterLeaseLedgerEvent["terminal"],
   right: WriterLeaseLedgerEvent["terminal"],
 ): boolean {
+  return Boolean(sameTerminalProofFacts(left, right)
+    && left?.terminalAt === right?.terminalAt);
+}
+
+/** Server receipt time may differ on a retry; the proof-bound terminal facts remain immutable. */
+function sameTerminalProofFacts(
+  left: WriterLeaseLedgerEvent["terminal"],
+  right: WriterLeaseLedgerEvent["terminal"],
+): boolean {
   return Boolean(left && right
     && left.terminalProofDigest === right.terminalProofDigest
     && left.canonicalHead.toLowerCase() === right.canonicalHead.toLowerCase()
     && left.changedPathsDigest === right.changedPathsDigest
-    && left.terminalAt === right.terminalAt
     && (left.executionStatus ?? null) === (right.executionStatus ?? null)
     && (left.testSummary ?? null) === (right.testSummary ?? null)
     && (left.buildSummary ?? null) === (right.buildSummary ?? null)
@@ -729,15 +740,15 @@ function contractRequest(input: WriterLeaseRecoveryInput, now: number): WriterLe
   });
 }
 
-export async function readWriterLeaseCustody(store: WriterLeaseLedgerStore, scope: WriterLeaseCustodyScope, now = Date.now()): Promise<WriterLeaseCustodyReadback> {
+export async function readWriterLeaseCustody(store: WriterLeaseCustodyReadStore, scope: WriterLeaseCustodyScope, now = Date.now()): Promise<WriterLeaseCustodyReadback> {
   // RELEASED below describes the authoritative custody ledger only. It does
   // not signal or terminate a running companion; bridge event admission must
   // separately observe the newer fencing token.
-  const read = async (lockedStore: WriterLeaseLedgerStore): Promise<WriterLeaseCustodyReadback> => {
+  const read = async (lockedStore: Pick<WriterLeaseLedgerStore, "listEvents">): Promise<WriterLeaseCustodyReadback> => {
     const events = scopeEvents(await lockedStore.listEvents(scope), scope);
     return readbackFromState(scope, replay(events, now), now);
   };
-  return store.withScopeLock ? store.withScopeLock(scope, read) : read(store);
+  return store.withScopeLock ? store.withScopeLock(scope, lockedStore => read(lockedStore)) : read(store);
 }
 
 export async function recoverOrphanedWriter(store: WriterLeaseLedgerStore, input: WriterLeaseRecoveryInput): Promise<WriterLeaseRecoveryReadback> {
@@ -1023,7 +1034,7 @@ export async function recordWriterLeaseTerminal(
       && (event.action === "WRITER_LEASE_TERMINAL_RECORDED" || event.action === "WRITER_LEASE_RELEASED")
       && event.terminal !== null && event.terminal !== undefined);
     if (priorTerminal) {
-      if (!sameTerminalFacts(priorTerminal.terminal, terminal)
+      if (!sameTerminalProofFacts(priorTerminal.terminal, terminal)
         || priorTerminal.terminal?.terminalProofDigest !== input.terminalProofDigest) {
         throw domain("WRITER_LEASE_TERMINAL_CONFLICT", "WriterLease terminal facts are immutable", 409);
       }
@@ -1405,4 +1416,10 @@ export class PrismaWriterLeaseCustodyStore implements WriterLeaseLedgerStore {
   async withScopeLock<T>(scope: WriterLeaseCustodyScope, work: (store: WriterLeaseLedgerStore) => Promise<T>): Promise<T> {
     return this.prisma.$transaction((tx) => withWriterLeaseScopeLockInTransaction(tx, scope, work));
   }
+}
+
+/** Read-only ledger access that shares a caller-owned Prisma snapshot. */
+export function createWriterLeaseLedgerReaderInTransaction(tx: Prisma.TransactionClient): Pick<WriterLeaseCustodyStore, "listEvents"> {
+  const ledger = new PrismaWriterLeaseLedgerStore(tx);
+  return { listEvents: scope => ledger.listEvents(scope) };
 }

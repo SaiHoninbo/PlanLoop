@@ -15,6 +15,7 @@ import type { AuthenticatedCloudMaterialAuthorizationContext } from "../src/auth
 import {
   OwnerCapabilitySocketClient,
   OwnerCapabilitySocketClientError,
+  ExecutionOwnerV2SocketClient,
 } from "../src/ownerCapabilitySocketClient.js";
 import type { CompanionBridgeAuthorityIdentity } from "../src/stdioCompanionTransport.js";
 
@@ -90,6 +91,111 @@ const contextResponse = {
   contextExpiresAt: "2026-09-28T00:45:00.000Z",
   capabilityReference: "cloud.material-authorization" as const,
 };
+
+test("Owner V2 client reads a read-only Candidate Integrity snapshot for its exact admitted Job and Run", async () => {
+  const owner: CompanionOwnerBinding = {
+    ...binding,
+    bindingId: "owner-binding-readback-v1",
+    organizationId: "11111111-1111-4111-8111-111111111111",
+    workspaceId: "22222222-2222-4222-8222-222222222222",
+    sessionId: "33333333-3333-4333-8333-333333333333",
+    deviceId: "44444444-4444-4444-8444-444444444444",
+    repositoryId: "55555555-5555-4555-8555-555555555555",
+    goalId: "66666666-6666-4666-8666-666666666666",
+    goalVersionId: "77777777-7777-4777-8777-777777777777",
+    goalRepoBindingId: "88888888-8888-4888-8888-888888888888",
+    writerLeaseId: "lease-readback-v1",
+    expiresAt: "2026-09-28T01:00:00.000Z",
+  };
+  const executionRunId = "99999999-9999-4999-8999-999999999999";
+  const jobId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const lease = {
+    contractVersion: 1 as const,
+    messageType: "writer.lease" as const,
+    leaseId: owner.writerLeaseId,
+    ownerId: owner.deviceId,
+    repositoryBindingId: owner.goalRepoBindingId,
+    executionRunId,
+    scopeDigest: "b".repeat(64),
+    expectedHead: owner.expectedHead,
+    allowedRelativePaths: ["src"],
+    issuedAt: "2026-09-27T23:59:00.000Z",
+    renewBy: "2026-09-28T00:30:00.000Z",
+    expiresAt: "2026-09-28T01:00:00.000Z",
+    epoch: owner.writerEpoch,
+    fencingToken: owner.writerFencingToken,
+  };
+  const admission = {
+    contractVersion: 1 as const,
+    messageType: "execution.admission.binding" as const,
+    requestId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    ownerBindingId: owner.bindingId,
+    organizationId: owner.organizationId,
+    workspaceId: owner.workspaceId,
+    sessionId: owner.sessionId,
+    deviceId: owner.deviceId,
+    repositoryId: owner.repositoryId,
+    goalId: owner.goalId,
+    goalVersionId: owner.goalVersionId,
+    repositoryBindingId: owner.goalRepoBindingId,
+    authorityRevision: owner.authorityRevision,
+    scopeApprovalId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+    engineeringExecutionJobId: jobId,
+    writerLease: lease,
+  };
+  const readback = {
+    schemaVersion: 1,
+    state: "PROVEN_COMPLETE",
+    scope: {
+      organizationId: owner.organizationId,
+      workspaceId: owner.workspaceId,
+      sessionId: owner.sessionId,
+      goalId: owner.goalId,
+      goalVersionId: owner.goalVersionId,
+      repositoryId: owner.repositoryId,
+      repositoryBindingId: owner.goalRepoBindingId,
+      authorityRevision: owner.authorityRevision,
+      jobId,
+      executionRunId,
+    },
+    readbackAt: "2026-09-28T00:00:05.000Z",
+    sourceSnapshotDigest: "c".repeat(64),
+    candidateIntegrityEvidenceCount: 0,
+    matchingRunEvidenceCount: 0,
+    producerCompletion: "NOT_PROVEN",
+    attemptAttribution: "NOT_PROVEN",
+    evidence: [],
+  };
+  const requests: Record<string, unknown>[] = [];
+  const framing = {
+    exchangeProtocolRequest: async (request: unknown, parseResponse: (value: unknown) => unknown) => {
+      const wire = request as Record<string, unknown>;
+      requests.push(wire);
+      return parseResponse({
+        protocolVersion: 2,
+        requestId: wire.requestId,
+        operation: wire.operation,
+        result: "OK",
+        payload: { candidateIntegrityRunEvidenceReadbackV1: readback },
+      });
+    },
+  };
+  const client = new ExecutionOwnerV2SocketClient({
+    framing: framing as unknown as OwnerCapabilitySocketClient,
+    ownerBinding: owner,
+    executionAdmissionBinding: admission,
+    now: () => NOW,
+  });
+  (client as unknown as { planVersionId: string }).planVersionId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+
+  const result = await client.readCandidateIntegrityRunEvidenceReadback();
+  assert.equal(result.scope.jobId, jobId);
+  assert.equal(result.scope.executionRunId, executionRunId);
+  assert.equal(result.attemptAttribution, "NOT_PROVEN");
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].operation, "execution.candidate-integrity.readback");
+  assert.equal(requests[0].jobId, jobId);
+});
 
 async function listen(handler: (request: OwnerCapabilityRequest, socket: Socket) => void | Promise<void>): Promise<{
   readonly socketPath: string;

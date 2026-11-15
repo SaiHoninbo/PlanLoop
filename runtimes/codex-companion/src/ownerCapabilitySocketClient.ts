@@ -18,11 +18,13 @@ import {
   type ExecutionOwnerV2Rejection,
   computePayloadDigest,
   computeWriterLeaseDigest,
+  parseCandidateIntegrityRunEvidenceReadbackV1,
   parseExecutionAdmissionBinding,
   parseExecutionOwnerV2Response,
   type ExecutionAdmissionBinding,
   type ExecutionOwnerV2Request,
   type ExecutionOwnerV2Response,
+  type CandidateIntegrityRunEvidenceReadbackV1,
 } from "@planloop/shared-contracts";
 import type {
   AuthenticatedCloudMaterialAuthorizationContext,
@@ -405,6 +407,29 @@ export class ExecutionOwnerV2SocketClient {
     const response = await this.exchange(request);
     if (response.result !== "OK" || response.operation !== request.operation) throw new OwnerCapabilitySocketClientError("INVALID_RESPONSE");
     return response.payload;
+  }
+
+  async readCandidateIntegrityRunEvidenceReadback(): Promise<CandidateIntegrityRunEvidenceReadbackV1> {
+    const planVersionId = this.requirePlanVersionId();
+    const jobId = this.admission.engineeringExecutionJobId;
+    if (!jobId) throw new OwnerCapabilitySocketClientError("BINDING_MISMATCH");
+    const request = this.request("execution.candidate-integrity.readback", planVersionId, { jobId });
+    const response = await this.exchange(request);
+    if (response.result !== "OK" || response.operation !== request.operation) throw new OwnerCapabilitySocketClientError("INVALID_RESPONSE");
+    const readback = parseCandidateIntegrityRunEvidenceReadbackV1(response.payload.candidateIntegrityRunEvidenceReadbackV1);
+    const scope = readback.scope;
+    if (scope.workspaceId !== this.ownerBinding.workspaceId
+      || scope.sessionId !== this.ownerBinding.sessionId
+      || scope.goalId !== this.ownerBinding.goalId
+      || scope.goalVersionId !== this.ownerBinding.goalVersionId
+      || scope.repositoryId !== this.ownerBinding.repositoryId
+      || scope.repositoryBindingId !== this.ownerBinding.goalRepoBindingId
+      || scope.authorityRevision !== this.ownerBinding.authorityRevision
+      || scope.jobId !== jobId
+      || scope.executionRunId !== this.admission.writerLease.executionRunId) {
+      throw new OwnerCapabilitySocketClientError("BINDING_MISMATCH");
+    }
+    return readback;
   }
 
   async recordTerminalAfterTurn(proof: { readonly threadId: string; readonly turnId: string; readonly status: "completed" | "interrupted" | "failed" | "cancelled"; readonly canonicalHead: string; readonly changedPaths: readonly string[]; readonly testSummary?: string; readonly buildSummary?: string; readonly candidateContentDigest?: string; readonly workspaceObservation?: { readonly branchRef: string | null; readonly worktreeStatusDigest: string | null; readonly worktreeState: "CLEAN" | "DIRTY"; readonly indexState: "EMPTY" | "CONTAMINATED" | "UNKNOWN"; readonly currentHead: string; readonly workspaceIdentity: { readonly pathDigest: string; readonly device: string; readonly inode: string } | null } }): Promise<void> {

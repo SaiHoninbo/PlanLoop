@@ -383,6 +383,43 @@ test("continuation checkpoint survives restart with exact lane and criterion sta
   }
 });
 
+test("checkpoint store strips derived ACC-2 lane identity without changing strict V1/V2 payload shape", async () => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-acc2-checkpoint-identity-"));
+  try {
+    for (const checkpointVersion of [1, 2] as const) {
+      const checkpointPath = path.join(tempDir, `checkpoint-v${checkpointVersion}.json`);
+      const store = new FileContinuationCheckpointStore(checkpointPath);
+      const checkpoint = {
+        checkpointVersion,
+        goalId: "goal-1",
+        repositoryId: "repo-1",
+        authorityRecordId: "authority-record-1",
+        lanes: [lane({ semanticStrategyIdV1: `acc2-v1-${"a".repeat(64)}` })],
+        criteria: [],
+        lastOutcome: "CONTINUE_READY_LANES" as const,
+        updatedAt: "2026-09-18T12:00:00.000Z",
+      };
+      await store.write(checkpoint);
+      const readback = await store.read();
+      assert.equal(readback?.checkpointVersion, checkpointVersion);
+      assert.equal(readback?.lanes[0]?.semanticStrategyIdV1, undefined);
+      assert.equal(JSON.stringify(readback).includes("semanticStrategyIdV1"), false);
+
+      // Read an intermediate V1/V2 payload that already contains the derived
+      // ID; restart must discard it until the Goal DAG is freshly compiled.
+      await fs.writeFile(checkpointPath, JSON.stringify({
+        ...checkpoint,
+        lanes: [lane({ semanticStrategyIdV1: `acc2-v1-${"a".repeat(64)}` })],
+      }));
+      const legacyReadback = await store.read();
+      assert.equal(legacyReadback?.checkpointVersion, checkpointVersion);
+      assert.equal(legacyReadback?.lanes[0]?.semanticStrategyIdV1, undefined);
+    }
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
 test("checkpoint persistence rejects scheduler or criterion corruption", async () => {
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-continuation-checkpoint-invalid-"));
   try {
@@ -965,6 +1002,24 @@ test("writer failure enters AUTO_REPAIR and verifier readiness takes the verifie
   assert.equal(repaired.outcome, "AUTO_REPAIR");
   const verifier = evaluateContinuation({ authority: authority(), request: request(), lanes: [lane({ mode: "VERIFIER" })] });
   assert.equal(verifier.outcome, "RUN_VERIFIER");
+});
+
+test("post-write Verifier failure remains pending and does not restart Writer or imply Repair authority", () => {
+  const lanes = [
+    lane({ laneId: "readonly:claim-1", status: "PASS" }),
+    lane({ laneId: "writer:goal", mode: "WRITER", status: "PASS", dependencies: ["readonly:claim-1"], repairable: false }),
+    lane({ laneId: "verifier:proof-1", mode: "VERIFIER", status: "FAIL", dependencies: ["writer:goal"], repairable: false }),
+  ];
+  const result = evaluateContinuation({
+    authority: authority(),
+    request: request(),
+    lanes,
+    criteria: [{ criterionId: "claim-1", status: "PENDING", required: true }],
+  });
+
+  assert.equal(result.outcome, "WAIT_FOR_DEPENDENCY");
+  assert.deepEqual(result.schedule.readyLaneIds, []);
+  assert.equal(lanes.some(current => current.mode === "REPAIR" && current.status === "READY"), false);
 });
 
 test("all criteria PASS closes the Goal and starts successor discovery", () => {

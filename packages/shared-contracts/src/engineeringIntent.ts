@@ -13,6 +13,13 @@ import {
   parseUiSourceSemanticBindingV1,
   type UiSourceSemanticBindingV1,
 } from "./uiSourceSemanticBindingV1.js";
+import {
+  goalContinuationSuccessorAuthorizationDigestV1,
+  parseGoalContinuationSuccessorAuthorizationV1,
+  parseGoalContinuationSuccessorLineageV1,
+  type GoalContinuationSuccessorAuthorizationV1,
+  type GoalContinuationSuccessorLineageV1,
+} from "./goalContinuationSuccessorV1.js";
 
 /**
  * The PM/Codex boundary is deliberately a data contract, not an execution
@@ -27,6 +34,7 @@ export const PM_OPERATING_CONTRACT_ID = "ENGINEERING_INTENT_AND_PM_OPERATING_CON
 export const ENGINEERING_INTENT_KIND = "planloop.engineering-intent" as const;
 export const ENGINEERING_INTENT_VERSION = 1 as const;
 export const ENGINEERING_INTENT_VERSION_V2 = 2 as const;
+export const ENGINEERING_INTENT_VERSION_V3 = 3 as const;
 
 export const ENGINEERING_INTENT_SEMANTIC_CLASSES_V2 = GOAL_SEMANTIC_CLASSES_V2;
 export type EngineeringIntentSemanticClassV2 = GoalSemanticClassV2;
@@ -195,7 +203,14 @@ export interface EngineeringIntentV2 extends Omit<EngineeringIntent, "version"> 
   readonly uiSourceSemanticBinding?: UiSourceSemanticBindingV1;
 }
 
-export type EngineeringIntentPayload = EngineeringIntent | EngineeringIntentV2;
+/** Cloud-authored, versioned child Intent bound to one exact predecessor terminal. */
+export interface EngineeringIntentV3 extends Omit<EngineeringIntentV2, "version"> {
+  readonly version: typeof ENGINEERING_INTENT_VERSION_V3;
+  readonly successorExecutionV1: GoalContinuationSuccessorAuthorizationV1;
+  readonly successorV1?: GoalContinuationSuccessorLineageV1;
+}
+
+export type EngineeringIntentPayload = EngineeringIntent | EngineeringIntentV2 | EngineeringIntentV3;
 
 export interface PmEngineeringIntentProjection {
   readonly role: "WEB_GPT_PM";
@@ -294,6 +309,8 @@ const INTENT_KEYS = [
 const INTENT_OPTIONAL_KEYS = ["requestedPaths"] as const;
 const INTENT_V2_KEYS = [...INTENT_KEYS, "semanticRequirements"] as const;
 const INTENT_V2_OPTIONAL_KEYS = [...INTENT_OPTIONAL_KEYS, "uiSemanticIdentities", "uiSourceSemanticBinding"] as const;
+const INTENT_V3_KEYS = [...INTENT_V2_KEYS, "successorExecutionV1"] as const;
+const INTENT_V3_OPTIONAL_KEYS = [...INTENT_V2_OPTIONAL_KEYS, "successorV1"] as const;
 const SEMANTIC_REQUIREMENT_V2_KEYS = ["semanticId", "statement", "semanticClass", "closureBlocking"] as const;
 const REVISION_KEYS = ["revisionId", "revisionNumber", "reason"] as const;
 const DECISION_KEYS = ["decisionId", "question", "impact"] as const;
@@ -509,12 +526,74 @@ export function parseEngineeringIntentV2(input: unknown): EngineeringIntentV2 {
   };
 }
 
+/** V3 is reserved for Cloud-authored successor Intents and keeps V1/V2 exact. */
+export function parseEngineeringIntentV3(input: unknown): EngineeringIntentV3 {
+  const root = record(input, "EngineeringIntentV3");
+  exactWithOptional(root, INTENT_V3_KEYS, INTENT_V3_OPTIONAL_KEYS, "EngineeringIntentV3");
+  if (root.kind !== ENGINEERING_INTENT_KIND || root.version !== ENGINEERING_INTENT_VERSION_V3) throw new Error("unsupported EngineeringIntent V3 version or kind");
+  const successorExecutionV1 = parseGoalContinuationSuccessorAuthorizationV1(root.successorExecutionV1);
+  const successorV1 = Object.prototype.hasOwnProperty.call(root, "successorV1")
+    ? parseGoalContinuationSuccessorLineageV1(root.successorV1)
+    : undefined;
+  const common: Record<string, unknown> = { ...root, version: ENGINEERING_INTENT_VERSION_V2 };
+  delete common.successorExecutionV1;
+  delete common.successorV1;
+  const base = parseEngineeringIntentV2(common);
+  if (successorV1) {
+    if (successorV1.successorIntentId !== base.intentId) throw new Error("successor lineage does not bind this Engineering Intent");
+    if (successorExecutionV1.mode !== "SAME_GOAL_BOUNDED"
+      || goalContinuationSuccessorAuthorizationDigestV1(successorExecutionV1) !== successorV1.authorizationDigest) {
+      throw new Error("successor lineage does not bind an enabled GoalVersion authorization");
+    }
+  }
+  return {
+    ...base,
+    version: ENGINEERING_INTENT_VERSION_V3,
+    successorExecutionV1,
+    ...(successorV1 ? { successorV1 } : {}),
+  };
+}
+
 /** Explicit version dispatch; the V1 parser itself remains exact. */
 export function parseEngineeringIntentByVersion(input: unknown): EngineeringIntentPayload {
   const root = record(input, "EngineeringIntent");
   if (root.version === ENGINEERING_INTENT_VERSION) return parseEngineeringIntent(input);
   if (root.version === ENGINEERING_INTENT_VERSION_V2) return parseEngineeringIntentV2(input);
+  if (root.version === ENGINEERING_INTENT_VERSION_V3) return parseEngineeringIntentV3(input);
   throw new Error("unsupported EngineeringIntent version or kind");
+}
+
+/** Construct the deterministic child Intent shape from a Cloud-authored
+ * lineage. This helper does not establish or grant the lineage authority. */
+export function createGoalContinuationSuccessorIntentV3(
+  rootIntentValue: EngineeringIntentPayload,
+  lineageValue: unknown,
+): EngineeringIntentV3 {
+  if (rootIntentValue.version !== ENGINEERING_INTENT_VERSION_V3) throw new Error("successor creation requires a V3 root Intent");
+  const rootIntent = parseEngineeringIntentV3(rootIntentValue);
+  if (rootIntent.successorV1 || rootIntent.successorExecutionV1.mode !== "SAME_GOAL_BOUNDED") {
+    throw new Error("root Intent has no eligible same-Goal continuation authorization");
+  }
+  const lineage = parseGoalContinuationSuccessorLineageV1(lineageValue);
+  if (lineage.rootIntentId !== rootIntent.intentId
+    || lineage.rootIntentRevisionId !== rootIntent.revisionIdentity.revisionId
+    || lineage.rootIntentPayloadDigest !== engineeringIntentDigest(rootIntent)
+    || lineage.authorizationDigest !== goalContinuationSuccessorAuthorizationDigestV1(rootIntent.successorExecutionV1)) {
+    throw new Error("successor lineage does not match the approved root Intent");
+  }
+  const requestedPaths = [...new Set(lineage.dispatchPlan.flatMap(lane => lane.scope))].sort();
+  if (requestedPaths.length === 0) throw new Error("successor dispatch plan has no authorized repository paths");
+  return parseEngineeringIntentV3({
+    ...rootIntent,
+    intentId: lineage.successorIntentId,
+    requestedPaths,
+    revisionIdentity: {
+      revisionId: `successor-revision-v1-${lineage.dispatchDigest}`,
+      revisionNumber: 1,
+      reason: "VERIFICATION_GAP",
+    },
+    successorV1: lineage,
+  });
 }
 
 export function parsePmOperatingContract(input: unknown): PmOperatingContract {
@@ -572,7 +651,9 @@ export function pmOperatingContractDigest(value: PmOperatingContract = PM_OPERAT
 }
 
 export function canonicalEngineeringIntent(value: EngineeringIntentPayload): string {
-  return canonicalJson(value.version === ENGINEERING_INTENT_VERSION_V2 ? parseEngineeringIntentV2(value) : value);
+  if (value.version === ENGINEERING_INTENT_VERSION_V2) return canonicalJson(parseEngineeringIntentV2(value));
+  if (value.version === ENGINEERING_INTENT_VERSION_V3) return canonicalJson(parseEngineeringIntentV3(value));
+  return canonicalJson(value);
 }
 
 export function engineeringIntentDigest(value: EngineeringIntentPayload): string {
@@ -591,6 +672,9 @@ export function validateEngineeringIntentRevision(previous: EngineeringIntentPay
   if (previous.intentId !== next.intentId) throw new Error("EngineeringIntent revisions must retain intentId");
   if (previous.version === ENGINEERING_INTENT_VERSION_V2 && next.version === ENGINEERING_INTENT_VERSION) {
     throw new Error("EngineeringIntent revisions cannot downgrade from V2 to V1");
+  }
+  if (previous.version === ENGINEERING_INTENT_VERSION_V3 && next.version !== ENGINEERING_INTENT_VERSION_V3) {
+    throw new Error("EngineeringIntent revisions cannot downgrade from V3");
   }
   if (next.revisionIdentity.revisionNumber !== previous.revisionIdentity.revisionNumber + 1) throw new Error("EngineeringIntent revisionNumber must increment by one");
   const originalChanged = previous.originalHumanIntentReference !== next.originalHumanIntentReference;
@@ -694,6 +778,9 @@ export function engineeringIntentToGoalContractPayload(intent: EngineeringIntent
  */
 export function engineeringIntentToGoalContractPayloadV2(intent: EngineeringIntentPayload): GoalContractPayloadV2 {
   if (!isEngineeringIntentReady(intent)) throw new Error("INTENT_READY is required before Goal conversion");
+  const successorLineage = intent.version === ENGINEERING_INTENT_VERSION_V3 ? intent.successorV1 : undefined;
+  const contractIntentId = successorLineage?.rootIntentId ?? intent.intentId;
+  const contractIntentRevisionId = successorLineage?.rootIntentRevisionId ?? intent.revisionIdentity.revisionId;
   const base = {
     objective: intent.desiredOutcome,
     acceptanceClaims: intent.acceptance.map((criterion) => ({
@@ -717,8 +804,9 @@ export function engineeringIntentToGoalContractPayloadV2(intent: EngineeringInte
     stopConditions: [],
     verificationPolicy: {
       source: ENGINEERING_INTENT_KIND,
-      intentId: intent.intentId,
-      intentRevisionId: intent.revisionIdentity.revisionId,
+      intentId: contractIntentId,
+      intentRevisionId: contractIntentRevisionId,
+      ...(intent.version === ENGINEERING_INTENT_VERSION_V3 ? { successorExecutionV1: intent.successorExecutionV1 } : {}),
     },
     realityRequirements: [intent.currentReality],
     capabilityRequirements: [intent.targetCapability],

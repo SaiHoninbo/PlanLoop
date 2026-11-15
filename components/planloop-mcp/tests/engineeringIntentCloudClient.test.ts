@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EngineeringIntentCloudClient, EngineeringIntentCloudError } from "../src/pm/engineeringIntentCloudClient.js";
-import { ENGINEERING_INTENT_KIND, ENGINEERING_INTENT_VERSION, PM_OPERATING_CONTRACT, engineeringIntentDigest, parseEngineeringIntent, pmOperatingContractDigest } from "@planloop/shared-contracts";
+import { ENGINEERING_INTENT_KIND, ENGINEERING_INTENT_VERSION, PM_OPERATING_CONTRACT, engineeringIntentDigest, parseEngineeringIntent, parseEngineeringIntentByVersion, pmOperatingContractDigest } from "@planloop/shared-contracts";
 
 const organizationId = "00000000-0000-4000-8000-000000000001";
 const workspaceId = "00000000-0000-4000-8000-000000000002";
@@ -21,6 +21,23 @@ const bootstrap = {
   provenance: { intent: "CLOUD_AUTHORITATIVE" as const, goal: "NOT_PROVEN" as const },
   authority: { executionAuthorized: false as const },
 };
+const v2Intent = parseEngineeringIntentByVersion({
+  ...intent,
+  version: 2,
+  semanticRequirements: [{ semanticId: "cloud-client.v2", statement: "V2 semantics survive the Cloud round trip.", semanticClass: "ACCEPTANCE_REQUIREMENT", closureBlocking: false }],
+});
+const v2Bootstrap = {
+  ...bootstrap,
+  intent: {
+    ...bootstrap.intent,
+    id: v2Intent.intentId,
+    revisionId: v2Intent.revisionIdentity.revisionId,
+    state: v2Intent.state,
+    payloadDigest: engineeringIntentDigest(v2Intent),
+    payload: v2Intent,
+  },
+  unresolved: { engineeringQuestions: v2Intent.engineeringQuestions, materialDecisions: v2Intent.unresolvedMaterialDecisions },
+};
 
 function jsonResponse(value: unknown, status = 200): Response { return new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } }); }
 
@@ -37,6 +54,43 @@ test("Engineering Intent Cloud client posts typed data and reads authoritative P
   assert.equal(calls[0]?.headers.get("authorization"), "Bearer human-token");
   assert.equal(calls[1]?.url, `https://cloud.example/v1/pm/bootstrap?intentId=${encodeURIComponent(intent.intentId)}&workspaceId=${workspaceId}`);
   assert.equal(calls[1]?.method, "GET");
+});
+
+test("Engineering Intent Cloud client writes and reads V2 payloads without changing execution authority", async () => {
+  const calls: Array<{ url: string; method: string; body?: string }> = [];
+  const client = new EngineeringIntentCloudClient({ baseUrl: "https://cloud.example", fetchImpl: async (url, init) => {
+    calls.push({ url: String(url), method: String(init?.method), body: typeof init?.body === "string" ? init.body : undefined });
+    return calls.length === 1 ? jsonResponse({ authority: "CLOUD_AUTHORITATIVE" }, 201) : jsonResponse(v2Bootstrap);
+  } });
+  const result = await client.createIntent("Bearer human-token", { organizationId, workspaceId, payload: v2Intent, payloadDigest: engineeringIntentDigest(v2Intent) });
+  assert.equal((result.intent.payload as any).version, 2);
+  assert.deepEqual((result.intent.payload as any).semanticRequirements, (v2Intent as any).semanticRequirements);
+  assert.equal(result.authority.executionAuthorized, false);
+  assert.equal(calls[0]?.url, "https://cloud.example/v1/engineering-intents");
+  assert.equal(calls[0]?.method, "POST");
+  assert.equal(JSON.parse(calls[0]?.body ?? "{}").payload.version, 2);
+  assert.equal(calls[1]?.url, `https://cloud.example/v1/pm/bootstrap?intentId=${encodeURIComponent(v2Intent.intentId)}&workspaceId=${workspaceId}`);
+  assert.equal(calls[1]?.method, "GET");
+});
+
+test("Engineering Intent Cloud client rejects invalid V2 payloads before transport", async () => {
+  let calls = 0;
+  const client = new EngineeringIntentCloudClient({ baseUrl: "https://cloud.example", fetchImpl: async () => {
+    calls += 1;
+    return jsonResponse({ authority: "CLOUD_AUTHORITATIVE" }, 201);
+  } });
+  const invalidPayloads = [
+    { ...v2Intent, semanticRequirements: [...(v2Intent as any).semanticRequirements, (v2Intent as any).semanticRequirements[0]] },
+    { ...v2Intent, version: 3 },
+  ];
+
+  for (const payload of invalidPayloads) {
+    await assert.rejects(
+      () => client.createIntent("Bearer human-token", { organizationId, workspaceId, payload, payloadDigest: "a".repeat(64) }),
+      (error: unknown) => error instanceof EngineeringIntentCloudError && error.code === "INTENT_PAYLOAD_INVALID",
+    );
+  }
+  assert.equal(calls, 0);
 });
 
 test("Engineering Intent Cloud client rejects a client-side digest mismatch before transport", async () => {

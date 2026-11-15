@@ -14,6 +14,7 @@ import {
   type VerifiedWriterLeaseTerminalEvidence,
 } from "./managedExecutionWorkspace.js";
 import type { CandidateBytesSnapshotV1 } from "./candidateBytesSnapshotV1.js";
+import type { ExecutorEvidenceCapturePort, ExecutorEvidencePolicyV1 } from "./orphanDispositionEvidence.js";
 
 export interface ManagedCodexExecutionIngressOptions {
   lifecycle: ManagedExecutionWorkspaceLifecycle;
@@ -21,6 +22,8 @@ export interface ManagedCodexExecutionIngressOptions {
   createTransport: (context: ManagedExecutionWorkspaceContext) => CodexAppServerTransport | Promise<CodexAppServerTransport>;
   /** Construct the existing admission adapter for the exact admitted binding. */
   createAdmission: (context: ManagedExecutionWorkspaceContext) => CodexExecutionAdmission | Promise<CodexExecutionAdmission>;
+  /** Per-run checkpoint evidence capture supplied by the trusted runtime owner. */
+  createExecutorEvidenceCapture?: (context: ManagedExecutionWorkspaceContext) => ExecutorEvidenceCapturePort;
 }
 
 export interface ManagedCodexExecutionContext {
@@ -71,11 +74,19 @@ export class ManagedCodexExecutionIngress {
     return this.options.lifecycle.run(binding, async workspace => {
       const transport = await this.options.createTransport(workspace);
       const admission = await this.options.createAdmission(workspace);
+      const executorEvidenceCapture = this.options.createExecutorEvidenceCapture?.(workspace);
+      const executorEvidencePolicy: ExecutorEvidencePolicyV1 = executorEvidenceCapture
+        ? { mode: "CAPTURE_REQUIRED", capture: executorEvidenceCapture }
+        : { mode: "UNAVAILABLE", reasonCode: "SUPERVISOR_ADAPTER_NOT_CONNECTED" };
       if (!transport || typeof transport.request !== "function") throw new Error("MANAGED_INGRESS_TRANSPORT_REQUIRED: a Codex app-server transport is required.");
       if (!admission || typeof admission.admitTurnStart !== "function") throw new Error("MANAGED_INGRESS_ADMISSION_REQUIRED: an execution admission adapter is required.");
 
       const host = new CodexExecutionHost({
         binding: workspace.binding,
+        ...(workspace.recoveryRecord?.threadId ? { resumeThreadId: workspace.recoveryRecord.threadId } : {}),
+        ...(workspace.recoveryStore && workspace.recoveryRecord
+          ? { executionRecovery: { store: workspace.recoveryStore, record: workspace.recoveryRecord } }
+          : {}),
         repository: workspace.repository,
         lease: workspace.lease,
         transport,
@@ -83,6 +94,7 @@ export class ManagedCodexExecutionIngress {
         repositoryPath: workspace.repositoryPath,
         isolatedWorkspace: workspace,
         requireIsolatedWorkspace: true,
+        executorEvidencePolicy,
       });
       try {
         return await callback({ workspace, host, executionRequest: { admission: requestAdmission, decision } });
