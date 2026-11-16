@@ -151,7 +151,8 @@ export function renderQuickActionEditors(
         control.checked = value === true;
       } else if (typeof value === "string" && control.value !== value) control.value = value;
     }
-    list.append(card);
+    const cardAtIndex = list.children.item(index);
+    if (cardAtIndex !== card) list.insertBefore(card, cardAtIndex);
   });
   for (const card of previousCards) {
     if (!ids.has(card.dataset.actionId ?? "")) card.remove();
