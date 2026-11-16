@@ -71,7 +71,7 @@ import { createCloudAccountPage } from "./cloudAccountConsole.js";
 import { canonicalizeApprovedRelativePaths, canonicalizeExecutionPlanPayload, executionPlanDigest, executionScopeDigest, freezeExecutionScope } from "./executionScopeApprovalService.js";
 import { admitExecutionAndIssueWriterLease } from "./executionAdmissionService.js";
 import { claimPendingEngineeringExecutionJob, persistEngineeringExecutionTerminalResult } from "./engineeringExecutionJobService.js";
-import { createGoalContinuationSuccessorForCurrentSession } from "./goalContinuationSuccessorDispatchService.js";
+import { createGoalContinuationSuccessorForCurrentSession, type GoalContinuationSuccessorDispatchResultV1 } from "./goalContinuationSuccessorDispatchService.js";
 import { buildExecutionRunRecoveryReadback } from "./executionRunRecoveryService.js";
 import { MAX_REQUESTED_PATHS, projectTrustedExecutionIntent } from "./trustedExecutionIntentProjection.js";
 import { resolveFreshSessionWorkContextDiscovery, type FreshSessionRepositoryResolution, type FreshSessionWorkspaceResolution } from "./freshSessionWorkContextDiscoveryService.js";
@@ -103,6 +103,41 @@ import type { FirstUserEligibilityReader } from "./firstUserEligibilityService.j
 import { parseRuntimeBuildIdentityArtifact } from "./runtimeBuildIdentity.js";
 
 const uuid = z.string().uuid();
+const SUCCESSOR_DISPATCH_PUBLIC_REASONS = new Set([
+  "SUCCESSOR_SESSION_NOT_CURRENT",
+  "ROOT_INTENT_NOT_READY",
+  "ROOT_INTENT_REVISION_UNAVAILABLE",
+  "ROOT_INTENT_SUCCESSOR_AUTHORITY_NOT_ENABLED",
+  "SUCCESSOR_AUTHORIZATION_NOT_ACTIVE",
+  "SUCCESSOR_ACTOR_MEMBERSHIP_NOT_ACTIVE",
+  "ROOT_REPOSITORY_BINDING_NOT_CURRENT",
+  "SUCCESSOR_OR_PREDECESSOR_JOB_ALREADY_OPEN",
+  "SUCCESSOR_SCOPE_APPROVAL_NOT_ACTIVE",
+  "SUCCESSOR_COUNT_READBACK_INVALID",
+  "SUCCESSOR_NON_WRITER_JOB_LIFECYCLE_NOT_CONNECTED",
+  "GOAL_CLAIM_GRAPH_INCOMPLETE",
+  "GOAL_DAG_CLAIM_BINDING_AMBIGUOUS",
+  "GOAL_DAG_CLAIM_BINDING_MISMATCH",
+  "GOAL_DAG_NOT_COMPILED",
+  "GOAL_DAG_REEVALUATION_NOT_PROVEN",
+  "GOAL_DAG_REEVALUATION_SOURCE_OR_COMPILATION_INVALID",
+  "GOAL_VERSION_CONTRACT_DIGEST_MISMATCH",
+  "REQUIRED_CLAIM_PROOF_OBLIGATION_MISSING",
+  "SUCCESSOR_PLAN_NOT_PROVEN",
+  "SUCCESSOR_PLAN_STRATEGY_ID_NOT_PROVEN",
+  "SUCCESSOR_SCOPE_BINDING_MISMATCH",
+  "SUCCESSOR_SCOPE_PATHS_NOT_CANONICAL",
+  "SUCCESSOR_WRITER_DEPENDENCY_NOT_EXECUTABLE",
+  "SUCCESSOR_DISPATCH_NOT_PROVEN",
+]);
+
+function projectSuccessorDispatchDiagnostic(result: GoalContinuationSuccessorDispatchResultV1) {
+  const reason = result.reason === null
+    ? null
+    : SUCCESSOR_DISPATCH_PUBLIC_REASONS.has(result.reason) ? result.reason : "SUCCESSOR_DISPATCH_UNAVAILABLE";
+  return { state: result.state, reason };
+}
+
 const enrollmentSchema = z.object({
   deviceId: uuid,
   organizationId: uuid,
@@ -2639,8 +2674,9 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         deviceId: body.deviceId,
         writerLeaseCustody: dependencies.writerLeaseCustody,
       });
+      let successorDispatch: GoalContinuationSuccessorDispatchResultV1 | null = null;
       if (!job && membership.userId && dependencies.goalBindingPrisma && dependencies.writerLeaseCustody) {
-        const successor = await createGoalContinuationSuccessorForCurrentSession({
+        successorDispatch = await createGoalContinuationSuccessorForCurrentSession({
           prisma: dependencies.goalBindingPrisma,
           writerLeaseCustody: dependencies.writerLeaseCustody,
           organizationId: identity.organizationId,
@@ -2651,7 +2687,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
           deviceId: body.deviceId,
           candidateIntegrityApprovedRuntime: dependencies.candidateIntegrityApprovedRuntime ?? null,
         });
-        if (successor.state === "CREATED" || successor.state === "REUSED") {
+        if (successorDispatch.state === "CREATED" || successorDispatch.state === "REUSED") {
           job = await claimPendingEngineeringExecutionJob({
             prisma: dependencies.engineeringIntentPrisma,
             organizationId: identity.organizationId,
@@ -2677,7 +2713,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         status: job.status,
         createdAt: new Date(job.createdAt as Date).toISOString(),
         claimedAt: new Date(job.claimedAt as Date).toISOString(),
-      } : null });
+      } : null, ...(!job && successorDispatch ? { successorDispatch: projectSuccessorDispatchDiagnostic(successorDispatch) } : {}) });
     } catch (error) {
       const domain = asCloudError(error, "ENGINEERING_EXECUTION_JOB_CLAIM_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });

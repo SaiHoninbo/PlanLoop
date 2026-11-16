@@ -22,6 +22,19 @@ export interface GoalContinuationSuccessorDispatchResultV1 {
   reason: string | null;
 }
 
+type GoalContinuationSuccessorDispatchInput = {
+  prisma: PrismaClient;
+  writerLeaseCustody: WriterLeaseCustodyStore;
+  organizationId: string;
+  workspaceId: string;
+  actorUserId: string;
+  actorMembershipId: string;
+  sessionId: string;
+  deviceId: string;
+  candidateIntegrityApprovedRuntime?: CandidateIntegrityApprovedRuntimeV1 | null;
+  now?: Date;
+};
+
 function result(state: SuccessorDispatchState, reason: string | null = null, jobId: string | null = null, successorIntentId: string | null = null): GoalContinuationSuccessorDispatchResultV1 {
   return { contractVersion: 1, state, executionAuthority: false, jobId, successorIntentId, reason };
 }
@@ -38,18 +51,14 @@ function rootIntentIdFor(payload: ReturnType<typeof parseEngineeringIntentByVers
  * materialize one deterministic successor. No Lease or execution authority
  * is copied from the predecessor.
  */
-export async function createGoalContinuationSuccessorForCurrentSession(input: {
-  prisma: PrismaClient;
-  writerLeaseCustody: WriterLeaseCustodyStore;
-  organizationId: string;
-  workspaceId: string;
-  actorUserId: string;
-  actorMembershipId: string;
-  sessionId: string;
-  deviceId: string;
-  candidateIntegrityApprovedRuntime?: CandidateIntegrityApprovedRuntimeV1 | null;
-  now?: Date;
-}): Promise<GoalContinuationSuccessorDispatchResultV1> {
+export async function createGoalContinuationSuccessorForCurrentSession(input: GoalContinuationSuccessorDispatchInput): Promise<GoalContinuationSuccessorDispatchResultV1> {
+  return createGoalContinuationSuccessorForCurrentSessionAttempt(input, false);
+}
+
+async function createGoalContinuationSuccessorForCurrentSessionAttempt(
+  input: GoalContinuationSuccessorDispatchInput,
+  retriedConcurrencyConflict: boolean,
+): Promise<GoalContinuationSuccessorDispatchResultV1> {
   try {
     return await input.prisma.$transaction(async rawTx => {
       const tx = rawTx as any;
@@ -209,6 +218,16 @@ export async function createGoalContinuationSuccessorForCurrentSession(input: {
       return result(created.state, null, String(created.job.id), created.intent.intent.id);
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
   } catch (error) {
+    const code = error && typeof error === "object" && "code" in error
+      ? (error as { code?: unknown }).code
+      : null;
+    // A concurrent caller may win the deterministic successor insert while
+    // this serializable snapshot is waiting on the same Session/Intent locks.
+    // Retry only known uniqueness/serialization races once; the fresh
+    // transaction then reads the committed open Job and returns BLOCKED.
+    if (!retriedConcurrencyConflict && (code === "P2002" || code === "P2034")) {
+      return createGoalContinuationSuccessorForCurrentSessionAttempt(input, true);
+    }
     return result("NOT_PROVEN", error instanceof Error ? error.message : "SUCCESSOR_DISPATCH_NOT_PROVEN");
   }
 }

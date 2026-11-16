@@ -113,6 +113,7 @@ describe("successor dispatch through the Cloud Desktop claim API (fixture)", () 
         requestedPaths: ["src"],
         status: "CLAIMED",
       });
+      expect(response.json().successorDispatch).toBeUndefined();
       expect(claimPendingEngineeringExecutionJob).toHaveBeenCalledTimes(2);
       expect(createGoalContinuationSuccessorForCurrentSession).toHaveBeenCalledTimes(1);
       expect(createGoalContinuationSuccessorForCurrentSession).toHaveBeenCalledWith(expect.objectContaining({
@@ -143,9 +144,81 @@ describe("successor dispatch through the Cloud Desktop claim API (fixture)", () 
     try {
       const response = await claimRequest(server);
       expect(response.statusCode).toBe(200);
-      expect(response.json()).toEqual({ job: null });
+      expect(response.json()).toEqual({
+        job: null,
+        successorDispatch: {
+          state: "BLOCKED",
+          reason: "SUCCESSOR_NON_WRITER_JOB_LIFECYCLE_NOT_CONNECTED",
+        },
+      });
       expect(claimPendingEngineeringExecutionJob).toHaveBeenCalledTimes(1);
       expect(createGoalContinuationSuccessorForCurrentSession).toHaveBeenCalledTimes(1);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it.each(["CREATED", "REUSED"] as const)("reports %s when the successor exists but the follow-up Claim is empty", async state => {
+    vi.mocked(claimPendingEngineeringExecutionJob).mockResolvedValueOnce(null).mockResolvedValueOnce(null);
+    vi.mocked(createGoalContinuationSuccessorForCurrentSession).mockResolvedValue({
+      contractVersion: 1,
+      state,
+      executionAuthority: false,
+      jobId: successorJob.id,
+      successorIntentId: successorJob.intentId,
+      reason: null,
+    });
+
+    const server = app();
+    try {
+      const response = await claimRequest(server);
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toEqual({ job: null, successorDispatch: { state, reason: null } });
+      expect(claimPendingEngineeringExecutionJob).toHaveBeenCalledTimes(2);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it.each(["NO_PREDECESSOR", "NO_READY_WORK"] as const)("reports bounded %s successor-lane state without claiming Goal completion", async state => {
+    vi.mocked(claimPendingEngineeringExecutionJob).mockResolvedValueOnce(null);
+    vi.mocked(createGoalContinuationSuccessorForCurrentSession).mockResolvedValue({
+      contractVersion: 1,
+      state,
+      executionAuthority: false,
+      jobId: null,
+      successorIntentId: null,
+      reason: null,
+    });
+
+    const server = app();
+    try {
+      const response = await claimRequest(server);
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toEqual({ job: null, successorDispatch: { state, reason: null } });
+      expect(claimPendingEngineeringExecutionJob).toHaveBeenCalledTimes(1);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("redacts a non-allowlisted successor failure reason", async () => {
+    vi.mocked(claimPendingEngineeringExecutionJob).mockResolvedValueOnce(null);
+    vi.mocked(createGoalContinuationSuccessorForCurrentSession).mockResolvedValue({
+      contractVersion: 1,
+      state: "NOT_PROVEN",
+      executionAuthority: false,
+      jobId: null,
+      successorIntentId: null,
+      reason: "INTERNAL_ACCESS_TOKEN_VALUE_MUST_NOT_ESCAPE",
+    });
+
+    const server = app();
+    try {
+      const response = await claimRequest(server);
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toEqual({ job: null, successorDispatch: { state: "NOT_PROVEN", reason: "SUCCESSOR_DISPATCH_UNAVAILABLE" } });
+      expect(JSON.stringify(response.json())).not.toContain("INTERNAL_ACCESS_TOKEN_VALUE_MUST_NOT_ESCAPE");
     } finally {
       await server.close();
     }
