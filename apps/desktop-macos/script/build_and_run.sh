@@ -342,7 +342,7 @@ run_npm() {
 runtime_source_content_digest() {
   local source="$1"
   shift
-  local closure_path
+  local closure_path path
   local closure_paths=("$@")
   [[ ${#closure_paths[@]} -gt 0 ]] || {
     echo "Runtime source closure paths are empty." >&2
@@ -367,7 +367,16 @@ runtime_source_content_digest() {
     # generated file.
     {
       git ls-files --cached -z -- "${closure_paths[@]}"
-      git ls-files --others --exclude-standard -z -- "${closure_paths[@]}"
+      git ls-files --others --exclude-standard -z -- "${closure_paths[@]}" |
+        while IFS= read -r -d '' path; do
+          # macOS/NAS AppleDouble sidecars are filesystem metadata, not runtime
+          # source. Keep untracked source visible while excluding these files
+          # from the content identity.
+          case "${path##*/}" in
+            ._*) continue ;;
+          esac
+          printf '%s\0' "$path"
+        done
     } | LC_ALL=C sort -zu | while IFS= read -r -d '' path; do
       case "$path" in
         */node_modules/*|*/dist/*|*/.mcp-runtime/*|*/.codebase-memory/*|*/mcp-roots.conf|*/cloudflared/config.yml|*/cloudflared/tunnel-token.txt|*.log|*.pid|*/.DS_Store|*.zip)
