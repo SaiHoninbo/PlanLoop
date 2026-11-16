@@ -947,12 +947,32 @@ write_staged_codex_runtime_manifest() {
   mv "$temporary" "$destination"
 }
 
+desktop_source_is_clean() {
+  local repository="$1" tracked_status untracked_non_sidecar
+  local path
+
+  tracked_status="$(git -C "$repository" status --short --untracked-files=no -- apps/desktop-macos)" || return 1
+  [[ -z "$tracked_status" ]] || return 1
+
+  # AppleDouble files are macOS filesystem metadata sidecars. Exclude only
+  # untracked basenames beginning with ._; tracked edits/deletions and all
+  # ordinary untracked source remain part of the source identity check.
+  untracked_non_sidecar="$(
+    git -C "$repository" ls-files --others --exclude-standard -z -- apps/desktop-macos |
+      while IFS= read -r -d '' path; do
+        if [[ "${path##*/}" != ._* ]]; then
+          printf 'x'
+        fi
+      done
+  )" || return 1
+  [[ -z "$untracked_non_sidecar" ]]
+}
+
 write_desktop_build_identity_manifest() {
   local destination="$APP_RESOURCES/runtime-manifest.json"
   local temporary="$destination.tmp"
-  local desktop_status source_commit source_tree
-  desktop_status="$(git -C "$REPO_DIR" status --short --untracked-files=all -- apps/desktop-macos)"
-  [[ -z "$desktop_status" ]] || {
+  local source_commit source_tree
+  desktop_source_is_clean "$REPO_DIR" || {
     echo "Desktop source is dirty; refusing to claim an exact committed build identity." >&2
     exit 1
   }
