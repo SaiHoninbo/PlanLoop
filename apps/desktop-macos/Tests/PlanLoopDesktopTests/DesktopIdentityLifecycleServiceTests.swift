@@ -2526,15 +2526,33 @@ struct DesktopIdentityLifecycleServiceTests {
     }
 
     @Test
-    func m2cIdentityValidationMaterializesCloudAuthorityWhenExistingTunnelBootstrapIsUnavailable() async throws {
+    func m2cIdentityValidationMaterializesCloudAuthorityAndForwardsValidatedTunnelBootstrap() async throws {
         let cloud = MockLifecycleCloudWithManagedTransportBootstrap()
         cloud.sessionRepositoryId = "repository-1"
         cloud.sessionActiveGoalRef = "goal-1"
-        cloud.managedTransportBootstrapError = CloudDeviceClientError.rejectedWithCode(503, "MANAGED_TRANSPORT_BOOTSTRAP_UNAVAILABLE")
+        let organizationId = "10000000-0000-4000-8000-000000000001"
+        let workspaceId = "20000000-0000-4000-8000-000000000002"
+        let membershipId = "30000000-0000-4000-8000-000000000003"
+        let deviceId = "40000000-0000-4000-8000-000000000004"
+        let sessionId = "50000000-0000-4000-8000-000000000005"
+        cloud.fixtureDeviceId = deviceId
+        cloud.fixtureSessionId = sessionId
+        let configuration = DesktopConfiguration(
+            roots: [],
+            cloudBaseURL: "https://cloud.example",
+            organizationSlug: "example-org",
+            organizationId: organizationId,
+            workspaceId: workspaceId,
+            membershipId: membershipId,
+            projectRef: "project_ref-01",
+            enrolledDeviceId: deviceId,
+            activeSessionId: sessionId,
+        )
+        let tokenStore = try Self.boundTokenStore(organizationId: organizationId)
         let managedStore = MockManagedRuntimeStore()
         let service = DesktopIdentityLifecycleService(
-            identity: FixedLifecycleIdentity(),
-            tokenStore: BoundMemoryOAuthTokenStore(),
+            identity: FixedV4LifecycleIdentity(),
+            tokenStore: tokenStore,
             cloudFactory: { _, _ in cloud },
             oauthFactory: { _ in MockLifecycleOAuth() },
             managedRuntimeStore: managedStore,
@@ -2545,7 +2563,7 @@ struct DesktopIdentityLifecycleServiceTests {
         service.onManagedTransportBootstrapReady = { deliveredBootstrap = $0 }
         defer { service.stop() }
 
-        service.start(configuration: Self.configuration())
+        service.start(configuration: configuration)
         try await waitUntil { service.snapshot.state == .active }
 
         #expect(cloud.challengeRequestCount == 1)
@@ -2555,9 +2573,37 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(cloud.endpointRegistrationCount == 1)
         #expect(managedStore.materializationCount == 1)
         #expect(cloud.managedTransportBootstrapRequestCount == 1)
-        #expect(deliveredBootstrap == nil)
-        #expect(service.traceEvents.contains(where: { $0.stage == "managedTransportBootstrap.unavailable_existing_tunnel_validation" }))
+        #expect(deliveredBootstrap?.endpointIdentity == service.currentAuthority?.endpointIdentity)
+        #expect(service.traceEvents.contains(where: { $0.stage == "managedTransportBootstrap.validated" }))
         #expect(service.currentAuthority?.managedRuntime?.port == DesktopConfiguration.managedMCPPort)
+    }
+
+    @Test
+    func m2cIdentityValidationToleratesOnlyExplicitManagedTransportNotConfigured() async throws {
+        let cloud = MockLifecycleCloudWithManagedTransportBootstrap()
+        cloud.sessionRepositoryId = "repository-1"
+        cloud.managedTransportBootstrapError = CloudDeviceClientError.rejectedWithCode(503, "MANAGED_TRANSPORT_BOOTSTRAP_UNAVAILABLE")
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: BoundMemoryOAuthTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            managedRuntimeStore: MockManagedRuntimeStore(),
+            runtimeLaunchMode: .m2cIdentityValidationNoWriter,
+            heartbeatIntervalNanoseconds: 1_000_000,
+        )
+        var deliveredBootstrap: ManagedTransportBootstrapResponse?
+        service.onManagedTransportBootstrapReady = { deliveredBootstrap = $0 }
+        defer { service.stop() }
+
+        service.start(configuration: Self.configuration())
+        try await waitUntil { service.snapshot.state == .active }
+
+        #expect(cloud.managedTransportBootstrapRequestCount == 1)
+        #expect(cloud.endpointRegistrationCount == 1)
+        #expect(deliveredBootstrap == nil)
+        #expect(service.currentAuthority?.managedRuntime?.port == DesktopConfiguration.managedMCPPort)
+        #expect(service.traceEvents.contains(where: { $0.stage == "managedTransportBootstrap.unavailable_existing_tunnel_validation" }))
     }
 
     @Test
@@ -5933,6 +5979,16 @@ private final class BoundMemoryOAuthTokenStore: AsyncDesktopBoundOAuthCredential
     }
 
     func readBoundAsync() async throws -> StoredOAuthCredential? { boundValue }
+}
+
+private struct FixedV4LifecycleIdentity: DesktopDeviceIdentity {
+    static let device = "40000000-0000-4000-8000-000000000004"
+    var id = Self.device
+
+    func publicKeyPEM() throws -> String { "test-public-key" }
+    func sign(_ data: Data) throws -> String { "signature" }
+    func deviceId() throws -> String { id }
+    func enrollmentIdempotencyKey(membershipId: String) throws -> String { "idempotency-v4" }
 }
 
 private struct FixedLifecycleIdentity: DesktopDeviceIdentity {
