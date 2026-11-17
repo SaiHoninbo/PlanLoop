@@ -260,25 +260,55 @@ prepare_node_runtime_input() {
   }
 }
 
-verify_codex_runtime_binary() {
-  local binary="$1" signature_details version_output actual_sha
+codex_runtime_signature_identity_matches() {
+  local verification_output="$1" signature_details="$2" designated_requirement="$3"
+  local required_fragment
+  local expected_fragments=(
+    'identifier codex'
+    'anchor apple generic'
+    'certificate 1[field.1.2.840.113635.100.6.2.6]'
+    'certificate leaf[field.1.2.840.113635.100.6.1.13]'
+    'certificate leaf[subject.OU] = "2DC432GLL2"'
+  )
+
+  [[ "$verification_output" == *"valid on disk"* && "$verification_output" == *"satisfies its Designated Requirement"* ]] || return 1
+  [[ "$signature_details" == *"TeamIdentifier=2DC432GLL2"* ]] || return 1
+  # Do not rely on codesign -dv's display-only Authority string: on some
+  # macOS trust contexts it can be unavailable even when strict verification
+  # validates the embedded Apple-anchored Developer ID designated requirement.
+  # The archive SHA pin, strict verification, Team ID, and signed requirement
+  # together preserve the expected OpenAI signer boundary.
+  for required_fragment in "${expected_fragments[@]}"; do
+    [[ "$designated_requirement" == *"$required_fragment"* ]] || return 1
+  done
+}
+
+verify_codex_runtime_signature() {
+  local binary="$1" verification_output signature_details designated_requirement
   [[ -f "$binary" && ! -L "$binary" && -x "$binary" ]] || {
     echo "Pinned Codex runtime is not an executable regular file." >&2
-    exit 1
+    return 1
   }
   lipo -verify_arch arm64 "$binary" >/dev/null || {
     echo "Pinned Codex runtime is not arm64." >&2
-    exit 1
+    return 1
   }
-  codesign --verify --strict --verbose=2 "$binary" >/dev/null 2>&1 || {
+  verification_output="$(codesign --verify --strict --verbose=2 "$binary" 2>&1)" || {
     echo "Pinned Codex runtime signature verification failed." >&2
-    exit 1
+    printf '%s\n' "$verification_output" >&2
+    return 1
   }
-  signature_details="$(codesign -dv --verbose=4 "$binary" 2>&1)"
-  [[ "$signature_details" == *"Authority=Developer ID Application: OpenAI OpCo, LLC (2DC432GLL2)"* && "$signature_details" == *"TeamIdentifier=2DC432GLL2"* ]] || {
-    echo "Pinned Codex runtime is not signed by the expected OpenAI Developer ID." >&2
-    exit 1
+  signature_details="$(codesign -dv --verbose=4 "$binary" 2>&1)" || return 1
+  designated_requirement="$(codesign -d -r- "$binary" 2>&1)" || return 1
+  codex_runtime_signature_identity_matches "$verification_output" "$signature_details" "$designated_requirement" || {
+    echo "Pinned Codex runtime does not satisfy the expected OpenAI Developer ID requirement." >&2
+    return 1
   }
+}
+
+verify_codex_runtime_binary() {
+  local binary="$1" version_output actual_sha
+  verify_codex_runtime_signature "$binary" || exit 1
   mkdir -p "$CODEX_RUNTIME_TEMP_DIR/home" "$CODEX_RUNTIME_TEMP_DIR/codex-home"
   chmod 700 "$CODEX_RUNTIME_TEMP_DIR/home" "$CODEX_RUNTIME_TEMP_DIR/codex-home"
   version_output="$(env -i PATH=/usr/bin:/bin HOME="$CODEX_RUNTIME_TEMP_DIR/home" CODEX_HOME="$CODEX_RUNTIME_TEMP_DIR/codex-home" "$binary" --version 2>/dev/null)"
