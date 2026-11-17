@@ -1,4 +1,3 @@
-import AppKit
 import SwiftUI
 
 struct AdvancedDiagnosticsView: View {
@@ -11,54 +10,35 @@ struct AdvancedDiagnosticsView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                Text("進階診斷")
-                    .font(.largeTitle.bold())
-                Text("這裡保留低階連線、runtime 與安全狀態，供需要時檢查。")
-                    .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 14) {
+            Text("執行診斷")
+                .font(.headline)
+            Text("檢查 Cloud 身分、Runtime、Tunnel 與本機 Repository 狀態。")
+                .font(.callout)
+                .foregroundStyle(.secondary)
 
-                HStack(alignment: .top, spacing: 16) {
-                    RuntimeCard(snapshot: store.runtimeService.snapshot)
-                    TunnelCard(
-                        snapshot: store.tunnelService.snapshot,
-                    ) {
-                        store.tunnelService.openEndpoint()
-                    }
-                }
-
-                IdentityDiagnosticsCard(
-                    store: store,
-                    identityLifecycleService: identityLifecycleService,
-                )
-
-                AuthorityBrokerCard(snapshot: store.authorityBrokerService.snapshot)
-
-                if !store.configuration.roots.isEmpty {
-                    RepoMetadataCard(roots: store.configuration.roots)
-                }
-
-                CompatibilityCard(state: store.mcpCompatibilityState)
-
-                if !store.runtimeService.logs.isEmpty {
-                    LogCard(logs: store.runtimeService.logs)
-                }
+            RuntimeCard(snapshot: store.runtimeService.snapshot)
+            TunnelCard(snapshot: store.tunnelService.snapshot) {
+                store.tunnelService.openEndpoint()
             }
-            .padding(28)
-        }
-        .background(.windowBackground)
-        .safeAreaInset(edge: .bottom) {
-            if !store.notice.isEmpty {
-                Text(store.notice)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal)
-                    .padding(.vertical, 8)
-                    .background(.regularMaterial)
+
+            IdentityDiagnosticsCard(
+                store: store,
+                identityLifecycleService: identityLifecycleService,
+            )
+
+            AuthorityBrokerCard(snapshot: store.authorityBrokerService.snapshot)
+
+            if !store.configuration.roots.isEmpty {
+                RepoMetadataCard(roots: store.configuration.roots)
+            }
+
+            CompatibilityCard(state: store.mcpCompatibilityState)
+
+            if !store.runtimeService.logs.isEmpty {
+                LogCard(logs: store.runtimeService.logs)
             }
         }
-        .navigationTitle("進階診斷")
     }
 }
 
@@ -297,53 +277,5 @@ struct StatusLine: View {
                 .foregroundStyle(tint)
                 .fontWeight(.semibold)
         }
-    }
-}
-
-struct MenuBarView: View {
-    @ObservedObject var store: DesktopStore
-    @ObservedObject private var identityLifecycleService: DesktopIdentityLifecycleService
-
-    init(store: DesktopStore) {
-        self.store = store
-        _identityLifecycleService = ObservedObject(wrappedValue: store.identityLifecycleService)
-    }
-
-    var body: some View {
-        Text("PlanLoop：\(menuTitle)")
-        Text(store.productReadiness.detail)
-            .lineLimit(2)
-        Divider()
-        Button(menuActionTitle) {
-            if identityLifecycleService.hasPendingEnrollmentApproval {
-                store.approvePendingEnrollment()
-            } else {
-                store.performPrimaryReadinessAction()
-            }
-        }
-        .disabled(DesktopProductReadinessPresentation.primaryActionDisabled(
-            for: store.productReadiness,
-            hasPendingEnrollmentApproval: identityLifecycleService.hasPendingEnrollmentApproval,
-        ))
-        Divider()
-        Button("開啟 PlanLoop Desktop") {
-            NSApp.activate(ignoringOtherApps: true)
-        }
-        Button("開啟 ChatGPT", action: store.openGPTWebSettings)
-        Button("離開") { NSApp.terminate(nil) }
-    }
-
-    private var menuTitle: String {
-        DesktopProductReadinessPresentation.title(
-            for: store.productReadiness,
-            hasPendingEnrollmentApproval: identityLifecycleService.hasPendingEnrollmentApproval,
-        )
-    }
-
-    private var menuActionTitle: String {
-        DesktopProductReadinessPresentation.primaryActionTitle(
-            for: store.productReadiness,
-            hasPendingEnrollmentApproval: identityLifecycleService.hasPendingEnrollmentApproval,
-        )
     }
 }

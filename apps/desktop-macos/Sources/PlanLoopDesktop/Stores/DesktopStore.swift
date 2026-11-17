@@ -120,6 +120,7 @@ final class DesktopStore: ObservableObject {
     @Published private(set) var pendingRepositorySelections: [PendingRepositorySelection] = []
     @Published private(set) var mcpCompatibilityState: MCPCompatibilityState = .unknown
     @Published private(set) var desktopBuildIdentity: DesktopBuildIdentity?
+    @Published private(set) var chatGPTReadbackHistory: [ChatGPTReadbackObservation] = []
     @Published private(set) var productReadiness: DesktopProductReadinessSnapshot = .empty
     @Published private(set) var engineeringWorkStatus: EngineeringWorkStatusReadback = .empty
     @Published private(set) var candidateVerifierStatus = "等待具備正式驗證契約與產品 runtime 的 exact candidate。"
@@ -787,6 +788,12 @@ final class DesktopStore: ObservableObject {
                 endpoint: endpoint,
                 acknowledgedAt: evidence.observedAt,
             )
+            if !chatGPTReadbackHistory.contains(where: { $0.id == observation.id }) {
+                chatGPTReadbackHistory.append(observation)
+                if chatGPTReadbackHistory.count > 50 {
+                    chatGPTReadbackHistory.removeFirst(chatGPTReadbackHistory.count - 50)
+                }
+            }
             notice = "已收到 ChatGPT 真實 readonly readback；runtime 與 connector 已驗證。"
             refreshProductReadiness()
         } catch {

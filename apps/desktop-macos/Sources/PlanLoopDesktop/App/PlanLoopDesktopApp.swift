@@ -8,8 +8,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var onOpenURL: ((URL) -> Void)?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.regular)
-        NSApp.activate(ignoringOtherApps: true)
+        // PlanLoop is a menu-bar application. The app delegate must not
+        // foreground a legacy document window at launch.
+        NSApp.setActivationPolicy(.accessory)
         onDidFinishLaunching?()
     }
 
@@ -36,23 +37,10 @@ struct PlanLoopDesktopApp: App {
     }
 
     var body: some Scene {
-        WindowGroup("PlanLoop Desktop", id: "main") {
-            ContentView(store: store)
-                .frame(minWidth: 900, minHeight: 620)
-        }
-        .commands {
-            CommandGroup(after: .newItem) {
-                Button("加入專案") { store.addFolders() }
-                    .keyboardShortcut("o", modifiers: [.command, .shift])
-            }
-            CommandGroup(replacing: .appInfo) {
-                Button("開啟 ChatGPT") { store.openGPTWebSettings() }
-            }
-        }
-
         MenuBarExtra("PlanLoop", systemImage: "lock.shield") {
             MenuBarView(store: store)
         }
+        .menuBarExtraStyle(.window)
     }
 }
 

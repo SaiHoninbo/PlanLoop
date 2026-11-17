@@ -1,35 +1,115 @@
+import AppKit
 import SwiftUI
 
-private enum DesktopSurface: Hashable {
-    case home
-    case projects
-    case settings
-    case advancedDiagnostics
-}
-
-struct ContentView: View {
+struct MenuBarView: View {
     @ObservedObject var store: DesktopStore
-    @State private var selectedSurface: DesktopSurface? = .home
+    @State private var selectedTab: DesktopMenuTab = .overview
+    @StateObject private var floatingHUDController: FloatingHUDController
+
+    init(store: DesktopStore) {
+        self.store = store
+        _floatingHUDController = StateObject(wrappedValue: FloatingHUDController(store: store))
+    }
 
     var body: some View {
-        NavigationSplitView {
-            SidebarView(selection: $selectedSurface)
-        } detail: {
-            switch selectedSurface ?? .home {
-            case .home:
-                HomeView(store: store)
-            case .projects:
-                ProjectsView(store: store)
-            case .settings:
-                SettingsView(
-                    store: store,
-                    openProjects: { selectedSurface = .projects },
-                    openAdvancedDiagnostics: { selectedSurface = .advancedDiagnostics },
-                )
-            case .advancedDiagnostics:
-                AdvancedDiagnosticsView(store: store)
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Image(systemName: "lock.shield.fill")
+                    .foregroundStyle(.tint)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("PlanLoop")
+                        .font(.headline)
+                    Text(DesktopProductReadinessPresentation.title(
+                        for: store.productReadiness,
+                        hasPendingEnrollmentApproval: store.identityLifecycleService.hasPendingEnrollmentApproval,
+                    ))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button {
+                    store.refreshProductReadiness()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(.borderless)
+                .help("重新整理狀態")
             }
+            .padding(.horizontal, 16)
+            .padding(.top, 14)
+            .padding(.bottom, 10)
+
+            HStack(spacing: 4) {
+                ForEach(DesktopMenuTab.allCases, id: \.self) { tab in
+                    Button {
+                        selectedTab = tab
+                    } label: {
+                        VStack(spacing: 5) {
+                            Image(systemName: tab.systemImage)
+                            Text(tab.title).font(.caption)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .contentShape(RoundedRectangle(cornerRadius: 9))
+                        .background {
+                            if selectedTab == tab {
+                                RoundedRectangle(cornerRadius: 9).fill(.quaternary)
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(selectedTab == tab ? Color.accentColor : Color.secondary)
+                    .accessibilityIdentifier("planloop.tab.\(tab.rawValue)")
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.bottom, 10)
+
+            Divider()
+
+            Group {
+                switch selectedTab {
+                case .overview:
+                    OverviewTabView(store: store, showFloatingHUD: floatingHUDController.show)
+                case .history:
+                    HistoryTabView(store: store, showFloatingHUD: floatingHUDController.show)
+                case .account:
+                    AccountTabView(store: store)
+                case .settings:
+                    SettingsTabView(store: store)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if !store.notice.isEmpty {
+                Text(store.notice)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+            }
+
+            Divider()
+            HStack {
+                Button {
+                    floatingHUDController.show()
+                } label: {
+                    Label("浮動 HUD", systemImage: "rectangle.topthird.inset.filled")
+                }
+                .buttonStyle(.borderless)
+                .accessibilityIdentifier("planloop.open-floating-hud")
+                Spacer()
+                Button("離開") { NSApp.terminate(nil) }
+                    .buttonStyle(.borderless)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
         }
+        .frame(width: 420, height: 620)
+        .background(.regularMaterial)
+        .accessibilityIdentifier("planloop.menu-bar-popover")
         .sheet(
             isPresented: Binding(
                 get: { store.currentPendingRepositorySelection != nil },
@@ -258,61 +338,20 @@ private struct RepositoryAliasConfirmationView: View {
     }
 }
 
-private struct SidebarView: View {
-    @Binding var selection: DesktopSurface?
-
-    var body: some View {
-        List(selection: $selection) {
-            Section("PlanLoop") {
-                NavigationLink(value: DesktopSurface.home) {
-                    Label("總覽", systemImage: "house")
-                }
-                NavigationLink(value: DesktopSurface.projects) {
-                    Label("專案", systemImage: "folder")
-                }
-                NavigationLink(value: DesktopSurface.settings) {
-                    Label("設定", systemImage: "gearshape")
-                }
-            }
-        }
-        .listStyle(.sidebar)
-        .navigationTitle("PlanLoop")
-        .frame(minWidth: 250)
-    }
-}
-
-struct HomeView: View {
+struct OverviewTabView: View {
     @ObservedObject var store: DesktopStore
     @ObservedObject private var identityLifecycleService: DesktopIdentityLifecycleService
+    let showFloatingHUD: () -> Void
 
-    init(store: DesktopStore) {
+    init(store: DesktopStore, showFloatingHUD: @escaping () -> Void = {}) {
         self.store = store
+        self.showFloatingHUD = showFloatingHUD
         _identityLifecycleService = ObservedObject(wrappedValue: store.identityLifecycleService)
     }
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
-                HStack(alignment: .firstTextBaseline) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("PlanLoop")
-                            .font(.largeTitle.bold())
-                        Text("你的本機開發入口")
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Label(presentationTitle, systemImage: store.productReadiness.systemImage)
-                        .foregroundStyle(readinessTint)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(.regularMaterial, in: Capsule())
-                }
-
-                OnboardingProgressCard(
-                    snapshot: store.productReadiness,
-                    hasPendingEnrollmentApproval: identityLifecycleService.hasPendingEnrollmentApproval,
-                )
-
+            VStack(alignment: .leading, spacing: 14) {
                 ProductReadinessCard(
                     snapshot: store.productReadiness,
                     hasPendingEnrollmentApproval: identityLifecycleService.hasPendingEnrollmentApproval,
@@ -325,49 +364,40 @@ struct HomeView: View {
                     },
                 )
 
-                ExecutionAdmissionCard(store: store)
-
-                HStack(alignment: .top, spacing: 16) {
+                HStack(spacing: 10) {
                     ProductSummaryCard(
                         title: "此 Mac",
                         systemImage: "desktopcomputer",
                         value: identitySummary,
-                        detail: "使用現有 Desktop 連線狀態",
+                        detail: "裝置與 Cloud 工作階段",
                     )
                     ProductSummaryCard(
-                        title: "ChatGPT",
-                        systemImage: "bubble.left.and.bubble.right",
-                        value: store.productReadiness.chatGPTSummary,
-                        detail: "在 ChatGPT 完成連接與驗證",
+                        title: "專案",
+                        systemImage: "folder",
+                        value: store.productReadiness.repositorySummary,
+                        detail: "本機 Repository 綁定",
                     )
                 }
 
-                ProductSummaryCard(
-                    title: "專案",
-                    systemImage: "folder",
-                    value: store.productReadiness.repositorySummary,
-                    detail: "專案資料只留在本機",
-                )
+                Button(action: showFloatingHUD) {
+                    Label("查看目前對話詳情", systemImage: "rectangle.topthird.inset.filled")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(.bordered)
 
                 EngineeringWorkStatusCard(
                     readback: store.engineeringWorkStatus,
                     refresh: store.refreshEngineeringWorkStatus,
                 )
+
+                ExecutionAdmissionCard(store: store)
             }
-            .padding(28)
+            .padding(14)
         }
-        .background(.windowBackground)
         .onAppear {
             store.refreshProductReadiness()
             store.refreshEngineeringWorkStatus()
         }
-    }
-
-    private var presentationTitle: String {
-        DesktopProductReadinessPresentation.title(
-            for: store.productReadiness,
-            hasPendingEnrollmentApproval: identityLifecycleService.hasPendingEnrollmentApproval,
-        )
     }
 
     private var identitySummary: String {
@@ -380,14 +410,6 @@ struct HomeView: View {
         }
     }
 
-    private var readinessTint: Color {
-        switch store.productReadiness.state {
-        case .ready: return .green
-        case .starting: return .orange
-        case .degraded: return .red
-        default: return .secondary
-        }
-    }
 }
 
 private struct EngineeringWorkStatusCard: View {
@@ -471,42 +493,6 @@ private struct EngineeringReadbackLine: View {
         case .stale: return .orange
         case .unavailable, .ambiguous: return .red
         case .notProven: return .secondary
-        }
-    }
-}
-
-private struct OnboardingProgressCard: View {
-    let snapshot: DesktopProductReadinessSnapshot
-    let hasPendingEnrollmentApproval: Bool
-
-    private var currentStep: DesktopOnboardingStep {
-        DesktopOnboardingProgress.currentStep(
-            for: snapshot,
-            hasPendingEnrollmentApproval: hasPendingEnrollmentApproval,
-        )
-    }
-
-    var body: some View {
-        StatusCard(title: "開始使用", systemImage: "list.number") {
-            HStack(alignment: .top, spacing: 8) {
-                ForEach(DesktopOnboardingStep.allCases, id: \.self) { step in
-                    HStack(spacing: 8) {
-                        Image(systemName: step.rawValue < currentStep.rawValue ? "checkmark.circle.fill" : "\(step.rawValue).circle")
-                            .foregroundStyle(step.rawValue <= currentStep.rawValue ? Color.accentColor : Color.secondary)
-                        Text(step.title)
-                            .font(.callout.weight(step == currentStep ? .semibold : .regular))
-                            .foregroundStyle(step.rawValue <= currentStep.rawValue ? .primary : .secondary)
-                            .fixedSize()
-                    }
-                    if step != DesktopOnboardingStep.allCases.last {
-                        Image(systemName: "chevron.right")
-                            .font(.caption)
-                            .foregroundStyle(.tertiary)
-                            .padding(.horizontal, 2)
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 }
@@ -705,19 +691,16 @@ private struct ReadinessSummaryRow: View {
     }
 }
 
-struct ProjectsView: View {
+struct ProjectManagementView: View {
     @ObservedObject var store: DesktopStore
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            HStack(alignment: .firstTextBaseline) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("專案")
-                        .font(.largeTitle.bold())
-                    Text("管理已加入這台 Mac 的本機專案。")
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
+        StatusCard(title: "專案與本機 Repo", systemImage: "folder.badge.gearshape") {
+            HStack {
+                Text("管理此 Mac 已加入的本機 Repository。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 4)
                 Button {
                     store.addFolders()
                 } label: {
@@ -726,35 +709,21 @@ struct ProjectsView: View {
                 .buttonStyle(.borderedProminent)
             }
 
-            if !store.configuration.roots.isEmpty {
-                Text("\(store.configuration.roots.count) 個專案")
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(.secondary)
-            }
-
             if store.configuration.roots.isEmpty {
                 ContentUnavailableView(
                     "尚未加入專案",
                     systemImage: "folder.badge.questionmark",
-                    description: Text("使用「加入專案」選擇本機 Git Repo。"),
+                    description: Text("使用「加入專案」選擇本機 Git Repository。"),
                 )
             } else {
-                ScrollView {
-                    LazyVStack(spacing: 12) {
-                        ForEach(store.configuration.roots) { root in
-                            ProjectRow(root: root) {
-                                store.selectedRootID = root.id
-                                store.removeSelectedRoot()
-                            }
-                        }
+                ForEach(store.configuration.roots) { root in
+                    ProjectRow(root: root) {
+                        store.selectedRootID = root.id
+                        store.removeSelectedRoot()
                     }
                 }
             }
-            Spacer()
         }
-        .padding(28)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.windowBackground)
     }
 }
 

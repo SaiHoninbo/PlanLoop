@@ -1,11 +1,13 @@
 import Darwin
 import Foundation
 
-struct ChatGPTReadbackObservation: Equatable, Sendable {
+struct ChatGPTReadbackObservation: Equatable, Sendable, Identifiable {
     let requestId: String
     let callId: String
     let toolName: String
     let observedAt: Date
+
+    var id: String { "\(requestId):\(callId)" }
 }
 
 /// The only evidence that can move the product surface from
