@@ -1,14 +1,21 @@
 import AppKit
+import CodexUsageStatusCore
 import SwiftUI
 
 struct MenuBarView: View {
     @ObservedObject var store: DesktopStore
+    @ObservedObject private var hudController: PlanLoopFloatingHUDController
+    @ObservedObject private var usageProjection: CodexUsageProjectionProvider
     @State private var selectedTab: DesktopMenuTab = .overview
-    @StateObject private var floatingHUDController: FloatingHUDController
 
-    init(store: DesktopStore) {
+    init(
+        store: DesktopStore,
+        hudController: PlanLoopFloatingHUDController,
+        usageProjection: CodexUsageProjectionProvider,
+    ) {
         self.store = store
-        _floatingHUDController = StateObject(wrappedValue: FloatingHUDController(store: store))
+        _hudController = ObservedObject(wrappedValue: hudController)
+        _usageProjection = ObservedObject(wrappedValue: usageProjection)
     }
 
     var body: some View {
@@ -70,13 +77,20 @@ struct MenuBarView: View {
             Group {
                 switch selectedTab {
                 case .overview:
-                    OverviewTabView(store: store, showFloatingHUD: floatingHUDController.show)
+                    OverviewTabView(
+                        store: store,
+                        usageProjection: usageProjection,
+                        showFloatingHUD: hudController.showHUDManually,
+                    )
                 case .history:
-                    HistoryTabView(store: store, showFloatingHUD: floatingHUDController.show)
+                    HistoryTabView(
+                        usageProjection: usageProjection,
+                        showFloatingHUD: hudController.showHUDManually,
+                    )
                 case .account:
                     AccountTabView(store: store)
                 case .settings:
-                    SettingsTabView(store: store)
+                    SettingsTabView(store: store, hudController: hudController)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -94,12 +108,19 @@ struct MenuBarView: View {
             Divider()
             HStack {
                 Button {
-                    floatingHUDController.show()
+                    hudController.toggleVisibility()
                 } label: {
-                    Label("浮動 HUD", systemImage: "rectangle.topthird.inset.filled")
+                    Label(
+                        hudController.isHUDVisible ? "隱藏 HUD" : "顯示 HUD",
+                        systemImage: hudController.isHUDVisible ? "eye.slash" : "rectangle.topthird.inset.filled",
+                    )
                 }
                 .buttonStyle(.borderless)
                 .accessibilityIdentifier("planloop.open-floating-hud")
+                Text(hudController.trackingSummary)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
                 Spacer()
                 Button("離開") { NSApp.terminate(nil) }
                     .buttonStyle(.borderless)
@@ -107,8 +128,9 @@ struct MenuBarView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
         }
-        .frame(width: 420, height: 620)
+        .frame(width: 430, height: 620)
         .background(.regularMaterial)
+        .preferredColorScheme(.dark)
         .accessibilityIdentifier("planloop.menu-bar-popover")
         .sheet(
             isPresented: Binding(
@@ -340,11 +362,17 @@ private struct RepositoryAliasConfirmationView: View {
 
 struct OverviewTabView: View {
     @ObservedObject var store: DesktopStore
+    @ObservedObject var usageProjection: CodexUsageProjectionProvider
     @ObservedObject private var identityLifecycleService: DesktopIdentityLifecycleService
     let showFloatingHUD: () -> Void
 
-    init(store: DesktopStore, showFloatingHUD: @escaping () -> Void = {}) {
+    init(
+        store: DesktopStore,
+        usageProjection: CodexUsageProjectionProvider,
+        showFloatingHUD: @escaping () -> Void = {},
+    ) {
         self.store = store
+        self.usageProjection = usageProjection
         self.showFloatingHUD = showFloatingHUD
         _identityLifecycleService = ObservedObject(wrappedValue: store.identityLifecycleService)
     }
@@ -363,6 +391,9 @@ struct OverviewTabView: View {
                         }
                     },
                 )
+
+                CodexUsageSummaryCard(snapshot: usageProjection.snapshot)
+                DesktopRuntimeSummaryCard(store: store)
 
                 HStack(spacing: 10) {
                     ProductSummaryCard(

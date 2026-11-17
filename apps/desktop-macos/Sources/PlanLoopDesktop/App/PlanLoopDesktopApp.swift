@@ -1,4 +1,5 @@
 import AppKit
+import CodexUsageStatusCore
 import Foundation
 import SwiftUI
 
@@ -26,19 +27,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 struct PlanLoopDesktopApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var store: DesktopStore
+    @StateObject private var hudController: PlanLoopFloatingHUDController
+    @StateObject private var usageProjection: CodexUsageProjectionProvider
 
     init() {
         let runtimeLaunchMode = DesktopRuntimeLaunchMode.from(arguments: ProcessInfo.processInfo.arguments)
         let store = DesktopStore(runtimeLaunchMode: runtimeLaunchMode)
         _store = StateObject(wrappedValue: store)
-        appDelegate.onDidFinishLaunching = { store.autoStartIfConfigured() }
-        appDelegate.onWillTerminate = { store.stopEverything() }
+        let quotaSource = CodexUsageAccountQuotaBridgeClient(
+            socketURL: CodexUsageAccountQuotaBridgePaths.production(),
+        )
+        let usageProjection = CodexUsageProjectionProvider(
+            rootURL: CodexUsageProjectionProvider.resolvedObservationRoot(),
+            cursorURL: DesktopUsageObserverCursorLocation.production(),
+            accountQuotaSource: quotaSource,
+        )
+        _usageProjection = StateObject(wrappedValue: usageProjection)
+        let hudController = PlanLoopFloatingHUDController(
+            store: store,
+            usageProjection: usageProjection,
+        )
+        _hudController = StateObject(wrappedValue: hudController)
+
+        appDelegate.onDidFinishLaunching = {
+            hudController.start()
+            store.autoStartIfConfigured()
+        }
+        appDelegate.onWillTerminate = {
+            hudController.stop()
+            usageProjection.stop()
+            store.stopEverything()
+        }
         appDelegate.onOpenURL = { url in store.receiveGenesisDeepLink(url) }
     }
 
     var body: some Scene {
         MenuBarExtra("PlanLoop", systemImage: "lock.shield") {
-            MenuBarView(store: store)
+            MenuBarView(
+                store: store,
+                hudController: hudController,
+                usageProjection: usageProjection,
+            )
         }
         .menuBarExtraStyle(.window)
     }

@@ -12,14 +12,26 @@ let package = Package(
             targets: ["PlanLoopDesktop"],
         ),
     ],
+    dependencies: [
+        .package(
+            url: "https://github.com/SaiHoninbo/CodexUsageStatus.git",
+            revision: "da16867331636fb8c6b1e60620c55b3d951892eb",
+        ),
+    ],
     targets: [
         .executableTarget(
             name: "PlanLoopDesktop",
+            dependencies: [
+                .product(name: "CodexUsageStatusCore", package: "codexusagestatus"),
+            ],
             path: "Sources/PlanLoopDesktop",
         ),
         .testTarget(
             name: "PlanLoopDesktopTests",
-            dependencies: ["PlanLoopDesktop"],
+            dependencies: [
+                "PlanLoopDesktop",
+                .product(name: "CodexUsageStatusCore", package: "codexusagestatus"),
+            ],
             path: "Tests/PlanLoopDesktopTests",
         ),
     ],
