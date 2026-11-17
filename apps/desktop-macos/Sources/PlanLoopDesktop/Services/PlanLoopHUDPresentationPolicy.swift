@@ -22,6 +22,22 @@ enum PlanLoopHUDVisibilityDecision: Equatable {
     case pendingHide
 }
 
+enum DesktopHUDPosition: String, CaseIterable, Sendable {
+    case bottomRight
+    case bottomLeft
+    case topRight
+    case topLeft
+
+    var title: String {
+        switch self {
+        case .bottomRight: return "右下角"
+        case .bottomLeft: return "左下角"
+        case .topRight: return "右上角"
+        case .topLeft: return "左上角"
+        }
+    }
+}
+
 enum PlanLoopHUDVisibilityPolicy {
     static let nativeCodexBundleIdentifier = "com.openai.codex"
 
@@ -89,6 +105,8 @@ enum PlanLoopHUDGeometryPolicy {
     static func initialOrigin(
         panelSize: CGSize,
         visibleFrame: CGRect,
+        placement: DesktopHUDPosition = .bottomRight,
+        codexWindowFrame: CGRect? = nil,
         inset: CGFloat = 18
     ) -> CGPoint? {
         guard panelSize.width > 0,
@@ -98,16 +116,35 @@ enum PlanLoopHUDGeometryPolicy {
             return nil
         }
 
-        return CGPoint(
-            x: visibleFrame.maxX - panelSize.width - inset,
-            y: visibleFrame.minY + inset,
-        )
+        // Prefer the visible part of the actual focused Codex window when it
+        // can contain the panel. Otherwise use the screen's visible frame.
+        // Never associate this geometry with a particular Chat or session.
+        let intersection = codexWindowFrame.map { $0.intersection(visibleFrame) }
+        let anchor: CGRect
+        if let intersection,
+           !intersection.isNull,
+           intersection.width >= panelSize.width + inset * 2,
+           intersection.height >= panelSize.height + inset * 2 {
+            anchor = intersection
+        } else {
+            anchor = visibleFrame
+        }
+        let x = placement == .bottomRight || placement == .topRight
+            ? anchor.maxX - panelSize.width - inset
+            : anchor.minX + inset
+        let y = placement == .topRight || placement == .topLeft
+            ? anchor.maxY - panelSize.height - inset
+            : anchor.minY + inset
+        return CGPoint(x: x, y: y)
     }
 
-    /// Preserve the panel's right and bottom edges when its content grows or
-    /// the user resizes it. This keeps the HUD attached to the same screen
-    /// corner rather than jumping with the window's origin.
-    static func resizedOrigin(previousFrame: CGRect, newSize: CGSize) -> CGPoint? {
+    /// Preserve the selected horizontal and vertical anchor when content grows
+    /// or the user resizes the panel.
+    static func resizedOrigin(
+        previousFrame: CGRect,
+        newSize: CGSize,
+        placement: DesktopHUDPosition = .bottomRight
+    ) -> CGPoint? {
         guard previousFrame.width > 0,
               previousFrame.height > 0,
               newSize.width > 0,
@@ -115,18 +152,28 @@ enum PlanLoopHUDGeometryPolicy {
             return nil
         }
 
-        return CGPoint(
-            x: previousFrame.maxX - newSize.width,
-            y: previousFrame.minY,
-        )
+        let x = placement == .bottomRight || placement == .topRight
+            ? previousFrame.maxX - newSize.width : previousFrame.minX
+        let y = placement == .topRight || placement == .topLeft
+            ? previousFrame.maxY - newSize.height : previousFrame.minY
+        return CGPoint(x: x, y: y)
     }
-}
 
-enum PlanLoopHUDActionGridPolicy {
-    static let reusableActions = CodexUsageHUDAction.allCases
-
-    static func isEnabled(codexFocused: Bool, actionInFlight: Bool) -> Bool {
-        codexFocused && !actionInFlight
+    /// Accessibility window positions use Quartz's top-down coordinates;
+    /// AppKit panel positions use the primary screen's bottom-up coordinates.
+    static func appKitFrame(quartzFrame: CGRect, primaryScreenFrame: CGRect) -> CGRect? {
+        guard quartzFrame.width > 0, quartzFrame.height > 0,
+              primaryScreenFrame.width > 0, primaryScreenFrame.height > 0,
+              [quartzFrame.minX, quartzFrame.minY, quartzFrame.width, quartzFrame.height,
+               primaryScreenFrame.minY, primaryScreenFrame.height].allSatisfy(\.isFinite) else {
+            return nil
+        }
+        return CGRect(
+            x: quartzFrame.minX,
+            y: primaryScreenFrame.maxY - quartzFrame.maxY,
+            width: quartzFrame.width,
+            height: quartzFrame.height,
+        )
     }
 }
 

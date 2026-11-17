@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+@testable import PlanLoopDesktop
 
 @Suite
 struct LegacyDesktopRemovalTests {
@@ -24,7 +25,7 @@ struct LegacyDesktopRemovalTests {
 
         let productSource = sourceTexts.joined(separator: "\n")
         #expect(appSource.contains("NSApp.setActivationPolicy(.accessory)"))
-        #expect(appSource.contains("MenuBarExtra("))
+        #expect(appSource.contains("MenuBarExtra {"))
         #expect(appSource.contains(".menuBarExtraStyle(.window)"))
         #expect(appSource.contains("CodexUsageProjectionProvider"))
         #expect(packageManifest.contains("revision: \"da16867331636fb8c6b1e60620c55b3d951892eb\""))
@@ -44,31 +45,14 @@ struct LegacyDesktopRemovalTests {
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
-        let viewsURL = packageRoot
-            .appendingPathComponent("Sources/PlanLoopDesktop/Views/DesktopMenuBarViews.swift")
-        let auxiliaryURL = packageRoot
-            .appendingPathComponent("Sources/PlanLoopDesktop/Views/MenuBarAuxiliaryViews.swift")
-        let controllerURL = packageRoot
-            .appendingPathComponent("Sources/PlanLoopDesktop/Services/PlanLoopFloatingHUDController.swift")
-        let views = try String(contentsOf: viewsURL, encoding: .utf8)
-        let auxiliary = try String(contentsOf: auxiliaryURL, encoding: .utf8)
+        let controllerURL = packageRoot.appendingPathComponent("Sources/PlanLoopDesktop/Services/PlanLoopFloatingHUDController.swift")
         let controller = try String(contentsOf: controllerURL, encoding: .utf8)
-        let product = views + auxiliary + controller
 
-        #expect(product.contains("case overview"))
-        #expect(product.contains("case history"))
-        #expect(product.contains("case account"))
-        #expect(product.contains("case settings"))
-        #expect(product.contains("PlanLoopFloatingHUDController"))
-        #expect(product.contains("CodexUsageProjectionProvider"))
-        #expect(product.contains("CodexUsageSummaryCard"))
-        #expect(product.contains("DesktopRuntimeSummaryCard"))
-        #expect(product.contains(".frame(width: 430, height: 620)"))
-        #expect(product.contains(".preferredColorScheme(.dark)"))
-        #expect(product.contains("isFloatingPanel = true"))
-        #expect(product.contains("hud.execution"))
-        #expect(product.contains(".contextMenu"))
-        #expect(product.contains("Codex 原生 Chat 工作階段"))
-        #expect(!product.contains("chatGPTReadbackHistory"))
+        #expect(DesktopMenuTab.allCases.map(\.title) == ["概覽", "本地 Repo", "帳號", "設定"])
+        #expect(controller.contains("isFloatingPanel = true"))
+        #expect(controller.contains("hud.execution"))
+        #expect(controller.contains(".contextMenu"))
+        #expect(!controller.contains("CodexUsageHUDActionRouter"))
+        #expect(!controller.contains("chatGPTReadbackHistory"))
     }
 }

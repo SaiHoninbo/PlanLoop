@@ -124,6 +124,62 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
         }
     }
 
+    func testPositionUsesSelectedCornerWithinTheFocusedCodexWindow() {
+        let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let codexWindow = CGRect(x: 100, y: 80, width: 1000, height: 700)
+        let panel = CGSize(width: 300, height: 200)
+
+        XCTAssertEqual(PlanLoopHUDGeometryPolicy.initialOrigin(
+            panelSize: panel, visibleFrame: screen, placement: .bottomRight,
+            codexWindowFrame: codexWindow, inset: 10,
+        ), CGPoint(x: 790, y: 90))
+        XCTAssertEqual(PlanLoopHUDGeometryPolicy.initialOrigin(
+            panelSize: panel, visibleFrame: screen, placement: .bottomLeft,
+            codexWindowFrame: codexWindow, inset: 10,
+        ), CGPoint(x: 110, y: 90))
+        XCTAssertEqual(PlanLoopHUDGeometryPolicy.initialOrigin(
+            panelSize: panel, visibleFrame: screen, placement: .topRight,
+            codexWindowFrame: codexWindow, inset: 10,
+        ), CGPoint(x: 790, y: 570))
+        XCTAssertEqual(PlanLoopHUDGeometryPolicy.initialOrigin(
+            panelSize: panel, visibleFrame: screen, placement: .topLeft,
+            codexWindowFrame: codexWindow, inset: 10,
+        ), CGPoint(x: 110, y: 570))
+    }
+
+    func testPositionFallsBackToVisibleScreenWhenWindowCannotFitPanel() {
+        let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let smallWindow = CGRect(x: 80, y: 100, width: 200, height: 150)
+        XCTAssertEqual(PlanLoopHUDGeometryPolicy.initialOrigin(
+            panelSize: CGSize(width: 300, height: 200), visibleFrame: screen,
+            placement: .topLeft, codexWindowFrame: smallWindow, inset: 10,
+        ), CGPoint(x: 10, y: 690))
+    }
+
+    func testQuartzWindowFrameConvertsToAppKitAndRejectsInvalidGeometry() {
+        let primary = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        XCTAssertEqual(
+            PlanLoopHUDGeometryPolicy.appKitFrame(
+                quartzFrame: CGRect(x: -600, y: -100, width: 500, height: 400),
+                primaryScreenFrame: primary,
+            ),
+            CGRect(x: -600, y: 600, width: 500, height: 400),
+        )
+        XCTAssertNil(PlanLoopHUDGeometryPolicy.appKitFrame(
+            quartzFrame: CGRect(x: 0, y: 0, width: 0, height: 400),
+            primaryScreenFrame: primary,
+        ))
+    }
+
+    func testHUDResizePreservesTheSelectedCorner() {
+        let old = CGRect(x: 100, y: 200, width: 300, height: 400)
+        let new = CGSize(width: 360, height: 460)
+        XCTAssertEqual(PlanLoopHUDGeometryPolicy.resizedOrigin(previousFrame: old, newSize: new, placement: .bottomLeft), CGPoint(x: 100, y: 200))
+        XCTAssertEqual(PlanLoopHUDGeometryPolicy.resizedOrigin(previousFrame: old, newSize: new, placement: .bottomRight), CGPoint(x: 40, y: 200))
+        XCTAssertEqual(PlanLoopHUDGeometryPolicy.resizedOrigin(previousFrame: old, newSize: new, placement: .topLeft), CGPoint(x: 100, y: 140))
+        XCTAssertEqual(PlanLoopHUDGeometryPolicy.resizedOrigin(previousFrame: old, newSize: new, placement: .topRight), CGPoint(x: 40, y: 140))
+    }
+
     func testAvailableUsageProjectionPreservesObservedZero() {
         let now = Date(timeIntervalSince1970: 1_792_118_400)
         let session = CodexUsageSessionProjection(
@@ -501,11 +557,18 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
         XCTAssertEqual(PlanLoopHUDEvidence<String>.notProven.displayText, "Not proven")
     }
 
-    func testActionGridRequiresCodexFocusAndSerializesActions() {
-        XCTAssertEqual(PlanLoopHUDActionGridPolicy.reusableActions.count, 5)
-        XCTAssertFalse(PlanLoopHUDActionGridPolicy.isEnabled(codexFocused: false, actionInFlight: false))
-        XCTAssertFalse(PlanLoopHUDActionGridPolicy.isEnabled(codexFocused: true, actionInFlight: true))
-        XCTAssertTrue(PlanLoopHUDActionGridPolicy.isEnabled(codexFocused: true, actionInFlight: false))
+    func testHUDDoesNotRouteInputOrExecutionToCodex() throws {
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/PlanLoopDesktop/Services/PlanLoopFloatingHUDController.swift")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+        XCTAssertFalse(source.contains("CodexUsageHUDActionRouter"))
+        XCTAssertFalse(source.contains("CodexUsageHUDAction"))
+        XCTAssertFalse(source.contains("CGEvent"))
+        XCTAssertTrue(source.contains("dismissTrackedSession(id: session.id)"))
+        XCTAssertTrue(source.contains("NSPasteboard.general.setString(title"))
     }
 
     @MainActor

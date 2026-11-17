@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import CodexUsageStatusCore
 import Combine
 import Foundation
@@ -7,37 +8,42 @@ import SwiftUI
 @MainActor
 final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowDelegate {
     private static let trackingPreferenceKey = "planloop.desktop.hud.tracking-enabled"
+    private static let placementPreferenceKey = "planloop.desktop.hud.placement"
     private static let focusLossGrace: TimeInterval = 1.5
 
     @Published private(set) var trackingEnabled: Bool
+    @Published private(set) var placement: DesktopHUDPosition
     @Published private(set) var isHUDVisible = false
     @Published private(set) var isCodexFocused = false
+    @Published private(set) var isFollowingCodexWindow = false
     @Published private(set) var trackingSummary = "等待 Codex 原生 App"
 
     private let store: DesktopStore
     private let usageProjection: CodexUsageProjectionProvider
+    private let defaults: any DesktopPreferenceStorage
     private var workspaceObserver: NSObjectProtocol?
+    private var geometryTimer: Timer?
     private var currentFocus: PlanLoopHUDFocus = .unknown
     private var userSuppressedCurrentFocus = false
     private var manualShowRequested = false
     private var focusLossGeneration: UInt64 = 0
     private var lastPanelFrame: CGRect?
+    private var lastCodexWindowFrame: CGRect?
     private var isCorrectingGeometry = false
+    private var requestedAppearance: NSAppearance?
     private var panel: NSPanel?
 
-    var focusedCodexProcessID: pid_t? {
-        guard isCodexFocused,
-              let application = NSWorkspace.shared.frontmostApplication,
-              application.bundleIdentifier == PlanLoopHUDVisibilityPolicy.nativeCodexBundleIdentifier else {
-            return nil
-        }
-        return application.processIdentifier
-    }
-
-    init(store: DesktopStore, usageProjection: CodexUsageProjectionProvider) {
+    init(
+        store: DesktopStore,
+        usageProjection: CodexUsageProjectionProvider,
+        defaults: any DesktopPreferenceStorage = UserDefaults.standard
+    ) {
         self.store = store
         self.usageProjection = usageProjection
-        trackingEnabled = UserDefaults.standard.object(forKey: Self.trackingPreferenceKey) as? Bool ?? true
+        self.defaults = defaults
+        trackingEnabled = defaults.object(forKey: Self.trackingPreferenceKey) as? Bool ?? true
+        placement = (defaults.object(forKey: Self.placementPreferenceKey) as? String)
+            .flatMap(DesktopHUDPosition.init(rawValue:)) ?? .bottomRight
         super.init()
     }
 
@@ -52,6 +58,13 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
                 self?.handleWorkspaceActivation()
             }
         }
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshFocusedWindowPosition()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        geometryTimer = timer
         reconcileCurrentFocus()
     }
 
@@ -60,9 +73,13 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
             NSWorkspace.shared.notificationCenter.removeObserver(workspaceObserver)
             self.workspaceObserver = nil
         }
+        geometryTimer?.invalidate()
+        geometryTimer = nil
         focusLossGeneration &+= 1
         panel?.orderOut(nil)
         isHUDVisible = false
+        isFollowingCodexWindow = false
+        lastCodexWindowFrame = nil
         manualShowRequested = false
         refreshTrackingSummary()
     }
@@ -70,7 +87,7 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
     func setTrackingEnabled(_ enabled: Bool) {
         guard trackingEnabled != enabled else { return }
         trackingEnabled = enabled
-        UserDefaults.standard.set(enabled, forKey: Self.trackingPreferenceKey)
+        defaults.set(enabled, forKey: Self.trackingPreferenceKey)
         userSuppressedCurrentFocus = false
 
         if enabled {
@@ -82,6 +99,22 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
         }
     }
 
+    func setPlacement(_ position: DesktopHUDPosition) {
+        guard placement != position else { return }
+        placement = position
+        defaults.set(position.rawValue, forKey: Self.placementPreferenceKey)
+        lastCodexWindowFrame = nil
+        refreshFocusedWindowPosition(force: true)
+    }
+
+    /// A nil appearance follows macOS. The caller owns the persisted
+    /// preference; changing it repaints an existing panel without recreating
+    /// or disturbing its session state.
+    func setAppearance(_ appearance: NSAppearance?) {
+        requestedAppearance = appearance
+        panel?.appearance = appearance
+    }
+
     func toggleVisibility() {
         if isHUDVisible {
             hideHUD()
@@ -91,6 +124,10 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
     }
 
     func showHUDManually() {
+        guard trackingEnabled else {
+            trackingSummary = "HUD 已停用"
+            return
+        }
         manualShowRequested = true
         userSuppressedCurrentFocus = false
         focusLossGeneration &+= 1
@@ -136,6 +173,7 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
         if let origin = PlanLoopHUDGeometryPolicy.resizedOrigin(
             previousFrame: previousFrame,
             newSize: panel.frame.size,
+            placement: placement,
         ) {
             panel.setFrameOrigin(origin)
         }
@@ -153,6 +191,7 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
               let origin = PlanLoopHUDGeometryPolicy.resizedOrigin(
                 previousFrame: previousFrame,
                 newSize: currentFrame.size,
+                placement: placement,
               ),
               origin != currentFrame.origin else {
             return
@@ -193,6 +232,7 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
         panel.isReleasedWhenClosed = false
         panel.isOpaque = false
         panel.backgroundColor = .clear
+        panel.appearance = requestedAppearance
         panel.minSize = NSSize(width: 340, height: 360)
         panel.delegate = self
         panel.contentView = NSHostingView(
@@ -279,11 +319,6 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
     }
 
     private func presentPanel() {
-        guard let screen = NSScreen.main ?? NSScreen.screens.first else {
-            trackingSummary = "螢幕位置不可用，HUD 保持隱藏"
-            return
-        }
-
         let panel: NSPanel
         if let existingPanel = self.panel {
             panel = existingPanel
@@ -292,20 +327,9 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
             self.panel = createdPanel
             panel = createdPanel
         }
-        if !panel.isVisible {
-            let visibleFrame = screen.visibleFrame
-            let currentFrame = panel.frame
-            let retainedFrameIsSafe = visibleFrame.contains(currentFrame)
-            if !retainedFrameIsSafe {
-                guard let origin = PlanLoopHUDGeometryPolicy.initialOrigin(
-                    panelSize: currentFrame.size,
-                    visibleFrame: visibleFrame,
-                ) else {
-                    trackingSummary = "螢幕空間不足，HUD 保持隱藏"
-                    return
-                }
-                panel.setFrameOrigin(origin)
-            }
+        guard positionPanel(panel, force: !panel.isVisible) else {
+            trackingSummary = "螢幕空間不足，HUD 保持隱藏"
+            return
         }
 
         panel.orderFrontRegardless()
@@ -317,7 +341,92 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
     private func hidePanel() {
         panel?.orderOut(nil)
         isHUDVisible = false
+        isFollowingCodexWindow = false
+        lastCodexWindowFrame = nil
         refreshTrackingSummary()
+    }
+
+    /// Reposition when the focused Codex window moves or changes. The
+    /// Accessibility API is only read if macOS already granted permission;
+    /// no permission prompt is requested and no input is sent to Codex.
+    private func refreshFocusedWindowPosition(force: Bool = false) {
+        guard let panel, panel.isVisible else { return }
+        _ = positionPanel(panel, force: force)
+        refreshTrackingSummary()
+    }
+
+    @discardableResult
+    private func positionPanel(_ panel: NSPanel, force: Bool) -> Bool {
+        let focusedFrame = currentFocus == .codex ? focusedCodexWindowFrame() : nil
+        guard let screen = screenForWindow(focusedFrame) else { return false }
+        let visibleFrame = screen.visibleFrame
+        if !force, focusedFrame == lastCodexWindowFrame, visibleFrame.contains(panel.frame) {
+            return true
+        }
+        guard let origin = PlanLoopHUDGeometryPolicy.initialOrigin(
+            panelSize: panel.frame.size,
+            visibleFrame: visibleFrame,
+            placement: placement,
+            codexWindowFrame: focusedFrame,
+        ) else { return false }
+
+        let visibleCodexFrame = focusedFrame?.intersection(visibleFrame)
+        isFollowingCodexWindow = visibleCodexFrame.map {
+            !$0.isNull && $0.width >= panel.frame.width + 36 && $0.height >= panel.frame.height + 36
+        } ?? false
+        isCorrectingGeometry = true
+        panel.setFrameOrigin(origin)
+        isCorrectingGeometry = false
+        lastPanelFrame = panel.frame
+        lastCodexWindowFrame = focusedFrame
+        return true
+    }
+
+    private func screenForWindow(_ window: CGRect?) -> NSScreen? {
+        guard let window else { return NSScreen.main ?? NSScreen.screens.first }
+        let screen = NSScreen.screens.max { left, right in
+            let leftIntersection = left.frame.intersection(window)
+            let rightIntersection = right.frame.intersection(window)
+            let leftArea = leftIntersection.isNull ? 0 : leftIntersection.width * leftIntersection.height
+            let rightArea = rightIntersection.isNull ? 0 : rightIntersection.width * rightIntersection.height
+            return leftArea < rightArea
+        }
+        guard let screen, screen.frame.intersects(window) else {
+            return NSScreen.main ?? NSScreen.screens.first
+        }
+        return screen
+    }
+
+    private func focusedCodexWindowFrame() -> CGRect? {
+        guard AXIsProcessTrusted(),
+              let application = NSWorkspace.shared.frontmostApplication,
+              PlanLoopHUDVisibilityPolicy.focus(bundleIdentifier: application.bundleIdentifier) == .codex,
+              let primaryFrame = NSScreen.screens.first?.frame else { return nil }
+
+        let appElement = AXUIElementCreateApplication(application.processIdentifier)
+        var rawWindow: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &rawWindow) == .success,
+              let rawWindow, CFGetTypeID(rawWindow) == AXUIElementGetTypeID() else { return nil }
+        let windowElement = unsafeBitCast(rawWindow, to: AXUIElement.self)
+        var rawPosition: CFTypeRef?
+        var rawSize: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(windowElement, kAXPositionAttribute as CFString, &rawPosition) == .success,
+              AXUIElementCopyAttributeValue(windowElement, kAXSizeAttribute as CFString, &rawSize) == .success,
+              let rawPosition, let rawSize,
+              CFGetTypeID(rawPosition) == AXValueGetTypeID(),
+              CFGetTypeID(rawSize) == AXValueGetTypeID() else { return nil }
+        let positionValue = unsafeBitCast(rawPosition, to: AXValue.self)
+        let sizeValue = unsafeBitCast(rawSize, to: AXValue.self)
+        var position = CGPoint.zero
+        var size = CGSize.zero
+        guard AXValueGetType(positionValue) == .cgPoint,
+              AXValueGetType(sizeValue) == .cgSize,
+              AXValueGetValue(positionValue, .cgPoint, &position),
+              AXValueGetValue(sizeValue, .cgSize, &size) else { return nil }
+        return PlanLoopHUDGeometryPolicy.appKitFrame(
+            quartzFrame: CGRect(origin: position, size: size),
+            primaryScreenFrame: primaryFrame,
+        )
     }
 
     private func refreshTrackingSummary() {
@@ -333,7 +442,12 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
 
         switch currentFocus {
         case .codex:
-            trackingSummary = isHUDVisible ? "Codex 正在使用 · HUD 顯示中" : "Codex 已啟用 · HUD 隱藏"
+            if isHUDVisible {
+                trackingSummary = isFollowingCodexWindow
+                    ? "跟隨 Codex 視窗" : "Codex 視窗定位不可用 · 依螢幕定位"
+            } else {
+                trackingSummary = "Codex 已啟用 · HUD 隱藏"
+            }
         case .otherApplication:
             trackingSummary = isHUDVisible ? "焦點切換中 · HUD 將暫時保留" : "等待 Codex 原生 App"
         case .unknown:
@@ -346,8 +460,6 @@ struct PlanLoopFloatingHUDView: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var controller: PlanLoopFloatingHUDController
     @ObservedObject var usageProjection: CodexUsageProjectionProvider
-    @State private var activeAction: CodexUsageHUDAction?
-    @State private var actionMessage: String?
 
     private var usage: PlanLoopHUDUsageProjection {
         PlanLoopHUDUsageProjection.project(usageProjection.snapshot)
@@ -355,24 +467,32 @@ struct PlanLoopFloatingHUDView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: .leading, spacing: 8) {
                 header
                 executionSection
+                Divider().overlay(Color.white.opacity(colorScheme == .dark ? 0.14 : 0.10))
                 localSummary
                 accountSummary
                 quotaSummary
-                actionGrid
             }
-            .padding(8)
+            .padding(10)
             .frame(width: 480, alignment: .leading)
         }
-        .background(colorScheme == .light ? Color.white : Color(nsColor: .windowBackgroundColor))
+        .background(panelSurface)
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(Color.green.opacity(0.58), lineWidth: 1.2)
+                .stroke(panelBorder, lineWidth: 1.0)
                 .allowsHitTesting(false)
         }
+        .contextMenu {
+            Button {
+                controller.hideHUD()
+            } label: {
+                Label("隱藏 Floating HUD", systemImage: "eye.slash")
+            }
+        }
+        .accessibilityIdentifier("hud.window")
         .onChange(of: usageProjection.snapshot) { _, _ in
             controller.contentDidChange()
         }
@@ -400,10 +520,27 @@ struct PlanLoopFloatingHUDView: View {
                         sessionCard(session)
                     }
                 }
+                Text("前景視窗與個別 Chat 的對應尚未確認。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
         }
         .padding(.vertical, 1)
         .accessibilityIdentifier("hud.execution")
+    }
+
+    // Match the CodexUsageStatus HUD's graphite surface and purple accent,
+    // while retaining a legible counterpart when macOS is in light mode.
+    private var panelSurface: Color {
+        colorScheme == .dark
+            ? Color(red: 0.067, green: 0.075, blue: 0.090).opacity(0.96)
+            : Color.white.opacity(0.96)
+    }
+
+    private var panelBorder: Color {
+        colorScheme == .dark
+            ? Color(red: 0.68, green: 0.38, blue: 1.0).opacity(0.62)
+            : Color(red: 0.35, green: 0.65, blue: 0.95).opacity(0.58)
     }
 
     private var sourceBadge: some View {
@@ -432,7 +569,7 @@ struct PlanLoopFloatingHUDView: View {
                 Spacer(minLength: 4)
                 Text(sessionStateText(session))
                     .font(.caption2.weight(.semibold))
-                    .foregroundStyle(sessionStateTint)
+                    .foregroundStyle(sessionStateTint(session))
                     .lineLimit(1)
                 Button {
                     usageProjection.dismissTrackedSession(id: session.id)
@@ -465,12 +602,15 @@ struct PlanLoopFloatingHUDView: View {
                 metricCell("輸出速度", session.outputSpeed)
             }
         }
-        .padding(5)
+        .padding(8)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
+        .background(
+            colorScheme == .dark ? Color.white.opacity(0.075) : Color(red: 0.92, green: 0.96, blue: 1),
+            in: RoundedRectangle(cornerRadius: 8),
+        )
         .overlay {
-            RoundedRectangle(cornerRadius: 7)
-                .stroke(Color.blue.opacity(colorScheme == .light ? 0.24 : 0.34), lineWidth: 0.7)
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(panelBorder.opacity(0.8), lineWidth: 0.7)
                 .allowsHitTesting(false)
         }
         .accessibilityElement(children: .contain)
@@ -537,7 +677,7 @@ struct PlanLoopFloatingHUDView: View {
     private var quotaSummary: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 5) {
-                Text("7 天額度")
+                Text(quotaWindowTitle)
                     .font(.caption.weight(.semibold))
                 Text(evidenceText(usage.rollingQuota))
                     .font(.caption.weight(.medium))
@@ -562,77 +702,11 @@ struct PlanLoopFloatingHUDView: View {
         .accessibilityIdentifier("hud.usage.quota-summary")
     }
 
-    private var actionGrid: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 3), spacing: 5) {
-                ForEach(PlanLoopHUDActionGridPolicy.reusableActions, id: \.self) { action in
-                    actionButton(action)
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    Label("提交並推送", systemImage: "arrow.up.right.circle")
-                        .font(.caption.weight(.semibold))
-                        .lineLimit(1)
-                    Text("等待 PlanLoop Cloud approval")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.72)
-                }
-                .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
-                .padding(.horizontal, 7)
-                .background(Color.gray.opacity(0.1), in: RoundedRectangle(cornerRadius: 6))
-                .accessibilityIdentifier("hud.action.commit-push-gated")
-            }
-            if let actionMessage {
-                Text(actionMessage)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-                    .accessibilityIdentifier("hud.action.feedback")
-            }
+    private var quotaWindowTitle: String {
+        if case let .available(value, _) = usage.quotaWindowLabel, !value.isEmpty {
+            return "\(value) 額度"
         }
-        .accessibilityIdentifier("hud.action.grid")
-    }
-
-    private func actionButton(_ action: CodexUsageHUDAction) -> some View {
-        Button {
-            guard let processID = controller.focusedCodexProcessID else { return }
-            activeAction = action
-            actionMessage = nil
-            CodexUsageHUDActionRouter.perform(action, processID: processID) { succeeded in
-                Task { @MainActor in
-                    activeAction = nil
-                    if !succeeded {
-                        actionMessage = "\(action.title)未執行；請確認 Codex 焦點與輔助使用權限"
-                    } else {
-                        switch action {
-                        case .paste:
-                            actionMessage = "剪貼簿內容已貼入 Codex"
-                        case .pasteAndSubmit, .continueExecution:
-                            actionMessage = "已送出給 Codex"
-                        case .fixUntilDone, .fullVerification:
-                            actionMessage = "指令已貼入 Codex；請確認後送出"
-                        }
-                    }
-                }
-            }
-        } label: {
-            Label(activeAction == action ? "處理中" : action.title, systemImage: action.systemImage)
-                .font(.caption.weight(.semibold))
-                .lineLimit(1)
-                .minimumScaleFactor(0.78)
-                .frame(maxWidth: .infinity, minHeight: 36)
-        }
-        .buttonStyle(.borderedProminent)
-        .tint(action == .pasteAndSubmit ? .blue : .green)
-        .disabled(!PlanLoopHUDActionGridPolicy.isEnabled(
-            codexFocused: controller.isCodexFocused,
-            actionInFlight: activeAction != nil,
-        ))
-        .help(action == .fixUntilDone || action == .fullVerification
-            ? "只貼上指令；確認內容後由你送出。"
-            : "只對目前前景的 Codex App 執行。")
-        .accessibilityIdentifier("hud.action.\(action.rawValue)")
+        return "額度"
     }
 
     private var header: some View {
@@ -684,8 +758,15 @@ struct PlanLoopFloatingHUDView: View {
         }
     }
 
-    private var sessionStateTint: Color {
-        usage.sourceAvailability == .available ? .green : .secondary
+    private func sessionStateTint(_ session: PlanLoopHUDSessionCardProjection) -> Color {
+        guard usage.sourceAvailability == .available,
+              case let .available(value, _) = session.state else { return .secondary }
+        let state = value.lowercased()
+        if state.contains("fail") || state.contains("error") || state.contains("失敗") { return .red }
+        if state.contains("interrupt") || state.contains("cancel") || state.contains("中斷") { return .orange }
+        if state.contains("running") || state.contains("執行") { return .blue }
+        if state.contains("complete") || state.contains("完成") { return .green }
+        return .secondary
     }
 
     private var emptySessionMessage: String {

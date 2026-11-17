@@ -1,105 +1,186 @@
+import CodexUsageStatusCore
 import SwiftUI
 
 struct AccountTabView: View {
     @ObservedObject var store: DesktopStore
-    @ObservedObject private var identityLifecycleService: DesktopIdentityLifecycleService
+    @ObservedObject var usageProjection: CodexUsageProjectionProvider
+    @ObservedObject private var identityService: DesktopIdentityLifecycleService
 
-    init(store: DesktopStore) {
+    init(store: DesktopStore, usageProjection: CodexUsageProjectionProvider) {
         self.store = store
-        _identityLifecycleService = ObservedObject(wrappedValue: store.identityLifecycleService)
+        self.usageProjection = usageProjection
+        _identityService = ObservedObject(wrappedValue: store.identityLifecycleService)
+    }
+
+    private var usage: DesktopUsagePresentation {
+        DesktopUsagePresentation(snapshot: usageProjection.snapshot.accountQuotaSnapshot)
     }
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                StatusCard(title: "PlanLoop 帳號", systemImage: "person.crop.circle") {
-                    HStack {
-                        Text("Cloud 身分")
-                            .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 16) {
+                DesktopPageHeading(
+                    title: "帳號",
+                    english: "Account",
+                    subtitle: "管理身分、連線與帳號切換",
+                    symbol: "person.crop.circle",
+                )
+
+                DesktopCard {
+                    VStack(alignment: .leading, spacing: 16) {
+                        HStack(spacing: 12) {
+                            Image(systemName: "person.crop.circle.fill")
+                                .font(.system(size: 24))
+                                .foregroundStyle(.white)
+                                .frame(width: 46, height: 46)
+                                .background(Color.green.opacity(0.65), in: RoundedRectangle(cornerRadius: 11))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Codex 帳號（目前使用中）").font(.headline)
+                                Text("Codex Account · Active").font(.caption).foregroundStyle(DesktopPalette.muted)
+                            }
+                            Spacer()
+                            DesktopStatusPill(title: usage.health, color: usage.isCurrent ? DesktopPalette.success : DesktopPalette.warning)
+                            Button("切換帳號") {}
+                                .disabled(true)
+                                .help("目前 Codex Usage 連線未提供帳號切換介面。")
+                            Button("管理帳號") {}
+                                .disabled(true)
+                                .help("目前 Codex Usage 連線未提供帳號管理介面。")
+                        }
+                        Divider()
+                        HStack(alignment: .top, spacing: 16) {
+                            AccountDetail(title: "帳號名稱", value: usage.account)
+                            Divider().frame(height: 42)
+                            AccountDetail(title: "方案", value: usage.plan)
+                            Divider().frame(height: 42)
+                            AccountDetail(title: "用量週期", value: usage.window)
+                            Divider().frame(height: 42)
+                            AccountDetail(title: "重置時間", value: usage.reset)
+                            Divider().frame(height: 42)
+                            AccountDetail(title: "重置額度", value: usage.resetCredits)
+                        }
+                    }
+                    .padding(17)
+                }
+                .accessibilityIdentifier("planloop.account.codex")
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("其他帳號").font(.headline)
+                        Text("Other Accounts").font(.caption).foregroundStyle(DesktopPalette.muted)
+                    }
+                    Spacer()
+                    Button("新增帳號") {}.disabled(true)
+                    Button("重新整理") {}.disabled(true)
+                }
+
+                DesktopCard {
+                    HStack(spacing: 12) {
+                        Image(systemName: "person.2")
+                            .font(.title3)
+                            .foregroundStyle(DesktopPalette.muted)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("尚未取得其他帳號清單").font(.callout.weight(.medium))
+                            Text("目前連線只提供目前帳號的唯讀狀態。")
+                                .font(.caption).foregroundStyle(DesktopPalette.muted)
+                        }
                         Spacer()
-                        Text(identitySummary)
-                            .fontWeight(.semibold)
-                            .foregroundStyle(identityLifecycleService.snapshot.state == .active ? .green : .orange)
                     }
-                    Text(identityLifecycleService.snapshot.message)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        if !store.configuration.organizationSlug.isEmpty {
-                            AccountValueRow(label: "Organization", value: store.configuration.organizationSlug)
+                    .padding(16)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("連線與身分").font(.headline)
+                    Text("Connections & Identity").font(.caption).foregroundStyle(DesktopPalette.muted)
+                }
+                HStack(alignment: .top, spacing: 10) {
+                    AccountConnectionCard(
+                        icon: "p.square.fill", title: "PlanLoop 帳號", subtitle: "PlanLoop Account",
+                        status: identityService.snapshot.state == .active ? "已連線" : "尚未連線",
+                        isReady: identityService.snapshot.state == .active,
+                    ) {
+                        if identityService.snapshot.state == .active {
+                            Button("登出並停止", role: .destructive) { store.signOutIdentity() }
+                        } else {
+                            Button("登入") { store.startIdentityLifecycle() }
                         }
-                        if !store.configuration.workspaceId.isEmpty {
-                            AccountValueRow(label: "Workspace", value: store.configuration.workspaceId)
-                        }
-                        if !store.configuration.membershipId.isEmpty {
-                            AccountValueRow(label: "Membership", value: store.configuration.membershipId)
-                        }
-                        Button("登入 PlanLoop") { store.startIdentityLifecycle() }
-                            .disabled(identityLifecycleService.hasPendingEnrollmentApproval || identityLifecycleService.isApprovingPendingEnrollment)
-                        if identityLifecycleService.hasPendingEnrollmentApproval {
+                    }
+                    AccountConnectionCard(
+                        icon: "bubble.left.and.bubble.right", title: "ChatGPT Web Plugin", subtitle: "ChatGPT Web Plugin",
+                        status: store.mcpCompatibilityState.connectorSync == .current ? "已驗證" : "尚未驗證",
+                        isReady: store.mcpCompatibilityState.connectorSync == .current,
+                    ) {
+                        Button("開啟 ChatGPT", action: store.openGPTWebSettings)
+                    }
+                    AccountConnectionCard(
+                        icon: "laptopcomputer", title: "此 Mac", subtitle: "This Mac",
+                        status: identityService.snapshot.state == .active && !identityService.snapshot.deviceId.isEmpty ? "已綁定" : "尚未確認",
+                        isReady: identityService.snapshot.state == .active && !identityService.snapshot.deviceId.isEmpty,
+                    ) {
+                        if identityService.hasPendingEnrollmentApproval {
                             Button("核准此 Mac") { store.approvePendingEnrollment() }
-                                .disabled(identityLifecycleService.isApprovingPendingEnrollment)
+                                .disabled(identityService.isApprovingPendingEnrollment)
                         }
-                        Button("登出並停止", role: .destructive) { store.signOutIdentity() }
-                            .buttonStyle(.bordered)
-                }
-
-                StatusCard(title: "ChatGPT 連線", systemImage: "bubble.left.and.bubble.right") {
-                    Text("在 ChatGPT 的 Apps 設定中連接 PlanLoop，完成 connector 設定與驗證。")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                    AccountValueRow(label: "狀態", value: store.productReadiness.chatGPTSummary)
-                    Button("開啟 ChatGPT", action: store.openGPTWebSettings)
-                }
-
-                StatusCard(title: "Google 帳號", systemImage: "person.crop.circle.badge.checkmark") {
-                    AccountValueRow(
-                        label: "planloop",
-                        value: store.googleAccountAuthorizationService.snapshot.status.title,
-                    )
-                    if !store.googleAccountAuthorizationService.snapshot.accountEmail.isEmpty {
-                        Text(store.googleAccountAuthorizationService.snapshot.accountEmail)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
                     }
-                    Text("Google token 只保存在 Keychain；MCP 只取得不含 token 的能力讀回。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Button("授權 Google 帳號") { store.authorizeGoogleAccount() }
-                        .disabled(
-                            identityLifecycleService.snapshot.state != .active ||
-                            store.googleAccountAuthorizationService.snapshot.status == .authorizing
-                        )
                 }
-                .padding(14)
             }
+            .padding(20)
         }
-        .accessibilityIdentifier("planloop.account-tab")
-    }
-
-    private var identitySummary: String {
-        switch identityLifecycleService.snapshot.state {
-        case .active: return "已連線"
-        case .awaitingApproval: return "等待核准"
-        case .authenticating, .enrolling: return "正在連線"
-        case .failed, .revoked: return "需要重新連線"
-        default: return "尚未連線"
-        }
+        .accessibilityIdentifier("planloop.account")
     }
 }
 
-private struct AccountValueRow: View {
-    let label: String
+private struct AccountDetail: View {
+    let title: String
     let value: String
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.caption).foregroundStyle(DesktopPalette.muted)
+            Text(value).font(.callout.weight(.semibold)).lineLimit(2).textSelection(.enabled)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct AccountConnectionCard<Action: View>: View {
+    let icon: String
+    let title: String
+    let subtitle: String
+    let status: String
+    let isReady: Bool
+    let action: Action
+
+    init(
+        icon: String, title: String, subtitle: String, status: String, isReady: Bool,
+        @ViewBuilder action: () -> Action,
+    ) {
+        self.icon = icon
+        self.title = title
+        self.subtitle = subtitle
+        self.status = status
+        self.isReady = isReady
+        self.action = action()
+    }
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline) {
-            Text(label).foregroundStyle(.secondary)
-            Spacer()
-            Text(value)
-                .fontWeight(.semibold)
-                .multilineTextAlignment(.trailing)
-                .textSelection(.enabled)
+        DesktopCard {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: icon).font(.title2).frame(width: 28)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(title).font(.callout.weight(.semibold)).lineLimit(1)
+                        Text(subtitle).font(.caption2).foregroundStyle(DesktopPalette.muted).lineLimit(1)
+                    }
+                }
+                HStack {
+                    Label(status, systemImage: isReady ? "checkmark.circle.fill" : "circle.dotted")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(isReady ? DesktopPalette.success : DesktopPalette.muted)
+                    Spacer(minLength: 0)
+                    action.controlSize(.small)
+                }
+            }
+            .padding(14)
         }
     }
 }

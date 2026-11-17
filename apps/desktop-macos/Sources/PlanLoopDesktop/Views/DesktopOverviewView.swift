@@ -1,0 +1,228 @@
+import CodexUsageStatusCore
+import SwiftUI
+
+struct DesktopOverviewView: View {
+    @ObservedObject var store: DesktopStore
+    @ObservedObject var usageProjection: CodexUsageProjectionProvider
+    @ObservedObject var hudController: PlanLoopFloatingHUDController
+    @ObservedObject var localRepositories: LocalRepositoryCatalog
+
+    private var usage: DesktopUsagePresentation {
+        DesktopUsagePresentation(snapshot: usageProjection.snapshot.accountQuotaSnapshot)
+    }
+
+    private var statuses: [OverviewConnection] {
+        let codex = usageProjection.snapshot.availability
+        let connector = store.mcpCompatibilityState.connectorSync
+        let cloud = store.identityLifecycleService.snapshot.state
+        let companion = store.runtimeService.isCompanionRunning
+        return [
+            OverviewConnection(
+                name: "Codex", icon: "cube", value: codex == .available ? "來源可用" : codex == .checking ? "檢查中" : "來源不可用",
+                tone: codex == .available ? .good : .unknown,
+            ),
+            OverviewConnection(
+                name: "ChatGPT Web Plugin", icon: "bubble.left.and.bubble.right", value: connector == .current ? "已驗證" : connector == .outdated ? "需重新整理" : "尚未驗證",
+                tone: connector == .current ? .good : connector == .outdated ? .attention : .unknown,
+            ),
+            OverviewConnection(
+                name: "PlanLoop Cloud", icon: "cloud", value: cloud == .active ? "已連線" : cloud == .authenticating || cloud == .enrolling ? "連線中" : "尚未連線",
+                tone: cloud == .active ? .good : cloud == .failed || cloud == .revoked ? .attention : .unknown,
+            ),
+            OverviewConnection(
+                name: "本機 Companion", icon: "desktopcomputer", value: companion ? "執行中" : "未啟動",
+                tone: companion ? .good : .unknown,
+            ),
+            OverviewConnection(
+                name: "HUD", icon: "rectangle.inset.filled", value: hudController.trackingEnabled ? "已啟用" : "已停用",
+                tone: hudController.trackingEnabled ? .good : .unknown,
+            ),
+        ]
+    }
+
+    private var attention: [String] {
+        var messages: [String] = []
+        if usageProjection.snapshot.availability == .unavailable { messages.append("Codex 使用量來源不可用") }
+        if store.mcpCompatibilityState.connectorSync == .outdated { messages.append("ChatGPT Web Plugin 需要重新整理") }
+        if store.identityLifecycleService.snapshot.state == .failed || store.identityLifecycleService.snapshot.state == .revoked {
+            messages.append("PlanLoop Cloud 需要重新連線")
+        }
+        if localRepositories.attentionCount > 0 { messages.append("\(localRepositories.attentionCount) 個本地 Repo 待確認") }
+        if store.pendingMaterialOperation != nil || store.pendingGenesisAdmission != nil {
+            messages.append("有一項操作需要在 PlanLoop Cloud 處理")
+        }
+        return messages
+    }
+
+    private var hasUnknown: Bool {
+        statuses.contains { $0.tone == .unknown } || !usage.isCurrent
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                DesktopPageHeading(title: "概覽", english: "Overview", subtitle: "PlanLoop 狀態與資源一覽")
+
+                DesktopCard {
+                    VStack(alignment: .leading, spacing: 16) {
+                        HStack(alignment: .top, spacing: 14) {
+                            Image(systemName: "cube.transparent.fill")
+                                .font(.system(size: 26, weight: .semibold))
+                                .foregroundStyle(Color.purple.opacity(0.95))
+                                .frame(width: 52, height: 52)
+                                .background(DesktopPalette.accent.opacity(0.23), in: RoundedRectangle(cornerRadius: 12))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Codex 用量").font(.system(size: 21, weight: .bold))
+                                Text("Codex Usage").font(.caption).foregroundStyle(DesktopPalette.muted)
+                            }
+                            Spacer()
+                            Label("最後同步：\(usage.lastSync)", systemImage: "arrow.triangle.2.circlepath")
+                                .font(.caption)
+                                .foregroundStyle(DesktopPalette.muted)
+                        }
+
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text(usage.remaining).font(.system(size: 27, weight: .bold, design: .rounded))
+                            Text("剩餘額度").foregroundStyle(DesktopPalette.muted)
+                            Spacer()
+                            Text(usage.window).font(.caption).foregroundStyle(DesktopPalette.muted)
+                        }
+                        GeometryReader { geometry in
+                            ZStack(alignment: .leading) {
+                                Capsule().fill(DesktopPalette.stroke.opacity(0.5))
+                                if let fraction = usage.remainingFraction {
+                                    Capsule()
+                                        .fill(LinearGradient(colors: [.cyan, DesktopPalette.accent], startPoint: .leading, endPoint: .trailing))
+                                        .frame(width: geometry.size.width * min(1, max(0, fraction)))
+                                }
+                            }
+                        }
+                        .frame(height: 10)
+                        .accessibilityLabel("剩餘額度 \(usage.remaining)")
+
+                        HStack(alignment: .top, spacing: 14) {
+                            OverviewMetric(icon: "square.stack.3d.up", title: "剩餘額度", value: usage.remaining)
+                            Divider().frame(height: 44)
+                            OverviewMetric(icon: "calendar", title: "重置時間", value: usage.reset)
+                            Divider().frame(height: 44)
+                            OverviewMetric(icon: "gift", title: "重置 Credits", value: usage.resetCredits)
+                        }
+                    }
+                    .padding(18)
+                }
+                .accessibilityIdentifier("planloop.overview.usage")
+
+                DesktopCard {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack {
+                            Label("連線狀態", systemImage: "dot.radiowaves.left.and.right")
+                                .font(.system(size: 15, weight: .semibold))
+                            Text("Connections Status").font(.caption).foregroundStyle(DesktopPalette.muted)
+                            Spacer()
+                        }
+                        HStack(spacing: 8) {
+                            ForEach(statuses) { status in OverviewConnectionView(status: status) }
+                        }
+                    }
+                    .padding(14)
+                }
+
+                HStack(alignment: .top, spacing: 12) {
+                    DesktopCard {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Label("需要處理", systemImage: attention.isEmpty && !hasUnknown ? "checkmark.circle" : "exclamationmark.circle")
+                                .font(.system(size: 15, weight: .semibold))
+                            if attention.isEmpty {
+                                Text(hasUnknown ? "部分狀態尚未確認" : "目前沒有需要處理的項目")
+                                    .font(.callout.weight(.medium))
+                                    .foregroundStyle(hasUnknown ? DesktopPalette.warning : DesktopPalette.success)
+                                Text(hasUnknown ? "資料取得後會在此更新。" : "各項狀態正常。")
+                                    .font(.caption).foregroundStyle(DesktopPalette.muted)
+                            } else {
+                                ForEach(attention, id: \.self) { message in
+                                    Label(message, systemImage: "exclamationmark.circle.fill")
+                                        .font(.caption).foregroundStyle(DesktopPalette.warning)
+                                }
+                            }
+                        }
+                        .padding(16)
+                    }
+                    DesktopCard {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Label("本地 Repo", systemImage: "externaldrive")
+                                .font(.system(size: 15, weight: .semibold))
+                            HStack(spacing: 20) {
+                                Label("\(localRepositories.items.count) 已設定", systemImage: "checkmark.circle.fill")
+                                    .foregroundStyle(DesktopPalette.success)
+                                Label("\(localRepositories.attentionCount) 待確認", systemImage: "exclamationmark.circle.fill")
+                                    .foregroundStyle(DesktopPalette.warning)
+                            }
+                            .font(.callout.weight(.semibold))
+                        }
+                        .padding(16)
+                    }
+                }
+            }
+            .padding(20)
+        }
+        .accessibilityIdentifier("planloop.overview")
+    }
+}
+
+private struct OverviewMetric: View {
+    let icon: String
+    let title: String
+    let value: String
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: icon).font(.title3).frame(width: 24)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).font(.caption).foregroundStyle(DesktopPalette.muted)
+                Text(value).font(.callout.weight(.semibold)).lineLimit(2)
+            }
+            Spacer(minLength: 0)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct OverviewConnection: Identifiable {
+    enum Tone { case good, attention, unknown }
+    let name: String
+    let icon: String
+    let value: String
+    let tone: Tone
+    var id: String { name }
+}
+
+private struct OverviewConnectionView: View {
+    let status: OverviewConnection
+
+    private var tint: Color {
+        switch status.tone {
+        case .good: return DesktopPalette.success
+        case .attention: return DesktopPalette.warning
+        case .unknown: return DesktopPalette.muted
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Image(systemName: status.icon).font(.system(size: 17))
+            VStack(alignment: .leading, spacing: 3) {
+                Text(status.name).font(.system(size: 10, weight: .semibold)).lineLimit(1)
+                HStack(spacing: 4) {
+                    Circle().fill(tint).frame(width: 6, height: 6)
+                    Text(status.value).font(.system(size: 10)).foregroundStyle(tint).lineLimit(1)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(9)
+        .frame(maxWidth: .infinity, minHeight: 53, alignment: .leading)
+        .background(DesktopPalette.background.opacity(0.28), in: RoundedRectangle(cornerRadius: 9))
+        .overlay(RoundedRectangle(cornerRadius: 9).stroke(DesktopPalette.stroke.opacity(0.6), lineWidth: 0.7))
+        .accessibilityElement(children: .combine)
+    }
+}
