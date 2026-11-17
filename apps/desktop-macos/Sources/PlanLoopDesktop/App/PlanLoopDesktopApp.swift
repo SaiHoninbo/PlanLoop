@@ -27,7 +27,8 @@ struct PlanLoopDesktopApp: App {
     @StateObject private var store: DesktopStore
 
     init() {
-        let store = DesktopStore()
+        let runtimeLaunchMode = DesktopRuntimeLaunchMode.from(arguments: ProcessInfo.processInfo.arguments)
+        let store = DesktopStore(runtimeLaunchMode: runtimeLaunchMode)
         _store = StateObject(wrappedValue: store)
         appDelegate.onDidFinishLaunching = { store.autoStartIfConfigured() }
         appDelegate.onWillTerminate = { store.stopEverything() }

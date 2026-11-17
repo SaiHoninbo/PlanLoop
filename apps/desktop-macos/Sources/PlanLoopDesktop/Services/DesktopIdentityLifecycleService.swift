@@ -533,6 +533,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
     private let cloudFactory: (URL, any DeviceProofSigner) -> any DesktopIdentityCloudAPI
     private let oauthFactory: @MainActor (OAuthConfiguration) -> any DesktopOAuthAPI
     private let managedRuntimeStore: ManagedMCPRuntimeConfigurationStoring?
+    private let runtimeLaunchMode: DesktopRuntimeLaunchMode
     private let lifecycleTraceFileChannel: LifecycleTraceFileChannel?
     private let heartbeatIntervalNanoseconds: UInt64
     private let logger = Logger(subsystem: "com.planloop.desktop", category: "identity-lifecycle")
@@ -575,6 +576,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             OAuthPKCEClient(configuration: configuration)
         },
         managedRuntimeStore: ManagedMCPRuntimeConfigurationStoring? = nil,
+        runtimeLaunchMode: DesktopRuntimeLaunchMode = .standard,
         lifecycleTraceFileChannel: LifecycleTraceFileChannel? = try? LifecycleTraceFileChannel(),
         heartbeatIntervalNanoseconds: UInt64 = 30_000_000_000,
     ) {
@@ -583,6 +585,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         self.cloudFactory = cloudFactory
         self.oauthFactory = oauthFactory
         self.managedRuntimeStore = managedRuntimeStore
+        self.runtimeLaunchMode = runtimeLaunchMode
         self.lifecycleTraceFileChannel = lifecycleTraceFileChannel
         self.heartbeatIntervalNanoseconds = heartbeatIntervalNanoseconds
     }
@@ -3421,22 +3424,39 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                     sessionId: session.sessionId,
                     endpointIdentity: endpointIdentity,
                 )
-                let bootstrap = try await transportCloud.requestManagedTransportBootstrap(
-                    accessToken: accessToken,
-                    deviceId: deviceId,
-                    organizationId: configuration.organizationId,
-                    workspaceId: configuration.workspaceId,
-                    membershipId: configuration.membershipId,
-                    sessionId: session.sessionId,
-                    endpointIdentity: endpointIdentity,
-                )
                 do {
+                    let bootstrap = try await transportCloud.requestManagedTransportBootstrap(
+                        accessToken: accessToken,
+                        deviceId: deviceId,
+                        organizationId: configuration.organizationId,
+                        workspaceId: configuration.workspaceId,
+                        membershipId: configuration.membershipId,
+                        sessionId: session.sessionId,
+                        endpointIdentity: endpointIdentity,
+                    )
                     try bootstrap.validate(for: binding)
+                    onManagedTransportBootstrapReady?(bootstrap)
+                    trace("managedTransportBootstrap.validated", detail: "device=\(deviceId) endpoint=\(endpointIdentity)")
                 } catch {
-                    throw DesktopIdentityLifecycleError.responseBindingMismatch
+                    if runtimeLaunchMode.allowsUnavailableManagedTransportBootstrapForExistingTunnel,
+                       let cloudError = error as? CloudDeviceClientError,
+                       cloudError.statusCode == 503,
+                       cloudError.cloudErrorCode == "MANAGED_TRANSPORT_BOOTSTRAP_UNAVAILABLE" {
+                        // The M2-C isolation lane may use the existing
+                        // Access-protected 8888 Tunnel. Tolerate only the
+                        // explicit not-configured response; provider or binding
+                        // failures remain fail-closed.
+                        onManagedTransportBootstrapReady?(nil)
+                        trace(
+                            "managedTransportBootstrap.unavailable_existing_tunnel_validation",
+                            detail: "descriptor=\(managedRuntime.descriptorURL.lastPathComponent)",
+                        )
+                    } else if error is ManagedTransportBootstrapError {
+                        throw DesktopIdentityLifecycleError.responseBindingMismatch
+                    } else {
+                        throw error
+                    }
                 }
-                onManagedTransportBootstrapReady?(bootstrap)
-                trace("managedTransportBootstrap.validated", detail: "device=\(deviceId) endpoint=\(endpointIdentity)")
             } else {
                 onManagedTransportBootstrapReady?(nil)
                 trace("managedTransportBootstrap.unavailable", detail: "cloud adapter does not implement managed transport")
