@@ -22,6 +22,33 @@ enum PlanLoopHUDVisibilityDecision: Equatable {
     case pendingHide
 }
 
+struct PlanLoopHUDWindowCandidate {
+    let ownerPID: Int32
+    let layer: Int
+    let alpha: Double
+    let frame: CGRect
+}
+
+enum PlanLoopHUDWindowSelection {
+    /// Quartz supplies on-screen windows in front-to-back order. Only use a
+    /// normal, visible window owned by the already-focused Codex process;
+    /// this geometry alone never identifies an individual chat.
+    static func frontmostCodexWindow(
+        in windows: [PlanLoopHUDWindowCandidate],
+        ownerPID: Int32,
+    ) -> CGRect? {
+        windows.first { window in
+            let frame = window.frame
+            return window.ownerPID == ownerPID
+                && window.layer == 0
+                && window.alpha.isFinite && window.alpha > 0
+                && frame.origin.x.isFinite && frame.origin.y.isFinite
+                && frame.width.isFinite && frame.height.isFinite
+                && frame.width >= 400 && frame.height >= 300
+        }?.frame
+    }
+}
+
 enum DesktopHUDPosition: String, CaseIterable, Sendable {
     case bottomRight
     case bottomLeft

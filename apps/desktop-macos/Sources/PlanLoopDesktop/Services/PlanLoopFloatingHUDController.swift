@@ -346,9 +346,9 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
         refreshTrackingSummary()
     }
 
-    /// Reposition when the focused Codex window moves or changes. The
-    /// Accessibility API is only read if macOS already granted permission;
-    /// no permission prompt is requested and no input is sent to Codex.
+    /// Reposition when the focused Codex window moves or changes. Use the
+    /// Accessibility API only when permission is already granted; otherwise
+    /// use anonymous, on-screen window geometry. No input is sent to Codex.
     private func refreshFocusedWindowPosition(force: Bool = false) {
         guard let panel, panel.isVisible else { return }
         _ = positionPanel(panel, force: force)
@@ -398,11 +398,38 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
     }
 
     private func focusedCodexWindowFrame() -> CGRect? {
-        guard AXIsProcessTrusted(),
-              let application = NSWorkspace.shared.frontmostApplication,
+        guard let application = NSWorkspace.shared.frontmostApplication,
               PlanLoopHUDVisibilityPolicy.focus(bundleIdentifier: application.bundleIdentifier) == .codex,
               let primaryFrame = NSScreen.screens.first?.frame else { return nil }
 
+        if AXIsProcessTrusted(),
+           let frame = accessibilityWindowFrame(application: application, primaryFrame: primaryFrame) {
+            return frame
+        }
+
+        guard let windows = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
+        ) as? [[String: Any]] else { return nil }
+        let candidates: [PlanLoopHUDWindowCandidate] = windows.compactMap { window in
+            guard let owner = window[kCGWindowOwnerPID as String] as? NSNumber,
+                  owner.int32Value == application.processIdentifier,
+                  let layer = window[kCGWindowLayer as String] as? NSNumber,
+                  let bounds = window[kCGWindowBounds as String] as? NSDictionary,
+                  let frame = CGRect(dictionaryRepresentation: bounds) else { return nil }
+            return PlanLoopHUDWindowCandidate(
+                ownerPID: owner.int32Value,
+                layer: layer.intValue,
+                alpha: (window[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1,
+                frame: frame,
+            )
+        }
+        guard let frame = PlanLoopHUDWindowSelection.frontmostCodexWindow(
+            in: candidates, ownerPID: application.processIdentifier
+        ) else { return nil }
+        return PlanLoopHUDGeometryPolicy.appKitFrame(quartzFrame: frame, primaryScreenFrame: primaryFrame)
+    }
+
+    private func accessibilityWindowFrame(application: NSRunningApplication, primaryFrame: CGRect) -> CGRect? {
         let appElement = AXUIElementCreateApplication(application.processIdentifier)
         var rawWindow: CFTypeRef?
         guard AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &rawWindow) == .success,

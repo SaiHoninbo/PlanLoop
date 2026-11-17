@@ -5,6 +5,28 @@ import XCTest
 @testable import PlanLoopDesktop
 
 final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
+    func testFallbackSelectsFrontmostVisibleWindowFromTheFocusedCodexProcess() {
+        let expected = CGRect(x: 50, y: 70, width: 1000, height: 800)
+        let windows = [
+            PlanLoopHUDWindowCandidate(ownerPID: 7, layer: 0, alpha: 1, frame: expected),
+            PlanLoopHUDWindowCandidate(ownerPID: 42, layer: 3, alpha: 1, frame: expected),
+            PlanLoopHUDWindowCandidate(ownerPID: 42, layer: 0, alpha: 0, frame: expected),
+            PlanLoopHUDWindowCandidate(ownerPID: 42, layer: 0, alpha: 1, frame: CGRect(x: 0, y: 0, width: 200, height: 100)),
+            PlanLoopHUDWindowCandidate(ownerPID: 42, layer: 0, alpha: 1, frame: expected),
+            PlanLoopHUDWindowCandidate(ownerPID: 42, layer: 0, alpha: 1, frame: CGRect(x: 1, y: 1, width: 900, height: 700)),
+        ]
+        XCTAssertEqual(PlanLoopHUDWindowSelection.frontmostCodexWindow(in: windows, ownerPID: 42), expected)
+        XCTAssertNil(PlanLoopHUDWindowSelection.frontmostCodexWindow(in: windows, ownerPID: 99))
+    }
+
+    func testFallbackRejectsNonFiniteGeometry() {
+        let candidate = PlanLoopHUDWindowCandidate(
+            ownerPID: 42, layer: 0, alpha: 1,
+            frame: CGRect(x: CGFloat.infinity, y: 0, width: 900, height: 700),
+        )
+        XCTAssertNil(PlanLoopHUDWindowSelection.frontmostCodexWindow(in: [candidate], ownerPID: 42))
+    }
+
     func testFocusUsesNativeCodexBundleIdentifierOnly() {
         XCTAssertEqual(
             PlanLoopHUDVisibilityPolicy.focus(bundleIdentifier: "com.openai.codex"),
