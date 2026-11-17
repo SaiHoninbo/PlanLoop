@@ -71,11 +71,22 @@ CODEX_ARCHIVE_NAME="codex-aarch64-apple-darwin.tar.gz"
 CODEX_ARCHIVE_URL="https://github.com/openai/codex/releases/download/$CODEX_RELEASE_TAG/$CODEX_ARCHIVE_NAME"
 CODEX_ARCHIVE_SHA256="3c45b162b7a76f51325015b1d0a8112c73219b7a9b59cd5762c37c9ba55894fa"
 CODEX_ARCHIVE_MEMBER="codex-aarch64-apple-darwin"
+# Exact executable bytes cross-checked against the signed CI artifact and its
+# signing/notarization reports for rust-v0.157.1. The digest binds version so
+# packaging never needs to execute an untrusted Codex binary to read --version.
+CODEX_RUNTIME_BINARY_SHA256_PIN="27ceb5f9b957b43a519efe4eaa3816a0bffb0a531a2c89af18840c0a3c016a7d"
+CODEX_CI_SIGNED_BINARIES_ARTIFACT_ID="10893426508"
+CODEX_CI_SIGNED_BINARIES_ZIP_SHA256="6cab611df8d1de45ccc12df55812f5c42ad4907f2342056fc135afbbb6231971"
+CODEX_CI_SIGNING_REPORT_ARTIFACT_ID="10893167918"
+CODEX_CI_SIGNING_REPORT_ZIP_SHA256="f20419f23c33a688d15d4174bd2f7ad07f2d81bab14002f8443b0ab068b94ef0"
 CODEX_RUNTIME_RELATIVE_PATH="codex/bin/codex"
 CODEX_RUNTIME_ARCHIVE_INPUT="${PLANLOOP_CODEX_RUNTIME_ARCHIVE:-}"
+CODEX_RUNTIME_SIGNED_BINARIES_ZIP_INPUT="${PLANLOOP_CODEX_RUNTIME_SIGNED_BINARIES_ZIP:-}"
+CODEX_RUNTIME_SIGNING_REPORT_ZIP_INPUT="${PLANLOOP_CODEX_RUNTIME_SIGNING_REPORT_ZIP:-}"
 CODEX_RUNTIME_TEMP_DIR=""
 CODEX_RUNTIME_ARCHIVE_PATH=""
 CODEX_RUNTIME_BIN=""
+CODEX_RUNTIME_SOURCE_KIND=""
 CODEX_RUNTIME_BINARY_SHA256=""
 CLOUDFLARED_BIN="${PLANLOOP_CLOUDFLARED_BIN:-$(command -v cloudflared 2>/dev/null || true)}"
 RIPGREP_BIN="${PLANLOOP_RIPGREP_BIN:-$(command -v rg 2>/dev/null || true)}"
@@ -272,12 +283,9 @@ codex_runtime_signature_identity_matches() {
   )
 
   [[ "$verification_output" == *"valid on disk"* && "$verification_output" == *"satisfies its Designated Requirement"* ]] || return 1
-  [[ "$signature_details" == *"TeamIdentifier=2DC432GLL2"* ]] || return 1
-  # Do not rely on codesign -dv's display-only Authority string: on some
-  # macOS trust contexts it can be unavailable even when strict verification
-  # validates the embedded Apple-anchored Developer ID designated requirement.
-  # The archive SHA pin, strict verification, Team ID, and signed requirement
-  # together preserve the expected OpenAI signer boundary.
+  [[ "$signature_details" == *"Authority=Developer ID Application: OpenAI OpCo, LLC (2DC432GLL2)"* && "$signature_details" == *"TeamIdentifier=2DC432GLL2"* ]] || return 1
+  # Keep the original Developer ID display check and also verify that the
+  # signed designated requirement is Apple-anchored and bound to OpenAI's team.
   for required_fragment in "${expected_fragments[@]}"; do
     [[ "$designated_requirement" == *"$required_fragment"* ]] || return 1
   done
@@ -307,59 +315,88 @@ verify_codex_runtime_signature() {
 }
 
 verify_codex_runtime_binary() {
-  local binary="$1" version_output actual_sha
+  local binary="$1" actual_sha
   verify_codex_runtime_signature "$binary" || exit 1
-  mkdir -p "$CODEX_RUNTIME_TEMP_DIR/home" "$CODEX_RUNTIME_TEMP_DIR/codex-home"
-  chmod 700 "$CODEX_RUNTIME_TEMP_DIR/home" "$CODEX_RUNTIME_TEMP_DIR/codex-home"
-  version_output="$(env -i PATH=/usr/bin:/bin HOME="$CODEX_RUNTIME_TEMP_DIR/home" CODEX_HOME="$CODEX_RUNTIME_TEMP_DIR/codex-home" "$binary" --version 2>/dev/null)"
-  [[ "$version_output" == "codex-cli $CODEX_VERSION" ]] || {
-    echo "Pinned Codex runtime version mismatch." >&2
-    exit 1
-  }
   actual_sha="$(sha256_file "$binary")"
-  [[ "$actual_sha" =~ ^[a-f0-9]{64}$ ]] || {
-    echo "Pinned Codex runtime binary SHA-256 is invalid." >&2
+  [[ "$actual_sha" == "$CODEX_RUNTIME_BINARY_SHA256_PIN" ]] || {
+    echo "Pinned Codex runtime executable SHA-256 mismatch." >&2
     exit 1
   }
   CODEX_RUNTIME_BINARY_SHA256="$actual_sha"
 }
 
+validate_private_codex_input() {
+  local variable_name="$1" requested="$2" resolved
+  [[ "$requested" == /private/tmp/* && -f "$requested" && ! -L "$requested" ]] || {
+    echo "$variable_name must be a regular file under /private/tmp." >&2
+    exit 1
+  }
+  resolved="$(realpath "$requested")"
+  [[ "$resolved" == /private/tmp/* ]] || {
+    echo "$variable_name resolves outside /private/tmp." >&2
+    exit 1
+  }
+  printf '%s\n' "$resolved"
+}
+
 prepare_codex_runtime_input() {
   local archive_path archive_listing verbose_listing archive_sha
+  local report_zip report_sha report_binary_sha report_team_id report_notary_sha report_notary_status
+  local expected_members actual_members
   CODEX_RUNTIME_TEMP_DIR="$(mktemp -d /private/tmp/planloop-codex-runtime.XXXXXX)"
   chmod 700 "$CODEX_RUNTIME_TEMP_DIR"
 
-  if [[ -n "$CODEX_RUNTIME_ARCHIVE_INPUT" ]]; then
-    [[ "$CODEX_RUNTIME_ARCHIVE_INPUT" == /private/tmp/* && -f "$CODEX_RUNTIME_ARCHIVE_INPUT" && ! -L "$CODEX_RUNTIME_ARCHIVE_INPUT" ]] || {
-      echo "PLANLOOP_CODEX_RUNTIME_ARCHIVE must be a regular file under /private/tmp." >&2
+  if [[ -n "$CODEX_RUNTIME_SIGNED_BINARIES_ZIP_INPUT" || -n "$CODEX_RUNTIME_SIGNING_REPORT_ZIP_INPUT" ]]; then
+    [[ -n "$CODEX_RUNTIME_SIGNED_BINARIES_ZIP_INPUT" && -n "$CODEX_RUNTIME_SIGNING_REPORT_ZIP_INPUT" && -z "$CODEX_RUNTIME_ARCHIVE_INPUT" ]] || {
+      echo "Provide both official signed-binaries and signing-report ZIPs, without the release TAR input." >&2
       exit 1
     }
-    CODEX_RUNTIME_ARCHIVE_PATH="$(realpath "$CODEX_RUNTIME_ARCHIVE_INPUT")"
-    [[ "$CODEX_RUNTIME_ARCHIVE_PATH" == /private/tmp/* ]] || {
-      echo "PLANLOOP_CODEX_RUNTIME_ARCHIVE resolves outside /private/tmp." >&2
+    archive_path="$(validate_private_codex_input PLANLOOP_CODEX_RUNTIME_SIGNED_BINARIES_ZIP "$CODEX_RUNTIME_SIGNED_BINARIES_ZIP_INPUT")"
+    report_zip="$(validate_private_codex_input PLANLOOP_CODEX_RUNTIME_SIGNING_REPORT_ZIP "$CODEX_RUNTIME_SIGNING_REPORT_ZIP_INPUT")"
+    archive_sha="$(sha256_file "$archive_path")"
+    [[ "$archive_sha" == "$CODEX_CI_SIGNED_BINARIES_ZIP_SHA256" ]] || { echo "Official Codex signed-binaries ZIP SHA-256 mismatch." >&2; exit 1; }
+    report_sha="$(sha256_file "$report_zip")"
+    [[ "$report_sha" == "$CODEX_CI_SIGNING_REPORT_ZIP_SHA256" ]] || { echo "Official Codex signing-report ZIP SHA-256 mismatch." >&2; exit 1; }
+    actual_members="$(unzip -Z1 "$archive_path" | LC_ALL=C sort)"
+    expected_members="$(printf '%s\n' codex codex-code-mode-host codex-responses-api-proxy | LC_ALL=C sort)"
+    [[ "$actual_members" == "$expected_members" ]] || { echo "Official signed-binaries ZIP has an unexpected member set." >&2; exit 1; }
+    report_binary_sha="$(unzip -p "$report_zip" codex/signature-info.yaml | awk '$1 == "file_sha256:" {print $2; exit}')"
+    report_team_id="$(unzip -p "$report_zip" codex/signature-info.yaml | awk '$1 == "team_name:" {print $2; exit}')"
+    report_notary_sha="$(unzip -p "$report_zip" codex/codex-notarization-summary.txt | awk -F= '$1 == "binary_sha256" {print $2; exit}')"
+    report_notary_status="$(unzip -p "$report_zip" codex/codex-notarization-developer-log.json | jq -er '.status')"
+    [[ "$report_binary_sha" == "$CODEX_RUNTIME_BINARY_SHA256_PIN" && "$report_notary_sha" == "$CODEX_RUNTIME_BINARY_SHA256_PIN" && "$report_team_id" == "2DC432GLL2" && "$report_notary_status" == "Accepted" ]] || {
+      echo "Official Codex signing/notarization report does not match the pinned executable identity." >&2
       exit 1
     }
+    CODEX_RUNTIME_ARCHIVE_PATH="$archive_path"
+    CODEX_RUNTIME_SOURCE_KIND="OPENAI_GITHUB_ACTIONS_SIGNED_ARTIFACT"
+    local signed_artifact_directory="$CODEX_RUNTIME_TEMP_DIR/signed-artifact"
+    mkdir -m 700 "$signed_artifact_directory"
+    # ditto preserves the signed ZIP member's macOS metadata. Do not stream
+    # the member with unzip -p; the local strict-signature probe rejected that
+    # extraction path even though the artifact digest and binary bytes matched.
+    ditto -x -k "$archive_path" "$signed_artifact_directory"
+    CODEX_RUNTIME_BIN="$signed_artifact_directory/codex"
+    [[ -f "$CODEX_RUNTIME_BIN" && ! -L "$CODEX_RUNTIME_BIN" && -x "$CODEX_RUNTIME_BIN" ]] || { echo "Codex member missing or not executable in signed artifact ZIP." >&2; exit 1; }
   else
-    CODEX_RUNTIME_ARCHIVE_PATH="$CODEX_RUNTIME_TEMP_DIR/$CODEX_ARCHIVE_NAME"
-    curl --fail --location --proto '=https' --tlsv1.2 --retry 2 --connect-timeout 20 --max-time 600 \
-      "$CODEX_ARCHIVE_URL" --output "$CODEX_RUNTIME_ARCHIVE_PATH"
+    if [[ -n "$CODEX_RUNTIME_ARCHIVE_INPUT" ]]; then
+      CODEX_RUNTIME_ARCHIVE_PATH="$(validate_private_codex_input PLANLOOP_CODEX_RUNTIME_ARCHIVE "$CODEX_RUNTIME_ARCHIVE_INPUT")"
+    else
+      CODEX_RUNTIME_ARCHIVE_PATH="$CODEX_RUNTIME_TEMP_DIR/$CODEX_ARCHIVE_NAME"
+      curl --fail --location --proto '=https' --tlsv1.2 --retry 2 --connect-timeout 20 --max-time 600 \
+        "$CODEX_ARCHIVE_URL" --output "$CODEX_RUNTIME_ARCHIVE_PATH"
+    fi
+    archive_sha="$(sha256_file "$CODEX_RUNTIME_ARCHIVE_PATH")"
+    [[ "$archive_sha" == "$CODEX_ARCHIVE_SHA256" ]] || { echo "Pinned Codex release archive SHA-256 mismatch." >&2; exit 1; }
+    archive_listing="$(tar -tzf "$CODEX_RUNTIME_ARCHIVE_PATH")"
+    verbose_listing="$(tar -tvzf "$CODEX_RUNTIME_ARCHIVE_PATH")"
+    [[ "$archive_listing" == "$CODEX_ARCHIVE_MEMBER" && "$verbose_listing" == -* && "$verbose_listing" != *$'\n'* ]] || { echo "Pinned Codex release archive has an unexpected payload." >&2; exit 1; }
+    CODEX_RUNTIME_SOURCE_KIND="OPENAI_RELEASE_TAR_GZ"
+    CODEX_RUNTIME_BIN="$CODEX_RUNTIME_TEMP_DIR/$CODEX_ARCHIVE_MEMBER"
+    tar -xOzf "$CODEX_RUNTIME_ARCHIVE_PATH" "$CODEX_ARCHIVE_MEMBER" > "$CODEX_RUNTIME_BIN"
+    chmod 755 "$CODEX_RUNTIME_BIN"
   fi
 
-  archive_sha="$(sha256_file "$CODEX_RUNTIME_ARCHIVE_PATH")"
-  [[ "$archive_sha" == "$CODEX_ARCHIVE_SHA256" ]] || {
-    echo "Pinned Codex release archive SHA-256 mismatch." >&2
-    exit 1
-  }
-  archive_listing="$(tar -tzf "$CODEX_RUNTIME_ARCHIVE_PATH")"
-  verbose_listing="$(tar -tvzf "$CODEX_RUNTIME_ARCHIVE_PATH")"
-  [[ "$archive_listing" == "$CODEX_ARCHIVE_MEMBER" && "$verbose_listing" == -* && "$verbose_listing" != *$'\n'* ]] || {
-    echo "Pinned Codex release archive has an unexpected payload." >&2
-    exit 1
-  }
-
-  CODEX_RUNTIME_BIN="$CODEX_RUNTIME_TEMP_DIR/$CODEX_ARCHIVE_MEMBER"
-  tar -xOzf "$CODEX_RUNTIME_ARCHIVE_PATH" "$CODEX_ARCHIVE_MEMBER" > "$CODEX_RUNTIME_BIN"
-  chmod 755 "$CODEX_RUNTIME_BIN"
   verify_codex_runtime_binary "$CODEX_RUNTIME_BIN"
 }
 
