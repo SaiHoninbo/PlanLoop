@@ -5,6 +5,7 @@ import Foundation
 /// stale observation never becomes a fabricated zero or a healthy account.
 struct DesktopUsagePresentation: Equatable {
     let account: String
+    let accountHeading: String
     let plan: String
     let window: String
     let remaining: String
@@ -33,6 +34,9 @@ struct DesktopUsagePresentation: Equatable {
         }
 
         account = value(snapshot.accountDisplayIdentity)
+        let hasCurrentIdentity = observed && !(snapshot.accountDisplayIdentity ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        accountHeading = hasCurrentIdentity ? "Codex 帳號（目前使用中）" : "Codex 帳號"
         plan = value(snapshot.plan)
         window = value(snapshot.quotaWindowLabel)
         if hasObservation, let percentage = snapshot.rollingQuotaPercent, (0...100).contains(percentage) {

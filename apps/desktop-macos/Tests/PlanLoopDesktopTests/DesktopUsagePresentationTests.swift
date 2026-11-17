@@ -12,6 +12,7 @@ struct DesktopUsagePresentationTests {
         #expect(presentation.resetCredits == "尚未取得")
         #expect(presentation.remainingFraction == nil)
         #expect(!presentation.isCurrent)
+        #expect(presentation.accountHeading == "Codex 帳號")
     }
 
     @Test
@@ -29,6 +30,17 @@ struct DesktopUsagePresentationTests {
         #expect(presentation.remainingFraction == 0)
         #expect(presentation.resetCredits == "0 張")
         #expect(presentation.isCurrent)
+        #expect(presentation.accountHeading == "Codex 帳號")
+    }
+
+    @Test
+    func onlyAnObservedIdentityIsDescribedAsTheCurrentAccount() {
+        let snapshot = CodexUsageAccountQuotaSnapshot(
+            availability: .available,
+            observedAt: Date(timeIntervalSince1970: 1_800_000_000),
+            accountDisplayIdentity: "user@example.test",
+        )
+        #expect(DesktopUsagePresentation(snapshot: snapshot).accountHeading == "Codex 帳號（目前使用中）")
     }
 
     @Test

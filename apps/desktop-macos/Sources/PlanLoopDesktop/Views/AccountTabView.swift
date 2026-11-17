@@ -48,17 +48,11 @@ struct AccountTabView: View {
                                 .frame(width: 46, height: 46)
                                 .background(Color.green.opacity(0.65), in: RoundedRectangle(cornerRadius: 11))
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("Codex 帳號（目前使用中）").font(.headline)
-                                Text("Codex Account · Active").font(.caption).foregroundStyle(DesktopPalette.muted)
+                                Text(usage.accountHeading).font(.headline)
+                                Text("Codex Account").font(.caption).foregroundStyle(DesktopPalette.muted)
                             }
                             Spacer()
                             DesktopStatusPill(title: usage.health, color: usage.isCurrent ? DesktopPalette.success : DesktopPalette.warning)
-                            Button("切換帳號") {}
-                                .disabled(true)
-                                .help("目前 Codex Usage 連線未提供帳號切換介面。")
-                            Button("管理帳號") {}
-                                .disabled(true)
-                                .help("目前 Codex Usage 連線未提供帳號管理介面。")
                         }
                         Divider()
                         HStack(alignment: .top, spacing: 16) {
@@ -76,31 +70,6 @@ struct AccountTabView: View {
                     .padding(17)
                 }
                 .accessibilityIdentifier("planloop.account.codex")
-
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("其他帳號").font(.headline)
-                        Text("Other Accounts").font(.caption).foregroundStyle(DesktopPalette.muted)
-                    }
-                    Spacer()
-                    Button("新增帳號") {}.disabled(true)
-                    Button("重新整理") {}.disabled(true)
-                }
-
-                DesktopCard {
-                    HStack(spacing: 12) {
-                        Image(systemName: "person.2")
-                            .font(.title3)
-                            .foregroundStyle(DesktopPalette.muted)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("尚未取得其他帳號清單").font(.callout.weight(.medium))
-                            Text("目前連線只提供目前帳號的唯讀狀態。")
-                                .font(.caption).foregroundStyle(DesktopPalette.muted)
-                        }
-                        Spacer()
-                    }
-                    .padding(16)
-                }
 
                 VStack(alignment: .leading, spacing: 3) {
                     Text("連線與身分").font(.headline)
