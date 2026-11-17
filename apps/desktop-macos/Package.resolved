@@ -1,0 +1,14 @@
+{
+  "originHash" : "e47d15528f92eab648d8956e27742be3ef9a84c31eb27cf1201a0e5e223e8e6a",
+  "pins" : [
+    {
+      "identity" : "codexusagestatus",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/SaiHoninbo/CodexUsageStatus.git",
+      "state" : {
+        "revision" : "da16867331636fb8c6b1e60620c55b3d951892eb"
+      }
+    }
+  ],
+  "version" : 3
+}
