@@ -126,8 +126,13 @@ final class DesktopPreferences: ObservableObject {
         self.storage = storage
         self.loginItemManager = loginItemManager
         self.notificationCenter = notificationCenter ?? SystemDesktopNotificationCenter()
-        self.appearance = (storage.object(forKey: Key.appearance) as? String)
-            .flatMap(DesktopAppearance.init(rawValue:)) ?? .system
+        if let savedAppearance = storage.object(forKey: Key.appearance) as? String {
+            self.appearance = DesktopAppearance(rawValue: savedAppearance) ?? .system
+        } else {
+            // The approved Desktop design is dark by default; an explicit
+            // user preference can still follow macOS or select light mode.
+            self.appearance = .dark
+        }
         self.reduceMotion = (storage.object(forKey: Key.reduceMotion) as? Bool) ?? false
         self.notificationsEnabled = (storage.object(forKey: Key.notifications) as? Bool) ?? false
         self.loginItemStatus = loginItemManager.status

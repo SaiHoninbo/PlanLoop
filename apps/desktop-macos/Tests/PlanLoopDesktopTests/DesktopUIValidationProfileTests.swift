@@ -4,6 +4,50 @@ import Testing
 
 @Suite
 struct DesktopUIValidationProfileTests {
+    @MainActor
+    @Test
+    func isolatedPreferencesCannotRegisterLoginItemsOrRequestNotifications() async {
+        let preferences = DesktopPreferences(
+            storage: VolatileDesktopPreferences(),
+            loginItemManager: IsolatedDesktopLoginItemManager(),
+            notificationCenter: IsolatedDesktopNotificationCenter(),
+        )
+        preferences.setLaunchAtLogin(true)
+        await preferences.setNotificationsEnabled(true)
+        #expect(preferences.loginItemStatus == .unavailable)
+        #expect(!preferences.notificationsEnabled)
+        #expect(preferences.notificationAuthorization == .unavailable)
+    }
+
+    @Test
+    func temporaryAndMarkedBundlesCannotRelaunchWithoutIsolation() throws {
+        let temporaryApp = URL(fileURLWithPath: "/private/tmp/planloop-test/PlanLoop Desktop.app")
+        let installedApp = URL(fileURLWithPath: "/Applications/PlanLoop Desktop.app")
+        #expect(throws: DesktopUIValidationProfile.ValidationError.self) {
+            try DesktopUIValidationProfile.validateLaunch(
+                bundleURL: temporaryApp, isValidationOnlyBundle: false, environment: [:], mode: .standard,
+            )
+        }
+        #expect(throws: DesktopUIValidationProfile.ValidationError.self) {
+            try DesktopUIValidationProfile.validateLaunch(
+                bundleURL: URL(fileURLWithPath: "/tmp/planloop-test/PlanLoop Desktop.app"),
+                isValidationOnlyBundle: false, environment: [:], mode: .standard,
+            )
+        }
+        #expect(throws: DesktopUIValidationProfile.ValidationError.self) {
+            try DesktopUIValidationProfile.validateLaunch(
+                bundleURL: installedApp, isValidationOnlyBundle: true, environment: [:], mode: .standard,
+            )
+        }
+        #expect(try DesktopUIValidationProfile.validateLaunch(
+            bundleURL: installedApp, isValidationOnlyBundle: false, environment: [:], mode: .standard,
+        ) == nil)
+        #expect(try DesktopUIValidationProfile.validateLaunch(
+            bundleURL: URL(fileURLWithPath: "/private/tmp-other/PlanLoop Desktop.app"),
+            isValidationOnlyBundle: false, environment: [:], mode: .standard,
+        ) == nil)
+    }
+
     @Test
     func validationProfileRequiresNoPollAndPrivateOwnedDirectory() throws {
         let directory = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
@@ -26,6 +70,17 @@ struct DesktopUIValidationProfileTests {
         let profile = try #require(resolved)
         #expect(profile.file("configuration.json").deletingLastPathComponent() == directory)
         #expect(try DesktopUIValidationProfile.resolve(environment: [:], mode: .standard) == nil)
+        let temporaryApp = URL(fileURLWithPath: "/private/tmp/planloop-test/PlanLoop Desktop.app")
+        #expect(try DesktopUIValidationProfile.validateLaunch(
+            bundleURL: temporaryApp, isValidationOnlyBundle: true,
+            environment: environment, mode: .m2cIdentityValidationNoWriter,
+        ) == profile)
+        #expect(throws: DesktopUIValidationProfile.ValidationError.self) {
+            try DesktopUIValidationProfile.validateLaunch(
+                bundleURL: temporaryApp, isValidationOnlyBundle: true,
+                environment: environment, mode: .standard,
+            )
+        }
 
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory.path)
         #expect(throws: DesktopUIValidationProfile.ValidationError.self) {

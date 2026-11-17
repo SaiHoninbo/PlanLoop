@@ -4,7 +4,6 @@ import SwiftUI
 
 enum DesktopMenuTab: String, CaseIterable, Identifiable {
     case overview
-    case localRepositories
     case account
     case settings
 
@@ -13,7 +12,6 @@ enum DesktopMenuTab: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .overview: return "概覽"
-        case .localRepositories: return "本地 Repo"
         case .account: return "帳號"
         case .settings: return "設定"
         }
@@ -22,7 +20,6 @@ enum DesktopMenuTab: String, CaseIterable, Identifiable {
     var english: String {
         switch self {
         case .overview: return "Overview"
-        case .localRepositories: return "Local Repos"
         case .account: return "Account"
         case .settings: return "Settings"
         }
@@ -31,7 +28,6 @@ enum DesktopMenuTab: String, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .overview: return "house"
-        case .localRepositories: return "externaldrive.stack"
         case .account: return "person.crop.circle"
         case .settings: return "gearshape"
         }
@@ -44,6 +40,7 @@ struct MenuBarView: View {
     @ObservedObject private var usageProjection: CodexUsageProjectionProvider
     @ObservedObject private var preferences: DesktopPreferences
     @ObservedObject private var localRepositories: LocalRepositoryCatalog
+    private let isIsolatedUIValidation: Bool
     @State private var selectedTab: DesktopMenuTab = .overview
 
     init(
@@ -52,12 +49,14 @@ struct MenuBarView: View {
         usageProjection: CodexUsageProjectionProvider,
         preferences: DesktopPreferences,
         localRepositories: LocalRepositoryCatalog,
+        isIsolatedUIValidation: Bool = false,
     ) {
         self.store = store
         _hudController = ObservedObject(wrappedValue: hudController)
         _usageProjection = ObservedObject(wrappedValue: usageProjection)
         _preferences = ObservedObject(wrappedValue: preferences)
         _localRepositories = ObservedObject(wrappedValue: localRepositories)
+        self.isIsolatedUIValidation = isIsolatedUIValidation
     }
 
     var body: some View {
@@ -74,13 +73,12 @@ struct MenuBarView: View {
                             store: store,
                             usageProjection: usageProjection,
                             hudController: hudController,
-                            localRepositories: localRepositories,
                         )
-                    case .localRepositories:
-                        LocalRepositoriesView(catalog: localRepositories)
-                            .padding(20)
                     case .account:
-                        AccountTabView(store: store, usageProjection: usageProjection)
+                        AccountTabView(
+                            store: store, usageProjection: usageProjection,
+                            onOpenCloud: openCloud, isIsolatedUIValidation: isIsolatedUIValidation,
+                        )
                     case .settings:
                         DesktopPreferencesView(
                             preferences: preferences,
@@ -89,6 +87,7 @@ struct MenuBarView: View {
                             onSetHUDEnabled: hudController.setTrackingEnabled,
                             onSetHUDPosition: hudController.setPlacement,
                             onOpenCloud: openCloud,
+                            localRepositories: localRepositories,
                             versionText: versionText,
                         )
                     }
@@ -104,7 +103,6 @@ struct MenuBarView: View {
         .onAppear {
             store.refreshProductReadiness()
             localRepositories.syncAuthorityRoots(store.configuration.roots)
-            localRepositories.scanInitiallyIfNeeded()
             applyHUDAppearance(preferences.appearance)
         }
         .onChange(of: store.configuration.roots) { _, roots in
@@ -123,7 +121,10 @@ struct MenuBarView: View {
                 Text("Menu Bar 控制台 · Codex 協作 · 輕量管理")
                     .font(.caption).foregroundStyle(DesktopPalette.muted)
             }
-            DesktopStatusPill(title: "運行中", color: DesktopPalette.success)
+            DesktopStatusPill(
+                title: isIsolatedUIValidation ? "隔離畫面驗收" : "運行中",
+                color: isIsolatedUIValidation ? DesktopPalette.warning : DesktopPalette.success,
+            )
                 .padding(.leading, 4)
             Spacer()
             Menu {
@@ -201,6 +202,7 @@ struct MenuBarView: View {
     }
 
     private func openCloud() {
+        guard !isIsolatedUIValidation else { return }
         guard let url = URL(string: DesktopConfiguration.defaultCloudBaseURL),
               url.scheme == "https", url.host != nil else { return }
         NSWorkspace.shared.open(url)

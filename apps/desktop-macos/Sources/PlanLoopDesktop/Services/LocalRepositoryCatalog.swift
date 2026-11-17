@@ -58,8 +58,9 @@ enum LocalRepositoryInspector {
         path: String,
         timeout: TimeInterval = 3,
         gitExecutableURL: URL = URL(fileURLWithPath: "/usr/bin/git"),
+        scratchDirectory: URL = FileManager.default.temporaryDirectory,
     ) -> LocalRepositoryInspection {
-        let outputURL = FileManager.default.temporaryDirectory
+        let outputURL = scratchDirectory
             .appendingPathComponent("planloop-repo-probe-\(UUID().uuidString)", isDirectory: false)
         let errorURL = outputURL.appendingPathExtension("error")
         guard FileManager.default.createFile(atPath: outputURL.path, contents: nil, attributes: [.posixPermissions: 0o600]),
@@ -157,12 +158,13 @@ final class LocalRepositoryCatalog: ObservableObject {
     @Published var selectedID: UUID?
 
     private let fileURL: URL
+    private let scratchDirectory: URL
     private var scanGeneration = UUID()
     private var initialScanRequested = false
     private var authorityRootPaths: Set<String>
     private let canPersist: Bool
 
-    init(authorityRoots: [RepoRoot], fileURL: URL? = nil) {
+    init(authorityRoots: [RepoRoot], fileURL: URL? = nil, scratchDirectory: URL? = nil) {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
         let resolvedURL = fileURL ?? support.appendingPathComponent("PlanLoop Desktop/local-repositories.json")
@@ -176,6 +178,7 @@ final class LocalRepositoryCatalog: ObservableObject {
         }
         let merged = Self.merging(stored: stored ?? [], authorityRoots: authorityRoots)
         self.fileURL = resolvedURL
+        self.scratchDirectory = scratchDirectory ?? FileManager.default.temporaryDirectory
         self.items = merged
         self.selectedID = merged.first?.id
         self.authorityRootPaths = Set(authorityRoots.map { Self.normalized($0.path) })
@@ -277,6 +280,7 @@ final class LocalRepositoryCatalog: ObservableObject {
 
     func rescan() {
         let entries = items
+        let scratchDirectory = scratchDirectory
         let generation = UUID()
         scanGeneration = generation
         guard !entries.isEmpty else { isScanning = false; return }
@@ -287,7 +291,7 @@ final class LocalRepositoryCatalog: ObservableObject {
                 var iterator = entries.makeIterator()
                 for _ in 0..<min(4, entries.count) {
                     guard let entry = iterator.next() else { break }
-                    group.addTask { (entry.id, entry.path, LocalRepositoryInspector.inspect(path: entry.path)) }
+                    group.addTask { (entry.id, entry.path, LocalRepositoryInspector.inspect(path: entry.path, scratchDirectory: scratchDirectory)) }
                 }
                 while let (id, path, inspection) = await group.next() {
                     guard let self, self.scanGeneration == generation else { group.cancelAll(); return }
@@ -299,7 +303,7 @@ final class LocalRepositoryCatalog: ObservableObject {
                         }
                     }
                     if let entry = iterator.next() {
-                        group.addTask { (entry.id, entry.path, LocalRepositoryInspector.inspect(path: entry.path)) }
+                        group.addTask { (entry.id, entry.path, LocalRepositoryInspector.inspect(path: entry.path, scratchDirectory: scratchDirectory)) }
                     }
                 }
                 guard let self, self.scanGeneration == generation else { return }

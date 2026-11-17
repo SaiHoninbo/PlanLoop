@@ -12,6 +12,8 @@ extension DesktopAppearance {
 
 struct DesktopPreferencesView: View {
     @ObservedObject private var preferences: DesktopPreferences
+    @ObservedObject private var localRepositories: LocalRepositoryCatalog
+    @State private var localConnectionExpanded = false
     let hudEnabled: Bool
     let hudPosition: DesktopHUDPosition
     let onSetHUDEnabled: (Bool) -> Void
@@ -26,9 +28,11 @@ struct DesktopPreferencesView: View {
         onSetHUDEnabled: @escaping (Bool) -> Void,
         onSetHUDPosition: @escaping (DesktopHUDPosition) -> Void,
         onOpenCloud: @escaping () -> Void,
+        localRepositories: LocalRepositoryCatalog,
         versionText: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "未提供",
     ) {
         _preferences = ObservedObject(wrappedValue: preferences)
+        _localRepositories = ObservedObject(wrappedValue: localRepositories)
         self.hudEnabled = hudEnabled
         self.hudPosition = hudPosition
         self.onSetHUDEnabled = onSetHUDEnabled
@@ -131,6 +135,41 @@ struct DesktopPreferencesView: View {
                         .pickerStyle(.segmented)
                         .frame(minWidth: 250, maxWidth: 330)
                         .accessibilityIdentifier("planloop.settings.appearance")
+                    }
+                }
+
+                DesktopPreferenceCard(icon: "externaldrive", title: "本機連線", subtitle: "Local Connection") {
+                    DisclosureGroup("本機目錄", isExpanded: $localConnectionExpanded) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("目錄僅供本機顯示，雲端綁定及權限不會因此改變。")
+                                .font(.caption).foregroundStyle(.secondary)
+                            if localRepositories.items.isEmpty {
+                                Text("尚未選擇本機目錄").font(.callout).foregroundStyle(.secondary)
+                            } else {
+                                ForEach(localRepositories.items) { item in
+                                    HStack {
+                                        Text(item.displayAlias).font(.callout.weight(.medium))
+                                        Text(item.path).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                        Spacer()
+                                        Text(localRepositories.status(for: item).title)
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                            HStack {
+                                Button("選擇目錄") { localRepositories.addFolders() }
+                                Button("重新檢查") { localRepositories.rescan() }
+                                    .disabled(localRepositories.isScanning || localRepositories.items.isEmpty)
+                            }
+                            if !localRepositories.notice.isEmpty {
+                                Text(localRepositories.notice).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(.top, 8)
+                    }
+                    .accessibilityIdentifier("planloop.settings.local-connection")
+                    .onChange(of: localConnectionExpanded) { _, expanded in
+                        if expanded { localRepositories.scanInitiallyIfNeeded() }
                     }
                 }
 

@@ -5,10 +5,15 @@ struct AccountTabView: View {
     @ObservedObject var store: DesktopStore
     @ObservedObject var usageProjection: CodexUsageProjectionProvider
     @ObservedObject private var identityService: DesktopIdentityLifecycleService
+    let onOpenCloud: () -> Void
+    let isIsolatedUIValidation: Bool
 
-    init(store: DesktopStore, usageProjection: CodexUsageProjectionProvider) {
+    init(store: DesktopStore, usageProjection: CodexUsageProjectionProvider, onOpenCloud: @escaping () -> Void,
+         isIsolatedUIValidation: Bool = false) {
         self.store = store
         self.usageProjection = usageProjection
+        self.onOpenCloud = onOpenCloud
+        self.isIsolatedUIValidation = isIsolatedUIValidation
         _identityService = ObservedObject(wrappedValue: store.identityLifecycleService)
     }
 
@@ -19,12 +24,20 @@ struct AccountTabView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                DesktopPageHeading(
-                    title: "帳號",
-                    english: "Account",
-                    subtitle: "管理身分、連線與帳號切換",
-                    symbol: "person.crop.circle",
-                )
+                HStack(alignment: .top) {
+                    DesktopPageHeading(
+                        title: "帳號",
+                        english: "Account",
+                        subtitle: "查看身分、方案與連線狀態",
+                        symbol: "person.crop.circle",
+                    )
+                    Spacer()
+                    Button(action: onOpenCloud) {
+                        Label("前往 PlanLoop Cloud", systemImage: "arrow.up.right.square")
+                    }
+                    .disabled(isIsolatedUIValidation)
+                    .accessibilityIdentifier("planloop.account.open-cloud")
+                }
 
                 DesktopCard {
                     VStack(alignment: .leading, spacing: 16) {
@@ -101,8 +114,10 @@ struct AccountTabView: View {
                     ) {
                         if identityService.snapshot.state == .active {
                             Button("登出並停止", role: .destructive) { store.signOutIdentity() }
+                                .disabled(isIsolatedUIValidation)
                         } else {
                             Button("登入") { store.startIdentityLifecycle() }
+                                .disabled(isIsolatedUIValidation)
                         }
                     }
                     AccountConnectionCard(
@@ -111,6 +126,7 @@ struct AccountTabView: View {
                         isReady: store.mcpCompatibilityState.connectorSync == .current,
                     ) {
                         Button("開啟 ChatGPT", action: store.openGPTWebSettings)
+                            .disabled(isIsolatedUIValidation)
                     }
                     AccountConnectionCard(
                         icon: "laptopcomputer", title: "此 Mac", subtitle: "This Mac",
@@ -119,7 +135,7 @@ struct AccountTabView: View {
                     ) {
                         if identityService.hasPendingEnrollmentApproval {
                             Button("核准此 Mac") { store.approvePendingEnrollment() }
-                                .disabled(identityService.isApprovingPendingEnrollment)
+                                .disabled(identityService.isApprovingPendingEnrollment || isIsolatedUIValidation)
                         }
                     }
                 }

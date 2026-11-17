@@ -1,5 +1,6 @@
 import AppKit
 import CodexUsageStatusCore
+import Darwin
 import Foundation
 import SwiftUI
 
@@ -31,6 +32,7 @@ struct PlanLoopDesktopApp: App {
     @StateObject private var usageProjection: CodexUsageProjectionProvider
     @StateObject private var preferences: DesktopPreferences
     @StateObject private var localRepositories: LocalRepositoryCatalog
+    private let isIsolatedUIValidation: Bool
 
     init() {
         let runtimeLaunchMode = DesktopRuntimeLaunchMode.from(arguments: ProcessInfo.processInfo.arguments)
@@ -43,9 +45,16 @@ struct PlanLoopDesktopApp: App {
         } catch {
             fatalError("The requested local UI validation profile is not safe.")
         }
+        isIsolatedUIValidation = profile != nil
         let preferences: any DesktopPreferenceStorage = profile == nil
             ? UserDefaults.standard : VolatileDesktopPreferences()
-        let desktopPreferences = DesktopPreferences(storage: preferences)
+        let loginItemManager: (any DesktopLoginItemManaging)? = profile == nil ? nil : IsolatedDesktopLoginItemManager()
+        let notificationCenter: (any DesktopNotificationCenterManaging)? = profile == nil ? nil : IsolatedDesktopNotificationCenter()
+        let desktopPreferences = DesktopPreferences(
+            storage: preferences,
+            loginItemManager: loginItemManager,
+            notificationCenter: notificationCenter,
+        )
         _preferences = StateObject(wrappedValue: desktopPreferences)
         let store = DesktopStore(
             tunnelService: profile.map {
@@ -74,14 +83,17 @@ struct PlanLoopDesktopApp: App {
         let localRepositories = LocalRepositoryCatalog(
             authorityRoots: store.configuration.roots,
             fileURL: profile?.file("local-repositories.json"),
+            scratchDirectory: profile?.directory,
         )
         _localRepositories = StateObject(wrappedValue: localRepositories)
         let quotaSource = CodexUsageAccountQuotaBridgeClient(
-            socketURL: CodexUsageAccountQuotaBridgePaths.production(),
+            socketURL: profile?.file("account-quota.sock") ?? CodexUsageAccountQuotaBridgePaths.production(),
         )
         let usageProjection = CodexUsageProjectionProvider(
-            rootURL: CodexUsageProjectionProvider.resolvedObservationRoot(),
+            rootURL: profile?.directory.appendingPathComponent("codex-observation", isDirectory: true)
+                ?? CodexUsageProjectionProvider.resolvedObservationRoot(),
             cursorURL: profile?.file("observer-cursor.json") ?? DesktopUsageObserverCursorLocation.production(),
+            localLedgerURL: profile?.file("token-usage-ledger.json"),
             accountQuotaSource: quotaSource,
         )
         _usageProjection = StateObject(wrappedValue: usageProjection)
@@ -120,6 +132,7 @@ struct PlanLoopDesktopApp: App {
                 usageProjection: usageProjection,
                 preferences: preferences,
                 localRepositories: localRepositories,
+                isIsolatedUIValidation: isIsolatedUIValidation,
             )
         } label: {
             DesktopLogo(size: 22)
@@ -133,6 +146,21 @@ struct PlanLoopDesktopApp: App {
 @main
 struct PlanLoopDesktopLauncher {
     static func main() {
+        do {
+            _ = try DesktopUIValidationProfile.validateLaunch(
+                bundleURL: Bundle.main.bundleURL,
+                isValidationOnlyBundle: Bundle.main.url(
+                    forResource: DesktopUIValidationProfile.validationOnlyMarker,
+                    withExtension: "marker",
+                ) != nil,
+                environment: ProcessInfo.processInfo.environment,
+                mode: DesktopRuntimeLaunchMode.from(arguments: ProcessInfo.processInfo.arguments),
+            )
+        } catch {
+            let message = "PlanLoop validation bundle requires a private isolated profile and No-Poll mode.\n"
+            FileHandle.standardError.write(Data(message.utf8))
+            Darwin.exit(78)
+        }
         PlanLoopDesktopApp.main()
     }
 }

@@ -6,6 +6,14 @@ import Testing
 @Suite
 struct DesktopPreferencesTests {
     @Test
+    func newInstallDefaultsToDarkWithoutWritingAUserPreference() {
+        let storage = MemoryPreferenceStorage()
+        let preferences = DesktopPreferences(storage: storage, loginItemManager: FakeLoginItemManager(status: .disabled))
+        #expect(preferences.appearance == .dark)
+        #expect(storage.writes.isEmpty)
+    }
+
+    @Test
     func defaultsDoNotWriteAndInvalidAppearanceFallsBackToSystem() {
         let storage = MemoryPreferenceStorage(values: [
             "planloop.desktop.preference.appearance": "unknown-value",

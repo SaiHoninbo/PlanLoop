@@ -5,7 +5,6 @@ struct DesktopOverviewView: View {
     @ObservedObject var store: DesktopStore
     @ObservedObject var usageProjection: CodexUsageProjectionProvider
     @ObservedObject var hudController: PlanLoopFloatingHUDController
-    @ObservedObject var localRepositories: LocalRepositoryCatalog
 
     private var usage: DesktopUsagePresentation {
         DesktopUsagePresentation(snapshot: usageProjection.snapshot.accountQuotaSnapshot)
@@ -47,7 +46,6 @@ struct DesktopOverviewView: View {
         if store.identityLifecycleService.snapshot.state == .failed || store.identityLifecycleService.snapshot.state == .revoked {
             messages.append("PlanLoop Cloud 需要重新連線")
         }
-        if localRepositories.attentionCount > 0 { messages.append("\(localRepositories.attentionCount) 個本地 Repo 待確認") }
         if store.pendingMaterialOperation != nil || store.pendingGenesisAdmission != nil {
             messages.append("有一項操作需要在 PlanLoop Cloud 處理")
         }
@@ -149,15 +147,12 @@ struct DesktopOverviewView: View {
                     }
                     DesktopCard {
                         VStack(alignment: .leading, spacing: 10) {
-                            Label("本地 Repo", systemImage: "externaldrive")
+                            Label("正在執行的工作", systemImage: "waveform.path")
                                 .font(.system(size: 15, weight: .semibold))
-                            HStack(spacing: 20) {
-                                Label("\(localRepositories.items.count) 已設定", systemImage: "checkmark.circle.fill")
-                                    .foregroundStyle(DesktopPalette.success)
-                                Label("\(localRepositories.attentionCount) 待確認", systemImage: "exclamationmark.circle.fill")
-                                    .foregroundStyle(DesktopPalette.warning)
-                            }
-                            .font(.callout.weight(.semibold))
+                            Text(DesktopOverviewWorkSummary.text(for: usageProjection.snapshot))
+                                .font(.callout.weight(.semibold))
+                            Text("個別對話詳情請查看 HUD。")
+                                .font(.caption).foregroundStyle(DesktopPalette.muted)
                         }
                         .padding(16)
                     }
@@ -166,6 +161,22 @@ struct DesktopOverviewView: View {
             .padding(20)
         }
         .accessibilityIdentifier("planloop.overview")
+    }
+}
+
+enum DesktopOverviewWorkSummary {
+    static func text(for snapshot: CodexUsageProjectionSnapshot) -> String {
+        switch snapshot.availability {
+        case .checking: return "正在讀取 Codex 工作階段"
+        case .unavailable: return "工作階段來源尚未確認"
+        case .available:
+            let current = snapshot.trackedSessions.filter { $0.completedAt == nil }
+            let knownStates: Set<String> = ["執行中", "等待中", "工具執行中"]
+            guard current.allSatisfy({ knownStates.contains($0.state) }) else {
+                return "部分工作階段的狀態尚未確認"
+            }
+            return current.isEmpty ? "目前沒有進行中的工作" : "\(current.count) 個工作階段進行中"
+        }
     }
 }
 

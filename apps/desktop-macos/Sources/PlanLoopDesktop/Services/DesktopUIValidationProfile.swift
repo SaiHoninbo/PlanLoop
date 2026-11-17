@@ -6,7 +6,39 @@ import Foundation
 /// It is available only with the existing No-Poll validation launch mode.
 struct DesktopUIValidationProfile: Equatable {
     static let environmentKey = "PLANLOOP_UI_VALIDATION_DIRECTORY"
+    static let validationOnlyMarker = "planloop-ui-validation-only"
     let directory: URL
+
+    /// A temporary or explicitly marked acceptance bundle must never fall
+    /// back to the user's normal Desktop state when a UI tool relaunches it
+    /// without its original arguments or environment. This check is performed
+    /// before SwiftUI constructs any stores or starts any services.
+    static func validateLaunch(
+        bundleURL: URL,
+        isValidationOnlyBundle: Bool,
+        environment: [String: String],
+        mode: DesktopRuntimeLaunchMode,
+        temporaryDirectory: URL = FileManager.default.temporaryDirectory,
+    ) throws -> Self? {
+        let profile = try resolve(environment: environment, mode: mode)
+        let bundle = bundleURL.standardizedFileURL
+        let bundlePaths = [bundle.path, bundle.resolvingSymlinksInPath().path]
+        // Foundation can canonicalize /private/tmp to /tmp even when a
+        // not-yet-existing child keeps its original spelling. Compare both.
+        let temporaryPaths = ["/private/tmp", "/tmp"] + [temporaryDirectory].flatMap { root -> [String] in
+            let normalized = root.standardizedFileURL
+            return [normalized.path, normalized.resolvingSymlinksInPath().path]
+        }
+        let isTemporaryBundle = bundlePaths.contains { path in
+            temporaryPaths.contains { root in
+                path == root || path.hasPrefix(root.hasSuffix("/") ? root : root + "/")
+            }
+        }
+        guard !isValidationOnlyBundle && !isTemporaryBundle || profile != nil else {
+            throw ValidationError.isolatedProfileRequired
+        }
+        return profile
+    }
 
     static func resolve(
         environment: [String: String],
@@ -36,6 +68,7 @@ struct DesktopUIValidationProfile: Equatable {
     enum ValidationError: Error {
         case noPollRequired
         case insecureDirectory
+        case isolatedProfileRequired
     }
 }
 
@@ -44,4 +77,22 @@ final class VolatileDesktopPreferences: DesktopPreferenceStorage {
 
     func object(forKey key: String) -> Any? { values[key] }
     func set(_ value: Any?, forKey key: String) { values[key] = value }
+}
+
+/// UI acceptance must not register persistent login items or request/emit
+/// operating-system notifications, even if a test clicks those controls.
+@MainActor
+struct IsolatedDesktopLoginItemManager: DesktopLoginItemManaging {
+    var status: DesktopLoginItemStatus { .unavailable }
+    func setEnabled(_ enabled: Bool) throws { throw DesktopLoginItemError.temporaryBundle }
+    func openSystemSettings() {}
+}
+
+@MainActor
+struct IsolatedDesktopNotificationCenter: DesktopNotificationCenterManaging {
+    func authorizationStatus() async -> DesktopNotificationAuthorization { .unavailable }
+    func requestAuthorization() async throws { throw DesktopNotificationError.unavailable }
+    func postSessionCompletion(_ session: DesktopCompletedSessionNotice) async throws {
+        throw DesktopNotificationError.unavailable
+    }
 }
