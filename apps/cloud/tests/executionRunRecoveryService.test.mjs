@@ -68,7 +68,7 @@ function fixture(overrides = {}) {
       goalVersionId, goalVersion: 4, branch: "main", authorityRevision: 7,
     },
     intent: { id: intentId, organizationId, workspaceId, goalId, currentRevision: 3, currentState: "INTENT_READY" },
-    intentRevision: { id: intentRevisionId, intentId, revision: 3 },
+    intentRevision: { id: intentRevisionId, intentId, revisionNumber: 3 },
     goal: { id: goalId, organizationId, workspaceId, status: "ACTIVE" },
     goalVersion: { id: goalVersionId, organizationId, workspaceId, goalId, version: 4, status: "ACTIVE" },
     scopeApproval: {
@@ -158,4 +158,11 @@ test("rejects an updated Intent revision or non-RUNNING Job instead of creating 
   const terminalJob = fixture();
   terminalJob.job.status = "COMPLETED";
   assert.equal(buildExecutionRunRecoveryReadback(terminalJob).code, "RECOVERY_JOB_NOT_RUNNING_OR_UNBOUND");
+});
+
+test("does not accept a synthetic revision field instead of the persisted revisionNumber", () => {
+  const input = fixture();
+  delete input.intentRevision.revisionNumber;
+  input.intentRevision.revision = input.intent.currentRevision;
+  assert.equal(buildExecutionRunRecoveryReadback(input).code, "RECOVERY_INTENT_REVISION_STALE");
 });

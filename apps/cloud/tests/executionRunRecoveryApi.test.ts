@@ -1,4 +1,5 @@
 import { createSecretKey } from "node:crypto";
+import { Prisma, type EngineeringIntentRevision } from "@prisma/client";
 import { describe, expect, it } from "vitest";
 import {
   canonicalizeApprovedRelativePaths,
@@ -127,6 +128,9 @@ async function makeFixture(options: { sessionId?: string; jobStatus?: string; le
     planVersionId, planPayload, planDigest, scopeVersion: 1, allowedRelativePaths: paths, scopeDigest,
     status: "ACTIVE", approvedByUserId: userId,
   };
+  const persistedIntentRevision = {
+    id: intentRevisionId, intentId, revisionNumber: 3,
+  } satisfies Pick<EngineeringIntentRevision, "id" | "intentId" | "revisionNumber">;
   const prisma = {
     engineeringExecutionJob: { findUnique: async ({ where }: any) => where.id === jobId ? job : null },
     goalRepoBinding: { findUnique: async () => ({
@@ -134,7 +138,7 @@ async function makeFixture(options: { sessionId?: string; jobStatus?: string; le
       goalId, goalVersionId, goalVersion: 4, branch: "main", authorityRevision: 7,
     }) },
     engineeringIntent: { findUnique: async () => ({ id: intentId, organizationId, workspaceId, goalId, currentRevision: 3, currentState: "INTENT_READY" }) },
-    engineeringIntentRevision: { findUnique: async () => ({ id: intentRevisionId, intentId, revision: 3 }) },
+    engineeringIntentRevision: { findUnique: async () => persistedIntentRevision },
     goal: { findUnique: async () => ({ id: goalId, organizationId, workspaceId, status: "ACTIVE" }) },
     goalVersion: { findUnique: async () => ({ id: goalVersionId, organizationId, workspaceId, goalId, version: 4, status: "ACTIVE" }) },
     executionScopeApprovalVersion: {
@@ -157,6 +161,12 @@ async function makeFixture(options: { sessionId?: string; jobStatus?: string; le
 }
 
 describe("original RUNNING execution recovery readback API", () => {
+  it("uses the generated Prisma revisionNumber field", () => {
+    const model = Prisma.dmmf.datamodel.models.find(candidate => candidate.name === "EngineeringIntentRevision");
+    expect(model?.fields.map(field => field.name)).toContain("revisionNumber");
+    expect(model?.fields.map(field => field.name)).not.toContain("revision");
+  });
+
   it("returns the original admission receipt and current lease without mutating custody", async () => {
     const fixture = await makeFixture();
     const before = await fixture.ledger.listEvents({ organizationId, workspaceId, repositoryBindingId });

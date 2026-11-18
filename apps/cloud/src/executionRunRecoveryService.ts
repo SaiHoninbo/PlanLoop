@@ -39,7 +39,7 @@ export interface ExecutionRunRecoverySnapshot {
     goalId: string; goalVersionId: string; goalVersion: number; branch: string; authorityRevision: number;
   };
   intent: { id: string; organizationId: string; workspaceId: string; goalId: string | null; currentRevision: number; currentState: string };
-  intentRevision: { id: string; intentId: string; revision: number };
+  intentRevision: { id: string; intentId: string; revisionNumber: number };
   goal: { id: string; organizationId: string; workspaceId: string; status: string };
   goalVersion: { id: string; organizationId: string; workspaceId: string; goalId: string; version: number; status: string };
   scopeApproval: {
@@ -140,7 +140,7 @@ export function buildExecutionRunRecoveryReadback(snapshot: ExecutionRunRecovery
     || session.currentGoalRepoBindingId !== binding.id || binding.branch !== job.repositoryObservationBranch) return fail("RECOVERY_REPOSITORY_BINDING_MISMATCH");
   if (intent.id !== job.intentId || intent.organizationId !== job.organizationId || intent.workspaceId !== job.workspaceId
     || intent.goalId !== job.goalId || intent.currentState !== "INTENT_READY" || intentRevision.id !== job.intentRevisionId
-    || intentRevision.intentId !== intent.id || intentRevision.revision !== intent.currentRevision) return fail("RECOVERY_INTENT_REVISION_STALE");
+    || intentRevision.intentId !== intent.id || intentRevision.revisionNumber !== intent.currentRevision) return fail("RECOVERY_INTENT_REVISION_STALE");
   if (goal.id !== job.goalId || goal.organizationId !== job.organizationId || goal.workspaceId !== job.workspaceId || goal.status !== "ACTIVE"
     || goalVersion.id !== job.goalVersionId || goalVersion.goalId !== goal.id || goalVersion.organizationId !== goal.organizationId
     || goalVersion.workspaceId !== goal.workspaceId || goalVersion.status !== "ACTIVE" || goalVersion.version !== binding.goalVersion) {
