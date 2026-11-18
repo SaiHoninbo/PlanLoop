@@ -1,12 +1,18 @@
 import { createHash, randomUUID } from "node:crypto";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { Prisma, PrismaClient } from "@prisma/client";
+import {
+  canonicalGoalVersionBytes, computeWriterLeaseDigest, createGoalContinuationSuccessorIntentV3,
+  createGoalContinuationSuccessorLineageV1, engineeringIntentDigest, engineeringIntentToGoalContractPayloadV2,
+  goalContinuationSuccessorAuthorizationDigestV1, parseEngineeringIntentV3,
+} from "@planloop/shared-contracts";
 import { buildCloudApp } from "../src/app.js";
 import { InMemoryProviderCandidateStore, type ValidatedCloudIdentity } from "../src/providerBinding.js";
 import { PrismaControlPlaneStore } from "../src/stores/prismaControlPlaneStore.js";
 import { PrismaDesktopConcurrencyStore } from "../src/stores/prismaDesktopConcurrencyStore.js";
 import { PrismaDeviceStore } from "../src/stores/prismaDeviceStore.js";
-import { PrismaWriterLeaseCustodyStore, issueWriterLeaseWithinLockedTransaction } from "../src/writerLeaseRecoveryService.js";
+import { InMemoryWriterLeaseCustodyStore, PrismaWriterLeaseCustodyStore, issueWriterLeaseWithinLockedTransaction,
+  recordWriterLeaseTerminal, releaseWriterLease } from "../src/writerLeaseRecoveryService.js";
 import { canonicalizeExecutionPlanPayload, executionPlanDigest, executionScopeDigest } from "../src/executionScopeApprovalService.js";
 import { createPrismaFixture } from "./helpers/prismaFixtures.js";
 import { createNativeApiTestRuntime, issueNativeApiTestBearer } from "./helpers/nativeApiAuthFixture.js";
@@ -124,6 +130,133 @@ async function createFixture(prisma: PrismaClient) {
   return { identity, jobId, runId, requestId, intentId, sessionId, bindingId, custodyScope };
 }
 
+/** Full, synthetic successor lineage persisted to a disposable PostgreSQL. */
+async function createSuccessorFixture(prisma: PrismaClient) {
+  const identity = await createPrismaFixture(prisma);
+  const { organizationId, workspaceId, membershipId, userId } = identity;
+  const deviceId = randomUUID(), repositoryId = randomUUID(), sessionId = randomUUID();
+  const goalId = randomUUID(), goalVersionId = randomUUID(), bindingId = randomUUID();
+  const scopeId = randomUUID(), planVersionId = randomUUID();
+  const rootIntentId = `root-${randomUUID()}`, rootRevisionId = `revision-${randomUUID()}`;
+  const predecessorJobId = randomUUID(), predecessorRunId = randomUUID();
+  const predecessorLeaseId = randomUUID(), jobId = randomUUID(), runId = randomUUID(), requestId = randomUUID();
+  const started = Date.now(), expectedHead = "a".repeat(40), requestDigest = "b".repeat(64);
+  const terminalProofDigest = "c".repeat(64), candidateContentDigest = "d".repeat(64), changedPathsDigest = "e".repeat(64);
+  const paths = ["apps/cloud/src"];
+  const authorization = { contractVersion: 1 as const, mode: "SAME_GOAL_BOUNDED" as const,
+    expiresAt: new Date(started + 3_600_000).toISOString(), maxSuccessorJobs: 2,
+    allowedCapabilities: ["LOCAL_REPO_READONLY"] };
+  const root = parseEngineeringIntentV3({
+    kind: "planloop.engineering-intent", version: 3, intentId: rootIntentId, state: "INTENT_READY",
+    originalHumanIntentReference: "isolated-successor-recovery", problem: "A previous job finished.",
+    desiredOutcome: "Read the original successor run.", currentReality: "A successor holds a test lease.",
+    targetCapability: "Authenticated recovery readback.", engineeringDelta: "Read one existing run.",
+    requestedPaths: paths, nonGoals: [], acceptance: [{ criterionId: "recovery", description: "The same run is read.", required: true,
+      verification: { verifierId: "fixture", verifierVersion: "1", verifierPolicyVersion: "1", typedParameters: {},
+        expectedResult: { outcome: "PASS" }, freeFormCommand: false } }], assumptions: [], unresolvedMaterialDecisions: [], engineeringQuestions: [],
+    revisionIdentity: { revisionId: rootRevisionId, revisionNumber: 1, reason: "HUMAN_REQUIREMENT_CHANGED" },
+    semanticRequirements: [{ semanticId: "goal.scope", statement: "Remain in scope.", semanticClass: "INVARIANT", closureBlocking: true }],
+    successorExecutionV1: authorization,
+  });
+  const rootDigest = engineeringIntentDigest(root);
+  const goalContract = engineeringIntentToGoalContractPayloadV2(root);
+  const goalDigest = createHash("sha256").update(canonicalGoalVersionBytes(goalContract, 2)).digest("hex");
+  const plan = canonicalizeExecutionPlanPayload({ schema: "planloop.execution-plan", version: 2,
+    action: "Continue the authorized Goal", operationClass: "SOURCE_MUTATION", successorExecutionV1: authorization });
+  const planDigest = executionPlanDigest(plan.bytes);
+  const scopeDigest = executionScopeDigest({ organizationId, workspaceId, goalId, goalVersionId,
+    repositoryBindingId: bindingId, planVersionId, planDigest, scopeVersion: 1, allowedRelativePaths: paths });
+  const lineage = createGoalContinuationSuccessorLineageV1({
+    rootIntentId, rootIntentRevisionId: rootRevisionId, rootIntentPayloadDigest: rootDigest,
+    predecessorJobId, predecessorRunId, predecessorTerminalProofDigest: terminalProofDigest,
+    goalId, goalVersionId, goalVersionDigest: goalDigest, repositoryId, repositoryBindingId: bindingId,
+    authorityRevision: 1, executionScopeApprovalId: scopeId, scopeDigest,
+    authorizationDigest: goalContinuationSuccessorAuthorizationDigestV1(authorization), sourceGraphDigest: "f".repeat(64),
+    dispatchPlan: [{ laneId: "writer:goal", mode: "WRITER", strategyId: "strategy:writer", dependencies: [],
+      scope: paths, requiredCapabilities: ["LOCAL_REPO_READONLY"], materialGate: false }],
+  });
+  const child = createGoalContinuationSuccessorIntentV3(root, lineage);
+  const childDigest = engineeringIntentDigest(child);
+
+  await prisma.device.create({ data: { id: deviceId, organizationId, workspaceId, membershipId,
+    publicKeyPem: "isolated-successor-recovery", publicKeyHash: sha256(deviceId), status: "ACTIVE",
+    desktopLeaseExpiresAt: new Date(started + 3_600_000) } });
+  await prisma.logicalRepository.create({ data: { id: repositoryId, organizationId, workspaceId,
+    logicalKey: `successor-${repositoryId}`, displayName: "Isolated successor recovery", status: "ACTIVE",
+    normalizedRemoteIdentity: `https://example.test/${repositoryId}`, defaultBranch: "main" } });
+  await prisma.goal.create({ data: { id: goalId, organizationId, workspaceId,
+    codexGoalId: `successor-${goalId}`, createdByUserId: userId } });
+  await prisma.goalVersion.create({ data: { id: goalVersionId, organizationId, workspaceId, goalId, version: 1,
+    status: "ACTIVE", contractPayload: goalContract as unknown as Prisma.InputJsonValue, contractDigest: goalDigest,
+    contractSchemaVersion: 2, createdByUserId: userId } });
+  await prisma.controlSession.create({ data: { id: sessionId, organizationId, workspaceId, membershipId, deviceId,
+    projectRef: rootIntentId, repositoryId, activeGoalRef: rootIntentId, authorityRevision: 1, status: "ACTIVE" } });
+  await prisma.goalRepoBinding.create({ data: { id: bindingId, organizationId, workspaceId, sessionId, goalId,
+    goalVersionId, goalVersion: 1, legacyActiveGoalRef: rootIntentId, repositoryId,
+    canonicalRemoteIdentity: `https://example.test/${repositoryId}`, branch: "main", inheritedHead: expectedHead,
+    inheritedStatusDigest: "9".repeat(64), authorityRevision: 1, boundByUserId: userId } });
+  await prisma.controlSession.update({ where: { id: sessionId }, data: { currentGoalRepoBindingId: bindingId,
+    currentGoalRepoBindingOrganizationId: organizationId, currentGoalRepoBindingWorkspaceId: workspaceId } });
+  await prisma.executionScopeApprovalVersion.create({ data: { id: scopeId, organizationId, workspaceId, goalId,
+    goalVersionId, repositoryBindingId: bindingId, planVersionId, planPayload: plan.payload as Prisma.InputJsonValue,
+    planDigest, scopeVersion: 1, allowedRelativePaths: paths, scopeDigest, status: "ACTIVE", approvedByUserId: userId } });
+  for (const item of [root, child]) {
+    const digest = engineeringIntentDigest(item);
+    await prisma.engineeringIntent.create({ data: { id: item.intentId, organizationId, workspaceId, goalId,
+      currentRevision: 1, currentState: "INTENT_READY", frozenScopeDigest: digest, createdByUserId: userId } });
+    await prisma.engineeringIntentRevision.create({ data: { id: item.revisionIdentity.revisionId, intentId: item.intentId,
+      organizationId, workspaceId, revisionNumber: 1, payload: item as unknown as Prisma.InputJsonValue,
+      payloadDigest: digest, reason: "HUMAN_REQUIREMENT_CHANGED", recordedByUserId: userId } });
+  }
+
+  const predecessorLease = { contractVersion: 1 as const, messageType: "writer.lease" as const, leaseId: predecessorLeaseId,
+    ownerId: deviceId, repositoryBindingId: bindingId, executionRunId: predecessorRunId, scopeDigest, expectedHead,
+    allowedRelativePaths: paths, issuedAt: new Date(started - 10_000).toISOString(),
+    expiresAt: new Date(started + 60_000).toISOString(), renewBy: new Date(started + 50_000).toISOString(), epoch: 1, fencingToken: 1 };
+  const terminal = { terminalProofDigest, canonicalHead: expectedHead, changedPathsDigest, candidateContentDigest,
+    executionStatus: "completed" as const };
+  await prisma.engineeringExecutionJob.create({ data: { id: predecessorJobId, organizationId, workspaceId,
+    intentId: rootIntentId, intentRevisionId: rootRevisionId, goalId, goalVersionId, repositoryBindingId: bindingId,
+    repositoryId, targetDeviceId: deviceId, executionRunId: predecessorRunId, writerLeaseId: predecessorLeaseId,
+    repositoryObservationId: randomUUID(), repositoryObservationDigest: "6".repeat(64),
+    repositoryObservationHead: expectedHead, repositoryObservationBranch: "main",
+    claimedAt: new Date(started - 12_000), startedAt: new Date(started - 10_000),
+    status: "COMPLETED", terminalAt: new Date(started - 8_000), terminalResult: {
+      jobId: predecessorJobId, executionRunId: predecessorRunId, deviceId, repositoryId, repositoryBindingId: bindingId,
+      status: "COMPLETED", terminalProofDigest, candidateContentDigest, changedPathsDigest, finalHead: expectedHead,
+      changedPaths: ["apps/cloud/src/fixture.ts"], testSummary: "fixture", buildSummary: "fixture", failureReason: null,
+      evidenceReference: `writer-lease-release:${predecessorLeaseId}:${terminalProofDigest}`,
+      terminalAt: new Date(started - 8_000).toISOString(),
+    } } });
+  // Generate a valid predecessor release using the existing fixture custody
+  // service, then persist those exact audit events via the real Prisma store.
+  const seed = new InMemoryWriterLeaseCustodyStore();
+  seed.seedLease({ organizationId, workspaceId, lease: predecessorLease });
+  const lock = { organizationId, workspaceId, repositoryBindingId: bindingId, leaseId: predecessorLeaseId,
+    expectedEpoch: 1, expectedFencingToken: 1, expectedLeaseDigest: computeWriterLeaseDigest(predecessorLease) };
+  await recordWriterLeaseTerminal(seed, { ...lock, ...terminal, now: started - 8_000 });
+  const proofRequest = { ...lock, goalId, jobId: predecessorJobId, executionRunId: predecessorRunId,
+    terminalProofDigest, candidateContentDigest, integrationCustodyRevision: 1 };
+  seed.setIntegrationProofForTests({ organizationId, workspaceId, repositoryBindingId: bindingId, goalId,
+    jobId: predecessorJobId, executionRunId: predecessorRunId, writerLeaseId: predecessorLeaseId, writerEpoch: 1,
+    writerFencingToken: 1, terminalProofDigest, candidateContentDigest, custodyId: randomUUID(), revision: 1,
+    decisionDigest: "8".repeat(64), observedAt: new Date(started - 7_500).toISOString() });
+  await releaseWriterLease(seed, { ...lock, ...terminal, integrationProofRequest: proofRequest, now: started - 7_000 });
+  const custody = new PrismaWriterLeaseCustodyStore(prisma);
+  const custodyScope = { organizationId, workspaceId, repositoryBindingId: bindingId, actorUserId: userId };
+  for (const event of await seed.listEvents(custodyScope)) await custody.appendEvent(event);
+  const issued = await custody.withScopeLock(custodyScope, locked => issueWriterLeaseWithinLockedTransaction(locked, {
+    ...custodyScope, actorUserId: userId, deviceId, executionRunId: runId, expectedHead, allowedRelativePaths: paths,
+    scopeApprovalId: scopeId, scopeDigest, requestId, requestDigest, sessionId, now: started, leaseTtlMs: 120_000 }));
+  await prisma.engineeringExecutionJob.create({ data: { id: jobId, organizationId, workspaceId, intentId: child.intentId,
+    intentRevisionId: child.revisionIdentity.revisionId, goalId, goalVersionId, repositoryBindingId: bindingId,
+    repositoryId, targetDeviceId: deviceId, executionRunId: runId, status: "RUNNING", repositoryObservationId: requestId,
+    repositoryObservationDigest: requestDigest, repositoryObservationHead: expectedHead, repositoryObservationBranch: "main",
+    writerLeaseId: issued.lease.leaseId, claimedAt: new Date(started), startedAt: new Date(started) } });
+  return { identity, jobId, runId, sessionId, bindingId, childIntentId: child.intentId, rootIntentId, goalVersionId,
+    issuedLease: issued.lease, custodyScope };
+}
+
 describe.skipIf(!databaseUrl)("PostgreSQL recovery readback persistence", () => {
   afterAll(async () => { await Promise.all(clients.map(prisma => prisma.$disconnect())); });
 
@@ -182,6 +315,65 @@ describe.skipIf(!databaseUrl)("PostgreSQL recovery readback persistence", () => 
       expect(stale.json()).toEqual({ error: "RECOVERY_INTENT_REVISION_STALE" });
       expect(await custody.listEvents(f.custodyScope)).toEqual(before);
     } finally {
+      await app.close();
+    }
+  });
+
+  it("recovers a persisted successor with real lineage and fencing, rejecting forged roots and expired authority", async () => {
+    const writer = client();
+    const f = await createSuccessorFixture(writer);
+    await writer.$disconnect();
+    const reader = client();
+    const custody = new PrismaWriterLeaseCustodyStore(reader);
+    const app = buildCloudApp({
+      nativeHumanAuth: createNativeApiTestRuntime(f.identity.organizationId, { userId: f.identity.userId, membershipId: f.identity.membershipId }),
+      providerStore: new InMemoryProviderCandidateStore([]), deviceStore: new PrismaDeviceStore(reader),
+      controlPlaneStore: new PrismaControlPlaneStore(reader), desktopConcurrencyStore: new PrismaDesktopConcurrencyStore(reader),
+      engineeringIntentPrisma: reader, writerLeaseCustody: custody,
+      resolveMembership: async (validated: ValidatedCloudIdentity, workspaceId: string) => {
+        if (validated.organizationId !== f.identity.organizationId || validated.claims.pl_user !== f.identity.userId
+          || validated.claims.pl_membership !== f.identity.membershipId) return { membershipActive: false };
+        const membership = await reader.membership.findUnique({ where: { id_workspaceId: { id: f.identity.membershipId, workspaceId } } });
+        return { membershipActive: membership?.status === "ACTIVE", membershipId: membership?.id, userId: membership?.userId, role: "workspace_member" };
+      },
+    } as any);
+    try {
+      const token = await issueNativeApiTestBearer(f.identity.organizationId, f.identity.userId, { membershipId: f.identity.membershipId });
+      const url = `/v1/engineering-execution-jobs/${f.jobId}/recovery-readback?workspaceId=${f.identity.workspaceId}&sessionId=${f.sessionId}&executionRunId=${f.runId}`;
+      const before = await custody.listEvents(f.custodyScope);
+      const jobCountBefore = await reader.engineeringExecutionJob.count({ where: { repositoryBindingId: f.bindingId } });
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const response = await app.inject({ method: "GET", url, headers: { authorization: `Bearer ${token}` } });
+        expect(response.statusCode, response.body).toBe(200);
+        expect(response.json()).toMatchObject({ executionAuthority: false, automaticContinuation: false,
+          noRunOrLeaseCreated: true, job: { jobId: f.jobId, intentId: f.childIntentId, executionRunId: f.runId } });
+      }
+      expect(await custody.listEvents(f.custodyScope)).toEqual(before);
+      expect(await reader.engineeringExecutionJob.count({ where: { repositoryBindingId: f.bindingId } })).toBe(jobCountBefore);
+      const forged = await app.inject({ method: "GET", url: `${url}&verifiedSuccessorRootIntentId=${f.rootIntentId}`,
+        headers: { authorization: `Bearer ${token}` } });
+      expect(forged.statusCode).toBe(400);
+
+      await reader.controlSession.update({ where: { id: f.sessionId }, data: { projectRef: "foreign-root" } });
+      const crossRoot = await app.inject({ method: "GET", url, headers: { authorization: `Bearer ${token}` } });
+      expect(crossRoot.statusCode).toBe(409);
+      expect(crossRoot.json()).toEqual({ error: "RECOVERY_SESSION_BINDING_MISMATCH" });
+      await reader.controlSession.update({ where: { id: f.sessionId }, data: { projectRef: f.rootIntentId } });
+
+      const version = await reader.goalVersion.findUniqueOrThrow({ where: { id: f.goalVersionId } });
+      await reader.goalVersion.update({ where: { id: f.goalVersionId }, data: { contractDigest: "7".repeat(64) } });
+      const staleVersion = await app.inject({ method: "GET", url, headers: { authorization: `Bearer ${token}` } });
+      expect(staleVersion.statusCode).toBe(409);
+      await reader.goalVersion.update({ where: { id: f.goalVersionId }, data: { contractDigest: version.contractDigest } });
+
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date(Date.parse(f.issuedLease.expiresAt) + 1));
+      const laterToken = await issueNativeApiTestBearer(f.identity.organizationId, f.identity.userId, { membershipId: f.identity.membershipId });
+      const expired = await app.inject({ method: "GET", url, headers: { authorization: `Bearer ${laterToken}` } });
+      expect(expired.statusCode).toBe(409);
+      expect(await custody.listEvents(f.custodyScope)).toEqual(before);
+    } finally {
+      vi.useRealTimers();
       await app.close();
     }
   });
