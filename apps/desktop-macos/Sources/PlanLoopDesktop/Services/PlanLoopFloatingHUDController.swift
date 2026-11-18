@@ -689,7 +689,7 @@ struct PlanLoopFloatingHUDView: View {
 
     private var accountSummary: some View {
         HStack(spacing: 7) {
-            compactChip("帳號", usage.account)
+            compactChip("來源帳號（未核對）", usage.account)
             compactChip("方案", usage.plan)
             Spacer(minLength: 2)
             Text("v\(appVersion)")

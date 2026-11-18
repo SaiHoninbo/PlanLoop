@@ -481,7 +481,7 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
             tokenRateRetentionSeconds: 60,
             accountQuotaSnapshot: accountQuota
         )
-        let projection = PlanLoopHUDUsageProjection.project(snapshot)
+        let projection = PlanLoopHUDUsageProjection.project(snapshot, now: accountQuota.observedAt!)
 
         XCTAssertEqual(projection.rollingQuota.displayText, "0%")
         XCTAssertEqual(projection.resetTickets.displayText, "Not proven")
@@ -504,6 +504,39 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
         XCTAssertFalse(fieldNames.contains { name in
             ["token", "cookie", "secret", "auth", "keychain", "header"].contains { name.localizedCaseInsensitiveContains($0) }
         })
+    }
+
+    func testHUDRejectsStaleAndFutureQuotaObservationsFromAnAvailableSource() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        for observedAt in [now.addingTimeInterval(-121), now.addingTimeInterval(1)] {
+            let accountQuota = CodexUsageAccountQuotaSnapshot(
+                availability: .available, observedAt: observedAt, rollingQuotaPercent: 61, resetCredits: 2,
+            )
+            let snapshot = CodexUsageProjectionSnapshot(
+                availability: .available, trackedSessions: [], lastObservedAt: nil,
+                tokenRateRetentionSeconds: 60, accountQuotaSnapshot: accountQuota,
+            )
+            let projection = PlanLoopHUDUsageProjection.project(snapshot, now: now)
+            XCTAssertEqual(projection.accountQuotaAvailability, .unavailable)
+            XCTAssertTrue(projection.rollingQuota.displayText.hasPrefix("Unavailable"))
+            XCTAssertTrue(projection.resetTickets.displayText.hasPrefix("Unavailable"))
+        }
+    }
+
+    func testHUDStopsShowingNumbersAtResetAndCreditExpiry() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let accountQuota = CodexUsageAccountQuotaSnapshot(
+            availability: .available, observedAt: now, rollingQuotaPercent: 61,
+            resetAt: now, resetCredits: 2, resetCreditExpiry: now,
+        )
+        let snapshot = CodexUsageProjectionSnapshot(
+            availability: .available, trackedSessions: [], lastObservedAt: nil,
+            tokenRateRetentionSeconds: 60, accountQuotaSnapshot: accountQuota,
+        )
+        let projection = PlanLoopHUDUsageProjection.project(snapshot, now: now)
+        XCTAssertTrue(projection.rollingQuota.displayText.hasPrefix("Unavailable"))
+        XCTAssertTrue(projection.quotaReset.displayText.hasPrefix("Unavailable"))
+        XCTAssertTrue(projection.resetTickets.displayText.hasPrefix("Unavailable"))
     }
 
     func testDonorLocalMetricsAreProjectedAndObservedZeroRemainsZero() {

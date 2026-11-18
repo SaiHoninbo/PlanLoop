@@ -190,7 +190,7 @@ final class CodexUsageAccountQuotaBridgeTests: XCTestCase {
                 quotaWindowLabel: "7 天",
                 quotaRemainingDuration: "已重置",
             ),
-        ))
+        ), now: observedAt)
         guard case .available(let availableValue, _) = availableProjection.rollingQuota else {
             return XCTFail("An observed zero quota must remain available data.")
         }

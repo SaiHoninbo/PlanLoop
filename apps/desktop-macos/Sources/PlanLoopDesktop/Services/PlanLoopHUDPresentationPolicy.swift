@@ -312,9 +312,11 @@ struct PlanLoopHUDUsageProjection: Equatable, Sendable {
         let accountQuotaUnavailable: PlanLoopHUDEvidence<String> = .sourceUnavailable(
             lastObservation: accountQuotaLastObservation
         )
+        let quotaFresh = DesktopQuotaFreshness.isFresh(accountQuota, now: now)
         func projectAccountQuotaValue(_ value: String?) -> PlanLoopHUDEvidence<String> {
             switch accountQuota.availability {
             case .available:
+                guard quotaFresh else { return accountQuotaUnavailable }
                 guard let value, !value.isEmpty else { return .notProven }
                 return .available(value: value, observedAt: accountQuotaObservedAt)
             case .unavailable:
@@ -331,6 +333,8 @@ struct PlanLoopHUDUsageProjection: Equatable, Sendable {
             guard let expiry = dateValue(accountQuota.resetCreditExpiry) else { return countText }
             return "\(countText) · \(expiry)"
         }
+        let quotaBeforeReset = accountQuota.resetAt.map { $0 > now } ?? true
+        let creditsBeforeExpiry = accountQuota.resetCreditExpiry.map { $0 > now } ?? true
         let sessionNames = sessions.map(sessionName)
         let sessionSummary = sessions.isEmpty ? "0" : "\(sessions.count) · \(sessionNames.joined(separator: ", "))"
         let sessionSetEvidence: PlanLoopHUDEvidence<String> = switch snapshot.availability {
@@ -376,13 +380,13 @@ struct PlanLoopHUDUsageProjection: Equatable, Sendable {
             account: projectAccountQuotaValue(accountQuota.accountDisplayIdentity),
             plan: projectAccountQuotaValue(accountQuota.plan),
             appVersion: projectAccountQuotaValue(accountQuota.appVersion),
-            rollingQuota: projectAccountQuotaValue(accountQuota.rollingQuotaPercent.map { "\($0)%" }),
+            rollingQuota: quotaBeforeReset ? projectAccountQuotaValue(accountQuota.rollingQuotaPercent.map { "\($0)%" }) : accountQuotaUnavailable,
             quotaWindowLabel: projectAccountQuotaValue(accountQuota.quotaWindowLabel),
-            quotaRemaining: projectAccountQuotaValue(accountQuota.quotaRemainingDuration),
-            quotaReset: projectAccountQuotaValue(dateValue(accountQuota.resetAt)),
-            resetTickets: projectAccountQuotaValue(resetCreditSummary),
-            resetCreditExpiry: projectAccountQuotaValue(dateValue(accountQuota.resetCreditExpiry)),
-            accountQuotaAvailability: accountQuota.availability,
+            quotaRemaining: quotaBeforeReset ? projectAccountQuotaValue(accountQuota.quotaRemainingDuration) : accountQuotaUnavailable,
+            quotaReset: quotaBeforeReset ? projectAccountQuotaValue(dateValue(accountQuota.resetAt)) : accountQuotaUnavailable,
+            resetTickets: creditsBeforeExpiry ? projectAccountQuotaValue(resetCreditSummary) : accountQuotaUnavailable,
+            resetCreditExpiry: creditsBeforeExpiry ? projectAccountQuotaValue(dateValue(accountQuota.resetCreditExpiry)) : accountQuotaUnavailable,
+            accountQuotaAvailability: accountQuota.availability == .available && !quotaFresh ? .unavailable : accountQuota.availability,
             accountQuotaObservedAt: accountQuotaObservedAt,
             activeSessions: sessionSetEvidence,
             model: models.isEmpty ? (snapshot.availability == .unavailable ? unavailable : notProven)

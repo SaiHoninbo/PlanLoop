@@ -74,10 +74,14 @@ struct DesktopOverviewView: View {
                                 Text("Codex Usage").font(.caption).foregroundStyle(DesktopPalette.muted)
                             }
                             Spacer()
-                            Label("最後同步：\(usage.lastSync)", systemImage: "arrow.triangle.2.circlepath")
+                            Label("來源觀測：\(usage.lastSync)", systemImage: "arrow.triangle.2.circlepath")
                                 .font(.caption)
                                 .foregroundStyle(DesktopPalette.muted)
                         }
+
+                        Text("來源數據；帳號及個別額度更新時間尚未核對。")
+                            .font(.caption)
+                            .foregroundStyle(DesktopPalette.muted)
 
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             Text(usage.remaining).font(.system(size: 27, weight: .bold, design: .rounded))
