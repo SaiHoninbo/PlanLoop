@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   canonicalGoalVersionBytes,
   computeWriterLeaseDigest,
@@ -13,6 +13,9 @@ import {
 import { assertEngineeringExecutionJobAdmissionEligible, verifyGoalContinuationSuccessorJobLineageV1 } from "../src/engineeringExecutionJobService.js";
 import { createGoalContinuationSuccessorIntentJobInTransaction } from "../src/engineeringIntentService.js";
 import { canonicalizeExecutionPlanPayload, executionPlanDigest, executionScopeDigest } from "../src/executionScopeApprovalService.js";
+import { buildCloudApp } from "../src/app.js";
+import { InMemoryProviderCandidateStore } from "../src/providerBinding.js";
+import { createNativeApiTestRuntime, issueNativeApiTestBearer } from "./helpers/nativeApiAuthFixture.js";
 import {
   InMemoryWriterLeaseCustodyStore,
   issueWriterLeaseWithinLockedTransaction,
@@ -265,6 +268,107 @@ describe("successor Job lineage revalidation (in-memory fixture)", () => {
     const childAsRoot = { ...input.session, projectRef: running.intentId };
     await expect(verifyGoalContinuationSuccessorJobLineageV1({ ...input, job: running, session: childAsRoot }))
       .resolves.toBeNull();
+  });
+
+  it("reads a RUNNING successor through the API using the real lineage verifier without changing custody", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-08-27T00:31:00.000Z"));
+    let app: ReturnType<typeof buildCloudApp> | undefined;
+    try {
+      const f = await lineageFixture();
+      const original = f.input;
+      const organizationId = original.organizationId;
+      const workspaceId = original.workspaceId;
+      const actorUserId = f.producerInput.actorUserId;
+      const membershipId = f.producerInput.actorMembershipId;
+      const requestId = randomUUID();
+      const requestDigest = "9".repeat(64);
+      const issued = await issueWriterLeaseWithinLockedTransaction(original.writerLeaseCustody, {
+        organizationId, workspaceId, repositoryBindingId: original.binding.id, actorUserId,
+        deviceId: original.session.deviceId, expectedHead: "a".repeat(40),
+        allowedRelativePaths: f.scope.allowedRelativePaths, scopeApprovalId: f.scope.id,
+        scopeDigest: f.scope.scopeDigest, requestId, requestDigest, sessionId: original.session.id,
+        now: Date.now(),
+      });
+      const session = { ...original.session };
+      const binding = { ...original.binding, goalVersion: 1, branch: "main" };
+      const job = { ...original.job, status: "RUNNING", executionRunId: issued.lease.executionRunId,
+        writerLeaseId: issued.lease.leaseId, repositoryObservationId: requestId,
+        repositoryObservationDigest: requestDigest, repositoryObservationHead: issued.lease.expectedHead,
+        repositoryObservationBranch: "main" };
+      const scope = { ...f.scope, approvedByUserId: actorUserId };
+      const goalVersion = { ...f.goalVersion, version: 1 };
+      const custodyScope = { organizationId, workspaceId, repositoryBindingId: binding.id };
+      const ledger = original.writerLeaseCustody;
+      const auditRows = async () => (await ledger.listEvents(custodyScope)).map((event, index) => {
+        const schemaVersion = event.integrationProof !== undefined ? 7 : event.terminal?.candidateContentDigest !== undefined ? 6
+          : event.terminal?.testSummary !== undefined || event.terminal?.buildSummary !== undefined ? 5
+          : event.terminal?.executionStatus ? 4 : event.admission?.sessionId ? 3 : event.admission ? 2 : 1;
+        return { id: String(index), organizationId, resourceType: "WRITER_LEASE", resourceId: binding.id,
+          action: event.action, actorUserId: event.actorUserId, createdAt: new Date(event.occurredAt),
+          metadata: { schemaVersion, action: event.action, organizationId, workspaceId, repositoryBindingId: binding.id,
+            lease: event.lease, occurredAt: event.occurredAt, currentEpoch: event.currentEpoch,
+            currentFencingToken: event.currentFencingToken, recovery: event.recovery, terminal: event.terminal,
+            ...(event.admission ? { admission: event.admission } : {}),
+            ...(event.integrationProof ? { integrationProof: event.integrationProof } : {}) } };
+      });
+      const tx: any = {
+        ...original.tx,
+        controlSession: { findUnique: async () => session },
+        goalRepoBinding: { findUnique: async () => binding },
+        goalVersion: { findUnique: async () => goalVersion },
+        executionScopeApprovalVersion: { findUnique: async () => scope, findMany: async () => [{ id: scope.id }] },
+        engineeringExecutionJob: { findUnique: async ({ where }: any) => where.id === job.id ? job : f.predecessorJob },
+        auditEvent: { findMany: auditRows },
+      };
+      const prisma = { ...tx, $transaction: async (callback: (tx: any) => unknown) => callback(tx) };
+      app = buildCloudApp({
+        nativeHumanAuth: createNativeApiTestRuntime(organizationId, { userId: actorUserId, membershipId }),
+        providerStore: new InMemoryProviderCandidateStore([]),
+        deviceStore: { getDevice: async () => ({ id: session.deviceId, organizationId, workspaceId, membershipId, status: "ACTIVE" }) } as any,
+        controlPlaneStore: { getSession: async () => session } as any,
+        engineeringIntentPrisma: prisma as any,
+        writerLeaseCustody: ledger,
+        desktopConcurrencyStore: { listDevices: async () => [{ deviceId: session.deviceId, status: "ACTIVE", leaseActive: true }] } as any,
+        resolveMembership: async () => ({ membershipActive: true, membershipId, userId: actorUserId, role: "workspace_member" }),
+      } as any);
+      const token = await issueNativeApiTestBearer(organizationId, actorUserId, { membershipId });
+      const url = `/v1/engineering-execution-jobs/${job.id}/recovery-readback?workspaceId=${workspaceId}&sessionId=${session.id}&executionRunId=${job.executionRunId}`;
+      const before = await ledger.listEvents(custodyScope);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const response = await app.inject({ method: "GET", url, headers: { authorization: `Bearer ${token}` } });
+        expect(response.statusCode, response.body).toBe(200);
+        expect(response.json()).toMatchObject({ executionAuthority: false, automaticContinuation: false,
+          noRunOrLeaseCreated: true, job: { jobId: job.id, executionRunId: job.executionRunId } });
+      }
+      expect(await ledger.listEvents(custodyScope)).toEqual(before);
+
+      session.projectRef = "foreign-root";
+      const rejected = await app.inject({ method: "GET", url, headers: { authorization: `Bearer ${token}` } });
+      expect(rejected.statusCode).toBe(409);
+      expect(rejected.json()).toEqual({ error: "RECOVERY_SESSION_BINDING_MISMATCH" });
+      expect(await ledger.listEvents(custodyScope)).toEqual(before);
+
+      session.projectRef = original.session.projectRef;
+      const forged = await app.inject({ method: "GET", url: `${url}&verifiedSuccessorRootIntentId=${session.projectRef}`,
+        headers: { authorization: `Bearer ${token}` } });
+      expect(forged.statusCode).toBe(400);
+
+      const originalDigest = goalVersion.contractDigest;
+      goalVersion.contractDigest = "f".repeat(64);
+      const changedVersion = await app.inject({ method: "GET", url, headers: { authorization: `Bearer ${token}` } });
+      expect(changedVersion.statusCode).toBe(409);
+      goalVersion.contractDigest = originalDigest;
+
+      vi.setSystemTime(new Date(Date.parse(issued.lease.expiresAt) + 1));
+      const refreshedToken = await issueNativeApiTestBearer(organizationId, actorUserId, { membershipId });
+      const expired = await app.inject({ method: "GET", url, headers: { authorization: `Bearer ${refreshedToken}` } });
+      expect(expired.statusCode).toBe(409);
+      expect(await ledger.listEvents(custodyScope)).toEqual(before);
+    } finally {
+      await app?.close();
+      vi.useRealTimers();
+    }
   });
 
   it("rejects GoalVersion payload and digest changing together under the same version ID", async () => {
