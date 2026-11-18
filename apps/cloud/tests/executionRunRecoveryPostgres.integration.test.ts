@@ -170,6 +170,12 @@ describe.skipIf(!databaseUrl)("PostgreSQL recovery readback persistence", () => 
       const unauthorized = await app.inject({ method: "GET", url, headers: { authorization: `Bearer ${wrongActor}` } });
       expect(unauthorized.statusCode).toBe(403);
 
+      await reader.controlSession.update({ where: { id: f.sessionId }, data: { projectRef: "foreign-root" } });
+      const foreignRoot = await app.inject({ method: "GET", url, headers: { authorization: `Bearer ${token}` } });
+      expect(foreignRoot.statusCode).toBe(409);
+      expect(foreignRoot.json()).toEqual({ error: "RECOVERY_SESSION_BINDING_MISMATCH" });
+      await reader.controlSession.update({ where: { id: f.sessionId }, data: { projectRef: f.intentId } });
+
       await reader.engineeringIntent.update({ where: { id: f.intentId }, data: { currentRevision: 2 } });
       const stale = await app.inject({ method: "GET", url, headers: { authorization: `Bearer ${token}` } });
       expect(stale.statusCode).toBe(409);
