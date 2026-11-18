@@ -562,6 +562,8 @@ final class DesktopIdentityLifecycleService: ObservableObject {
     private var lastEngineeringWorkStatusReadback: EngineeringWorkStatusCloudReadback?
     private struct PendingExecutionAdmission {
         let ownerBindingId: String
+        let intentId: String
+        let jobId: String?
         let preparedRequest: PreparedExecutionAdmissionRequest
     }
     private var pendingExecutionAdmission: PendingExecutionAdmission?
@@ -794,7 +796,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
         }
         if let job {
-            guard job.intentId == configuration.projectRef,
+            guard job.matchesBoundRootIntent(configuration.projectRef),
                   job.deviceId == authority.deviceId,
                   authority.repositoryId == nil || job.repositoryId == authority.repositoryId,
                   authority.goalId == nil || job.goalId == authority.goalId,
@@ -819,6 +821,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
     func admitCurrentExecution(
         for ownerBinding: DesktopCompanionOwnerBinding,
         localObservation: EngineeringRepositoryObservation,
+        claimedJob: EngineeringExecutionJobClaim? = nil,
     ) async throws -> DesktopExecutionAdmissionReceipt {
         func ownerMatches(_ authority: DesktopIdentityAuthority) -> Bool {
             authority.deviceId == ownerBinding.deviceId
@@ -850,12 +853,30 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
         }
 
+        if let claimedJob {
+            guard DesktopAutomaticExecutionDispatchPolicy.matches(
+                job: claimedJob,
+                ownerBinding: ownerBinding,
+                authority: authority,
+                intentId: configuration.projectRef,
+            ) else {
+                throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+            }
+        }
+        let admissionIntentId = claimedJob?.intentId ?? configuration.projectRef
+
         // Resolve an ambiguous previous HTTP outcome with the exact original
         // request before creating a new requestId/nonce pair. Never regenerate
         // the Cloud idempotency identity during reconciliation.
         if let pending = pendingExecutionAdmission {
             guard pending.ownerBindingId == ownerBinding.bindingId else {
                 pendingExecutionAdmission = nil
+                throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+            }
+            // An uncertain admission may already have issued a lease. A
+            // different Job must not discard that exact retry identity.
+            guard pending.intentId == admissionIntentId,
+                  pending.jobId == claimedJob?.jobId else {
                 throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
             }
             do {
@@ -924,7 +945,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             organizationId: authority.organizationId,
             workspaceId: ownerBinding.workspaceId,
             sessionId: ownerBinding.sessionId,
-            intentId: workStatus.goal.intentId,
+            intentId: admissionIntentId,
             deviceId: ownerBinding.deviceId,
             currentBranch: currentBranch,
             currentHead: currentHead,
@@ -938,6 +959,8 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         }
         pendingExecutionAdmission = PendingExecutionAdmission(
             ownerBindingId: ownerBinding.bindingId,
+            intentId: admissionIntentId,
+            jobId: claimedJob?.jobId,
             preparedRequest: prepared,
         )
         do {

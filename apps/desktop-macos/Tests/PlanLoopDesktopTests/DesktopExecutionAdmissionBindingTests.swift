@@ -4,6 +4,37 @@ import Testing
 
 struct DesktopExecutionAdmissionBindingTests {
     @Test
+    func ambiguousLeaseStopsHeartbeatClaimsForTheSameSessionOnly() {
+        let authority = Self.authority()
+        var hold = DesktopAutomaticExecutionRetryHold()
+        var claims = 0
+
+        for _ in 0..<5 {
+            guard !hold.blocks(authority) else { continue }
+            claims += 1
+            hold.record(CloudDeviceClientError.rejectedWithCode(409, "WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS"), for: authority)
+        }
+        #expect(claims == 1)
+        #expect(hold.blocks(authority))
+        #expect(hold.blocks(nil))
+        #expect(!hold.blocks(Self.authority(sessionId: "new-session")))
+    }
+
+    @Test
+    func unrelatedOrUnspecifiedCloudErrorsDoNotLatchTheSession() {
+        let authority = Self.authority()
+        var hold = DesktopAutomaticExecutionRetryHold()
+        let unspecified = hold.record(CloudDeviceClientError.rejected(409), for: authority)
+        let otherConflict = hold.record(CloudDeviceClientError.rejectedWithCode(409, "OTHER_CONFLICT"), for: authority)
+        let wrongStatus = hold.record(CloudDeviceClientError.rejectedWithCode(503, "WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS"), for: authority)
+        #expect(!unspecified)
+        #expect(!otherConflict)
+        #expect(!wrongStatus)
+        #expect(!hold.blocks(authority))
+        #expect(!hold.blocks(nil))
+    }
+
+    @Test
     func terminalReleaseProtocolPreservesCandidateDigestAndRejectsMalformedValues() throws {
         let now = Date(timeIntervalSince1970: 1_791_000_000)
         let formatter = ISO8601DateFormatter()
@@ -106,6 +137,46 @@ struct DesktopExecutionAdmissionBindingTests {
     }
 
     @Test
+    func successorDispatchRequiresCloudVerifiedRootAndExactOwner() throws {
+        let now = Date()
+        let authority = Self.authorityForTrustedIntent()
+        let owner = try #require(DesktopCompanionOwnerBinding(
+            authority: authority,
+            readback: Self.ownerReadback(authority: authority, now: now),
+            now: now,
+        ))
+        func job(intent: String, root: String?, repository: String? = nil) -> EngineeringExecutionJobClaim {
+            EngineeringExecutionJobClaim(
+                jobId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                intentId: intent,
+                intentRevisionId: "revision-1",
+                goalId: owner.goalId,
+                goalVersionId: owner.goalVersionId,
+                repositoryId: repository ?? owner.repositoryId,
+                repositoryBindingId: owner.goalRepoBindingId,
+                deviceId: owner.deviceId,
+                executionRunId: nil,
+                requestedPaths: ["Sources/Feature.swift"],
+                status: "CLAIMED",
+                createdAt: "2026-09-30T00:00:00Z",
+                claimedAt: "2026-09-30T00:00:01Z",
+                successorRootIntentId: root,
+            )
+        }
+        func matches(_ job: EngineeringExecutionJobClaim) -> Bool {
+            DesktopAutomaticExecutionDispatchPolicy.matches(
+                job: job, ownerBinding: owner, authority: authority, intentId: "intent-1",
+            )
+        }
+
+        #expect(matches(job(intent: "successor-1", root: "intent-1")))
+        #expect(!matches(job(intent: "successor-1", root: nil)))
+        #expect(!matches(job(intent: "successor-1", root: "other-root")))
+        #expect(!matches(job(intent: "intent-1", root: "intent-1")))
+        #expect(!matches(job(intent: "successor-1", root: "intent-1", repository: "other-repository")))
+    }
+
+    @Test
     func automaticDispatchRequiresOneExactClaimedJobBeforeItsFirstRun() throws {
         let now = Date()
         let authority = Self.authorityForTrustedIntent()
@@ -129,6 +200,7 @@ struct DesktopExecutionAdmissionBindingTests {
             status: "CLAIMED",
             createdAt: "2026-09-30T00:00:00Z",
             claimedAt: "2026-09-30T00:00:01Z",
+            successorRootIntentId: nil,
         )
 
         #expect(DesktopAutomaticExecutionDispatchPolicy.matches(
@@ -152,6 +224,7 @@ struct DesktopExecutionAdmissionBindingTests {
                 status: "CLAIMED",
                 createdAt: "2026-09-30T00:00:00Z",
                 claimedAt: "2026-09-30T00:00:01Z",
+                successorRootIntentId: nil,
             ),
             ownerBinding: owner,
             authority: authority,
@@ -172,6 +245,7 @@ struct DesktopExecutionAdmissionBindingTests {
                 status: "CLAIMED",
                 createdAt: "2026-09-30T00:00:00Z",
                 claimedAt: "2026-09-30T00:00:01Z",
+                successorRootIntentId: nil,
             ),
             ownerBinding: owner,
             authority: authority,
@@ -263,10 +337,10 @@ struct DesktopExecutionAdmissionBindingTests {
         #expect(DesktopExecutionAdmissionBinding(ownerBinding: ownerBinding, readback: wrongRepository, now: now) == nil)
     }
 
-    static func authority() -> DesktopIdentityAuthority {
+    static func authority(sessionId: String = "session-1") -> DesktopIdentityAuthority {
         DesktopIdentityAuthority(
             deviceId: "device-1",
-            sessionId: "session-1",
+            sessionId: sessionId,
             organizationId: "organization-1",
             workspaceId: "workspace-1",
             membershipId: "membership-1",

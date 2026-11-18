@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildCloudApp } from "../src/app.js";
 import { claimPendingEngineeringExecutionJob, persistEngineeringExecutionTerminalResult } from "../src/engineeringExecutionJobService.js";
 import { createGoalContinuationSuccessorForCurrentSession } from "../src/goalContinuationSuccessorDispatchService.js";
+import { CloudDomainError } from "../src/errors.js";
 import { createNativeApiTestRuntime, issueNativeApiTestBearer, NATIVE_API_TEST_MEMBERSHIP_ID, NATIVE_API_TEST_USER_ID } from "./helpers/nativeApiAuthFixture.js";
 
 vi.mock("../src/engineeringExecutionJobService.js", () => ({
@@ -84,6 +85,37 @@ async function claimRequest(server: ReturnType<typeof app>) {
 
 describe("successor dispatch through the Cloud Desktop claim API (fixture)", () => {
   afterEach(() => vi.clearAllMocks());
+
+  it("returns the terminal lease-order conflict to the claimant", async () => {
+    vi.mocked(claimPendingEngineeringExecutionJob).mockResolvedValueOnce(null);
+    vi.mocked(createGoalContinuationSuccessorForCurrentSession).mockRejectedValueOnce(
+      new CloudDomainError("WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS", "private diagnostic", 409),
+    );
+    const server = app();
+    try {
+      const response = await claimRequest(server);
+      expect(response.statusCode).toBe(409);
+      expect(response.json()).toEqual({ error: "WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS" });
+      expect(claimPendingEngineeringExecutionJob).toHaveBeenCalledTimes(1);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("also propagates the conflict while checking an existing successor job", async () => {
+    vi.mocked(claimPendingEngineeringExecutionJob).mockRejectedValueOnce(
+      new CloudDomainError("WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS", "private diagnostic", 409),
+    );
+    const server = app();
+    try {
+      const response = await claimRequest(server);
+      expect(response.statusCode).toBe(409);
+      expect(response.json()).toEqual({ error: "WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS" });
+      expect(createGoalContinuationSuccessorForCurrentSession).not.toHaveBeenCalled();
+    } finally {
+      await server.close();
+    }
+  });
 
   it("dispatches then claims the exact successor Job after the initial pull is empty", async () => {
     vi.mocked(claimPendingEngineeringExecutionJob)

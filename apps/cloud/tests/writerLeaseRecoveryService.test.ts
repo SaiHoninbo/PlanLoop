@@ -107,6 +107,46 @@ async function recordTerminal(store: InMemoryWriterLeaseCustodyStore, now = Date
 }
 
 describe("Writer lease orphan recovery authority", () => {
+  it("rejects a same-millisecond append across different leases in the same repository binding", async () => {
+    const createdAt = new Date("2026-08-27T00:30:00.000Z");
+    function auditRow(leaseId: string, timestamp: Date) {
+      return {
+        organizationId,
+        actorUserId: null,
+        resourceType: "WRITER_LEASE",
+        resourceId: repositoryBindingId,
+        action: "WRITER_LEASE_ISSUED",
+        createdAt: timestamp,
+        metadata: {
+          schemaVersion: 1,
+          action: "WRITER_LEASE_ISSUED",
+          organizationId,
+          workspaceId,
+          repositoryBindingId,
+          lease: { ...lease, leaseId },
+          occurredAt: lease.issuedAt,
+          currentEpoch: lease.epoch,
+          currentFencingToken: lease.fencingToken,
+          recovery: null,
+          terminal: null,
+        },
+      };
+    }
+    let requestedWhere: unknown;
+    const rows = [auditRow("lease-first", createdAt), auditRow("lease-second", createdAt)];
+    const store = new PrismaWriterLeaseCustodyStore({ auditEvent: { findMany: async ({ where }: { where: unknown }) => {
+      requestedWhere = where;
+      return rows;
+    } } } as any);
+    const scope = { organizationId, workspaceId, repositoryBindingId };
+
+    await expect(store.listEvents(scope)).rejects.toMatchObject({ code: "WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS", httpStatus: 409 });
+    expect(requestedWhere).toMatchObject({ organizationId, resourceType: "WRITER_LEASE", resourceId: repositoryBindingId });
+
+    rows[1] = auditRow("lease-second", new Date(createdAt.getTime() + 1));
+    await expect(store.listEvents(scope)).resolves.toHaveLength(2);
+  });
+
   it("allocates admission lease counters from the ledger and recovers the exact request receipt", async () => {
     const store = new InMemoryWriterLeaseCustodyStore();
     const now = Date.now();

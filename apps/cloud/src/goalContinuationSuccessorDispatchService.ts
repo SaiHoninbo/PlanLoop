@@ -9,7 +9,8 @@ import { readGoalContinuationTerminalAuthorityInTransaction } from "./candidateV
 import { readGoalClaimGraphInTransaction } from "./claimEvidenceService.js";
 import { compileGoalContinuationSuccessorCandidateV1 } from "./goalContinuationDagReevaluationV1.js";
 import { createGoalContinuationSuccessorIntentJobInTransaction } from "./engineeringIntentService.js";
-import { createWriterLeaseLedgerReaderInTransaction, readWriterLeaseCustody, type WriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
+import { createWriterLeaseLedgerReaderInTransaction, readWriterLeaseCustody, WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS, type WriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
+import { CloudDomainError } from "./errors.js";
 
 type SuccessorDispatchState = "CREATED" | "REUSED" | "NO_PREDECESSOR" | "NO_READY_WORK" | "BLOCKED" | "NOT_PROVEN";
 
@@ -218,6 +219,9 @@ async function createGoalContinuationSuccessorForCurrentSessionAttempt(
       return result(created.state, null, String(created.job.id), created.intent.intent.id);
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
   } catch (error) {
+    // This is a persistent, unsafe ledger conflict, not a transient inability
+    // to find a successor. Preserve its typed 409 for the polling client.
+    if (error instanceof CloudDomainError && error.code === WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS) throw error;
     const code = error && typeof error === "object" && "code" in error
       ? (error as { code?: unknown }).code
       : null;

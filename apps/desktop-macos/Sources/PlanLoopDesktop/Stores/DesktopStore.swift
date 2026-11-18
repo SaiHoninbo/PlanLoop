@@ -177,6 +177,7 @@ final class DesktopStore: ObservableObject {
     private var automaticExecutionDispatchInProgress = false
     private var automaticExecutionJobId: String?
     private var automaticExecutionRequestedPaths: [String]?
+    private var automaticExecutionRetryHold = DesktopAutomaticExecutionRetryHold()
     private var automaticallyDispatchedExecutionJobIds = Set<String>()
     /// Cloud-authenticated projection is process-memory only. It is not yet
     /// sent to the construction-only child or treated as an executed directive.
@@ -1484,6 +1485,7 @@ final class DesktopStore: ObservableObject {
             let admissionReceipt = try await identityLifecycleService.admitCurrentExecution(
                 for: ownerBinding,
                 localObservation: before,
+                claimedJob: claimedJob,
             )
             let readback = admissionReceipt.cloudReadback
             let after = try currentFreshExecutionAdmissionObservation()
@@ -1524,7 +1526,9 @@ final class DesktopStore: ObservableObject {
             executionAdmissionStatus = "Cloud 已簽發本次 lease；等待 construction-only Companion 嚴格解析獨立 execution.admission.binding。"
             return true
         } catch {
-            executionAdmissionStatus = "執行准入 fail closed；沒有把權限送給 Companion。"
+            if !automatic || !holdAutomaticExecutionForAmbiguousLease(error, ownerBinding: ownerBinding) {
+                executionAdmissionStatus = "執行准入 fail closed；沒有把權限送給 Companion。"
+            }
             return false
         }
     }
@@ -2740,6 +2744,7 @@ final class DesktopStore: ObservableObject {
     /// remain authoritative before Codex can start.
     private func pollAutomaticExecutionJob() async {
         guard runtimeLaunchMode.allowsWriterPolling else { return }
+        guard !automaticExecutionRetryHold.blocks(identityLifecycleService.currentAuthority) else { return }
         guard !automaticExecutionDispatchInProgress else { return }
         automaticExecutionDispatchInProgress = true
         defer { automaticExecutionDispatchInProgress = false }
@@ -2816,7 +2821,22 @@ final class DesktopStore: ObservableObject {
         } catch {
             automaticExecutionJobId = nil
             automaticExecutionRequestedPaths = nil
+            _ = holdAutomaticExecutionForAmbiguousLease(error, ownerBinding: ownerBinding)
         }
+    }
+
+    private func holdAutomaticExecutionForAmbiguousLease(
+        _ error: Error,
+        ownerBinding: DesktopCompanionOwnerBinding,
+    ) -> Bool {
+        guard let authority = identityLifecycleService.currentAuthority,
+              authority.organizationId == ownerBinding.organizationId,
+              authority.workspaceId == ownerBinding.workspaceId,
+              authority.deviceId == ownerBinding.deviceId,
+              authority.sessionId == ownerBinding.sessionId,
+              automaticExecutionRetryHold.record(error, for: authority) else { return false }
+        executionAdmissionStatus = "Cloud WriterLease 歷史事件順序不明；此工作階段已停止自動領取與准入，需先查明資料。"
+        return true
     }
 
     private func receiveCompanionExecutionAdmissionAccepted(_ data: Data) {
@@ -2952,7 +2972,8 @@ final class DesktopStore: ObservableObject {
         }
         if activeCompanionOwnerBinding != binding {
             clearExecutionAdmissionIfOwnerChanged(to: binding)
-            if acceptedExecutionAdmission == nil, pendingCompanionExecutionAdmission == nil {
+            if acceptedExecutionAdmission == nil, pendingCompanionExecutionAdmission == nil,
+               !automaticExecutionRetryHold.blocks(identityLifecycleService.currentAuthority) {
                 executionAdmissionStatus = "Owner binding 已更新；需對目前執行重新取得 Cloud admission。"
             }
         }

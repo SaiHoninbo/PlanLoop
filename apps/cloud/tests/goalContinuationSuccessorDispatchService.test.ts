@@ -6,12 +6,14 @@ import { readGoalContinuationTerminalAuthorityInTransaction } from "../src/candi
 import { readGoalClaimGraphInTransaction } from "../src/claimEvidenceService.js";
 import { compileGoalContinuationSuccessorCandidateV1 } from "../src/goalContinuationDagReevaluationV1.js";
 import { readWriterLeaseCustody } from "../src/writerLeaseRecoveryService.js";
+import { CloudDomainError } from "../src/errors.js";
 
 vi.mock("../src/candidateVerifierAuthorityService.js", () => ({ readGoalContinuationTerminalAuthorityInTransaction: vi.fn() }));
 vi.mock("../src/engineeringIntentService.js", () => ({ createGoalContinuationSuccessorIntentJobInTransaction: vi.fn() }));
 vi.mock("../src/claimEvidenceService.js", () => ({ readGoalClaimGraphInTransaction: vi.fn() }));
 vi.mock("../src/goalContinuationDagReevaluationV1.js", () => ({ compileGoalContinuationSuccessorCandidateV1: vi.fn() }));
 vi.mock("../src/writerLeaseRecoveryService.js", () => ({
+  WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS: "WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS",
   createWriterLeaseLedgerReaderInTransaction: () => ({ listEvents: async () => [] }),
   readWriterLeaseCustody: vi.fn(),
 }));
@@ -63,6 +65,18 @@ function fixture() {
 }
 
 describe("successor dispatch wakeup (Cloud fixture)", () => {
+  it("propagates an ambiguous lease history instead of hiding it as a transient dispatch result", async () => {
+    vi.clearAllMocks();
+    const f = fixture();
+    vi.mocked(readGoalContinuationTerminalAuthorityInTransaction).mockRejectedValueOnce(
+      new CloudDomainError("WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS", "ambiguous append order", 409),
+    );
+
+    await expect(createGoalContinuationSuccessorForCurrentSession(f.input))
+      .rejects.toMatchObject({ code: "WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS", httpStatus: 409 });
+    expect(createGoalContinuationSuccessorIntentJobInTransaction).not.toHaveBeenCalled();
+  });
+
   it("materializes only the authorized WRITER plus READONLY dependency closure", async () => {
     vi.clearAllMocks();
     const f = fixture();
