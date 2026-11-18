@@ -15,7 +15,7 @@ let package = Package(
     dependencies: [
         .package(
             url: "https://github.com/SaiHoninbo/CodexUsageStatus.git",
-            revision: "da16867331636fb8c6b1e60620c55b3d951892eb",
+            revision: "83a41502898bc3c51e7e945c1ed9b4e389fe3a46",
         ),
     ],
     targets: [
