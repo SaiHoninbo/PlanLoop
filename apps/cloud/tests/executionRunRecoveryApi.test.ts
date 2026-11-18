@@ -13,6 +13,7 @@ import { InMemoryProviderCandidateStore, type ProviderCandidate } from "../src/p
 import { InMemoryWriterLeaseCustodyStore } from "../src/writerLeaseRecoveryService.js";
 import { computeWriterLeaseDigest } from "@planloop/shared-contracts";
 import { verifyGoalContinuationSuccessorJobLineageV1 } from "../src/engineeringExecutionJobService.js";
+import { CloudDomainError } from "../src/errors.js";
 
 vi.mock("../src/engineeringExecutionJobService.js", async importOriginal => {
   const original = await importOriginal<typeof import("../src/engineeringExecutionJobService.js")>();
@@ -218,6 +219,20 @@ describe("original RUNNING execution recovery readback API", () => {
     await fixture.app.close();
   });
 
+  it("returns a distinct conflict when root lease history has ambiguous append order", async () => {
+    const fixture = await makeFixture();
+    vi.spyOn(fixture.ledger, "listEvents").mockRejectedValue(new CloudDomainError(
+      "WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS", "ambiguous append order", 409,
+    ));
+    const response = await fixture.app.inject({
+      method: "GET", url: `/v1/engineering-execution-jobs/${jobId}/recovery-readback?workspaceId=${workspaceId}&sessionId=${sessionId}&executionRunId=${executionRunId}`,
+      headers: { authorization: `Bearer ${fixture.token}` },
+    });
+    expect(response.statusCode).toBe(409);
+    expect(response.json()).toEqual({ error: "WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS" });
+    await fixture.app.close();
+  });
+
   it("rejects a request from a different current control session", async () => {
     const fixture = await makeFixture();
     const otherSessionId = "15151515-1515-4515-8515-151515151515";
@@ -244,6 +259,20 @@ describe("original RUNNING execution recovery readback API", () => {
     expect(response.json()).toMatchObject({ executionAuthority: false, automaticContinuation: false, noRunOrLeaseCreated: true });
     expect(verifyGoalContinuationSuccessorJobLineageV1).toHaveBeenCalledTimes(1);
     expect(await fixture.ledger.listEvents({ organizationId, workspaceId, repositoryBindingId })).toEqual(before);
+    await fixture.app.close();
+  });
+
+  it("preserves the explicit ambiguous-order reason from successor lineage verification", async () => {
+    vi.mocked(verifyGoalContinuationSuccessorJobLineageV1).mockReset().mockRejectedValue(
+      new CloudDomainError("WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS", "ambiguous append order", 409),
+    );
+    const fixture = await makeFixture({ projectRef: "root-intent", successor: true });
+    const response = await fixture.app.inject({
+      method: "GET", url: `/v1/engineering-execution-jobs/${jobId}/recovery-readback?workspaceId=${workspaceId}&sessionId=${sessionId}&executionRunId=${executionRunId}`,
+      headers: { authorization: `Bearer ${fixture.token}` },
+    });
+    expect(response.statusCode).toBe(409);
+    expect(response.json()).toEqual({ error: "WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS" });
     await fixture.app.close();
   });
 

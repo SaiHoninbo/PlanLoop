@@ -27,6 +27,7 @@ export const WRITER_LEASE_LEDGER_ACTIONS = [
   "WRITER_LEASE_RELEASED",
 ] as const;
 export type WriterLeaseLedgerAction = typeof WRITER_LEASE_LEDGER_ACTIONS[number];
+export const WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS = "WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS";
 const WRITER_LEASE_LEDGER_KEYS = new Set(["schemaVersion", "action", "organizationId", "workspaceId", "repositoryBindingId", "lease", "occurredAt", "actorUserId", "currentEpoch", "currentFencingToken", "recovery", "terminal"]);
 const WRITER_LEASE_LEDGER_V2_KEYS = new Set([...WRITER_LEASE_LEDGER_KEYS, "admission"]);
 const WRITER_LEASE_LEDGER_V3_KEYS = WRITER_LEASE_LEDGER_V2_KEYS;
@@ -1320,10 +1321,13 @@ class PrismaWriterLeaseLedgerStore implements WriterLeaseLedgerStore {
         throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease audit event scope or action does not match its resource", 500);
       }
       const createdAt = row.createdAt instanceof Date ? row.createdAt.getTime() : Date.parse(String(row.createdAt));
-      if (!Number.isFinite(createdAt) || (lastCreatedAt !== null && createdAt <= lastCreatedAt)) {
+      if (!Number.isFinite(createdAt)) {
+        throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease audit creation time is invalid", 500);
+      }
+      if (lastCreatedAt !== null && createdAt <= lastCreatedAt) {
         // A random UUID cannot prove append order for same-millisecond rows.
         // In particular, do not use caller-supplied occurredAt to reorder them.
-        throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease audit append order is ambiguous", 500);
+        throw domain(WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS, "writer lease audit append order is ambiguous", 409);
       }
       lastCreatedAt = createdAt;
       const occurredAt = row.metadata.occurredAt ?? (row.createdAt instanceof Date ? row.createdAt.toISOString() : String(row.createdAt));

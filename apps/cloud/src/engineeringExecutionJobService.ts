@@ -15,7 +15,7 @@ import {
 } from "@planloop/shared-contracts";
 import { CloudDomainError } from "./errors.js";
 import { canonicalizeApprovedRelativePaths, canonicalizeExecutionPlanPayload, executionPlanDigest, executionScopeDigest } from "./executionScopeApprovalService.js";
-import { createWriterLeaseLedgerReaderInTransaction, readWriterLeaseCustody, type WriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
+import { createWriterLeaseLedgerReaderInTransaction, readWriterLeaseCustody, WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS, type WriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
 
 const DIGEST = /^[a-f0-9]{64}$/u;
 const HEAD = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/iu;
@@ -353,7 +353,10 @@ export async function verifyGoalContinuationSuccessorJobLineageV1(input: {
       predecessorLeaseStatus: "RELEASED",
     });
     return decision.state === "AUTHORIZED" ? rootIntentId : null;
-  } catch {
+  } catch (error) {
+    // Preserve this explicit non-retryable compatibility reason across the
+    // successor verifier; do not disguise it as an identity mismatch.
+    if (error instanceof CloudDomainError && error.code === WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS) throw error;
     return null;
   }
 }

@@ -16,6 +16,7 @@ import { canonicalizeExecutionPlanPayload, executionPlanDigest, executionScopeDi
 import { buildCloudApp } from "../src/app.js";
 import { InMemoryProviderCandidateStore } from "../src/providerBinding.js";
 import { createNativeApiTestRuntime, issueNativeApiTestBearer } from "./helpers/nativeApiAuthFixture.js";
+import { CloudDomainError } from "../src/errors.js";
 import {
   InMemoryWriterLeaseCustodyStore,
   issueWriterLeaseWithinLockedTransaction,
@@ -239,6 +240,14 @@ async function lineageFixture(predecessorState: "released" | "active" | "orphan_
 }
 
 describe("successor Job lineage revalidation (in-memory fixture)", () => {
+  it("propagates ambiguous historical lease order instead of reporting a lineage mismatch", async () => {
+    const f = await lineageFixture();
+    const ambiguous = { listEvents: async () => {
+      throw new CloudDomainError("WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS", "ambiguous append order", 409);
+    } };
+    await expect(verifyGoalContinuationSuccessorJobLineageV1({ ...f.input, writerLeaseCustody: ambiguous }))
+      .rejects.toMatchObject({ code: "WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS", httpStatus: 409 });
+  });
   it("accepts the exact root, child, GoalVersion, scope, terminal, and released custody identity", async () => {
     const f = await lineageFixture();
     await expect(verifyGoalContinuationSuccessorJobLineageV1(f.input)).resolves.toBe(f.input.session.projectRef);

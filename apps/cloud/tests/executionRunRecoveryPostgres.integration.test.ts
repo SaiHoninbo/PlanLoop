@@ -398,11 +398,34 @@ describe.skipIf(!databaseUrl)("PostgreSQL recovery readback persistence", () => 
     } });
     // Emulate old storage that used the same database millisecond for two
     // rows. Their random UUIDs cannot prove which append happened first.
+    const duplicate = structuredClone(original.metadata) as { admission: { requestId: string } };
+    duplicate.admission.requestId = randomUUID();
     await prisma.auditEvent.create({ data: { organizationId: original.organizationId, actorUserId: original.actorUserId,
       resourceType: original.resourceType, resourceId: original.resourceId, action: original.action,
-      metadata: original.metadata as Prisma.InputJsonValue, createdAt: original.createdAt } });
+      metadata: duplicate as Prisma.InputJsonValue, createdAt: original.createdAt } });
     const custody = new PrismaWriterLeaseCustodyStore(prisma);
-    await expect(custody.listEvents(f.custodyScope)).rejects.toMatchObject({ code: "WRITER_LEASE_LEDGER_INTEGRITY_FAILURE" });
+    await expect(custody.listEvents(f.custodyScope)).rejects.toMatchObject({ code: "WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS", httpStatus: 409 });
+    const app = buildCloudApp({
+      nativeHumanAuth: createNativeApiTestRuntime(f.identity.organizationId, { userId: f.identity.userId, membershipId: f.identity.membershipId }),
+      providerStore: new InMemoryProviderCandidateStore([]), deviceStore: new PrismaDeviceStore(prisma),
+      controlPlaneStore: new PrismaControlPlaneStore(prisma), desktopConcurrencyStore: new PrismaDesktopConcurrencyStore(prisma),
+      engineeringIntentPrisma: prisma, writerLeaseCustody: custody,
+      resolveMembership: async (validated: ValidatedCloudIdentity, workspaceId: string) => {
+        if (validated.organizationId !== f.identity.organizationId || validated.claims.pl_user !== f.identity.userId
+          || validated.claims.pl_membership !== f.identity.membershipId) return { membershipActive: false };
+        const membership = await prisma.membership.findUnique({ where: { id_workspaceId: { id: f.identity.membershipId, workspaceId } } });
+        return { membershipActive: membership?.status === "ACTIVE", membershipId: membership?.id, userId: membership?.userId, role: "workspace_member" };
+      },
+    } as any);
+    try {
+      const token = await issueNativeApiTestBearer(f.identity.organizationId, f.identity.userId, { membershipId: f.identity.membershipId });
+      const url = `/v1/engineering-execution-jobs/${f.jobId}/recovery-readback?workspaceId=${f.identity.workspaceId}&sessionId=${f.sessionId}&executionRunId=${f.runId}`;
+      const response = await app.inject({ method: "GET", url, headers: { authorization: `Bearer ${token}` } });
+      expect(response.statusCode).toBe(409);
+      expect(response.json()).toEqual({ error: "WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS" });
+    } finally {
+      await app.close();
+    }
   });
 
   it("serializes concurrent retries without appending a second admission or Writer Lease", async () => {
