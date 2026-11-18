@@ -49,6 +49,8 @@ export interface ExecutionRunRecoverySnapshot {
   };
   latestActiveScopeId: string | null;
   scopeDigestIntegrityVerified: boolean;
+  /** Supplied only after Cloud verifies the successor lineage against its current Session. */
+  verifiedSuccessorRootIntentId?: string | null;
   admissionEvent: {
     action: string; organizationId: string; workspaceId: string; repositoryBindingId: string; actorUserId: string | null;
     lease: RecoveryWriterLease;
@@ -125,9 +127,12 @@ export function buildExecutionRunRecoveryReadback(snapshot: ExecutionRunRecovery
   const { actor, session, device, job, binding, intent, intentRevision, goal, goalVersion, scopeApproval, admissionEvent, custody } = snapshot;
   if (!actor.active || !actor.userId || !actor.membershipId || actor.organizationId !== session.organizationId || actor.workspaceId !== session.workspaceId) return fail("RECOVERY_ACTOR_NOT_AUTHORIZED");
   if (!snapshot.desktopLeaseActive) return fail("RECOVERY_DESKTOP_LEASE_NOT_ACTIVE");
+  const intentMatchesSession = session.projectRef === job.intentId
+    || (typeof session.projectRef === "string" && session.projectRef.length > 0
+      && snapshot.verifiedSuccessorRootIntentId === session.projectRef);
   if (session.status !== "ACTIVE" || session.id.length === 0 || session.organizationId !== actor.organizationId || session.workspaceId !== actor.workspaceId
     || session.membershipId !== actor.membershipId || session.currentGoalRepoBindingId !== job.repositoryBindingId
-    || session.projectRef !== job.intentId) return fail("RECOVERY_SESSION_BINDING_MISMATCH");
+    || !intentMatchesSession) return fail("RECOVERY_SESSION_BINDING_MISMATCH");
   if (device.status !== "ACTIVE" || device.id !== session.deviceId || device.organizationId !== session.organizationId || device.workspaceId !== session.workspaceId
     || device.membershipId !== session.membershipId || job.targetDeviceId !== device.id) return fail("RECOVERY_DEVICE_BINDING_MISMATCH");
   if (job.organizationId !== actor.organizationId || job.workspaceId !== actor.workspaceId || job.status !== "RUNNING"

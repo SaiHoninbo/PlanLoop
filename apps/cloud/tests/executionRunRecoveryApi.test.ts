@@ -1,6 +1,6 @@
 import { createSecretKey } from "node:crypto";
 import { Prisma, type EngineeringIntentRevision } from "@prisma/client";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   canonicalizeApprovedRelativePaths,
   canonicalizeExecutionPlanPayload,
@@ -12,6 +12,12 @@ import { createNativeApiTestRuntime, issueNativeApiTestBearer } from "./helpers/
 import { InMemoryProviderCandidateStore, type ProviderCandidate } from "../src/providerBinding.js";
 import { InMemoryWriterLeaseCustodyStore } from "../src/writerLeaseRecoveryService.js";
 import { computeWriterLeaseDigest } from "@planloop/shared-contracts";
+import { verifyGoalContinuationSuccessorJobLineageV1 } from "../src/engineeringExecutionJobService.js";
+
+vi.mock("../src/engineeringExecutionJobService.js", async importOriginal => {
+  const original = await importOriginal<typeof import("../src/engineeringExecutionJobService.js")>();
+  return { ...original, verifyGoalContinuationSuccessorJobLineageV1: vi.fn() };
+});
 
 const organizationId = "11111111-1111-4111-8111-111111111111";
 const workspaceId = "22222222-2222-4222-8222-222222222222";
@@ -86,7 +92,7 @@ function makeLease(overrides: Record<string, unknown> = {}) {
   };
 }
 
-async function makeFixture(options: { sessionId?: string; jobStatus?: string; leaseOverrides?: Record<string, unknown>; receiptSessionId?: string | null } = {}) {
+async function makeFixture(options: { sessionId?: string; jobStatus?: string; leaseOverrides?: Record<string, unknown>; receiptSessionId?: string | null; projectRef?: string; successor?: boolean; transactionSessionDrift?: boolean; transactionJobDrift?: boolean } = {}) {
   const currentSessionId = options.sessionId ?? sessionId;
   const lease = makeLease(options.leaseOverrides);
   const admission = {
@@ -114,7 +120,7 @@ async function makeFixture(options: { sessionId?: string; jobStatus?: string; le
 
   const session = {
     id: currentSessionId, organizationId, workspaceId, membershipId, deviceId,
-    projectRef: intentId, status: "ACTIVE", authorityRevision: 7,
+    projectRef: options.projectRef ?? intentId, status: "ACTIVE", authorityRevision: 7,
     repositoryId, activeGoalRef: "goal-ref-recovery", currentGoalRepoBindingId: repositoryBindingId,
   };
   const job = {
@@ -129,14 +135,16 @@ async function makeFixture(options: { sessionId?: string; jobStatus?: string; le
     status: "ACTIVE", approvedByUserId: userId,
   };
   const persistedIntentRevision = {
-    id: intentRevisionId, intentId, revisionNumber: 3,
-  } satisfies Pick<EngineeringIntentRevision, "id" | "intentId" | "revisionNumber">;
+    id: intentRevisionId, intentId, revisionNumber: 3, payloadDigest: "d".repeat(64),
+    payload: options.successor ? { version: 3, successorV1: {} } : {},
+  } satisfies Pick<EngineeringIntentRevision, "id" | "intentId" | "revisionNumber" | "payload" | "payloadDigest">;
+  const binding = {
+    id: repositoryBindingId, organizationId, workspaceId, sessionId: currentSessionId, repositoryId,
+    goalId, goalVersionId, goalVersion: 4, branch: "main", authorityRevision: 7,
+  };
   const prisma = {
     engineeringExecutionJob: { findUnique: async ({ where }: any) => where.id === jobId ? job : null },
-    goalRepoBinding: { findUnique: async () => ({
-      id: repositoryBindingId, organizationId, workspaceId, sessionId: currentSessionId, repositoryId,
-      goalId, goalVersionId, goalVersion: 4, branch: "main", authorityRevision: 7,
-    }) },
+    goalRepoBinding: { findUnique: async () => binding },
     engineeringIntent: { findUnique: async () => ({ id: intentId, organizationId, workspaceId, goalId, currentRevision: 3, currentState: "INTENT_READY" }) },
     engineeringIntentRevision: { findUnique: async () => persistedIntentRevision },
     goal: { findUnique: async () => ({ id: goalId, organizationId, workspaceId, status: "ACTIVE" }) },
@@ -145,6 +153,13 @@ async function makeFixture(options: { sessionId?: string; jobStatus?: string; le
       findUnique: async () => scope,
       findMany: async () => [{ id: scopeApprovalId }],
     },
+    controlSession: { findUnique: async () => options.transactionSessionDrift ? { ...session, projectRef: "changed-root" } : session },
+    $transaction: async (work: (tx: any) => unknown) => work({
+      ...prisma,
+      engineeringExecutionJob: {
+        findUnique: async () => options.transactionJobDrift ? { ...job, repositoryObservationDigest: "e".repeat(64) } : job,
+      },
+    }),
   };
   const app = buildCloudApp({
     nativeHumanAuth: createNativeApiTestRuntime(organizationId),
@@ -213,6 +228,85 @@ describe("original RUNNING execution recovery readback API", () => {
     });
     expect(response.statusCode).toBe(403);
     expect(response.json()).toEqual({ error: "RECOVERY_SESSION_BINDING_MISMATCH" });
+    await fixture.app.close();
+  });
+
+  it("reads a successor only after Cloud revalidates its exact root and keeps custody unchanged", async () => {
+    vi.mocked(verifyGoalContinuationSuccessorJobLineageV1).mockReset().mockResolvedValue("root-intent");
+    const fixture = await makeFixture({ projectRef: "root-intent", successor: true });
+    const before = await fixture.ledger.listEvents({ organizationId, workspaceId, repositoryBindingId });
+    const response = await fixture.app.inject({
+      method: "GET",
+      url: `/v1/engineering-execution-jobs/${jobId}/recovery-readback?workspaceId=${workspaceId}&sessionId=${sessionId}&executionRunId=${executionRunId}`,
+      headers: { authorization: `Bearer ${fixture.token}` },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({ executionAuthority: false, automaticContinuation: false, noRunOrLeaseCreated: true });
+    expect(verifyGoalContinuationSuccessorJobLineageV1).toHaveBeenCalledTimes(1);
+    expect(await fixture.ledger.listEvents({ organizationId, workspaceId, repositoryBindingId })).toEqual(before);
+    await fixture.app.close();
+  });
+
+  it.each([null, "other-root"])("rejects a successor when the verifier returns %s", async verifiedRoot => {
+    vi.mocked(verifyGoalContinuationSuccessorJobLineageV1).mockReset().mockResolvedValue(verifiedRoot);
+    const fixture = await makeFixture({ projectRef: "root-intent", successor: true });
+    const response = await fixture.app.inject({
+      method: "GET",
+      url: `/v1/engineering-execution-jobs/${jobId}/recovery-readback?workspaceId=${workspaceId}&sessionId=${sessionId}&executionRunId=${executionRunId}`,
+      headers: { authorization: `Bearer ${fixture.token}` },
+    });
+    expect(response.statusCode).toBe(409);
+    expect(response.json()).toEqual({ error: "RECOVERY_SESSION_BINDING_MISMATCH" });
+    await fixture.app.close();
+  });
+
+  it("rejects Session drift inside the lineage transaction before asking the verifier", async () => {
+    vi.mocked(verifyGoalContinuationSuccessorJobLineageV1).mockReset().mockResolvedValue("root-intent");
+    const fixture = await makeFixture({ projectRef: "root-intent", successor: true, transactionSessionDrift: true });
+    const response = await fixture.app.inject({
+      method: "GET",
+      url: `/v1/engineering-execution-jobs/${jobId}/recovery-readback?workspaceId=${workspaceId}&sessionId=${sessionId}&executionRunId=${executionRunId}`,
+      headers: { authorization: `Bearer ${fixture.token}` },
+    });
+    expect(response.statusCode).toBe(409);
+    expect(verifyGoalContinuationSuccessorJobLineageV1).not.toHaveBeenCalled();
+    await fixture.app.close();
+  });
+
+  it("rejects Job observation drift inside the lineage transaction", async () => {
+    vi.mocked(verifyGoalContinuationSuccessorJobLineageV1).mockReset().mockResolvedValue("root-intent");
+    const fixture = await makeFixture({ projectRef: "root-intent", successor: true, transactionJobDrift: true });
+    const response = await fixture.app.inject({
+      method: "GET",
+      url: `/v1/engineering-execution-jobs/${jobId}/recovery-readback?workspaceId=${workspaceId}&sessionId=${sessionId}&executionRunId=${executionRunId}`,
+      headers: { authorization: `Bearer ${fixture.token}` },
+    });
+    expect(response.statusCode).toBe(409);
+    expect(verifyGoalContinuationSuccessorJobLineageV1).not.toHaveBeenCalled();
+    await fixture.app.close();
+  });
+
+  it("does not treat a successor as a root just because its Intent matches projectRef", async () => {
+    vi.mocked(verifyGoalContinuationSuccessorJobLineageV1).mockReset().mockResolvedValue(null);
+    const fixture = await makeFixture({ projectRef: intentId, successor: true });
+    const response = await fixture.app.inject({
+      method: "GET",
+      url: `/v1/engineering-execution-jobs/${jobId}/recovery-readback?workspaceId=${workspaceId}&sessionId=${sessionId}&executionRunId=${executionRunId}`,
+      headers: { authorization: `Bearer ${fixture.token}` },
+    });
+    expect(response.statusCode).toBe(409);
+    expect(verifyGoalContinuationSuccessorJobLineageV1).toHaveBeenCalledTimes(1);
+    await fixture.app.close();
+  });
+
+  it("does not trust a caller-supplied successor root", async () => {
+    const fixture = await makeFixture({ projectRef: "root-intent", successor: true });
+    const response = await fixture.app.inject({
+      method: "GET",
+      url: `/v1/engineering-execution-jobs/${jobId}/recovery-readback?workspaceId=${workspaceId}&sessionId=${sessionId}&executionRunId=${executionRunId}&verifiedSuccessorRootIntentId=root-intent`,
+      headers: { authorization: `Bearer ${fixture.token}` },
+    });
+    expect(response.statusCode).toBe(400);
     await fixture.app.close();
   });
 });

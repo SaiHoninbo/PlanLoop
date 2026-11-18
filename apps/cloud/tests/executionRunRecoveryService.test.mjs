@@ -166,3 +166,16 @@ test("does not accept a synthetic revision field instead of the persisted revisi
   input.intentRevision.revision = input.intent.currentRevision;
   assert.equal(buildExecutionRunRecoveryReadback(input).code, "RECOVERY_INTENT_REVISION_STALE");
 });
+
+test("accepts a distinct successor only with the exact Cloud-verified Session root", () => {
+  const input = fixture();
+  input.session.projectRef = "root-intent";
+  assert.equal(buildExecutionRunRecoveryReadback(input).code, "RECOVERY_SESSION_BINDING_MISMATCH");
+  input.verifiedSuccessorRootIntentId = "other-root";
+  assert.equal(buildExecutionRunRecoveryReadback(input).code, "RECOVERY_SESSION_BINDING_MISMATCH");
+  input.verifiedSuccessorRootIntentId = "root-intent";
+  const result = buildExecutionRunRecoveryReadback(input);
+  assert.equal(result.ok, true);
+  assert.equal(result.readback.executionAuthority, false);
+  assert.equal(result.readback.noRunOrLeaseCreated, true);
+});

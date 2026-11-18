@@ -15,6 +15,7 @@ import { createGoalContinuationSuccessorIntentJobInTransaction } from "../src/en
 import { canonicalizeExecutionPlanPayload, executionPlanDigest, executionScopeDigest } from "../src/executionScopeApprovalService.js";
 import {
   InMemoryWriterLeaseCustodyStore,
+  issueWriterLeaseWithinLockedTransaction,
   recordWriterLeaseTerminal,
   recoverOrphanedWriter,
   releaseWriterLease,
@@ -238,6 +239,32 @@ describe("successor Job lineage revalidation (in-memory fixture)", () => {
   it("accepts the exact root, child, GoalVersion, scope, terminal, and released custody identity", async () => {
     const f = await lineageFixture();
     await expect(verifyGoalContinuationSuccessorJobLineageV1(f.input)).resolves.toBe(f.input.session.projectRef);
+  });
+
+  it("revalidates an already RUNNING successor against its active Lease and original root", async () => {
+    const f = await lineageFixture();
+    const input = f.input;
+    const issued = await issueWriterLeaseWithinLockedTransaction(input.writerLeaseCustody, {
+      organizationId: input.organizationId,
+      workspaceId: input.workspaceId,
+      repositoryBindingId: input.binding.id,
+      actorUserId: f.producerInput.actorUserId,
+      deviceId: input.session.deviceId,
+      expectedHead: "a".repeat(40),
+      allowedRelativePaths: f.scope.allowedRelativePaths,
+      scopeApprovalId: f.scope.id,
+      scopeDigest: f.scope.scopeDigest,
+      requestId: randomUUID(),
+      requestDigest: "9".repeat(64),
+      sessionId: input.session.id,
+      now: input.now.getTime(),
+    });
+    const running = { ...input.job, status: "RUNNING", executionRunId: issued.lease.executionRunId, writerLeaseId: issued.lease.leaseId };
+    await expect(verifyGoalContinuationSuccessorJobLineageV1({ ...input, job: running }))
+      .resolves.toBe(input.session.projectRef);
+    const childAsRoot = { ...input.session, projectRef: running.intentId };
+    await expect(verifyGoalContinuationSuccessorJobLineageV1({ ...input, job: running, session: childAsRoot }))
+      .resolves.toBeNull();
   });
 
   it("rejects GoalVersion payload and digest changing together under the same version ID", async () => {

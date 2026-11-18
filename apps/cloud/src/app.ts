@@ -70,7 +70,7 @@ import { createCloudAdministrationPage } from "./cloudAdministrationConsole.js";
 import { createCloudAccountPage } from "./cloudAccountConsole.js";
 import { canonicalizeApprovedRelativePaths, canonicalizeExecutionPlanPayload, executionPlanDigest, executionScopeDigest, freezeExecutionScope } from "./executionScopeApprovalService.js";
 import { admitExecutionAndIssueWriterLease } from "./executionAdmissionService.js";
-import { claimPendingEngineeringExecutionJob, persistEngineeringExecutionTerminalResult } from "./engineeringExecutionJobService.js";
+import { claimPendingEngineeringExecutionJob, persistEngineeringExecutionTerminalResult, verifyGoalContinuationSuccessorJobLineageV1 } from "./engineeringExecutionJobService.js";
 import { createGoalContinuationSuccessorForCurrentSession, type GoalContinuationSuccessorDispatchResultV1 } from "./goalContinuationSuccessorDispatchService.js";
 import { buildExecutionRunRecoveryReadback } from "./executionRunRecoveryService.js";
 import { MAX_REQUESTED_PATHS, projectTrustedExecutionIntent } from "./trustedExecutionIntentProjection.js";
@@ -2785,6 +2785,65 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       if (!sessionBinding || !intent || !intentRevision || !goal || !goalVersion || !scopeApproval) {
         throw new CloudDomainError("RECOVERY_AUTHORITY_SNAPSHOT_UNAVAILABLE", "the persisted Goal, Intent, RepoBinding, Scope or Revision is unavailable", 503);
       }
+      // A successor has a distinct Intent while the Session keeps its root
+      // projectRef. Reuse the same Cloud lineage verifier used for claim and
+      // admission; never accept a root identity from the request itself.
+      let verifiedSuccessorRootIntentId: string | null = null;
+      const isSuccessorIntent = intentRevision.payload && typeof intentRevision.payload === "object"
+        && !Array.isArray(intentRevision.payload)
+        && Object.prototype.hasOwnProperty.call(intentRevision.payload, "successorV1");
+      if (isSuccessorIntent || session.projectRef !== job.intentId) {
+        if (!session.projectRef || typeof prisma.$transaction !== "function") {
+          throw new CloudDomainError("RECOVERY_SESSION_BINDING_MISMATCH", "successor lineage cannot be verified for this Session", 409);
+        }
+        verifiedSuccessorRootIntentId = await prisma.$transaction(async (tx: any) => {
+          const [currentSession, currentJob, currentBinding, currentRevision] = await Promise.all([
+            tx.controlSession.findUnique({ where: { id: session.id } }),
+            tx.engineeringExecutionJob.findUnique({ where: { id: job.id } }),
+            tx.goalRepoBinding.findUnique({ where: { id: job.repositoryBindingId } }),
+            tx.engineeringIntentRevision.findUnique({ where: { id: job.intentRevisionId } }),
+          ]);
+          if (!currentSession || currentSession.status !== "ACTIVE" || currentSession.id !== session.id
+            || currentSession.organizationId !== session.organizationId || currentSession.workspaceId !== session.workspaceId
+            || currentSession.membershipId !== session.membershipId || currentSession.deviceId !== session.deviceId
+            || currentSession.projectRef !== session.projectRef || currentSession.authorityRevision !== session.authorityRevision
+            || currentSession.currentGoalRepoBindingId !== session.currentGoalRepoBindingId
+            || !currentJob || currentJob.id !== job.id || currentJob.status !== "RUNNING"
+            || currentJob.organizationId !== job.organizationId || currentJob.workspaceId !== job.workspaceId
+            || currentJob.intentId !== job.intentId || currentJob.intentRevisionId !== job.intentRevisionId
+            || currentJob.executionRunId !== job.executionRunId || currentJob.writerLeaseId !== job.writerLeaseId
+            || currentJob.repositoryBindingId !== job.repositoryBindingId || currentJob.repositoryId !== job.repositoryId
+            || currentJob.goalId !== job.goalId || currentJob.goalVersionId !== job.goalVersionId
+            || currentJob.targetDeviceId !== job.targetDeviceId
+            || currentJob.repositoryObservationId !== job.repositoryObservationId
+            || currentJob.repositoryObservationDigest !== job.repositoryObservationDigest
+            || currentJob.repositoryObservationHead !== job.repositoryObservationHead
+            || currentJob.repositoryObservationBranch !== job.repositoryObservationBranch
+            || !currentBinding || currentBinding.id !== sessionBinding.id
+            || currentBinding.organizationId !== sessionBinding.organizationId || currentBinding.workspaceId !== sessionBinding.workspaceId
+            || currentBinding.sessionId !== sessionBinding.sessionId || currentBinding.repositoryId !== sessionBinding.repositoryId
+            || currentBinding.goalId !== sessionBinding.goalId || currentBinding.goalVersionId !== sessionBinding.goalVersionId
+            || currentBinding.goalVersion !== sessionBinding.goalVersion || currentBinding.branch !== sessionBinding.branch
+            || currentBinding.authorityRevision !== sessionBinding.authorityRevision
+            || !currentRevision || currentRevision.id !== intentRevision.id || currentRevision.intentId !== intentRevision.intentId
+            || currentRevision.revisionNumber !== intentRevision.revisionNumber
+            || currentRevision.payloadDigest !== intentRevision.payloadDigest) return null;
+          return verifyGoalContinuationSuccessorJobLineageV1({
+            tx,
+            organizationId: identity.organizationId,
+            workspaceId: query.workspaceId,
+            session: currentSession,
+            binding: currentBinding,
+            job: currentJob,
+            revision: currentRevision,
+            writerLeaseCustody: createWriterLeaseLedgerReaderInTransaction(tx),
+            now: new Date(),
+          });
+        }, { isolationLevel: "Serializable" });
+        if (verifiedSuccessorRootIntentId !== session.projectRef) {
+          throw new CloudDomainError("RECOVERY_SESSION_BINDING_MISMATCH", "the Job is not a Cloud-verified successor of this Session", 409);
+        }
+      }
       const activeScopes = await prisma.executionScopeApprovalVersion.findMany({
         where: { repositoryBindingId: job.repositoryBindingId, status: "ACTIVE" },
         orderBy: { scopeVersion: "desc" },
@@ -2873,6 +2932,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         },
         latestActiveScopeId: activeScopes.length === 1 ? activeScopes[0].id : null,
         scopeDigestIntegrityVerified,
+        verifiedSuccessorRootIntentId,
         admissionEvent,
         custody: recoveryCustody,
       });
