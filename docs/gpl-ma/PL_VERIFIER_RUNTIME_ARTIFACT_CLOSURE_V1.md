@@ -112,10 +112,12 @@ is signed inside out with a local ad hoc identity, and hashes are calculated
 from the final signed bytes. The enclosing app is signed afterward and the
 inner hashes/signatures are checked again. No `--deep` signing is used.
 
-The maximum actual Mach-O minimum OS is **macOS 27.0**. The packaging seam raises
-`LSMinimumSystemVersion` when this optional reviewed closure is included;
-without it the established Desktop minimum remains unchanged. This host-local
-artifact does not establish macOS 14 compatibility.
+The maximum actual Mach-O minimum OS of this historical closure is
+**macOS 27.0**. Desktop packaging uses its established minimum as the
+compatibility limit for every nested Verifier executable and library. A
+closure above that limit is rejected before staging. The historical closure
+is suitable only for its separately scoped local verification and does not
+establish macOS 14 compatibility.
 
 The local `.app` records `DIRTY_UNCOMMITTED` source state plus source-file hashes.
 It is a verifier artifact bundle, not a complete installable Desktop release or

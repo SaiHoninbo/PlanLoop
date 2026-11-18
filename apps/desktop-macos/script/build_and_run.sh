@@ -1324,15 +1324,9 @@ relocate_staged_node_dependencies() {
 
 stage_verifier_runtime_if_configured() {
   [[ -n "${PLANLOOP_VERIFIER_PRESEALED_CONTENTS:-}" ]] || return 0
-  local verifier_readback
-  verifier_readback="$(python3 "$ROOT_DIR/script/stage_verifier_runtime.py" \
+  python3 "$ROOT_DIR/script/stage_verifier_runtime.py" \
     --presealed-contents "$PLANLOOP_VERIFIER_PRESEALED_CONTENTS" \
-    --contents "$APP_BUNDLE/Contents")"
-  VERIFIER_RUNTIME_MINIMUM_SYSTEM_VERSION="$(printf '%s' "$verifier_readback" | jq -er '.minimumMacOS')"
-  [[ "$VERIFIER_RUNTIME_MINIMUM_SYSTEM_VERSION" != NOT_PROVEN ]] || {
-    echo "Verifier minimum macOS is unproven; refusing packaging." >&2
-    exit 1
-  }
+    --contents "$APP_BUNDLE/Contents" --maximum-macos "$MIN_SYSTEM_VERSION" >/dev/null
 }
 
 sign_staged_node_dependency_closure() {
@@ -1379,11 +1373,7 @@ write_info_plist() {
   /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string 0.1.0" "$INFO_PLIST"
   /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string 0.1.0" "$INFO_PLIST"
   /usr/libexec/PlistBuddy -c "Add :CFBundlePackageType string APPL" "$INFO_PLIST"
-  local declared_minimum="$MIN_SYSTEM_VERSION"
-  if [[ -n "${VERIFIER_RUNTIME_MINIMUM_SYSTEM_VERSION:-}" ]]; then
-    declared_minimum="$(python3 -c 'import sys; print(max(sys.argv[1:], key=lambda v: tuple(map(int,v.split(".")))))' "$MIN_SYSTEM_VERSION" "$VERIFIER_RUNTIME_MINIMUM_SYSTEM_VERSION")"
-  fi
-  /usr/libexec/PlistBuddy -c "Add :LSMinimumSystemVersion string $declared_minimum" "$INFO_PLIST"
+  /usr/libexec/PlistBuddy -c "Add :LSMinimumSystemVersion string $MIN_SYSTEM_VERSION" "$INFO_PLIST"
   /usr/libexec/PlistBuddy -c "Add :NSPrincipalClass string NSApplication" "$INFO_PLIST"
   /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes array" "$INFO_PLIST"
   /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0 dict" "$INFO_PLIST"
@@ -1400,7 +1390,8 @@ write_info_plist() {
 
 sign_local_bundle() {
   if [[ -n "${PLANLOOP_VERIFIER_PRESEALED_CONTENTS:-}" ]]; then
-    python3 "$ROOT_DIR/script/stage_verifier_runtime.py" --contents "$APP_BUNDLE/Contents" --verify-only >/dev/null
+    python3 "$ROOT_DIR/script/stage_verifier_runtime.py" --contents "$APP_BUNDLE/Contents" \
+      --verify-only --maximum-macos "$MIN_SYSTEM_VERSION" >/dev/null
   fi
   codesign --force --sign - --timestamp=none "$APP_RESOURCES/node" >/dev/null
   codesign --force --sign - --timestamp=none "$APP_RESOURCES/cloudflared" >/dev/null
@@ -1451,7 +1442,8 @@ sign_local_bundle() {
     exit 1
   }
   if [[ -n "${PLANLOOP_VERIFIER_PRESEALED_CONTENTS:-}" ]]; then
-    python3 "$ROOT_DIR/script/stage_verifier_runtime.py" --contents "$APP_BUNDLE/Contents" --verify-only >/dev/null
+    python3 "$ROOT_DIR/script/stage_verifier_runtime.py" --contents "$APP_BUNDLE/Contents" \
+      --verify-only --maximum-macos "$MIN_SYSTEM_VERSION" >/dev/null
   fi
 }
 
