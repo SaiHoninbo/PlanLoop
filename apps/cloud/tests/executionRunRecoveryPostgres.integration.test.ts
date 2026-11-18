@@ -244,7 +244,19 @@ async function createSuccessorFixture(prisma: PrismaClient) {
   await releaseWriterLease(seed, { ...lock, ...terminal, integrationProofRequest: proofRequest, now: started - 7_000 });
   const custody = new PrismaWriterLeaseCustodyStore(prisma);
   const custodyScope = { organizationId, workspaceId, repositoryBindingId: bindingId, actorUserId: userId };
-  for (const event of await seed.listEvents(custodyScope)) await custody.appendEvent(event);
+  // Force identical wall-clock milliseconds to cover the real database's
+  // timestamp collision; no event should be ordered by its random UUID.
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(started);
+  try {
+    for (const event of await seed.listEvents(custodyScope)) await custody.appendEvent(event);
+  } finally {
+    vi.useRealTimers();
+  }
+  const persistedRows = await prisma.auditEvent.findMany({ where: { organizationId, resourceType: "WRITER_LEASE", resourceId: bindingId },
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }] });
+  expect(persistedRows.map(row => row.action)).toEqual(["WRITER_LEASE_ISSUED", "WRITER_LEASE_TERMINAL_RECORDED", "WRITER_LEASE_RELEASED"]);
+  expect(new Set(persistedRows.map(row => row.createdAt.getTime())).size).toBe(persistedRows.length);
   const issued = await custody.withScopeLock(custodyScope, locked => issueWriterLeaseWithinLockedTransaction(locked, {
     ...custodyScope, actorUserId: userId, deviceId, executionRunId: runId, expectedHead, allowedRelativePaths: paths,
     scopeApprovalId: scopeId, scopeDigest, requestId, requestDigest, sessionId, now: started, leaseTtlMs: 120_000 }));
@@ -376,5 +388,44 @@ describe.skipIf(!databaseUrl)("PostgreSQL recovery readback persistence", () => 
       vi.useRealTimers();
       await app.close();
     }
+  });
+
+  it("fails closed when legacy persisted lease events share an ambiguous append timestamp", async () => {
+    const prisma = client();
+    const f = await createFixture(prisma);
+    const original = await prisma.auditEvent.findFirstOrThrow({ where: {
+      organizationId: f.identity.organizationId, resourceType: "WRITER_LEASE", resourceId: f.bindingId,
+    } });
+    // Emulate old storage that used the same database millisecond for two
+    // rows. Their random UUIDs cannot prove which append happened first.
+    await prisma.auditEvent.create({ data: { organizationId: original.organizationId, actorUserId: original.actorUserId,
+      resourceType: original.resourceType, resourceId: original.resourceId, action: original.action,
+      metadata: original.metadata as Prisma.InputJsonValue, createdAt: original.createdAt } });
+    const custody = new PrismaWriterLeaseCustodyStore(prisma);
+    await expect(custody.listEvents(f.custodyScope)).rejects.toMatchObject({ code: "WRITER_LEASE_LEDGER_INTEGRITY_FAILURE" });
+  });
+
+  it("serializes concurrent retries without appending a second admission or Writer Lease", async () => {
+    const firstClient = client();
+    const f = await createFixture(firstClient);
+    const firstStore = new PrismaWriterLeaseCustodyStore(firstClient);
+    const initial = await firstStore.findAdmissionIssue({ organizationId: f.identity.organizationId, requestId: f.requestId });
+    expect(initial?.admission).toBeDefined();
+    const receipt = initial!.admission!;
+    const scope = { ...f.custodyScope, actorUserId: f.identity.userId };
+    const input = { ...scope, deviceId: initial!.lease.ownerId, executionRunId: initial!.lease.executionRunId,
+      expectedHead: initial!.lease.expectedHead, allowedRelativePaths: initial!.lease.allowedRelativePaths,
+      scopeApprovalId: receipt.scopeApprovalId, scopeDigest: receipt.scopeDigest, requestId: receipt.requestId,
+      requestDigest: receipt.requestDigest, sessionId: receipt.sessionId, actorUserId: f.identity.userId };
+    const secondStore = new PrismaWriterLeaseCustodyStore(client());
+    const outcomes = await Promise.all([
+      firstStore.withScopeLock(scope, locked => issueWriterLeaseWithinLockedTransaction(locked, input)),
+      secondStore.withScopeLock(scope, locked => issueWriterLeaseWithinLockedTransaction(locked, input)),
+    ]);
+    expect(outcomes.map(result => result.reused)).toEqual([true, true]);
+    expect(outcomes.every(result => result.lease.leaseId === initial!.lease.leaseId)).toBe(true);
+    const after = await firstStore.listEvents(scope);
+    expect(after).toHaveLength(1);
+    expect(after[0].action).toBe("WRITER_LEASE_ISSUED");
   });
 });

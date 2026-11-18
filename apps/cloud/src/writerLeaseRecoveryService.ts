@@ -1312,22 +1312,43 @@ class PrismaWriterLeaseLedgerStore implements WriterLeaseLedgerStore {
     };
   }
 
-  async listEvents(scope: WriterLeaseCustodyScope): Promise<readonly WriterLeaseLedgerEvent[]> {
+  private async readLedger(scope: WriterLeaseCustodyScope): Promise<{ events: WriterLeaseLedgerEvent[]; lastCreatedAt: number | null }> {
     const rows = await this.db.auditEvent.findMany({ where: { organizationId: scope.organizationId, resourceType: "WRITER_LEASE", resourceId: scope.repositoryBindingId, action: { in: [...WRITER_LEASE_LEDGER_ACTIONS] } }, orderBy: [{ createdAt: "asc" }, { id: "asc" }] });
-    return rows.map((row: any) => {
+    let lastCreatedAt: number | null = null;
+    const events = rows.map((row: any) => {
       if (row.resourceId !== scope.repositoryBindingId || row.organizationId !== scope.organizationId || !isRecord(row.metadata) || row.metadata.repositoryBindingId !== scope.repositoryBindingId || row.metadata.organizationId !== scope.organizationId || row.metadata.workspaceId !== scope.workspaceId || row.metadata.action !== row.action) {
         throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease audit event scope or action does not match its resource", 500);
       }
+      const createdAt = row.createdAt instanceof Date ? row.createdAt.getTime() : Date.parse(String(row.createdAt));
+      if (!Number.isFinite(createdAt) || (lastCreatedAt !== null && createdAt <= lastCreatedAt)) {
+        // A random UUID cannot prove append order for same-millisecond rows.
+        // In particular, do not use caller-supplied occurredAt to reorder them.
+        throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease audit append order is ambiguous", 500);
+      }
+      lastCreatedAt = createdAt;
       const occurredAt = row.metadata.occurredAt ?? (row.createdAt instanceof Date ? row.createdAt.toISOString() : String(row.createdAt));
       return parseLedgerEvent({ ...row.metadata, actorUserId: row.actorUserId, occurredAt });
     });
+    return { events, lastCreatedAt };
+  }
+
+  async listEvents(scope: WriterLeaseCustodyScope): Promise<readonly WriterLeaseLedgerEvent[]> {
+    return (await this.readLedger(scope)).events;
   }
 
   async appendEvent(event: WriterLeaseLedgerEvent): Promise<void> {
     const parsed = parseLedgerEventForWrite(event);
-    const existing = await this.listEvents({ organizationId: parsed.organizationId, workspaceId: parsed.workspaceId, repositoryBindingId: parsed.repositoryBindingId });
-    replay([...existing, parsed], Date.now());
-    await this.db.auditEvent.create({ data: { organizationId: parsed.organizationId, actorUserId: parsed.actorUserId, action: parsed.action, resourceType: "WRITER_LEASE", resourceId: parsed.repositoryBindingId, metadata: eventMetadata(parsed) } });
+    const ledger = await this.readLedger({ organizationId: parsed.organizationId, workspaceId: parsed.workspaceId, repositoryBindingId: parsed.repositoryBindingId });
+    const now = Date.now();
+    replay([...ledger.events, parsed], now);
+    if (ledger.lastCreatedAt !== null && ledger.lastCreatedAt > now + WRITER_LEASE_RECOVERY_CLOCK_SKEW_MS) {
+      throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease audit clock is too far ahead", 500);
+    }
+    // The caller holds the custody-scope lock. Prisma's timestamp has
+    // millisecond precision, so reserve a distinct append key even if two
+    // writes happen within the same millisecond or the wall clock regresses.
+    const createdAt = new Date(Math.max(now, (ledger.lastCreatedAt ?? now - 1) + 1));
+    await this.db.auditEvent.create({ data: { organizationId: parsed.organizationId, actorUserId: parsed.actorUserId, action: parsed.action, resourceType: "WRITER_LEASE", resourceId: parsed.repositoryBindingId, metadata: eventMetadata(parsed), createdAt } });
   }
 
   async findAdmissionIssue(input: { organizationId: string; requestId: string }): Promise<WriterLeaseLedgerEvent | null> {
@@ -1406,7 +1427,10 @@ export class PrismaWriterLeaseCustodyStore implements WriterLeaseLedgerStore {
   }
 
   appendEvent(event: WriterLeaseLedgerEvent): Promise<void> {
-    return new PrismaWriterLeaseLedgerStore(this.prisma).appendEvent(event);
+    // The standalone entry point must use the same lock as all other writers;
+    // otherwise two processes could reserve the same millisecond.
+    return this.withScopeLock({ organizationId: event.organizationId, workspaceId: event.workspaceId,
+      repositoryBindingId: event.repositoryBindingId }, locked => locked.appendEvent(event));
   }
 
   findAdmissionIssue(input: { organizationId: string; requestId: string }): Promise<WriterLeaseLedgerEvent | null> {
