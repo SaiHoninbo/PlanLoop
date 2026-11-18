@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { computeWriterLeaseDigest } from "@planloop/shared-contracts";
 import {
   InMemoryWriterLeaseCustodyStore,
@@ -107,6 +107,64 @@ async function recordTerminal(store: InMemoryWriterLeaseCustodyStore, now = Date
 }
 
 describe("Writer lease orphan recovery authority", () => {
+  it("joins canonical terminal results to the Job lease without requiring a duplicate JSON field", async () => {
+    const request = integrationProofRequest();
+    const deviceId = "55555555-5555-4555-8555-555555555555";
+    const evidenceReference = `writer-lease-release:${request.leaseId}:${request.terminalProofDigest}`;
+    const terminalResult = {
+      jobId: request.jobId,
+      executionRunId: request.executionRunId,
+      repositoryBindingId,
+      deviceId,
+      status: "COMPLETED",
+      finalHead: lease.expectedHead,
+      changedPathsDigest: terminalFacts.changedPathsDigest,
+      terminalProofDigest: request.terminalProofDigest,
+      candidateContentDigest: request.candidateContentDigest,
+      evidenceReference,
+    };
+    const job = {
+      id: request.jobId,
+      organizationId,
+      workspaceId,
+      goalId: request.goalId,
+      repositoryBindingId,
+      executionRunId: request.executionRunId,
+      writerLeaseId: request.leaseId,
+      targetDeviceId: deviceId,
+      status: "COMPLETED",
+      terminalResult,
+    };
+    const findJob = vi.fn().mockResolvedValue(job);
+    const findCustody = vi.fn().mockResolvedValue([]);
+    const tx = {
+      $queryRaw: vi.fn().mockResolvedValue([]),
+      organization: { findUnique: async () => ({ id: organizationId, active: true }) },
+      workspace: { findUnique: async () => ({ id: workspaceId, organizationId, active: true }) },
+      engineeringExecutionJob: { findUnique: findJob },
+      goalGitCustody: { findMany: findCustody },
+      goalGitCustodyRevision: { findUnique: vi.fn() },
+    };
+    const store = new PrismaWriterLeaseCustodyStore({
+      $transaction: (work: (locked: typeof tx) => Promise<unknown>) => work(tx),
+    } as any);
+    const read = () => store.withScopeLock({ organizationId, workspaceId, repositoryBindingId },
+      locked => locked.readIntegrationProof!(request));
+
+    // A canonical ledger entry reaches the remaining custody checks.
+    await expect(read()).resolves.toBeNull();
+    expect(findCustody).toHaveBeenCalledTimes(1);
+    findCustody.mockClear();
+
+    findJob.mockResolvedValue({ ...job, terminalResult: { ...terminalResult, evidenceReference: "other-proof" } });
+    await expect(read()).resolves.toBeNull();
+    findJob.mockResolvedValue({ ...job, writerLeaseId: "other-lease" });
+    await expect(read()).resolves.toBeNull();
+    findJob.mockResolvedValue({ ...job, terminalResult: { ...terminalResult, writerLeaseId: "other-lease" } });
+    await expect(read()).resolves.toBeNull();
+    expect(findCustody).not.toHaveBeenCalled();
+  });
+
   it("rejects a same-millisecond append across different leases in the same repository binding", async () => {
     const createdAt = new Date("2026-08-27T00:30:00.000Z");
     function auditRow(leaseId: string, timestamp: Date) {

@@ -1211,8 +1211,13 @@ class PrismaWriterLeaseLedgerStore implements WriterLeaseLedgerStore {
       || job.status !== "COMPLETED") return null;
 
     const terminal = isRecord(job.terminalResult) ? job.terminalResult : null;
+    // Terminal result persistence binds the lease in the Job's writerLeaseId
+    // and in the proof reference. Its JSON does not repeat writerLeaseId.
+    const expectedEvidenceReference = `writer-lease-release:${input.leaseId}:${input.terminalProofDigest}`;
     if (!terminal || terminal.jobId !== input.jobId || terminal.executionRunId !== input.executionRunId
-      || terminal.writerLeaseId !== input.leaseId || terminal.terminalProofDigest !== input.terminalProofDigest
+      || terminal.evidenceReference !== expectedEvidenceReference
+      || (terminal.writerLeaseId !== undefined && terminal.writerLeaseId !== input.leaseId)
+      || terminal.terminalProofDigest !== input.terminalProofDigest
       || terminal.repositoryBindingId !== input.repositoryBindingId || terminal.deviceId !== job.targetDeviceId
       || terminal.status !== "COMPLETED" || typeof terminal.finalHead !== "string"
       || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/iu.test(terminal.finalHead)
