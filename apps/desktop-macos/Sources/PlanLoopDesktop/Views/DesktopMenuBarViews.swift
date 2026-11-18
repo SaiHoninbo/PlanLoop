@@ -38,6 +38,7 @@ struct MenuBarView: View {
     @ObservedObject var store: DesktopStore
     @ObservedObject private var hudController: PlanLoopFloatingHUDController
     @ObservedObject private var usageProjection: CodexUsageProjectionProvider
+    @ObservedObject private var quotaSource: DesktopCodexQuotaBridgeClient
     @ObservedObject private var preferences: DesktopPreferences
     @ObservedObject private var localRepositories: LocalRepositoryCatalog
     private let isIsolatedUIValidation: Bool
@@ -47,6 +48,7 @@ struct MenuBarView: View {
         store: DesktopStore,
         hudController: PlanLoopFloatingHUDController,
         usageProjection: CodexUsageProjectionProvider,
+        quotaSource: DesktopCodexQuotaBridgeClient,
         preferences: DesktopPreferences,
         localRepositories: LocalRepositoryCatalog,
         isIsolatedUIValidation: Bool = false,
@@ -54,6 +56,7 @@ struct MenuBarView: View {
         self.store = store
         _hudController = ObservedObject(wrappedValue: hudController)
         _usageProjection = ObservedObject(wrappedValue: usageProjection)
+        _quotaSource = ObservedObject(wrappedValue: quotaSource)
         _preferences = ObservedObject(wrappedValue: preferences)
         _localRepositories = ObservedObject(wrappedValue: localRepositories)
         self.isIsolatedUIValidation = isIsolatedUIValidation
@@ -72,6 +75,7 @@ struct MenuBarView: View {
                         DesktopOverviewView(
                             store: store,
                             usageProjection: usageProjection,
+                            quotaSource: quotaSource,
                             hudController: hudController,
                         )
                     case .account:

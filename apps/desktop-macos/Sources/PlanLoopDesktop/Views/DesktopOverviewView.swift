@@ -4,6 +4,7 @@ import SwiftUI
 struct DesktopOverviewView: View {
     @ObservedObject var store: DesktopStore
     @ObservedObject var usageProjection: CodexUsageProjectionProvider
+    @ObservedObject var quotaSource: DesktopCodexQuotaBridgeClient
     @ObservedObject var hudController: PlanLoopFloatingHUDController
 
     private var usage: DesktopUsagePresentation {
@@ -79,7 +80,9 @@ struct DesktopOverviewView: View {
                                 .foregroundStyle(DesktopPalette.muted)
                         }
 
-                        Text("來源數據；帳號及個別額度更新時間尚未核對。")
+                        Text(quotaSource.snapshotV2 == nil
+                             ? "來源數據；帳號及個別額度更新時間尚未核對。"
+                             : "來源帳號尚未與 Codex 核對；各額度更新時間分別顯示。")
                             .font(.caption)
                             .foregroundStyle(DesktopPalette.muted)
 
@@ -108,6 +111,20 @@ struct DesktopOverviewView: View {
                             OverviewMetric(icon: "calendar", title: "重置時間", value: usage.reset)
                             Divider().frame(height: 44)
                             OverviewMetric(icon: "gift", title: "重置 Credits", value: usage.resetCredits)
+                        }
+                        if let snapshot = quotaSource.snapshotV2 {
+                            HStack(alignment: .top, spacing: 14) {
+                                quotaWindow("5 小時", value: snapshot.fiveHour, snapshot: snapshot)
+                                Divider().frame(height: 44)
+                                quotaWindow("7 天", value: snapshot.sevenDay, snapshot: snapshot)
+                            }
+                            if let credits = DesktopQuotaV2Presentation.credits(snapshot, now: Date()) {
+                                Text("重置券來源更新 \(credits.observedAt.formatted(date: .abbreviated, time: .shortened))")
+                                    .font(.caption2).foregroundStyle(DesktopPalette.muted)
+                            } else {
+                                Text("重置券狀態無法確認")
+                                    .font(.caption2).foregroundStyle(DesktopPalette.muted)
+                            }
                         }
                     }
                     .padding(18)
@@ -165,6 +182,20 @@ struct DesktopOverviewView: View {
             .padding(20)
         }
         .accessibilityIdentifier("planloop.overview")
+    }
+
+    private func quotaWindow(_ title: String, value: DesktopCodexQuotaV2.Window?, snapshot: DesktopCodexQuotaV2) -> some View {
+        let valid = DesktopQuotaV2Presentation.window(value, in: snapshot, now: Date())
+        return VStack(alignment: .leading, spacing: 3) {
+            Text(title).font(.caption).foregroundStyle(DesktopPalette.muted)
+            Text(valid.map { "剩餘 \($0.remainingPercent)%" } ?? "無法確認")
+                .font(.callout.weight(.semibold))
+            if let valid {
+                Text("更新 \(valid.observedAt.formatted(date: .abbreviated, time: .shortened)) · 重置 \(valid.resetsAt.formatted(date: .abbreviated, time: .shortened))")
+                    .font(.caption2).foregroundStyle(DesktopPalette.muted)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

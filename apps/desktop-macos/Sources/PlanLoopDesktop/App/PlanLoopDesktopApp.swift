@@ -30,6 +30,7 @@ struct PlanLoopDesktopApp: App {
     @StateObject private var store: DesktopStore
     @StateObject private var hudController: PlanLoopFloatingHUDController
     @StateObject private var usageProjection: CodexUsageProjectionProvider
+    @StateObject private var quotaSource: DesktopCodexQuotaBridgeClient
     @StateObject private var preferences: DesktopPreferences
     @StateObject private var localRepositories: LocalRepositoryCatalog
     private let isIsolatedUIValidation: Bool
@@ -86,9 +87,10 @@ struct PlanLoopDesktopApp: App {
             scratchDirectory: profile?.directory,
         )
         _localRepositories = StateObject(wrappedValue: localRepositories)
-        let quotaSource = CodexUsageAccountQuotaBridgeClient(
+        let quotaSource = DesktopCodexQuotaBridgeClient(
             socketURL: profile?.file("account-quota.sock") ?? CodexUsageAccountQuotaBridgePaths.production(),
         )
+        _quotaSource = StateObject(wrappedValue: quotaSource)
         let usageProjection = CodexUsageProjectionProvider(
             rootURL: profile?.directory.appendingPathComponent("codex-observation", isDirectory: true)
                 ?? CodexUsageProjectionProvider.resolvedObservationRoot(),
@@ -130,6 +132,7 @@ struct PlanLoopDesktopApp: App {
                 store: store,
                 hudController: hudController,
                 usageProjection: usageProjection,
+                quotaSource: quotaSource,
                 preferences: preferences,
                 localRepositories: localRepositories,
                 isIsolatedUIValidation: isIsolatedUIValidation,
