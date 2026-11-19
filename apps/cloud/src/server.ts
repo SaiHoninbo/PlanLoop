@@ -218,7 +218,7 @@ export async function createProductionServer(
     })
     : undefined;
   const nativeHumanAuth: NativeHumanAuthRuntime | undefined = options.nativeHumanAuth
-    ?? (config.nativeHumanAuth && config.nativeHumanAuthDelivery
+    ?? (config.nativeHumanAuth
       ? createNativeHumanAuthProductionWiring(config.nativeHumanAuth, config.nativeHumanAuthDelivery, env, prisma, config.passwordAuth)
       : undefined);
   const nativeIdentityState: NativeIdentityStateReader | undefined = options.nativeIdentityState
