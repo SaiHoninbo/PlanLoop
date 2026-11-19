@@ -1,15 +1,17 @@
 import { createHash, randomUUID } from "node:crypto";
-import { describe, expect, it, beforeAll, afterAll, beforeEach } from "vitest";
+import { describe, expect, it, beforeAll, afterEach, beforeEach } from "vitest";
 import { exportJWK, generateKeyPair, SignJWT, type JWK } from "jose";
-import { PrismaClient } from "@prisma/client";
+import type { PrismaClient } from "@prisma/client";
+import { freshPrismaTestDatabase } from "./helpers/freshPrismaTestDatabase.js";
 import { admitPlatformBootstrap, PLATFORM_BOOTSTRAP_KEY, type PlatformBootstrapConfig, type PlatformBootstrapRuntime } from "../src/platformBootstrapService.js";
 import { JwksResolver } from "../src/jwksResolver.js";
 import { PrismaMembershipStore } from "../src/stores/prismaMembershipStore.js";
 
-const run = process.env.TEST_DATABASE_URL ? describe : describe.skip;
-const db = new PrismaClient({ datasources: { db: { url: process.env.TEST_DATABASE_URL ?? "postgresql://invalid" } } });
+const databaseUrl = process.env.TEST_DATABASE_URL;
+const run = databaseUrl ? describe : describe.skip;
 
 run("platform authority bootstrap integration", () => {
+  let db: PrismaClient;
   let privateKey: Awaited<ReturnType<typeof generateKeyPair>>["privateKey"];
   let publicJwk: JWK;
   const issuer = "https://bootstrap-idp.example";
@@ -62,10 +64,6 @@ run("platform authority bootstrap integration", () => {
     workspaceDisplayName,
   });
 
-  const reset = async (): Promise<void> => {
-    await db.$executeRawUnsafe(`TRUNCATE TABLE "Organization", "User", "PlatformBootstrapGuard" CASCADE`);
-  };
-
   beforeAll(async () => {
     const pair = await generateKeyPair("RS256");
     privateKey = pair.privateKey;
@@ -73,12 +71,11 @@ run("platform authority bootstrap integration", () => {
   });
 
   beforeEach(async () => {
-    await reset();
-  });
+    db = await freshPrismaTestDatabase(databaseUrl!);
+  }, 25_000);
 
-  afterAll(async () => {
-    await reset();
-    await db.$disconnect();
+  afterEach(async () => {
+    await db?.$disconnect();
   });
 
   it("creates the complete platform authority chain from an empty database", async () => {

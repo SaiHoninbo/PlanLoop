@@ -272,6 +272,9 @@ describe.skipIf(!databaseUrl)("Prisma store disposable PostgreSQL integration", 
       )).rejects.toMatchObject({ code: "ENDPOINT_NOT_FOUND" });
       expect(await db().readonlyCapability.count({ where: { sessionId: session.id } })).toBe(1);
 
+      const { authorityRevision: revisionBeforeRevoke } = await db().controlSession.findUniqueOrThrow({
+        where: { id: session.id }, select: { authorityRevision: true },
+      });
       const revoked = await devices.revokeDeviceAtomically({
         deviceId: enrolled.device.id,
         organizationId: fixture.organizationId,
@@ -288,7 +291,7 @@ describe.skipIf(!databaseUrl)("Prisma store disposable PostgreSQL integration", 
       });
       expect(await db().device.findUnique({ where: { id: enrolled.device.id }, select: { status: true, desktopLeaseExpiresAt: true, revokedAt: true, revokedByUserId: true } })).toMatchObject({ status: "REVOKED", desktopLeaseExpiresAt: null, revokedByUserId: fixture.userId });
       expect(await db().deviceEndpointRegistration.findUnique({ where: { deviceId: enrolled.device.id } })).toMatchObject({ endpointIdentity, status: "REVOKED" });
-      expect(await db().controlSession.findUnique({ where: { id: session.id }, select: { status: true, closedAt: true, authorityRevision: true } })).toMatchObject({ status: "CLOSED", authorityRevision: session.authorityRevision + 1 });
+      expect(await db().controlSession.findUnique({ where: { id: session.id }, select: { status: true, closedAt: true, authorityRevision: true } })).toMatchObject({ status: "CLOSED", authorityRevision: revisionBeforeRevoke + 1 });
       expect((await db().readonlyCapability.findFirst({ where: { sessionId: session.id } }))?.revokedAt).not.toBeNull();
       expect(await db().auditEvent.count({ where: { resourceId: session.id, action: "CONTROL_SESSION_CLOSED" } })).toBe(1);
 
