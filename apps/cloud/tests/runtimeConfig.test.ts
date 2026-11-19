@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { loadRuntimeConfig } from "../src/runtimeConfig.js";
-import { createNativeHumanAuthProductionWiring } from "../src/server.js";
+import { createNativeHumanAuthProductionWiring, createProductionServer } from "../src/server.js";
 
 describe("cloud runtime configuration", () => {
   it("requires database and subject hash secrets outside test", () => {
@@ -97,6 +97,28 @@ describe("cloud runtime configuration", () => {
     };
     expect(() => loadRuntimeConfig(base)).toThrowError("PLANLOOP_PASSWORD_AUTH_ENABLED=true");
     expect(() => loadRuntimeConfig({ ...base, PLANLOOP_CLOUDFLARE_EMAIL_API_TOKEN: "email-token" })).toThrowError("PLANLOOP_CLOUDFLARE_EMAIL_ACCOUNT_ID");
+  });
+
+  it("enables the native account route in a production server configured for password only", async () => {
+    const { app } = await createProductionServer({
+      NODE_ENV: "production",
+      DATABASE_URL: "postgresql://127.0.0.1:1/planloop_test",
+      SUBJECT_HASH_SECRET_V1: "test-subject-hash-secret-for-local-validation",
+      PLANLOOP_NATIVE_HUMAN_AUTH_ENABLED: "true",
+      PLANLOOP_NATIVE_HUMAN_AUTH_ISSUER: "https://auth.example.test",
+      PLANLOOP_NATIVE_HUMAN_AUTH_AUDIENCE: "planloop-desktop",
+      PLANLOOP_NATIVE_HUMAN_AUTH_ORGANIZATION_ID: "00000000-0000-4000-8000-000000000001",
+      PLANLOOP_NATIVE_HUMAN_AUTH_SIGNING_SECRET_V1: "test-native-signing-secret-for-local-validation",
+      PLANLOOP_PASSWORD_AUTH_ENABLED: "true",
+    });
+
+    try {
+      const response = await app.inject({ method: "GET", url: "/v1/account" });
+      expect(response.statusCode).toBe(401);
+      expect(response.json()).toEqual({ error: "MISSING_BEARER_TOKEN" });
+    } finally {
+      await app.close();
+    }
   });
 
   it("loads the managed transport contract without accepting provider secrets", () => {
