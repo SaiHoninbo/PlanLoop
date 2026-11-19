@@ -29,6 +29,8 @@ const authorization = callback.extend({
   code_challenge: z.string().min(43).max(128),
   code_challenge_method: z.literal("S256"),
   scope: z.literal(NATIVE_PM_OAUTH_SCOPE),
+  // ChatGPT sends an optional language preference. It does not affect authorization.
+  ui_locales: z.string().max(128).regex(/^[A-Za-z]{1,8}(?:-[A-Za-z0-9]{1,8})*(?: [A-Za-z]{1,8}(?:-[A-Za-z0-9]{1,8})*)*$/u).optional(),
 }).strict();
 const token = z.object({
   grant_type: z.literal("authorization_code"),

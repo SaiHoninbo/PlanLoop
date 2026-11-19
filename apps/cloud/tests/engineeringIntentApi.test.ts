@@ -171,8 +171,12 @@ describe("Engineering Intent Cloud API", () => {
       const wrongResource = await getAuthorization({ resource: resource.replace("/pm/mcp", "/mcp") });
       expect(new URL(wrongResource.headers.location!).searchParams.get("error")).toBe("invalid_target");
       expect(new URL(wrongResource.headers.location!).searchParams.get("iss")).toBe(NATIVE_API_TEST_ISSUER);
+      const wrongLocale = await getAuthorization({ ui_locales: "https://example.test" });
+      expect(new URL(wrongLocale.headers.location!).searchParams.get("error")).toBe("invalid_request");
+      const unsupportedField = await getAuthorization({ ui_locales: "zh-TW", audience: resource });
+      expect(new URL(unsupportedField.headers.location!).searchParams.get("error")).toBe("invalid_request");
       expect(metadataReads).toBe(0);
-      const started = await getAuthorization();
+      const started = await getAuthorization({ ui_locales: "zh-TW en" });
       const consentUrl = new URL(started.headers.location!);
       expect(consentUrl.pathname).toBe("/v1/auth/pm/consent");
       expect(metadataReads).toBe(1);
