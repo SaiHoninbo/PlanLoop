@@ -317,7 +317,7 @@ struct TunnelCommandBuilderTests {
         let builder = TunnelCommandBuilder()
         let arguments = builder.arguments(tokenFileURL: URL(fileURLWithPath: "/tmp/planloop-token"))
 
-        #expect(arguments == ["tunnel", "run", "--token-file", "/tmp/planloop-token"])
+        #expect(arguments == ["tunnel", "--no-autoupdate", "run", "--token-file", "/tmp/planloop-token"])
         #expect(!arguments.contains("raw-token"))
     }
 }

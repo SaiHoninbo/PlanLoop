@@ -10,12 +10,12 @@
     "private_dependencies": []
   },
   "cloudflared": {
-    "source": "Cloudflare official release:https://github.com/cloudflare/cloudflared/releases/download/2026.6.1/cloudflared-darwin-arm64.tgz",
+    "source": "Cloudflare official release:https://github.com/cloudflare/cloudflared/releases/download/2026.11.1/cloudflared-darwin-arm64.tgz",
     "archive": "cloudflared-darwin-arm64.tgz",
-    "archive_sha256": "f6d4c439c6c782b83264951d327989ce5e23373acc5942b872411601fedb020d",
-    "version": "2026.6.1",
+    "archive_sha256": "02fe4bcf08f2c09699cff30658228a739a0c47fb75f3653d1b8772a27ade4462",
+    "version": "2026.11.1",
     "architecture": "arm64",
-    "sha256": "ae6ee90188ae5833c687ce937c3693e28403677607c06c65a2ff2b6a022f50e4"
+    "sha256": "1cd7041838e5b0943378763ca86ddc0af896d1727875f36b29f5cc35eb2c4df7"
   },
   "ripgrep": {
     "source": "GitHub:BurntSushi/ripgrep release 15.1.0",

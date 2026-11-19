@@ -4,7 +4,7 @@ set -euo pipefail
 MODE="${1:-run}"
 APP_NAME="PlanLoopDesktop"
 BUNDLE_ID="com.planloop.desktop"
-MIN_SYSTEM_VERSION="14.0"
+MIN_SYSTEM_VERSION="27.0"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REPO_DIR="$(cd "$ROOT_DIR/../.." && pwd)"
@@ -744,7 +744,7 @@ compile_with_swiftc_fallback() {
 
   swiftc \
     -sdk "$sdk_path" \
-    -target arm64-apple-macosx14.0 \
+    -target "arm64-apple-macosx$MIN_SYSTEM_VERSION" \
     -module-cache-path "$module_cache" \
     -o "$APP_BINARY" \
     "${swift_sources[@]}" \

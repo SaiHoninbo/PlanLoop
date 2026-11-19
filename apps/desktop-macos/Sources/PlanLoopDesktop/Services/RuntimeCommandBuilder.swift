@@ -84,6 +84,6 @@ struct RuntimeEnvironmentBuilder {
 
 struct TunnelCommandBuilder {
     func arguments(tokenFileURL: URL) -> [String] {
-        ["tunnel", "run", "--token-file", tokenFileURL.path]
+        ["tunnel", "--no-autoupdate", "run", "--token-file", tokenFileURL.path]
     }
 }
