@@ -86,12 +86,13 @@ export interface ManagedTransportProductionWiring {
 
 export function createNativeHumanAuthProductionWiring(
   config: NonNullable<ReturnType<typeof loadRuntimeConfig>["nativeHumanAuth"]>,
-  deliveryConfig: NonNullable<ReturnType<typeof loadRuntimeConfig>["nativeHumanAuthDelivery"]>,
+  deliveryConfig: ReturnType<typeof loadRuntimeConfig>["nativeHumanAuthDelivery"],
   env: NodeJS.ProcessEnv,
   prisma: PrismaClient,
   passwordConfig: ReturnType<typeof loadRuntimeConfig>["passwordAuth"] = null,
 ): NativeHumanAuthRuntime {
   const apiToken = env.PLANLOOP_CLOUDFLARE_EMAIL_API_TOKEN?.trim();
+  if (apiToken && !deliveryConfig) throw new Error("Cloudflare Email Service configuration is required when its API token is set");
   return {
     config,
     store: new PrismaNativeHumanAuthStore(prisma),
@@ -104,7 +105,7 @@ export function createNativeHumanAuthProductionWiring(
     // A missing deployment-owned token intentionally leaves the native auth
     // runtime without delivery; the service then fails closed without ever
     // falling back to an upstream identity provider.
-    delivery: apiToken
+    delivery: apiToken && deliveryConfig
       ? new CloudflareEmailVerificationDelivery({ ...deliveryConfig, apiToken })
       : undefined,
   };

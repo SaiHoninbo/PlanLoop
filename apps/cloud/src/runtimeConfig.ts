@@ -277,7 +277,8 @@ function loadHumanAuthMode(env: NodeJS.ProcessEnv): "NATIVE_ONLY" {
 function loadNativeHumanAuthConfig(
   env: NodeJS.ProcessEnv,
   subjectHashSecret: string | null,
-): { config: NativeHumanAuthConfig; delivery: Omit<CloudflareEmailVerificationDeliveryConfig, "apiToken"> } | null {
+  passwordAuthEnabled: boolean,
+): { config: NativeHumanAuthConfig; delivery: Omit<CloudflareEmailVerificationDeliveryConfig, "apiToken"> | null } | null {
   if (env.PLANLOOP_NATIVE_HUMAN_AUTH_ENABLED !== "true") return null;
   const gate = "PLANLOOP_NATIVE_HUMAN_AUTH_ENABLED";
   const issuerValue = requiredEnv(env, "PLANLOOP_NATIVE_HUMAN_AUTH_ISSUER", gate);
@@ -294,15 +295,22 @@ function loadNativeHumanAuthConfig(
   const signingSecret = requiredEnv(env, "PLANLOOP_NATIVE_HUMAN_AUTH_SIGNING_SECRET_V1", gate);
   if (Buffer.byteLength(signingSecret, "utf8") < 32) throw new Error("PLANLOOP_NATIVE_HUMAN_AUTH_SIGNING_SECRET_V1 must contain at least 256 bits");
   if (!subjectHashSecret) throw new Error(`${gate} requires SUBJECT_HASH_SECRET_V1`);
-  const deliveryKind = (env.PLANLOOP_NATIVE_HUMAN_AUTH_DELIVERY ?? "CLOUDFLARE_EMAIL_SERVICE_REST_V1").trim().toUpperCase();
-  if (deliveryKind !== "CLOUDFLARE_EMAIL_SERVICE_REST_V1") throw new Error("PLANLOOP_NATIVE_HUMAN_AUTH_DELIVERY must be CLOUDFLARE_EMAIL_SERVICE_REST_V1");
-  const accountId = requiredEnv(env, "PLANLOOP_CLOUDFLARE_EMAIL_ACCOUNT_ID", gate).trim();
-  const fromAddress = requiredEnv(env, "PLANLOOP_NATIVE_HUMAN_AUTH_FROM_ADDRESS", gate).trim();
-  const apiBaseUrl = env.PLANLOOP_CLOUDFLARE_EMAIL_API_BASE_URL?.trim() || undefined;
-  const timeoutMs = boundedInteger(env.PLANLOOP_NATIVE_HUMAN_AUTH_DELIVERY_TIMEOUT_MS, 5_000, "PLANLOOP_NATIVE_HUMAN_AUTH_DELIVERY_TIMEOUT_MS");
-  if (timeoutMs > 10_000) throw new Error("PLANLOOP_NATIVE_HUMAN_AUTH_DELIVERY_TIMEOUT_MS exceeds the 10 second bound");
-  const maxResponseBytes = boundedInteger(env.PLANLOOP_NATIVE_HUMAN_AUTH_DELIVERY_MAX_RESPONSE_BYTES, 65_536, "PLANLOOP_NATIVE_HUMAN_AUTH_DELIVERY_MAX_RESPONSE_BYTES");
-  if (maxResponseBytes > 1_000_000) throw new Error("PLANLOOP_NATIVE_HUMAN_AUTH_DELIVERY_MAX_RESPONSE_BYTES exceeds its bound");
+  const emailApiToken = env.PLANLOOP_CLOUDFLARE_EMAIL_API_TOKEN?.trim();
+  let delivery: Omit<CloudflareEmailVerificationDeliveryConfig, "apiToken"> | null = null;
+  if (emailApiToken) {
+    const deliveryKind = (env.PLANLOOP_NATIVE_HUMAN_AUTH_DELIVERY ?? "CLOUDFLARE_EMAIL_SERVICE_REST_V1").trim().toUpperCase();
+    if (deliveryKind !== "CLOUDFLARE_EMAIL_SERVICE_REST_V1") throw new Error("PLANLOOP_NATIVE_HUMAN_AUTH_DELIVERY must be CLOUDFLARE_EMAIL_SERVICE_REST_V1");
+    const accountId = requiredEnv(env, "PLANLOOP_CLOUDFLARE_EMAIL_ACCOUNT_ID", gate).trim();
+    const fromAddress = requiredEnv(env, "PLANLOOP_NATIVE_HUMAN_AUTH_FROM_ADDRESS", gate).trim();
+    const apiBaseUrl = env.PLANLOOP_CLOUDFLARE_EMAIL_API_BASE_URL?.trim() || undefined;
+    const timeoutMs = boundedInteger(env.PLANLOOP_NATIVE_HUMAN_AUTH_DELIVERY_TIMEOUT_MS, 5_000, "PLANLOOP_NATIVE_HUMAN_AUTH_DELIVERY_TIMEOUT_MS");
+    if (timeoutMs > 10_000) throw new Error("PLANLOOP_NATIVE_HUMAN_AUTH_DELIVERY_TIMEOUT_MS exceeds the 10 second bound");
+    const maxResponseBytes = boundedInteger(env.PLANLOOP_NATIVE_HUMAN_AUTH_DELIVERY_MAX_RESPONSE_BYTES, 65_536, "PLANLOOP_NATIVE_HUMAN_AUTH_DELIVERY_MAX_RESPONSE_BYTES");
+    if (maxResponseBytes > 1_000_000) throw new Error("PLANLOOP_NATIVE_HUMAN_AUTH_DELIVERY_MAX_RESPONSE_BYTES exceeds its bound");
+    delivery = { accountId, fromAddress, ...(apiBaseUrl ? { apiBaseUrl } : {}), timeoutMs, maxResponseBytes };
+  } else if (!passwordAuthEnabled) {
+    throw new Error(`${gate} requires PLANLOOP_CLOUDFLARE_EMAIL_API_TOKEN or PLANLOOP_PASSWORD_AUTH_ENABLED=true`);
+  }
   return {
     config: {
       enabled: true,
@@ -312,7 +320,7 @@ function loadNativeHumanAuthConfig(
       subjectHashSecret,
       signingSecret,
     },
-    delivery: { accountId, fromAddress, ...(apiBaseUrl ? { apiBaseUrl } : {}), timeoutMs, maxResponseBytes },
+    delivery,
   };
 }
 
@@ -412,11 +420,11 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): CloudRu
   const platformBootstrap = loadPlatformBootstrapConfig(env);
   const providerBindingReconciliation = loadProviderBindingReconciliationConfig(env);
   const humanAuthMode = loadHumanAuthMode(env);
-  const nativeHumanAuth = loadNativeHumanAuthConfig(env, subjectHashSecret);
+  const passwordAuth = loadPasswordAuthConfig(env);
+  const nativeHumanAuth = loadNativeHumanAuthConfig(env, subjectHashSecret, passwordAuth !== null);
   if (platformBootstrap?.firstUser && nativeHumanAuth && platformBootstrap.firstUser.organizationId !== nativeHumanAuth.config.organizationId) {
     throw new Error("PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_ID must match the native human auth organization");
   }
-  const passwordAuth = loadPasswordAuthConfig(env);
   const candidateRuntime = env.PLANLOOP_CANDIDATE_INTEGRITY_APPROVED_RUNTIME_V1;
   if (candidateRuntime && Buffer.byteLength(candidateRuntime, "utf8") > 4096) throw new Error("candidate integrity approved runtime exceeds its bound");
   return {
