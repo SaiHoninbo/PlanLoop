@@ -329,7 +329,6 @@ enum DesktopIdentityLifecycleError: LocalizedError, Equatable {
     case freshSessionDiscoveryUnavailable
     case preAuthorityCredentialUnavailable
     case freshSessionWorkContextSelectionRequired
-    case freshSessionIntentMissing
 
     var errorDescription: String? {
         switch self {
@@ -355,7 +354,6 @@ enum DesktopIdentityLifecycleError: LocalizedError, Equatable {
         case .freshSessionDiscoveryUnavailable: return "目前沒有可用的 OAuth credential／Cloud client 供 fresh-session discovery readback"
         case .preAuthorityCredentialUnavailable: return "目前沒有可安全重用的 bound OAuth credential；未開啟瀏覽器登入"
         case .freshSessionWorkContextSelectionRequired: return "Cloud 尚未提供唯一可用的 Workspace／membership／Intent 工作上下文；未建立 Desktop authority"
-        case .freshSessionIntentMissing: return "PlanLoop 登入成功。這個工作區尚無 Engineering Intent（工作），請先在 Web PM 建立一筆工作，再連接此 Mac。"
         }
     }
 }
@@ -545,6 +543,14 @@ final class DesktopIdentityLifecycleService: ObservableObject {
     /// Genesis admission consumes it inside this lifecycle owner.
     private var activeCloud: (any DesktopIdentityCloudAPI)?
     private var activeCredential: StoredOAuthCredential?
+    private struct FirstWorkSession {
+        let cloudBaseURL: URL
+        let workspace: FreshSessionWorkContextDiscoveryWorkspaceCandidate
+        let credential: StoredOAuthCredential
+    }
+    // An authenticated workspace can exist before device or execution authority.
+    private var firstWorkSession: FirstWorkSession?
+    private var firstWorkExpiryTask: Task<Void, Never>?
     /// Short-lived Cloud capability held only while its exact authenticated
     /// authority session is active. It is never persisted or sent to a child.
     private var activeReadonlyCapabilityGrant: DesktopReadonlyCapabilityGrant?
@@ -2257,11 +2263,27 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         configuration: DesktopConfiguration,
         repositoryOperation: DesktopRepositoryAuthorityOperation = .establishExistingAuthority,
     ) {
+        start(configuration: configuration, repositoryOperation: repositoryOperation, resuming: nil)
+    }
+
+    func refreshFirstWork(configuration: DesktopConfiguration) {
+        guard let firstWorkSession else { return }
+        start(configuration: configuration, repositoryOperation: .establishExistingAuthority, resuming: firstWorkSession)
+    }
+
+    private func start(
+        configuration: DesktopConfiguration,
+        repositoryOperation: DesktopRepositoryAuthorityOperation,
+        resuming: FirstWorkSession?,
+    ) {
         startInvocationCount += 1
         trace("start.enter", detail: "invocation=\(startInvocationCount)")
         stop()
         do {
             let bootstrapConfiguration = try DesktopBootstrapConfiguration(configuration: configuration)
+            if let resuming, resuming.cloudBaseURL != bootstrapConfiguration.cloudBaseURL {
+                throw DesktopIdentityLifecycleError.responseBindingMismatch
+            }
             trace("configuration.validated", detail: "host=\(bootstrapConfiguration.cloudBaseURL.host ?? "-")")
             snapshot = DesktopIdentityLifecycleSnapshot(state: .authenticating, message: "正在向 Cloud 取得 OAuth provider metadata…")
             lifecycleTask = Task { @MainActor [weak self] in
@@ -2271,11 +2293,13 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                     try await self.run(
                         bootstrapConfiguration: bootstrapConfiguration,
                         repositoryOperation: repositoryOperation,
+                        resuming: resuming,
                     )
                 } catch is CancellationError {
                     self.trace("lifecycleTask.cancelled")
                     return
                 } catch {
+                    guard !Task.isCancelled else { return }
                     self.trace("lifecycleTask.failed", detail: "errorType=\(String(reflecting: type(of: error)))")
                     self.failClosed(error.localizedDescription)
                 }
@@ -2299,6 +2323,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         activeAuthority = nil
         activeCloud = nil
         activeCredential = nil
+        clearFirstWorkSession()
         activeReadonlyCapabilityGrant = nil
         activeLifecycleConfiguration = nil
         onManagedTransportBootstrapReady?(nil)
@@ -2619,12 +2644,17 @@ final class DesktopIdentityLifecycleService: ObservableObject {
     /// Completes a clean-install binding from the Cloud-owned, human-
     /// authenticated fresh-session projection. No local UUID, folder name,
     /// or projectRef is accepted as a substitute for this readback.
-    private func resolvePostAuthConfiguration(
+    private enum PostAuthWorkContext {
+        case emptyWorkspace(FreshSessionWorkContextDiscoveryWorkspaceCandidate)
+        case configured(DesktopIdentityLifecycleConfiguration)
+    }
+
+    private func resolvePostAuthWorkContext(
         bootstrapConfiguration: DesktopBootstrapConfiguration,
         cloud: any DesktopIdentityCloudAPI,
-        provider: OAuthProviderMetadata,
         accessToken: String,
-    ) async throws -> DesktopIdentityLifecycleConfiguration {
+        resuming: FirstWorkSession?,
+    ) async throws -> PostAuthWorkContext {
         guard let discoveryCloud = cloud as? any DesktopFreshSessionWorkContextDiscoveryCloudAPI else {
             trace("freshSessionWorkContext.failed")
             throw DesktopIdentityLifecycleError.freshSessionDiscoveryUnavailable
@@ -2666,12 +2696,30 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             throw DesktopIdentityLifecycleError.freshSessionWorkContextSelectionRequired
         }
 
+        let organizationId = workspace.organizationId.lowercased()
+        let workspaceId = workspace.workspaceId.lowercased()
+        let normalizedMembershipId = membershipId.lowercased()
+        guard readback.repositoryCandidates.allSatisfy({
+            $0.organizationId.lowercased() == organizationId && $0.workspaceId.lowercased() == workspaceId
+        }) else {
+            trace("freshSessionWorkContext.selection.failed")
+            throw DesktopIdentityLifecycleError.responseBindingMismatch
+        }
+        if let resuming,
+           resuming.credential.organizationId != organizationId
+                || resuming.workspace.workspaceId.lowercased() != workspaceId
+                || resuming.workspace.membershipId?.lowercased() != normalizedMembershipId {
+            trace("freshSessionWorkContext.selection.failed", detail: "authenticated_workspace_changed")
+            throw DesktopIdentityLifecycleError.responseBindingMismatch
+        }
+
         if readback.intentResolution == "FIRST_USE_ZERO_INTENT",
            readback.candidates.isEmpty,
            readback.selectedIntentId == nil,
-           readback.intentScopeCompleteness == "COMPLETE" {
+           readback.intentScopeCompleteness == "COMPLETE",
+           readback.conflicts.isEmpty {
             trace("freshSessionWorkContext.intent.missing")
-            throw DesktopIdentityLifecycleError.freshSessionIntentMissing
+            return .emptyWorkspace(workspace)
         }
         guard readback.intentResolution == "AUTO_BOUND_SINGLE_INTENT",
               readback.candidates.count == 1,
@@ -2682,18 +2730,6 @@ final class DesktopIdentityLifecycleService: ObservableObject {
               !selectedIntentId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             trace("freshSessionWorkContext.selection.failed")
             throw DesktopIdentityLifecycleError.freshSessionWorkContextSelectionRequired
-        }
-
-        let organizationId = workspace.organizationId.lowercased()
-        let workspaceId = workspace.workspaceId.lowercased()
-        let normalizedMembershipId = membershipId.lowercased()
-        guard readback.workspaceCandidates.allSatisfy({
-            $0.organizationId.lowercased() == organizationId && $0.workspaceId.lowercased() == workspaceId
-        }), readback.repositoryCandidates.allSatisfy({
-            $0.organizationId.lowercased() == organizationId && $0.workspaceId.lowercased() == workspaceId
-        }) else {
-            trace("freshSessionWorkContext.selection.failed")
-            throw DesktopIdentityLifecycleError.responseBindingMismatch
         }
 
         // If repositories were already configured locally, a clean-install
@@ -2716,17 +2752,36 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         resolved.workspaceId = workspaceId
         resolved.membershipId = normalizedMembershipId
         resolved.projectRef = selectedIntentId
-        // The provider metadata is intentionally observed, not used as an
-        // organization authority. It is referenced here to make that boundary
-        // explicit and prevent future code from treating an issuer as account
-        // identity.
-        _ = provider
-        return try DesktopIdentityLifecycleConfiguration(configuration: resolved)
+        return .configured(try DesktopIdentityLifecycleConfiguration(configuration: resolved))
+    }
+
+    private func waitForFirstWork(_ session: FirstWorkSession) {
+        firstWorkSession = session
+        snapshot = DesktopIdentityLifecycleSnapshot(state: .awaitingFirstWork, message: "工作區尚無工作")
+        trace("freshSessionWorkContext.awaitingFirstWork")
+        let timeToExpiry = session.credential.expiresAt.timeIntervalSinceNow
+        firstWorkExpiryTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(max(0, timeToExpiry)))
+            } catch {
+                return
+            }
+            guard let self else { return }
+            self.clearFirstWorkSession()
+            self.snapshot = DesktopIdentityLifecycleSnapshot(state: .stopped, message: "PlanLoop 登入已到期")
+        }
+    }
+
+    private func clearFirstWorkSession() {
+        firstWorkExpiryTask?.cancel()
+        firstWorkExpiryTask = nil
+        firstWorkSession = nil
     }
 
     private func run(
         bootstrapConfiguration: DesktopBootstrapConfiguration,
         repositoryOperation: DesktopRepositoryAuthorityOperation,
+        resuming: FirstWorkSession?,
     ) async throws {
         trace("run.enter")
         let cloud = cloudFactory(bootstrapConfiguration.cloudBaseURL, identity)
@@ -2781,12 +2836,25 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         } else {
             existingConfiguration = nil
         }
-        let tokens = try await loadOrAuthorize(
-            oauth: oauth,
-            provider: provider,
-            configuration: existingConfiguration,
-        )
-        activeCloud = cloud
+        let tokens: OAuthTokens
+        let savedAt: Date
+        if let resuming {
+            guard existingConfiguration == nil,
+                  credentialMatches(resuming.credential, provider: provider, organizationId: resuming.workspace.organizationId.lowercased()),
+                  resuming.credential.isReusable(clockSkew: 0) else {
+                throw DesktopIdentityLifecycleError.preAuthorityCredentialUnavailable
+            }
+            tokens = resuming.credential.tokens
+            savedAt = resuming.credential.savedAt
+            trace("oauthCredential.resumed", detail: "awaiting_first_work=true")
+        } else {
+            tokens = try await loadOrAuthorize(
+                oauth: oauth,
+                provider: provider,
+                configuration: existingConfiguration,
+            )
+            savedAt = Date()
+        }
         trace("oauthAuthorization.completed")
         let accessToken = tokens.accessToken
         try Task.checkCancellation()
@@ -2795,24 +2863,46 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             configuration = existingConfiguration
             activeCredential = await readBoundCredential()
         } else {
-            configuration = try await resolvePostAuthConfiguration(
+            let workContext = try await resolvePostAuthWorkContext(
                 bootstrapConfiguration: bootstrapConfiguration,
                 cloud: cloud,
-                provider: provider,
                 accessToken: accessToken,
+                resuming: resuming,
             )
+            try Task.checkCancellation()
+            switch workContext {
+            case .emptyWorkspace(let workspace):
+                guard let credential = try? makeStoredCredential(
+                    tokens: tokens,
+                    provider: provider,
+                    organizationId: workspace.organizationId,
+                    savedAt: savedAt,
+                ), credential.isReusable(clockSkew: 0) else {
+                    throw DesktopIdentityLifecycleError.oauthCredentialInvalid
+                }
+                waitForFirstWork(FirstWorkSession(
+                    cloudBaseURL: bootstrapConfiguration.cloudBaseURL,
+                    workspace: workspace,
+                    credential: credential,
+                ))
+                return
+            case .configured(let resolved):
+                configuration = resolved
+            }
             guard let credential = try? makeStoredCredential(
                 tokens: tokens,
                 provider: provider,
-                configuration: configuration,
-                savedAt: Date(),
-            ) else {
+                organizationId: configuration.organizationId,
+                savedAt: savedAt,
+            ), credential.isReusable(clockSkew: 0) else {
                 throw DesktopIdentityLifecycleError.oauthCredentialInvalid
             }
             try await saveBoundCredential(credential)
             activeCredential = credential
             trace("freshSessionWorkContext.configuration.ready")
         }
+        try Task.checkCancellation()
+        activeCloud = cloud
         activeLifecycleConfiguration = configuration
         let deviceId: String
         let idempotencyKey: String
@@ -3516,7 +3606,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                         if let rebound = try? makeStoredCredential(
                             tokens: refreshed,
                             provider: provider,
-                            configuration: configuration,
+                            organizationId: configuration.organizationId,
                             savedAt: Date(),
                         ), rebound.isReusable() {
                             try await saveBoundCredential(rebound)
@@ -3551,7 +3641,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             guard let credential = try? makeStoredCredential(
                 tokens: tokens,
                 provider: provider,
-                configuration: configuration,
+                organizationId: configuration.organizationId,
                 savedAt: Date(),
             ) else {
                 throw DesktopIdentityLifecycleError.oauthCredentialInvalid
@@ -3581,7 +3671,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
     private func makeStoredCredential(
         tokens: OAuthTokens,
         provider: OAuthProviderMetadata,
-        configuration: DesktopIdentityLifecycleConfiguration,
+        organizationId: String,
         savedAt: Date,
     ) throws -> StoredOAuthCredential {
         try StoredOAuthCredential(
@@ -3592,7 +3682,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             canonicalAudience: provider.canonicalAudience,
             clientId: provider.clientId,
             redirectURI: provider.redirectUri,
-            organizationId: configuration.organizationId,
+            organizationId: organizationId,
         )
     }
 
@@ -3659,6 +3749,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         activeAuthority = nil
         activeCloud = nil
         activeCredential = nil
+        clearFirstWorkSession()
         activeReadonlyCapabilityGrant = nil
         activeLifecycleConfiguration = nil
         onManagedTransportBootstrapReady?(nil)

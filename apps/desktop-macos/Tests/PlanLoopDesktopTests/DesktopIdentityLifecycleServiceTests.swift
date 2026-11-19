@@ -1798,45 +1798,9 @@ struct DesktopIdentityLifecycleServiceTests {
     }
 
     @Test
-    func cleanInstallBootstrapFailsClosedOnFirstUseWithoutIntent() async throws {
+    func cleanInstallKeepsAccountSignedInWithoutWorkAndResumesWhenWorkAppears() async throws {
         let cloud = MockLifecycleCloud()
-        var readback = try Self.bootstrapFreshSessionReadback()
-        let object: [String: Any] = [
-            "kind": "planloop.fresh-session-work-context-discovery",
-            "version": 1,
-            "authority": "CLOUD_AUTHORITATIVE",
-            "source": "CLOUD_CONTROL_PLANE",
-            "observedAt": "2026-09-11T00:00:00.000Z",
-            "identityResolution": "NEW_ONLY",
-            "workspaceResolution": "AUTO_BOUND_SINGLE_WORKSPACE",
-            "workspaceCandidates": [[
-                "organizationId": "00000000-0000-0000-0000-000000000001",
-                "workspaceId": "00000000-0000-0000-0000-000000000002",
-                "membershipId": "00000000-0000-0000-0000-000000000003",
-                "role": "OWNER",
-                "status": "ACTIVE",
-                "displayName": "PlanLoop",
-            ]],
-            "selectedWorkspaceId": "00000000-0000-0000-0000-000000000002",
-            "workspaceScopeCompleteness": "COMPLETE",
-            "repositoryResolution": "FIRST_USE_ZERO_REPOSITORY",
-            "repositoryCandidates": [],
-            "selectedRepositoryId": NSNull(),
-            "repositoryScopeCompleteness": "COMPLETE",
-            "repositoryId": NSNull(),
-            "intentResolution": "FIRST_USE_ZERO_INTENT",
-            "candidates": [],
-            "selectedIntentId": NSNull(),
-            "intentScopeCompleteness": "COMPLETE",
-            "conflicts": [],
-            "executionAuthorized": false,
-            "contentDigest": String(repeating: "a", count: 64),
-        ]
-        readback = try JSONDecoder().decode(
-            FreshSessionWorkContextDiscoveryCloudReadback.self,
-            from: JSONSerialization.data(withJSONObject: object),
-        )
-        cloud.freshSessionReadback = readback
+        cloud.freshSessionReadback = try Self.bootstrapFreshSessionReadback(hasIntent: false)
         let oauth = MockLifecycleOAuth()
         let tokenStore = BoundMemoryOAuthTokenStore()
         let trace = try makeFreshSessionTraceChannel()
@@ -1848,19 +1812,66 @@ struct DesktopIdentityLifecycleServiceTests {
             oauthFactory: { _ in oauth },
             lifecycleTraceFileChannel: trace.channel,
         )
+        let configuration = DesktopConfiguration.cleanInstallBootstrap()
 
-        service.start(configuration: DesktopConfiguration.cleanInstallBootstrap())
-        try await waitUntil { service.snapshot.state == .failed }
+        service.start(configuration: configuration)
+        try await waitUntil { service.snapshot.state == .awaitingFirstWork }
 
         #expect(oauth.authorizeCount == 1)
+        #expect(service.snapshot.isAccountSignedIn)
+        #expect(service.snapshot.deviceId.isEmpty)
         #expect(cloud.challengeRequestCount == 0)
         #expect(cloud.createdSessionCount == 0)
         #expect(tokenStore.boundValue == nil)
         #expect(service.currentAuthority == nil)
-        #expect(service.snapshot.message == DesktopIdentityLifecycleError.freshSessionIntentMissing.errorDescription)
+        #expect(service.snapshot.message == "工作區尚無工作")
         let persisted = try persistedStages(from: trace.channel)
         let readbackIndex = try #require(persisted.firstIndex(of: "freshSessionWorkContext.readback.received"))
         #expect(persisted.dropFirst(readbackIndex + 1).first == "freshSessionWorkContext.intent.missing")
+        #expect(persisted.dropFirst(readbackIndex + 2).first == "freshSessionWorkContext.awaitingFirstWork")
+
+        cloud.freshSessionReadback = try Self.bootstrapFreshSessionReadback()
+        service.refreshFirstWork(configuration: configuration)
+        try await waitUntil { service.snapshot.state == .active }
+
+        #expect(oauth.authorizeCount == 1)
+        #expect(cloud.freshSessionRequestCount == 2)
+        #expect(cloud.challengeRequestCount == 1)
+        #expect(cloud.createdSessionCount == 1)
+        #expect(service.currentAuthority?.projectRef == "intent-1")
+        #expect(tokenStore.boundValue != nil)
+        service.stop()
+    }
+
+    @Test
+    func firstWorkSessionCannotResumeAgainstDifferentWorkspace() async throws {
+        let cloud = MockLifecycleCloud()
+        cloud.freshSessionReadback = try Self.bootstrapFreshSessionReadback(hasIntent: false)
+        let oauth = MockLifecycleOAuth()
+        let tokenStore = BoundMemoryOAuthTokenStore()
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: tokenStore,
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in oauth },
+            lifecycleTraceFileChannel: nil,
+        )
+        let configuration = DesktopConfiguration.cleanInstallBootstrap()
+        service.start(configuration: configuration)
+        try await waitUntil { service.snapshot.state == .awaitingFirstWork }
+
+        cloud.freshSessionReadback = try Self.bootstrapFreshSessionReadback(
+            workspaceId: "00000000-0000-0000-0000-000000000098",
+        )
+        service.refreshFirstWork(configuration: configuration)
+        try await waitUntil { service.snapshot.state == .failed }
+
+        #expect(oauth.authorizeCount == 1)
+        #expect(service.snapshot.message == DesktopIdentityLifecycleError.responseBindingMismatch.errorDescription)
+        #expect(!service.snapshot.isAccountSignedIn)
+        #expect(service.currentAuthority == nil)
+        #expect(tokenStore.boundValue == nil)
+        #expect(cloud.challengeRequestCount == 0)
     }
 
     @Test
@@ -3953,11 +3964,13 @@ struct DesktopIdentityLifecycleServiceTests {
     private static func bootstrapFreshSessionReadback(
         workspaceResolution: String = "AUTO_BOUND_SINGLE_WORKSPACE",
         workspaceCount: Int = 1,
+        workspaceId: String = "00000000-0000-0000-0000-000000000002",
+        hasIntent: Bool = true,
     ) throws -> FreshSessionWorkContextDiscoveryCloudReadback {
         let workspaceCandidates: [[String: Any]] = (0..<workspaceCount).map { index in
             [
                 "organizationId": "00000000-0000-0000-0000-000000000001",
-                "workspaceId": index == 0 ? "00000000-0000-0000-0000-000000000002" : "00000000-0000-0000-0000-00000000000(index + 2)",
+                "workspaceId": index == 0 ? workspaceId : "00000000-0000-0000-0000-00000000000(index + 2)",
                 "membershipId": index == 0 ? "00000000-0000-0000-0000-000000000003" : "00000000-0000-0000-0000-00000000000(index + 3)",
                 "role": "OWNER",
                 "status": "ACTIVE",
@@ -3973,23 +3986,23 @@ struct DesktopIdentityLifecycleServiceTests {
             "identityResolution": "NEW_ONLY",
             "workspaceResolution": workspaceResolution,
             "workspaceCandidates": workspaceCandidates,
-            "selectedWorkspaceId": workspaceCount == 1 ? "00000000-0000-0000-0000-000000000002" : NSNull(),
+            "selectedWorkspaceId": workspaceCount == 1 ? workspaceId : NSNull(),
             "workspaceScopeCompleteness": "COMPLETE",
             "repositoryResolution": "FIRST_USE_ZERO_REPOSITORY",
             "repositoryCandidates": [],
             "selectedRepositoryId": NSNull(),
             "repositoryScopeCompleteness": "COMPLETE",
             "repositoryId": NSNull(),
-            "intentResolution": "AUTO_BOUND_SINGLE_INTENT",
-            "candidates": [[
+            "intentResolution": hasIntent ? "AUTO_BOUND_SINGLE_INTENT" : "FIRST_USE_ZERO_INTENT",
+            "candidates": hasIntent ? [[
                 "intentId": "intent-1",
                 "revision": 1,
                 "state": "INTENT_READY",
                 "goalLinked": false,
                 "goalId": NSNull(),
                 "updatedAt": "2026-09-11T00:00:00.000Z",
-            ]],
-            "selectedIntentId": "intent-1",
+            ]] : [],
+            "selectedIntentId": hasIntent ? "intent-1" : NSNull(),
             "intentScopeCompleteness": "COMPLETE",
             "conflicts": [],
             "executionAuthorized": false,

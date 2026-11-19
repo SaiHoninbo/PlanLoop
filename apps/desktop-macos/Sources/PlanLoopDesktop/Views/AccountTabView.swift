@@ -5,6 +5,7 @@ struct AccountTabView: View {
     @ObservedObject var store: DesktopStore
     @ObservedObject var usageProjection: CodexUsageProjectionProvider
     @ObservedObject private var identityService: DesktopIdentityLifecycleService
+    @ObservedObject private var tunnelService: CloudflareTunnelService
     let onOpenCloud: () -> Void
     let isIsolatedUIValidation: Bool
 
@@ -15,6 +16,7 @@ struct AccountTabView: View {
         self.onOpenCloud = onOpenCloud
         self.isIsolatedUIValidation = isIsolatedUIValidation
         _identityService = ObservedObject(wrappedValue: store.identityLifecycleService)
+        _tunnelService = ObservedObject(wrappedValue: store.tunnelService)
     }
 
     private var usage: DesktopUsagePresentation {
@@ -22,6 +24,15 @@ struct AccountTabView: View {
     }
 
     var body: some View {
+        let identity = identityService.snapshot
+        let deviceIsBound = identity.state == .active && !identity.deviceId.isEmpty
+        let deviceStatus = switch identity.state {
+        case .active where deviceIsBound: "已綁定"
+        case .awaitingFirstWork, .enrolling: "尚未完成註冊"
+        case .awaitingApproval: "等待核准"
+        default: "尚未確認"
+        }
+        let tunnelIsConnected = tunnelService.snapshot.state == .connected
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 HStack(alignment: .top) {
@@ -78,15 +89,15 @@ struct AccountTabView: View {
                 HStack(alignment: .top, spacing: 10) {
                     AccountConnectionCard(
                         icon: "p.square.fill", title: "PlanLoop 帳號", subtitle: "PlanLoop Account",
-                        status: identityService.snapshot.state == .active ? "已連線" : "尚未連線",
-                        isReady: identityService.snapshot.state == .active,
+                        status: identity.isAccountSignedIn ? "已登入" : "尚未登入",
+                        isReady: identity.isAccountSignedIn,
                     ) {
-                        if identityService.snapshot.state == .active {
+                        if identity.isAccountSignedIn {
                             Button("登出並停止", role: .destructive) { store.signOutIdentity() }
                                 .disabled(isIsolatedUIValidation)
                         } else {
                             Button("登入") { store.startIdentityLifecycle() }
-                                .disabled(isIsolatedUIValidation)
+                                .disabled(identity.state == .authenticating || isIsolatedUIValidation)
                         }
                     }
                     AccountConnectionCard(
@@ -99,8 +110,8 @@ struct AccountTabView: View {
                     }
                     AccountConnectionCard(
                         icon: "laptopcomputer", title: "此 Mac", subtitle: "This Mac",
-                        status: identityService.snapshot.state == .active && !identityService.snapshot.deviceId.isEmpty ? "已綁定" : "尚未確認",
-                        isReady: identityService.snapshot.state == .active && !identityService.snapshot.deviceId.isEmpty,
+                        status: deviceStatus,
+                        isReady: deviceIsBound,
                     ) {
                         if identityService.hasPendingEnrollmentApproval {
                             Button("核准此 Mac") { store.approvePendingEnrollment() }
@@ -108,8 +119,25 @@ struct AccountTabView: View {
                         }
                     }
                 }
-                if identityService.snapshot.state == .failed {
-                    Label(identityService.snapshot.message, systemImage: "exclamationmark.circle")
+                if identity.state == .awaitingFirstWork {
+                    HStack {
+                        Label("工作區尚無工作", systemImage: "tray")
+                            .accessibilityIdentifier("planloop.account.empty-workspace")
+                        Spacer()
+                        Button("更新工作狀態") {
+                            identityService.refreshFirstWork(configuration: store.configuration)
+                        }
+                            .disabled(isIsolatedUIValidation)
+                    }
+                    .font(.callout)
+                    .foregroundStyle(DesktopPalette.muted)
+                }
+                Label(tunnelIsConnected ? "通道已連線" : "通道尚未連線", systemImage: "network")
+                    .font(.callout)
+                    .foregroundStyle(tunnelIsConnected ? DesktopPalette.success : DesktopPalette.muted)
+                    .accessibilityIdentifier("planloop.account.tunnel-status")
+                if identity.state == .failed {
+                    Label(identity.message, systemImage: "exclamationmark.circle")
                         .font(.callout)
                         .foregroundStyle(DesktopPalette.muted)
                         .fixedSize(horizontal: false, vertical: true)

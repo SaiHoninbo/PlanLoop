@@ -966,6 +966,8 @@ final class DesktopStore: ObservableObject {
             addFolders()
         case .needsAuthority:
             startIdentityLifecycle()
+        case .needsFirstWork:
+            identityLifecycleService.refreshFirstWork(configuration: configuration)
         case .starting:
             break
         case .degraded:
@@ -977,10 +979,10 @@ final class DesktopStore: ObservableObject {
         }
     }
 
-    func refreshProductReadiness() {
+    func refreshProductReadiness(identity: DesktopIdentityLifecycleSnapshot? = nil) {
         productReadiness = DesktopProductReadinessResolver.resolve(
             roots: configuration.roots,
-            identity: identityLifecycleService.snapshot,
+            identity: identity ?? identityLifecycleService.snapshot,
             runtime: runtimeService.snapshot,
             tunnel: tunnelService.snapshot,
             compatibility: mcpCompatibilityState,
@@ -3628,7 +3630,7 @@ final class DesktopStore: ObservableObject {
             .sink { [weak self] _ in self?.refreshProductReadiness() }
             .store(in: &readinessCancellables)
         identityLifecycleService.$snapshot
-            .sink { [weak self] _ in self?.refreshProductReadiness() }
+            .sink { [weak self] identity in self?.refreshProductReadiness(identity: identity) }
             .store(in: &readinessCancellables)
     }
 

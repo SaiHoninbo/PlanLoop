@@ -41,6 +41,7 @@ final class LifecycleTraceFileChannel: @unchecked Sendable {
         "freshSessionWorkContext.readback.received",
         "freshSessionWorkContext.selection.failed",
         "freshSessionWorkContext.intent.missing",
+        "freshSessionWorkContext.awaitingFirstWork",
         "freshSessionWorkContext.configuration.ready",
         "deviceEnrollment.challenge.started",
         "deviceEnrollment.challenge.rejected",
