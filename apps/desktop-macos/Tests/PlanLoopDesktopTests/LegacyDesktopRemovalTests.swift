@@ -1,0 +1,77 @@
+import Foundation
+import Testing
+@testable import PlanLoopDesktop
+
+@Suite
+struct LegacyDesktopRemovalTests {
+    @Test
+    func appEntryPointIsMenuBarOnlyAndNeverCreatesLegacyWindow() throws {
+        let packageRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let appSourceURL = packageRoot
+            .appendingPathComponent("Sources/PlanLoopDesktop/App/PlanLoopDesktopApp.swift")
+        let appSource = try String(contentsOf: appSourceURL, encoding: .utf8)
+        let sourceRoot = packageRoot.appendingPathComponent("Sources/PlanLoopDesktop", isDirectory: true)
+        let enumerator = try #require(FileManager.default.enumerator(at: sourceRoot, includingPropertiesForKeys: nil))
+        var sourceTexts: [String] = [appSource]
+
+        for case let url as URL in enumerator where url.pathExtension == "swift" && url != appSourceURL {
+            sourceTexts.append(try String(contentsOf: url, encoding: .utf8))
+        }
+
+        let productSource = sourceTexts.joined(separator: "\n")
+        #expect(appSource.contains("NSApp.setActivationPolicy(.accessory)"))
+        #expect(appSource.contains("MenuBarExtra {"))
+        #expect(appSource.contains(".menuBarExtraStyle(.window)"))
+        #expect(appSource.contains("CodexUsageProjectionProvider"))
+        #expect(!appSource.contains("WindowGroup"))
+        #expect(!appSource.contains("ContentView("))
+        #expect(!productSource.contains("WindowGroup"))
+        #expect(!productSource.contains("NavigationSplitView"))
+        #expect(!productSource.contains("Open PlanLoop Desktop"))
+        #expect(!productSource.contains("開啟 PlanLoop Desktop"))
+        #expect(!productSource.contains("setActivationPolicy(.regular)"))
+    }
+
+    @Test
+    func codexUsageStatusUsesTheResolvedRemoteRevision() throws {
+        let packageRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let packageManifest = try String(contentsOf: packageRoot.appendingPathComponent("Package.swift"), encoding: .utf8)
+        let resolvedData = try Data(contentsOf: packageRoot.appendingPathComponent("Package.resolved"))
+        let resolved = try #require(JSONSerialization.jsonObject(with: resolvedData) as? [String: Any])
+        let pins = try #require(resolved["pins"] as? [[String: Any]])
+        let pin = try #require(pins.first { $0["identity"] as? String == "codexusagestatus" })
+        let state = try #require(pin["state"] as? [String: Any])
+        let revision = try #require(state["revision"] as? String)
+        let location = "https://github.com/SaiHoninbo/CodexUsageStatus.git"
+
+        #expect(pin["kind"] as? String == "remoteSourceControl")
+        #expect(pin["location"] as? String == location)
+        #expect(revision.wholeMatch(of: /[0-9a-f]{40}/) != nil)
+        #expect(packageManifest.contains("url: \"\(location)\""))
+        #expect(packageManifest.contains("revision: \"\(revision)\""))
+        #expect(!packageManifest.contains(".package(path:"))
+    }
+
+    @Test
+    func threeProductTabsAndFloatingHudArePartOfTheMenuBarSurface() throws {
+        let packageRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let controllerURL = packageRoot.appendingPathComponent("Sources/PlanLoopDesktop/Services/PlanLoopFloatingHUDController.swift")
+        let controller = try String(contentsOf: controllerURL, encoding: .utf8)
+
+        #expect(DesktopMenuTab.allCases.map(\.title) == ["概覽", "帳號", "設定"])
+        #expect(controller.contains("isFloatingPanel = true"))
+        #expect(controller.contains("hud.execution"))
+        #expect(controller.contains(".contextMenu"))
+        #expect(!controller.contains("CodexUsageHUDActionRouter"))
+        #expect(!controller.contains("chatGPTReadbackHistory"))
+    }
+}

@@ -599,9 +599,25 @@ type ReadGoalClaimGraphInput = GoalEvidenceContextSelector & { goalVersionId?: s
 export async function readGoalClaimGraph(prisma: PrismaClient, input: ReadGoalClaimGraphInput): Promise<GoalClaimGraphReadback> {
   const db = prisma as Db;
   if (input.sessionId || input.actorMembershipId) {
-    return db.$transaction(async (tx: any) => readGoalClaimGraphSnapshot(tx, input, await readVerifiedGoalEvidenceContext(tx, input)), { isolationLevel: "Serializable" });
+    return db.$transaction(async (tx: any) => readGoalClaimGraphInTransaction(tx, input), { isolationLevel: "Serializable" });
   }
   return readGoalClaimGraphSnapshot(db, input, null);
+}
+
+/** Read an authenticated Goal graph in the caller's existing transaction. A
+ * terminal-candidate readback supplies the binding it already verified so a
+ * concurrent rebinding cannot be paired with an earlier terminal authority. */
+export async function readGoalClaimGraphInTransaction(
+  tx: any,
+  input: ReadGoalClaimGraphInput,
+  expected?: { goalVersionId: string; repositoryBindingId: string },
+): Promise<GoalClaimGraphReadback> {
+  const context = await readVerifiedGoalEvidenceContext(tx, input);
+  if (expected && (!context || context.goalVersionId !== expected.goalVersionId
+    || context.repositoryBindingId !== expected.repositoryBindingId)) {
+    throw domain("EVIDENCE_DEPENDENCY_BINDING_MISMATCH", "the current Goal version or repository binding changed", 409);
+  }
+  return readGoalClaimGraphSnapshot(tx, input, context);
 }
 
 async function readGoalClaimGraphSnapshot(db: any, input: ReadGoalClaimGraphInput, context: VerifiedGoalEvidenceContext | null): Promise<GoalClaimGraphReadback> {

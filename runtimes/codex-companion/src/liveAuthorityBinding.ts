@@ -6,14 +6,17 @@ import {
 } from "./authoritativeWorkContext.js";
 import type { CodexExecutionAdmission } from "./admission.js";
 import type { CodexAppServerTransport } from "./codexAppServerProcess.js";
+import type { ExecutorEvidenceCapturePort } from "./orphanDispositionEvidence.js";
 import { assertBindingIntegrity, type AuthorityLeaseSnapshot, type CodexExecutionBinding } from "./executionBinding.js";
 import type { IsolatedWorkspace, IsolatedWorkspaceProvider } from "./isolatedWorkspace.js";
 import {
   type ManagedExecutionAuthorityPort,
   type ManagedExecutionAuthorityReadback,
+  type ManagedExecutionRecoverySafetyVerifier,
   ManagedExecutionWorkspaceLifecycle,
   type ManagedExecutionWorkspaceContext,
 } from "./managedExecutionWorkspace.js";
+import type { FileExecutionRunRecoveryStoreV1 } from "./executionRunRecoveryStore.js";
 import { ManagedCodexExecutionIngress } from "./managedExecutionIngress.js";
 import {
   createAuthenticatedCloudTrustedOperatorRuntimeComposition,
@@ -52,6 +55,12 @@ export interface LiveManagedCodexExecutionIngressOptions {
   authenticatedCloudRuntimeChannels?: AuthenticatedCloudRuntimeChannelTransportInput & Pick<AuthenticatedCloudTrustedOperatorRuntimeCompositionOwnerInput, "materialAuthorizationContext" | "executionJournalPath" | "now">;
   /** Explicitly fail closed when trusted execution is enabled without all channels. */
   trustedOperatorRuntimeEnabled?: boolean;
+  /** Optional per-run evidence capture using the existing checkpoint. */
+  createExecutorEvidenceCapture?: (context: ManagedExecutionWorkspaceContext) => ExecutorEvidenceCapturePort;
+  /** Local-only durable Run/Thread/Worktree locator; never grants execution authority. */
+  recoveryStore?: FileExecutionRunRecoveryStoreV1;
+  /** Trusted OS/Supervisor verifier; absent keeps in-flight resume fail-closed. */
+  recoverySafetyVerifier?: ManagedExecutionRecoverySafetyVerifier;
   now?: () => number;
 }
 
@@ -205,11 +214,17 @@ export function createLiveManagedCodexExecutionIngress(options: LiveManagedCodex
     throw new Error("TRUSTED_OPERATOR_RUNTIME_UNAVAILABLE: authenticated runtime/material channels are required.");
   }
   const live = createLiveAuthorityBinding({ reader: options.reader, delegate: options.delegate, now: options.now });
-  const lifecycle = new ManagedExecutionWorkspaceLifecycle({ provider: options.provider, authority: live.authority });
+  const lifecycle = new ManagedExecutionWorkspaceLifecycle({
+    provider: options.provider,
+    authority: live.authority,
+    ...(options.recoveryStore ? { recoveryStore: options.recoveryStore } : {}),
+    ...(options.recoverySafetyVerifier ? { recoverySafetyVerifier: options.recoverySafetyVerifier } : {}),
+  });
   const ingress = new ManagedCodexExecutionIngress({
     lifecycle,
     createTransport: options.createTransport,
     createAdmission: () => live.admission,
+    ...(options.createExecutorEvidenceCapture ? { createExecutorEvidenceCapture: options.createExecutorEvidenceCapture } : {}),
   });
   const channelOwnerInput = options.authenticatedCloudRuntimeChannels
     ? (() => {

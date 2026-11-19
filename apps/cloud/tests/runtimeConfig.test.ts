@@ -46,6 +46,7 @@ describe("cloud runtime configuration", () => {
       PLANLOOP_NATIVE_HUMAN_AUTH_AUDIENCE: "planloop-desktop",
       PLANLOOP_NATIVE_HUMAN_AUTH_ORGANIZATION_ID: "00000000-0000-4000-8000-000000000001",
       PLANLOOP_NATIVE_HUMAN_AUTH_SIGNING_SECRET_V1: "native-signing-secret-32-bytes-long!",
+      PLANLOOP_CLOUDFLARE_EMAIL_API_TOKEN: "delivery-secret",
       PLANLOOP_CLOUDFLARE_EMAIL_ACCOUNT_ID: "account-1",
       PLANLOOP_NATIVE_HUMAN_AUTH_FROM_ADDRESS: "no-reply@example.test",
     };
@@ -54,7 +55,7 @@ describe("cloud runtime configuration", () => {
     expect(config.nativeHumanAuthDelivery).toMatchObject({ accountId: "account-1", fromAddress: "no-reply@example.test" });
     expect(config.nativeHumanAuthDelivery).not.toHaveProperty("apiToken");
 
-    const runtime = createNativeHumanAuthProductionWiring(config.nativeHumanAuth!, config.nativeHumanAuthDelivery!, { ...env, PLANLOOP_CLOUDFLARE_EMAIL_API_TOKEN: "delivery-secret" }, {} as never);
+    const runtime = createNativeHumanAuthProductionWiring(config.nativeHumanAuth!, config.nativeHumanAuthDelivery, env, {} as never);
     expect(runtime.store.constructor.name).toBe("PrismaNativeHumanAuthStore");
     expect(runtime.identityStore.constructor.name).toBe("PrismaNativeHumanAuthIdentityStore");
     expect(runtime.delivery?.constructor.name).toBe("CloudflareEmailVerificationDelivery");
@@ -69,14 +70,33 @@ describe("cloud runtime configuration", () => {
       PLANLOOP_NATIVE_HUMAN_AUTH_AUDIENCE: "planloop-desktop",
       PLANLOOP_NATIVE_HUMAN_AUTH_ORGANIZATION_ID: "00000000-0000-4000-8000-000000000001",
       PLANLOOP_NATIVE_HUMAN_AUTH_SIGNING_SECRET_V1: "native-signing-secret-32-bytes-long!",
-      PLANLOOP_CLOUDFLARE_EMAIL_ACCOUNT_ID: "account-1",
-      PLANLOOP_NATIVE_HUMAN_AUTH_FROM_ADDRESS: "no-reply@example.test",
       PLANLOOP_PASSWORD_AUTH_ENABLED: "true",
       PLANLOOP_PASSWORD_AUTH_MAX_ATTEMPTS: "7",
       PLANLOOP_PASSWORD_AUTH_LOCK_SECONDS: "600",
     });
     expect(config.passwordAuth).toEqual({ enabled: true, maxAttempts: 7, lockSeconds: 600 });
+    expect(config.nativeHumanAuthDelivery).toBeNull();
+    const runtime = createNativeHumanAuthProductionWiring(config.nativeHumanAuth!, config.nativeHumanAuthDelivery, {
+      PLANLOOP_NATIVE_HUMAN_AUTH_ENABLED: "true",
+      PLANLOOP_PASSWORD_AUTH_ENABLED: "true",
+    }, {} as never, config.passwordAuth);
+    expect(runtime.passwordAuth?.config).toEqual(config.passwordAuth);
+    expect(runtime.delivery).toBeUndefined();
     expect(() => loadRuntimeConfig({ NODE_ENV: "test", PLANLOOP_PASSWORD_AUTH_ENABLED: "true" })).toThrowError("requires PLANLOOP_NATIVE_HUMAN_AUTH_ENABLED=true");
+  });
+
+  it("requires an email delivery token or enabled password auth for native human auth", () => {
+    const base = {
+      NODE_ENV: "test",
+      SUBJECT_HASH_SECRET_V1: "12345678901234567890123456789012",
+      PLANLOOP_NATIVE_HUMAN_AUTH_ENABLED: "true",
+      PLANLOOP_NATIVE_HUMAN_AUTH_ISSUER: "https://auth.example.test",
+      PLANLOOP_NATIVE_HUMAN_AUTH_AUDIENCE: "planloop-desktop",
+      PLANLOOP_NATIVE_HUMAN_AUTH_ORGANIZATION_ID: "00000000-0000-4000-8000-000000000001",
+      PLANLOOP_NATIVE_HUMAN_AUTH_SIGNING_SECRET_V1: "native-signing-secret-32-bytes-long!",
+    };
+    expect(() => loadRuntimeConfig(base)).toThrowError("PLANLOOP_PASSWORD_AUTH_ENABLED=true");
+    expect(() => loadRuntimeConfig({ ...base, PLANLOOP_CLOUDFLARE_EMAIL_API_TOKEN: "email-token" })).toThrowError("PLANLOOP_CLOUDFLARE_EMAIL_ACCOUNT_ID");
   });
 
   it("loads the managed transport contract without accepting provider secrets", () => {
@@ -228,6 +248,7 @@ describe("cloud runtime configuration", () => {
       PLANLOOP_NATIVE_HUMAN_AUTH_AUDIENCE: "planloop-desktop",
       PLANLOOP_NATIVE_HUMAN_AUTH_ORGANIZATION_ID: "00000000-0000-4000-8000-000000000017",
       PLANLOOP_NATIVE_HUMAN_AUTH_SIGNING_SECRET_V1: "native-signing-secret-32-bytes-long!",
+      PLANLOOP_CLOUDFLARE_EMAIL_API_TOKEN: "delivery-secret",
       PLANLOOP_CLOUDFLARE_EMAIL_ACCOUNT_ID: "account-1",
       PLANLOOP_NATIVE_HUMAN_AUTH_FROM_ADDRESS: "no-reply@example.test",
     };

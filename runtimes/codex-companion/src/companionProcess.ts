@@ -1,8 +1,11 @@
 import { pathToFileURL } from "node:url";
 import { createInterface } from "node:readline";
+import { join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import {
   BRIDGE_FEATURES,
+  computePayloadDigest,
+  isRelativePathWithinAllowedPath,
   parseExecutionAdmissionBinding,
   parseCompanionOwnerBinding,
   parseCapabilityHello,
@@ -14,7 +17,13 @@ import {
 } from "@planloop/shared-contracts";
 import type { CompanionBridgeAuthorityIdentity, CompanionDirectiveExecutor } from "./stdioCompanionTransport.js";
 import { createCompanionStdioSession } from "./stdioCompanionTransport.js";
-import { createProductionManagedSourceMutationRuntime, type ManagedCompanionRuntime, type ManagedSourceMutationRuntime } from "./managedCompanionRuntime.js";
+import {
+  createProductionManagedSourceMutationRuntime,
+  type ManagedCompanionRuntime,
+  type ManagedSourceMutationRuntime,
+  type ManagedSourceMutationRuntimeInput,
+  type ProductionManagedSourceMutationRuntimeInput,
+} from "./managedCompanionRuntime.js";
 import {
   ExecutionOwnerV2SocketClient,
   OwnerCapabilitySocketClient,
@@ -26,7 +35,11 @@ import type { CodexExecutionBinding } from "./executionBinding.js";
 import type { DirectiveRequestEnvelopeV2 } from "@planloop/shared-contracts";
 import type { AuthenticatedCloudMaterialAuthorizationTransport } from "./authenticatedCloudRuntimeChannels.js";
 import type { TrustedDirectiveExecutionV2OwnerContext } from "./trustedDirectiveExecutionV2.js";
+import type { ManagedExecutionRecoverySafetyVerifier } from "./managedExecutionWorkspace.js";
+import { executionRunRecoveryRequestedPathsDigestV1 } from "./executionRunRecoveryStore.js";
 import { CandidateBytesEscrowSinkV1 } from "./candidateBytesEscrowSinkV1.js";
+import { FileExecutionRunRecoveryStoreV1 } from "./executionRunRecoveryStore.js";
+import { verifyLocalWriterProcessGroupStoppedV1 } from "./localProcessRecoverySafety.js";
 
 const MAX_CONSTRUCTION_BOOTSTRAP_FRAME_BYTES = 256 * 1024;
 
@@ -52,6 +65,12 @@ export interface CompanionProcessOwnerInput {
   readonly createRuntime?: (owner: CompanionProcessRuntimeOwnerInput) => ManagedCompanionRuntime | Promise<ManagedCompanionRuntime>;
   /** Source-mutation factory; it receives no credential or MaterialAuthorization capability. */
   readonly createSourceMutationRuntime?: (ownerContext?: TrustedDirectiveExecutionV2OwnerContext) => ManagedSourceMutationRuntime | Promise<ManagedSourceMutationRuntime>;
+  /** Per-run evidence capture using the existing checkpoint; missing means explicit NOT_PROVEN compatibility mode. */
+  readonly createExecutorEvidenceCapture?: ManagedSourceMutationRuntimeInput["createExecutorEvidenceCapture"];
+  /** Trusted OS/Supervisor process identity reader; missing evidence cannot qualify for orphan disposition. */
+  readonly executorProcessIdentityReader?: NonNullable<ProductionManagedSourceMutationRuntimeInput["executorProcessIdentityReader"]>;
+  /** Trusted OS/Supervisor process-tree verifier; absent keeps recovery fail-closed. */
+  readonly recoverySafetyVerifier?: ManagedExecutionRecoverySafetyVerifier;
   /** Exact Cloud-backed owner binding; no credentials or callback bodies cross the child boundary. */
   readonly ownerBinding: CompanionOwnerBinding;
   /** Per-run Cloud admission result. When present it is the source of execution identity and lease fields. */
@@ -163,6 +182,26 @@ export async function runCompanionProcess(input: CompanionProcessOwnerInput): Pr
       if (typeof branchRef !== "string") throw new Error("EXECUTION_OWNER_V2_BRANCH_READBACK_INVALID");
       const trustedIntent = payload.trustedIntent as ExecutionOwnerV2TrustedIntentProjection;
       const lease = admissionBinding.writerLease;
+      const recoveryRequestedPaths = [...trustedIntent.requestedPaths].sort();
+      const recoveryIdentity = admissionBinding.engineeringExecutionJobId ? {
+        goalId: admissionBinding.goalId,
+        goalVersionId: admissionBinding.goalVersionId,
+        jobId: admissionBinding.engineeringExecutionJobId,
+        executionRunId: lease.executionRunId,
+        repositoryId: admissionBinding.repositoryId,
+        repositoryBindingId: admissionBinding.repositoryBindingId,
+        deviceId: admissionBinding.deviceId,
+        sessionId: admissionBinding.sessionId,
+        authorityRevision: admissionBinding.authorityRevision,
+        leaseId: lease.leaseId,
+        leaseEpoch: lease.epoch,
+        fencingToken: lease.fencingToken,
+        expectedHead: lease.expectedHead,
+        scopeDigest: lease.scopeDigest,
+        allowedPathsDigest: computePayloadDigest([...lease.allowedRelativePaths].sort()),
+        requestedPaths: recoveryRequestedPaths,
+        requestedPathsDigest: executionRunRecoveryRequestedPathsDigestV1(recoveryRequestedPaths),
+      } : undefined;
       const candidateBytesRoot = process.env.PLANLOOP_CANDIDATE_BYTES_ROOT;
       if (!candidateBytesRoot) throw new Error("COMPANION_CANDIDATE_BYTES_ROOT_REQUIRED");
       const candidateBytesSink = new CandidateBytesEscrowSinkV1(candidateBytesRoot);
@@ -185,6 +224,7 @@ export async function runCompanionProcess(input: CompanionProcessOwnerInput): Pr
           repositoryBindingId: admissionBinding.repositoryBindingId,
           expectedBranch: branchRef,
           branchRef,
+          ...(recoveryIdentity ? { recoveryIdentity } : {}),
           execution: {
             goalVersionId: admissionBinding.goalVersionId,
             repositoryBindingId: admissionBinding.repositoryBindingId,
@@ -259,6 +299,9 @@ export async function runCompanionProcess(input: CompanionProcessOwnerInput): Pr
         runtimeDirectory,
         reader,
         delegate: new CloudWriterAuthorityAdapter(authority),
+        ...(input.createExecutorEvidenceCapture ? { createExecutorEvidenceCapture: input.createExecutorEvidenceCapture } : {}),
+        ...(input.executorProcessIdentityReader ? { executorProcessIdentityReader: input.executorProcessIdentityReader } : {}),
+        ...(input.recoverySafetyVerifier ? { recoverySafetyVerifier: input.recoverySafetyVerifier } : {}),
       });
     }
     : undefined);
@@ -275,6 +318,67 @@ export async function runCompanionProcess(input: CompanionProcessOwnerInput): Pr
     now: input.now,
     onProtocolError: input.onProtocolError,
   });
+  if (admissionBinding?.engineeringExecutionJobId) {
+    const codexHome = process.env.CODEX_HOME;
+    if (codexHome && pathToFileURL(codexHome).protocol === "file:") {
+      try {
+        const store = new FileExecutionRunRecoveryStoreV1(join(codexHome, "planloop-execution-recovery-v1"));
+        const record = await store.read(admissionBinding.writerLease.executionRunId);
+        const lease = admissionBinding.writerLease;
+        const exactRecord = record
+          && record.identity.goalId === ownerBinding.goalId
+          && record.identity.goalVersionId === admissionBinding.goalVersionId
+          && record.identity.jobId === admissionBinding.engineeringExecutionJobId
+          && record.identity.executionRunId === lease.executionRunId
+          && record.identity.repositoryId === ownerBinding.repositoryId
+          && record.identity.repositoryBindingId === admissionBinding.repositoryBindingId
+          && record.identity.deviceId === ownerBinding.deviceId
+          && record.identity.sessionId === ownerBinding.sessionId
+          && record.identity.authorityRevision === ownerBinding.authorityRevision
+          && record.identity.leaseId === lease.leaseId
+          && record.identity.leaseEpoch === lease.epoch
+          && record.identity.fencingToken === lease.fencingToken
+          && record.identity.expectedHead.toLowerCase() === lease.expectedHead.toLowerCase()
+          && record.identity.scopeDigest === lease.scopeDigest
+          && record.identity.allowedPathsDigest === computePayloadDigest([...lease.allowedRelativePaths].sort())
+          && record.identity.requestedPaths.every(requested => lease.allowedRelativePaths.some(allowed => isRelativePathWithinAllowedPath(requested, allowed)));
+        if (exactRecord) {
+          const processState = record.phase === "WORKSPACE_READY" && record.threadId === null && record.localProcess === null
+            ? "SAFE_TO_RESUME"
+            : record.phase === "PROCESS_STARTING" && record.localProcess === null
+              ? "NOT_PROVEN"
+            : await verifyLocalWriterProcessGroupStoppedV1(record);
+          const reason = record.phase === "TERMINAL"
+            ? "RUN_ALREADY_TERMINAL"
+            : (record.threadId !== null || record.phase === "PROCESS_STARTING") && record.localProcess === null
+              ? "PROCESS_IDENTITY_NOT_PROVEN"
+              : processState === "WRITER_STILL_ACTIVE"
+                ? "WRITER_PROCESS_GROUP_STILL_ACTIVE"
+                : processState !== "SAFE_TO_RESUME"
+                  ? "WRITER_PROCESS_GROUP_NOT_PROVEN"
+                  : null;
+          const messageType = reason ? "execution.recovery.blocked" : "execution.recovery.available";
+          input.output.write(`${JSON.stringify({
+            contractVersion: 1,
+            messageType,
+            jobId: record.identity.jobId,
+            executionRunId: record.identity.executionRunId,
+            leaseId: record.identity.leaseId,
+            scopeDigest: record.identity.scopeDigest,
+            expectedHead: record.identity.expectedHead,
+            requestedPaths: record.identity.requestedPaths,
+            recoveryRecordDigest: record.recordDigest,
+            phase: record.phase,
+            ...(reason ? { reason } : {}),
+          })}\n`);
+        }
+      } catch {
+        // A corrupt, stale, or OS-unobservable recovery record never becomes a
+        // resume hint. Cloud admission and the ordinary control path remain
+        // independently fail-closed.
+      }
+    }
+  }
   if (input.inputLines) await session.consumeLines(input.inputLines);
   else await session.consume(input.input);
 }

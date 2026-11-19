@@ -1,6 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import { Prisma, type PrismaClient } from "@prisma/client";
 import { CloudDomainError } from "./errors.js";
+import {
+  goalContinuationSuccessorAuthorizationDigestV1,
+  readGoalContinuationSuccessorAuthorizationFromGoalContractV1,
+  readGoalContinuationSuccessorAuthorizationV1,
+} from "@planloop/shared-contracts";
 
 const AUTHORITY_ROLES = new Set(["workspace_owner", "workspace_admin"]);
 const MAX_PATHS = 2_048;
@@ -160,8 +165,13 @@ export async function freezeExecutionScope(
   input: FreezeExecutionScopeInput,
 ): Promise<ExecutionScopeApprovalReadback> {
   const canonicalPlan = canonicalizeExecutionPlanPayload(input.planPayload);
+  const continuationAuthorization = readGoalContinuationSuccessorAuthorizationV1(canonicalPlan.payload);
+  if (Object.prototype.hasOwnProperty.call(canonicalPlan.payload, "successorExecutionV1")) {
+    canonicalPlan.payload.successorExecutionV1 = continuationAuthorization;
+  }
+  const normalizedPlan = canonicalizeExecutionPlanPayload(canonicalPlan.payload);
   const allowedRelativePaths = canonicalizeApprovedRelativePaths(input.allowedRelativePaths);
-  const planDigest = executionPlanDigest(canonicalPlan.bytes);
+  const planDigest = executionPlanDigest(normalizedPlan.bytes);
   const planVersionId = randomUUID();
   const approvedAt = input.approvedAt ?? new Date();
 
@@ -207,6 +217,13 @@ export async function freezeExecutionScope(
     assertMatch(membership.status === "ACTIVE" && membership.userId === input.approvedByUserId && membership.workspaceId === input.workspaceId && AUTHORITY_ROLES.has(membership.role), "MEMBERSHIP_NOT_AUTHORIZED", "an active workspace owner or administrator is required", 403);
     assertMatch(goal.id === input.goalId && goal.organizationId === input.organizationId && goal.workspaceId === input.workspaceId && goal.status === "ACTIVE", "GOAL_NOT_ACTIVE", "the selected Goal is not active");
     assertMatch(goalVersion.id === input.goalVersionId && goalVersion.goalId === input.goalId && goalVersion.organizationId === input.organizationId && goalVersion.workspaceId === input.workspaceId && goalVersion.status === "ACTIVE", "GOAL_VERSION_NOT_ACTIVE", "the selected GoalVersion is not active");
+    const goalVersionContinuationAuthorization = readGoalContinuationSuccessorAuthorizationFromGoalContractV1(goalVersion.contractPayload, goalVersion.contractSchemaVersion ?? 1);
+    if (continuationAuthorization.mode === "SAME_GOAL_BOUNDED"
+      && (goalVersionContinuationAuthorization.mode !== "SAME_GOAL_BOUNDED"
+        || goalContinuationSuccessorAuthorizationDigestV1(continuationAuthorization)
+          !== goalContinuationSuccessorAuthorizationDigestV1(goalVersionContinuationAuthorization))) {
+      invalid("SUCCESSOR_AUTHORIZATION_NOT_BOUND_TO_GOAL_VERSION", "successor authorization must be present and identical in the explicitly approved GoalVersion", 409);
+    }
     assertMatch(binding.id === input.repositoryBindingId && binding.organizationId === input.organizationId && binding.workspaceId === input.workspaceId && binding.goalId === input.goalId && binding.goalVersionId === input.goalVersionId && binding.goalVersion === goalVersion.version, "REPOSITORY_BINDING_MISMATCH", "the repository binding is stale or mismatched");
     assertMatch(session.id === binding.sessionId && session.organizationId === input.organizationId && session.workspaceId === input.workspaceId && session.status === "ACTIVE" && session.currentGoalRepoBindingId === binding.id && session.currentGoalRepoBindingOrganizationId === input.organizationId && session.currentGoalRepoBindingWorkspaceId === input.workspaceId, "REPOSITORY_BINDING_NOT_CURRENT", "the repository binding is not the active binding for its session");
 
@@ -250,7 +267,7 @@ export async function freezeExecutionScope(
         goalVersionId: input.goalVersionId,
         repositoryBindingId: binding.id,
         planVersionId,
-        planPayload: canonicalPlan.payload as Prisma.InputJsonValue,
+        planPayload: normalizedPlan.payload as Prisma.InputJsonValue,
         planDigest,
         scopeVersion,
         allowedRelativePaths,

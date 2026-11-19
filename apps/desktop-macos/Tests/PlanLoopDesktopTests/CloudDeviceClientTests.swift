@@ -550,6 +550,62 @@ struct CloudDeviceClientTests {
     }
 
     @Test
+    func claimPreservesAmbiguousLeaseConflictWithoutRetrying() async throws {
+        TraceURLProtocol.reset(
+            statusCode: 409,
+            payload: Data("{\"error\":\"WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS\"}".utf8),
+        )
+        let client = traceClient(collector: LockedTraceCollector())
+
+        do {
+            _ = try await client.claimPendingEngineeringExecutionJob(
+                accessToken: "TEST_BEARER_TOKEN",
+                workspaceId: "22222222-2222-4222-8222-222222222222",
+                sessionId: "99999999-9999-4999-8999-999999999999",
+                deviceId: "77777777-7777-4777-8777-777777777777",
+            )
+            Issue.record("claim unexpectedly succeeded")
+        } catch let error as CloudDeviceClientError {
+            #expect(error.statusCode == 409)
+            #expect(error.cloudErrorCode == "WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS")
+        }
+        #expect(TraceURLProtocol.requestCount == 1)
+    }
+
+    @Test
+    func claimPreservesCloudVerifiedSuccessorRoot() async throws {
+        let payload: [String: Any] = ["job": [
+            "jobId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            "intentId": "successor-intent",
+            "successorRootIntentId": "root-intent",
+            "intentRevisionId": "successor-revision",
+            "goalId": "33333333-3333-4333-8333-333333333333",
+            "goalVersionId": "44444444-4444-4444-8444-444444444444",
+            "repositoryId": "66666666-6666-4666-8666-666666666666",
+            "repositoryBindingId": "55555555-5555-4555-8555-555555555555",
+            "deviceId": "77777777-7777-4777-8777-777777777777",
+            "executionRunId": NSNull(),
+            "requestedPaths": ["Sources/Feature.swift"],
+            "status": "CLAIMED",
+            "createdAt": "2026-09-30T00:00:00.000Z",
+            "claimedAt": "2026-09-30T00:00:01.000Z",
+        ]]
+        TraceURLProtocol.reset(statusCode: 200, payload: try JSONSerialization.data(withJSONObject: payload))
+        let client = traceClient(collector: LockedTraceCollector())
+        let job = try #require(try await client.claimPendingEngineeringExecutionJob(
+            accessToken: "TEST_BEARER_TOKEN",
+            workspaceId: "22222222-2222-4222-8222-222222222222",
+            sessionId: "99999999-9999-4999-8999-999999999999",
+            deviceId: "77777777-7777-4777-8777-777777777777",
+        ))
+        #expect(job.intentId == "successor-intent")
+        #expect(job.successorRootIntentId == "root-intent")
+        #expect(job.matchesBoundRootIntent("root-intent"))
+        #expect(!job.matchesBoundRootIntent("other-root"))
+        #expect(TraceURLProtocol.requestCount == 1)
+    }
+
+    @Test
     func claimsTheExactDeviceSessionAndPreservesImmutableRequestedPaths() async throws {
         let accessToken = "ENGINEERING_JOB_HUMAN_BEARER_CANARY_0123456789"
         let paths = ["Sources/Feature.swift", "tests/FeatureTests.swift"]

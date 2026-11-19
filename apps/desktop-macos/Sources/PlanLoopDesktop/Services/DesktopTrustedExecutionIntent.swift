@@ -65,6 +65,41 @@ enum DesktopTrustedExecutionPathSelection {
     }
 }
 
+/// A persistent Cloud ledger conflict must not be retried on every heartbeat.
+/// Keep this hold in memory and scoped to the authenticated session; neither
+/// an authority revision nor a different error is treated as proof of recovery.
+struct DesktopAutomaticExecutionRetryHold {
+    private struct Session: Hashable {
+        let organizationId: String
+        let workspaceId: String
+        let deviceId: String
+        let sessionId: String
+
+        init(_ authority: DesktopIdentityAuthority) {
+            organizationId = authority.organizationId
+            workspaceId = authority.workspaceId
+            deviceId = authority.deviceId
+            sessionId = authority.sessionId
+        }
+    }
+
+    private var blockedSessions = Set<Session>()
+
+    @discardableResult
+    mutating func record(_ error: Error, for authority: DesktopIdentityAuthority) -> Bool {
+        guard let cloudError = error as? CloudDeviceClientError,
+              cloudError.statusCode == 409,
+              cloudError.cloudErrorCode == "WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS" else { return false }
+        blockedSessions.insert(Session(authority))
+        return true
+    }
+
+    func blocks(_ authority: DesktopIdentityAuthority?) -> Bool {
+        guard let authority else { return !blockedSessions.isEmpty }
+        return blockedSessions.contains(Session(authority))
+    }
+}
+
 enum DesktopAutomaticExecutionDispatchPolicy {
     static func matchesAuthority(
         _ authority: DesktopIdentityAuthority,
@@ -94,7 +129,7 @@ enum DesktopAutomaticExecutionDispatchPolicy {
         UUID(uuidString: job.jobId) != nil
             && job.status == "CLAIMED"
             && job.executionRunId == nil
-            && job.intentId == intentId
+            && job.matchesBoundRootIntent(intentId)
             && DesktopTrustedExecutionPathSelection.canonicalSubset(
                 job.requestedPaths,
                 of: job.requestedPaths,

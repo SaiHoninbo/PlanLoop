@@ -2526,6 +2526,342 @@ struct DesktopIdentityLifecycleServiceTests {
     }
 
     @Test
+    func m2cIdentityValidationMaterializesCloudAuthorityAndForwardsValidatedTunnelBootstrap() async throws {
+        let cloud = MockLifecycleCloudWithManagedTransportBootstrap()
+        cloud.sessionRepositoryId = "repository-1"
+        cloud.sessionActiveGoalRef = "goal-1"
+        let organizationId = "10000000-0000-4000-8000-000000000001"
+        let workspaceId = "20000000-0000-4000-8000-000000000002"
+        let membershipId = "30000000-0000-4000-8000-000000000003"
+        let deviceId = "40000000-0000-4000-8000-000000000004"
+        let sessionId = "50000000-0000-4000-8000-000000000005"
+        cloud.fixtureDeviceId = deviceId
+        cloud.fixtureSessionId = sessionId
+        let configuration = DesktopConfiguration(
+            roots: [],
+            cloudBaseURL: "https://cloud.example",
+            organizationSlug: "example-org",
+            organizationId: organizationId,
+            workspaceId: workspaceId,
+            membershipId: membershipId,
+            projectRef: "project_ref-01",
+            enrolledDeviceId: deviceId,
+            activeSessionId: sessionId,
+        )
+        let tokenStore = try Self.boundTokenStore(organizationId: organizationId)
+        let managedStore = MockManagedRuntimeStore()
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedV4LifecycleIdentity(),
+            tokenStore: tokenStore,
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            managedRuntimeStore: managedStore,
+            runtimeLaunchMode: .m2cIdentityValidationNoWriter,
+            heartbeatIntervalNanoseconds: 1_000_000,
+        )
+        var deliveredBootstrap: ManagedTransportBootstrapResponse?
+        service.onManagedTransportBootstrapReady = { deliveredBootstrap = $0 }
+        defer { service.stop() }
+
+        service.start(configuration: configuration)
+        try await waitUntil { service.snapshot.state == .active }
+
+        #expect(cloud.challengeRequestCount == 1)
+        #expect(cloud.enrollmentRequestCount == 1)
+        #expect(cloud.leaseAcquireCount == 1)
+        #expect(cloud.createdSessionCount == 1)
+        #expect(cloud.endpointRegistrationCount == 1)
+        #expect(managedStore.materializationCount == 1)
+        #expect(cloud.managedTransportBootstrapRequestCount == 1)
+        #expect(deliveredBootstrap?.endpointIdentity == service.currentAuthority?.endpointIdentity)
+        #expect(service.traceEvents.contains(where: { $0.stage == "managedTransportBootstrap.validated" }))
+        #expect(service.currentAuthority?.managedRuntime?.port == DesktopConfiguration.managedMCPPort)
+    }
+
+    @Test
+    func m2cIdentityValidationToleratesOnlyExplicitManagedTransportNotConfigured() async throws {
+        let cloud = MockLifecycleCloudWithManagedTransportBootstrap()
+        cloud.sessionRepositoryId = "repository-1"
+        cloud.managedTransportBootstrapError = CloudDeviceClientError.rejectedWithCode(503, "MANAGED_TRANSPORT_BOOTSTRAP_UNAVAILABLE")
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: BoundMemoryOAuthTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            managedRuntimeStore: MockManagedRuntimeStore(),
+            runtimeLaunchMode: .m2cIdentityValidationNoWriter,
+            heartbeatIntervalNanoseconds: 1_000_000,
+        )
+        var deliveredBootstrap: ManagedTransportBootstrapResponse?
+        service.onManagedTransportBootstrapReady = { deliveredBootstrap = $0 }
+        defer { service.stop() }
+
+        service.start(configuration: Self.configuration())
+        try await waitUntil { service.snapshot.state == .active }
+
+        #expect(cloud.managedTransportBootstrapRequestCount == 1)
+        #expect(cloud.endpointRegistrationCount == 1)
+        #expect(deliveredBootstrap == nil)
+        #expect(service.currentAuthority?.managedRuntime?.port == DesktopConfiguration.managedMCPPort)
+        #expect(service.traceEvents.contains(where: { $0.stage == "managedTransportBootstrap.unavailable_existing_tunnel_validation" }))
+    }
+
+    @Test
+    func standardIdentityLifecycleStillRequestsCloudManagedTransportBootstrap() async throws {
+        let cloud = MockLifecycleCloudWithManagedTransportBootstrap()
+        cloud.sessionRepositoryId = "repository-1"
+        cloud.managedTransportBootstrapError = CloudDeviceClientError.rejectedWithCode(503, "MANAGED_TRANSPORT_BOOTSTRAP_UNAVAILABLE")
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: BoundMemoryOAuthTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            managedRuntimeStore: MockManagedRuntimeStore(),
+            runtimeLaunchMode: .standard,
+            heartbeatIntervalNanoseconds: 1_000_000,
+        )
+        defer { service.stop() }
+
+        service.start(configuration: Self.configuration())
+        try await waitUntil { service.snapshot.state == .failed }
+
+        #expect(cloud.endpointRegistrationCount == 1)
+        #expect(cloud.managedTransportBootstrapRequestCount == 1)
+    }
+
+    @Test
+    func successorAdmissionUsesChildIntentAfterCheckingRootReadback() async throws {
+        let cloud = MockLifecycleCloudWithExecutionJobs()
+        let (service, rootURL) = try await startGenesisAuthorizedLifecycle(cloud: cloud, includeFilesystemIdentity: true)
+        defer {
+            service.stop()
+            try? FileManager.default.removeItem(at: rootURL)
+        }
+        let authority = try #require(service.currentAuthority)
+        let binding = try #require(authority.repositoryBindings.first)
+        let now = Date()
+        let workStatus = makeEngineeringWorkStatusReadback(authority: authority, now: now)
+        let owner = try #require(DesktopCompanionOwnerBinding(authority: authority, readback: workStatus, now: now))
+        cloud.engineeringWorkStatusReadback = workStatus
+        let observation = EngineeringRepositoryObservation(
+            root: binding.root,
+            currentBranch: "main",
+            currentHead: String(repeating: "b", count: 40),
+            currentStatusDigest: String(repeating: "a", count: 64),
+            status: .fresh,
+            reason: "test observation",
+        )
+        let job = EngineeringExecutionJobClaim(
+            jobId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            intentId: "successor-intent",
+            intentRevisionId: "successor-revision",
+            goalId: owner.goalId,
+            goalVersionId: owner.goalVersionId,
+            repositoryId: owner.repositoryId,
+            repositoryBindingId: owner.goalRepoBindingId,
+            deviceId: owner.deviceId,
+            executionRunId: nil,
+            requestedPaths: ["Sources/Feature.swift"],
+            status: "CLAIMED",
+            createdAt: "2026-09-30T00:00:00Z",
+            claimedAt: "2026-09-30T00:00:01Z",
+            successorRootIntentId: authority.projectRef,
+        )
+        #expect(DesktopAutomaticExecutionDispatchPolicy.matches(
+            job: job, ownerBinding: owner, authority: authority, intentId: authority.projectRef ?? "",
+        ))
+        #expect(binding.root.filesystemDeviceId != nil)
+        #expect(binding.root.filesystemInode != nil)
+
+        await #expect(throws: MockAdmissionError.self) {
+            _ = try await service.admitCurrentExecution(for: owner, localObservation: observation, claimedJob: job)
+        }
+        #expect(cloud.lastEngineeringWorkStatusBranch == "main")
+        #expect(cloud.preparedAdmissionIntentIds == ["successor-intent"])
+
+        cloud.allowAdmissionPrepare = true
+        for _ in 0..<2 {
+            await #expect(throws: URLError.self) {
+                _ = try await service.admitCurrentExecution(for: owner, localObservation: observation, claimedJob: job)
+            }
+        }
+        #expect(cloud.preparedAdmissionIntentIds == ["successor-intent", "successor-intent"])
+        #expect(cloud.submittedAdmissionBodies == [Data("successor-intent".utf8), Data("successor-intent".utf8)])
+
+        let differentJob = EngineeringExecutionJobClaim(
+            jobId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+            intentId: "other-successor",
+            intentRevisionId: "other-revision",
+            goalId: owner.goalId,
+            goalVersionId: owner.goalVersionId,
+            repositoryId: owner.repositoryId,
+            repositoryBindingId: owner.goalRepoBindingId,
+            deviceId: owner.deviceId,
+            executionRunId: nil,
+            requestedPaths: ["Sources/Feature.swift"],
+            status: "CLAIMED",
+            createdAt: "2026-09-30T00:00:00Z",
+            claimedAt: "2026-09-30T00:00:01Z",
+            successorRootIntentId: authority.projectRef,
+        )
+        await #expect(throws: DesktopIdentityLifecycleError.self) {
+            _ = try await service.admitCurrentExecution(for: owner, localObservation: observation, claimedJob: differentJob)
+        }
+        #expect(cloud.submittedAdmissionBodies.count == 2)
+        await #expect(throws: URLError.self) {
+            _ = try await service.admitCurrentExecution(for: owner, localObservation: observation, claimedJob: job)
+        }
+        #expect(cloud.preparedAdmissionIntentIds == ["successor-intent", "successor-intent"])
+        #expect(cloud.submittedAdmissionBodies == Array(repeating: Data("successor-intent".utf8), count: 3))
+    }
+
+    @Test
+    func cloudVerifiedSuccessorClaimMustMatchTheActiveRoot() async throws {
+        let cloud = MockLifecycleCloudWithExecutionJobs()
+        let configuration = Self.configuration()
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: try Self.boundTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            managedRuntimeStore: MockManagedRuntimeStore(),
+            heartbeatIntervalNanoseconds: 30_000_000_000,
+        )
+        defer { service.stop() }
+        service.start(configuration: configuration)
+        try await waitUntil { service.snapshot.state == .active }
+        let authority = try #require(service.currentAuthority)
+        func job(root: String?) -> EngineeringExecutionJobClaim {
+            EngineeringExecutionJobClaim(
+                jobId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                intentId: "successor-intent",
+                intentRevisionId: "successor-revision",
+                goalId: authority.goalId ?? "goal-1",
+                goalVersionId: authority.goalVersionId ?? "goal-version-1",
+                repositoryId: authority.repositoryId ?? "repository-1",
+                repositoryBindingId: authority.goalRepoBindingId ?? "binding-1",
+                deviceId: authority.deviceId,
+                executionRunId: nil,
+                requestedPaths: ["Sources/Feature.swift"],
+                status: "CLAIMED",
+                createdAt: "2026-09-30T00:00:00Z",
+                claimedAt: "2026-09-30T00:00:01Z",
+                successorRootIntentId: root,
+            )
+        }
+        cloud.engineeringJobClaim = job(root: configuration.projectRef)
+        let accepted = try await service.claimPendingEngineeringExecutionJob()
+        #expect(accepted?.intentId == "successor-intent")
+        #expect(accepted?.successorRootIntentId == configuration.projectRef)
+
+        cloud.engineeringJobClaim = job(root: "wrong-root")
+        await #expect(throws: DesktopIdentityLifecycleError.self) {
+            _ = try await service.claimPendingEngineeringExecutionJob()
+        }
+        cloud.engineeringJobClaim = job(root: nil)
+        await #expect(throws: DesktopIdentityLifecycleError.self) {
+            _ = try await service.claimPendingEngineeringExecutionJob()
+        }
+        #expect(cloud.engineeringJobClaimRequestCount == 3)
+    }
+
+    @Test
+    func m2cIdentityValidationBlocksManualWriterJobAdmission() async throws {
+        let cloud = MockLifecycleCloudWithExecutionJobs()
+        let identityService = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: BoundMemoryOAuthTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            managedRuntimeStore: MockManagedRuntimeStore(),
+            runtimeLaunchMode: .m2cIdentityValidationNoWriter,
+            heartbeatIntervalNanoseconds: 1_000_000,
+        )
+        let configurationURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopDesktopM2CNoWriter-\(UUID().uuidString).json")
+        try JSONEncoder().encode(Self.configuration()).write(to: configurationURL)
+        let store = DesktopStore(
+            identityLifecycleService: identityService,
+            configurationURL: configurationURL,
+            runtimeLaunchMode: .m2cIdentityValidationNoWriter,
+        )
+        defer {
+            store.stopEverything()
+            try? FileManager.default.removeItem(at: configurationURL)
+        }
+
+        await store.requestExecutionAdmissionForActiveCompanion()
+
+        #expect(cloud.engineeringJobClaimRequestCount == 0)
+        #expect(store.executionAdmissionStatus.contains("blocks Writer Job/Lease"))
+    }
+
+    @Test
+    func m2cIdentityValidationBlocksExplicitRepositoryRebindBeforeCloudMutation() throws {
+        let cloud = MockLifecycleCloud()
+        let identityService = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: BoundMemoryOAuthTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            managedRuntimeStore: MockManagedRuntimeStore(),
+            runtimeLaunchMode: .m2cIdentityValidationNoWriter,
+        )
+        let configurationURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopDesktopM2CNoRebind-\(UUID().uuidString).json")
+        try JSONEncoder().encode(Self.configuration()).write(to: configurationURL)
+        let store = DesktopStore(
+            identityLifecycleService: identityService,
+            configurationURL: configurationURL,
+            runtimeLaunchMode: .m2cIdentityValidationNoWriter,
+        )
+        defer {
+            store.stopEverything()
+            try? FileManager.default.removeItem(at: configurationURL)
+        }
+
+        store.explicitlyRebindConfiguredRepositories()
+
+        #expect(cloud.productionRuntimeBuildIdentityRequestCount == 0)
+        #expect(cloud.declarationCalls.isEmpty)
+        #expect(store.notice.contains("forbids Repository Rebind"))
+    }
+
+    @Test
+    func m2cIdentityValidationHeartbeatCannotAutomaticallyClaimWriterJobs() async throws {
+        let cloud = MockLifecycleCloudWithExecutionJobs()
+        let identityService = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: BoundMemoryOAuthTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            managedRuntimeStore: MockManagedRuntimeStore(),
+            runtimeLaunchMode: .m2cIdentityValidationNoWriter,
+            heartbeatIntervalNanoseconds: 1_000_000,
+        )
+        let configurationURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopDesktopM2CNoPoll-\(UUID().uuidString).json")
+        try JSONEncoder().encode(Self.configuration()).write(to: configurationURL)
+        let store = DesktopStore(
+            identityLifecycleService: identityService,
+            configurationURL: configurationURL,
+            runtimeLaunchMode: .m2cIdentityValidationNoWriter,
+        )
+        defer {
+            store.stopEverything()
+            try? FileManager.default.removeItem(at: configurationURL)
+        }
+
+        identityService.start(configuration: Self.configuration())
+        try await waitUntil { identityService.snapshot.state == .active && cloud.heartbeatCount > 0 }
+        try await Task.sleep(nanoseconds: 20_000_000)
+
+        #expect(cloud.engineeringJobClaimRequestCount == 0)
+        #expect(store.activeCompanionOwnerBinding == nil)
+        #expect(store.writerLeaseCustodyReadback == nil)
+    }
+
+    @Test
     func freshSessionWithoutGoalMaterializesDiscoveryRuntimeWhileFilesystemAuthorityRemainsDeferred() async throws {
         let root = try temporaryRepositoryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -3764,6 +4100,7 @@ struct DesktopIdentityLifecycleServiceTests {
     private func startGenesisAuthorizedLifecycle(
         cloud: MockLifecycleCloud,
         integrityIdentity: Bool = false,
+        includeFilesystemIdentity: Bool = false,
     ) async throws -> (DesktopIdentityLifecycleService, URL) {
         let rootURL = try temporaryRepositoryDirectory()
         let repositoryId = "00000000-0000-4000-8000-000000000021"
@@ -3772,6 +4109,8 @@ struct DesktopIdentityLifecycleServiceTests {
             path: rootURL.path,
             normalizedRemoteIdentity: "https://github.com/example/planloop",
             defaultBranch: "main",
+            filesystemDeviceId: includeFilesystemIdentity ? "1" : nil,
+            filesystemInode: includeFilesystemIdentity ? "2" : nil,
         )
         var configuration = Self.configuration(roots: [root])
         if integrityIdentity {
@@ -3814,6 +4153,8 @@ struct DesktopIdentityLifecycleServiceTests {
                 defaultBranch: root.defaultBranch,
                 observedHead: String(repeating: "a", count: 40),
                 observedStatusDigest: String(repeating: "b", count: 64),
+                filesystemDeviceId: root.filesystemDeviceId,
+                filesystemInode: root.filesystemInode,
             )
             _ = try await service.admitInitialGenesis(
                 intent: Self.genesisIntent(
@@ -5041,7 +5382,56 @@ private final class MockLifecycleCandidateVerifierCloud: MockLifecycleCloud, Des
     }
 }
 
-private final class MockLifecycleCloudWithExecutionJobs: MockLifecycleCloud, DesktopEngineeringExecutionJobCloudAPI, @unchecked Sendable {
+private final class MockLifecycleCloudWithManagedTransportBootstrap: MockLifecycleCloud, DesktopManagedTransportBootstrapCloudAPI, @unchecked Sendable {
+    var managedTransportBootstrapRequestCount = 0
+    var managedTransportBootstrapError: Error?
+
+    func requestManagedTransportBootstrap(
+        accessToken: String,
+        deviceId: String,
+        organizationId: String,
+        workspaceId: String,
+        membershipId: String,
+        sessionId: String,
+        endpointIdentity: String,
+    ) async throws -> ManagedTransportBootstrapResponse {
+        managedTransportBootstrapRequestCount += 1
+        if let managedTransportBootstrapError { throw managedTransportBootstrapError }
+        let now = Date()
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let payload: [String: Any] = [
+            "kind": "planloop.managed-transport-bootstrap",
+            "version": 1,
+            "transport": "cloudflared",
+            "bootstrapId": UUID().uuidString,
+            "organizationId": organizationId,
+            "deviceId": deviceId,
+            "workspaceId": workspaceId,
+            "membershipId": membershipId,
+            "sessionId": sessionId,
+            "endpointIdentity": endpointIdentity,
+            "tunnelHostname": "pl-isolated.mcp.foodiebro.tech",
+            "token": String(repeating: "A", count: 40),
+            "issuedAt": formatter.string(from: now.addingTimeInterval(-1)),
+            "expiresAt": formatter.string(from: now.addingTimeInterval(90)),
+            "oneShot": true,
+        ]
+        return try JSONDecoder().decode(
+            ManagedTransportBootstrapResponse.self,
+            from: JSONSerialization.data(withJSONObject: payload),
+        )
+    }
+}
+
+private enum MockAdmissionError: Error { case stoppedBeforeSubmit }
+
+private final class MockLifecycleCloudWithExecutionJobs: MockLifecycleCloud, DesktopEngineeringExecutionJobCloudAPI, DesktopExecutionAdmissionCloudAPI, @unchecked Sendable {
+    var engineeringJobClaimRequestCount = 0
+    var engineeringJobClaim: EngineeringExecutionJobClaim?
+    var preparedAdmissionIntentIds: [String] = []
+    var allowAdmissionPrepare = false
+    var submittedAdmissionBodies: [Data] = []
     var writerLeaseReleaseReadback: DesktopWriterLeaseCustodyReadback?
     var writerLeaseReleaseError: Error?
     var writerLeaseReleaseGoalId: String?
@@ -5123,7 +5513,39 @@ private final class MockLifecycleCloudWithExecutionJobs: MockLifecycleCloud, Des
         sessionId: String,
         deviceId: String,
     ) async throws -> EngineeringExecutionJobClaim? {
-        nil
+        engineeringJobClaimRequestCount += 1
+        return engineeringJobClaim
+    }
+
+    func prepareExecutionAdmission(
+        organizationId: String, workspaceId: String, sessionId: String, intentId: String, deviceId: String,
+        currentBranch: String, currentHead: String, currentStatusDigest: String, v2Context: EngineeringWorkStatusV2Context,
+    ) async throws -> PreparedExecutionAdmissionRequest {
+        preparedAdmissionIntentIds.append(intentId)
+        guard allowAdmissionPrepare else { throw MockAdmissionError.stoppedBeforeSubmit }
+        return PreparedExecutionAdmissionRequest(
+            requestId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            encodedBody: Data(intentId.utf8),
+            deviceId: deviceId,
+            repositoryBindingId: v2Context.goalRepoBindingId,
+            expectedHead: currentHead,
+            repositoryObservation: DesktopExecutionAdmissionRepositoryObservation(
+                branch: currentBranch, head: currentHead, statusDigest: currentStatusDigest,
+                worktreeIdentity: ExecutionAdmissionObservationV1WorktreeIdentity(
+                    pathDigest: v2Context.worktreeIdentity.pathDigest,
+                    device: v2Context.worktreeIdentity.device,
+                    inode: v2Context.worktreeIdentity.inode,
+                    locationRevision: v2Context.worktreeIdentity.locationRevision,
+                ),
+            ),
+        )
+    }
+
+    func submitExecutionAdmission(
+        accessToken: String, preparedRequest: PreparedExecutionAdmissionRequest,
+    ) async throws -> ExecutionAdmissionCloudReadback {
+        submittedAdmissionBodies.append(preparedRequest.encodedBody)
+        throw URLError(.timedOut)
     }
 
     func persistEngineeringExecutionJobResult(
@@ -5735,6 +6157,16 @@ private final class BoundMemoryOAuthTokenStore: AsyncDesktopBoundOAuthCredential
     }
 
     func readBoundAsync() async throws -> StoredOAuthCredential? { boundValue }
+}
+
+private struct FixedV4LifecycleIdentity: DesktopDeviceIdentity {
+    static let device = "40000000-0000-4000-8000-000000000004"
+    var id = Self.device
+
+    func publicKeyPEM() throws -> String { "test-public-key" }
+    func sign(_ data: Data) throws -> String { "signature" }
+    func deviceId() throws -> String { id }
+    func enrollmentIdempotencyKey(membershipId: String) throws -> String { "idempotency-v4" }
 }
 
 private struct FixedLifecycleIdentity: DesktopDeviceIdentity {

@@ -1,12 +1,19 @@
+import { createHash } from "node:crypto";
 import {
   admitExecutionRequest,
   assertLeaseUsable,
+  canonicalJson,
   evaluateCapabilityPolicyV2,
   isRelativePathWithinAllowedPath,
   parseCompanionOwnerBinding,
   parseDirectiveRequestV2,
   parseExecutionAdmissionBinding,
   parseExecutionRequestAdmissionInput,
+  canonicalGoalVersionBytes,
+  parseGoalContractV2Payload,
+  parseGoalContinuationSuccessorLineageV1,
+  type GoalContinuationDagCompilerInput,
+  type GoalContinuationSuccessorLineageV1,
   requiredCapabilityForOperation,
   type CompanionOwnerBinding,
   type ControlAuthoritySnapshotV2,
@@ -20,6 +27,32 @@ import type { ManagedExecutionRunBinding } from "./managedExecutionWorkspace.js"
 import type { TurnTerminalProof } from "./codexExecutionHost.js";
 import type { CandidateBytesSnapshotV1 } from "./candidateBytesSnapshotV1.js";
 import type { CandidateBytesSinkReceiptV1 } from "./candidateBytesEscrowSinkV1.js";
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
+const SHA256 = /^[a-f0-9]{64}$/iu;
+
+function sameVerifiedTerminalEvidence(
+  saved: TurnTerminalProof["terminalEvidence"],
+  current: TurnTerminalProof["terminalEvidence"],
+): boolean {
+  if (!saved || !current) return false;
+  const left = saved.workspaceObservation;
+  const right = current.workspaceObservation;
+  const leftIdentity = left.workspaceIdentity;
+  const rightIdentity = right.workspaceIdentity;
+  return saved.canonicalHead.toLowerCase() === current.canonicalHead.toLowerCase()
+    && JSON.stringify([...saved.changedPaths].sort()) === JSON.stringify([...current.changedPaths].sort())
+    && left.branchRef === right.branchRef
+    && left.worktreeStatusDigest === right.worktreeStatusDigest
+    && left.worktreeState === right.worktreeState
+    && left.indexState === right.indexState
+    && left.currentHead.toLowerCase() === right.currentHead.toLowerCase()
+    && (leftIdentity === null && rightIdentity === null
+      || leftIdentity !== null && rightIdentity !== null
+        && leftIdentity.pathDigest === rightIdentity.pathDigest
+        && leftIdentity.device === rightIdentity.device
+        && leftIdentity.inode === rightIdentity.inode);
+}
 
 /**
  * Cloud's verified V2 projection, held by the owner-side composition. This is
@@ -44,6 +77,24 @@ export interface OwnerHeldTrustedExecutionIntentV2 {
   readonly action: string;
   readonly operationClass: "SOURCE_MUTATION";
   readonly executionRequest: ExecutionRequestAdmissionInput;
+  readonly continuationAuthority?: {
+    readonly contractVersion: 1;
+    readonly approvedByUserId: string;
+    readonly approvedAt: string;
+    readonly goalVersionId: string;
+    readonly goalVersionDigest: string;
+    readonly acceptanceCriteria: readonly { readonly criterionId: string; readonly required: boolean }[];
+    readonly goalDagCompilerInput?: {
+      readonly contractVersion: 1;
+      readonly payloadDigest: string;
+      readonly payloadBase64: string;
+    };
+    readonly successorLineageV1?: {
+      readonly contractVersion: 1;
+      readonly payloadDigest: string;
+      readonly payloadBase64: string;
+    };
+  };
 }
 
 export interface DirectiveRequestV2Metadata {
@@ -59,11 +110,62 @@ export interface CompileDirectiveRequestV2Input extends DirectiveRequestV2Metada
   readonly intent: OwnerHeldTrustedExecutionIntentV2;
   readonly ownerBinding: CompanionOwnerBinding;
   readonly admissionBinding: ExecutionAdmissionBinding;
+  readonly directive?: "EXECUTE" | "CONTINUE_CLOSEOUT";
   readonly now?: number;
 }
 
 function sameValues(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
+function readCanonicalEnvelope(input: { contractVersion: number; payloadDigest: string; payloadBase64: string }): unknown {
+  const raw = Buffer.from(input.payloadBase64, "base64");
+  if (input.contractVersion !== 1 || raw.length === 0 || raw.length > 1_048_576
+    || raw.toString("base64") !== input.payloadBase64
+    || createHash("sha256").update(raw).digest("hex") !== input.payloadDigest) {
+    throw new Error("TRUSTED_SUCCESSOR_ENVELOPE_INVALID");
+  }
+  const text = raw.toString("utf8");
+  if (!Buffer.from(text, "utf8").equals(raw)) throw new Error("TRUSTED_SUCCESSOR_ENVELOPE_INVALID");
+  const parsed: unknown = JSON.parse(text);
+  if (canonicalJson(parsed) !== text) throw new Error("TRUSTED_SUCCESSOR_ENVELOPE_INVALID");
+  return parsed;
+}
+
+/** Re-checks the Cloud owner projection and its embedded Compiler input. */
+export function readTrustedSuccessorLineageV1(intent: OwnerHeldTrustedExecutionIntentV2): GoalContinuationSuccessorLineageV1 | null {
+  const continuation = intent.continuationAuthority;
+  if (!continuation) return null;
+  const compilerInput = continuation.goalDagCompilerInput
+    ? readCanonicalEnvelope(continuation.goalDagCompilerInput) as GoalContinuationDagCompilerInput & { successorV1?: unknown }
+    : null;
+  const compilerLineage = compilerInput?.successorV1 === undefined
+    ? null : parseGoalContinuationSuccessorLineageV1(compilerInput.successorV1);
+  const outerLineage = continuation.successorLineageV1
+    ? parseGoalContinuationSuccessorLineageV1(readCanonicalEnvelope(continuation.successorLineageV1))
+    : null;
+  if (Boolean(compilerLineage) !== Boolean(outerLineage)
+    || (compilerLineage && outerLineage && canonicalJson(compilerLineage) !== canonicalJson(outerLineage))) {
+    throw new Error("TRUSTED_SUCCESSOR_LINEAGE_ENVELOPE_MISMATCH");
+  }
+  if (outerLineage) {
+    if (!compilerInput || outerLineage.goalVersionId !== intent.goalVersionId
+      || outerLineage.goalVersionDigest.toLowerCase() !== continuation.goalVersionDigest.toLowerCase()
+      || outerLineage.successorIntentId !== compilerInput.boundary.intent.intentId
+      || outerLineage.repositoryId.length === 0
+      || outerLineage.repositoryBindingId !== intent.repositoryBindingId
+      || outerLineage.executionScopeApprovalId !== intent.scopeApprovalId
+      || outerLineage.scopeDigest !== intent.scopeDigest
+      || outerLineage.predecessorRunId === intent.executionRunId) {
+      throw new Error("TRUSTED_SUCCESSOR_LINEAGE_IDENTITY_MISMATCH");
+    }
+    const goalContract = parseGoalContractV2Payload(compilerInput.contractPayload);
+    const calculatedDigest = createHash("sha256").update(canonicalGoalVersionBytes(goalContract, 2)).digest("hex");
+    if (calculatedDigest !== outerLineage.goalVersionDigest.toLowerCase()) {
+      throw new Error("TRUSTED_SUCCESSOR_GOAL_VERSION_MISMATCH");
+    }
+  }
+  return outerLineage;
 }
 
 function assertOwnerAdmissionMatch(owner: CompanionOwnerBinding, admission: ExecutionAdmissionBinding): void {
@@ -98,6 +200,46 @@ function assertVerifiedIntent(intent: OwnerHeldTrustedExecutionIntentV2): Execut
     || !sameValues(executionRequest.scope, intent.requestedPaths)) {
     throw new Error("TRUSTED_DIRECTIVE_INTENT_UNVERIFIED");
   }
+  if (intent.continuationAuthority !== undefined) {
+    const continuation = intent.continuationAuthority;
+    const approvedAt = typeof continuation.approvedAt === "string" ? Date.parse(continuation.approvedAt) : Number.NaN;
+    if (continuation.contractVersion !== 1
+      || !UUID.test(continuation.approvedByUserId)
+      || continuation.goalVersionId !== intent.goalVersionId
+      || !SHA256.test(continuation.goalVersionDigest)
+      || !Number.isFinite(approvedAt)
+      || !Array.isArray(continuation.acceptanceCriteria)
+      || continuation.acceptanceCriteria.length > 256
+      || continuation.acceptanceCriteria.some(row => !row
+        || typeof row.criterionId !== "string"
+        || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u.test(row.criterionId)
+        || typeof row.required !== "boolean")
+      || new Set(continuation.acceptanceCriteria.map(row => row.criterionId)).size !== continuation.acceptanceCriteria.length) {
+      throw new Error("TRUSTED_DIRECTIVE_CONTINUATION_AUTHORITY_INVALID");
+    }
+    if (continuation.goalDagCompilerInput !== undefined) {
+      const envelope = continuation.goalDagCompilerInput;
+      let raw: Buffer;
+      let parsed: unknown;
+      try {
+        raw = Buffer.from(envelope.payloadBase64, "base64");
+        if (raw.length === 0 || raw.length > 1_048_576 || raw.toString("base64") !== envelope.payloadBase64) {
+          throw new Error("invalid base64");
+        }
+        parsed = JSON.parse(raw.toString("utf8")) as unknown;
+      } catch {
+        throw new Error("TRUSTED_DIRECTIVE_GOAL_DAG_INPUT_INVALID");
+      }
+      const payloadDigest = createHash("sha256").update(raw).digest("hex");
+      if (envelope.contractVersion !== 1
+        || !SHA256.test(envelope.payloadDigest)
+        || payloadDigest !== envelope.payloadDigest
+        || canonicalJson(parsed) !== raw.toString("utf8")) {
+        throw new Error("TRUSTED_DIRECTIVE_GOAL_DAG_INPUT_INVALID");
+      }
+    }
+    readTrustedSuccessorLineageV1(intent);
+  }
   return executionRequest;
 }
 
@@ -127,6 +269,13 @@ export function compileDirectiveRequestV2(input: CompileDirectiveRequestV2Input)
   if (!Number.isFinite(now)) throw new Error("TRUSTED_DIRECTIVE_CLOCK_INVALID");
   const owner = parseCompanionOwnerBinding(input.ownerBinding, now);
   const admission = parseExecutionAdmissionBinding(input.admissionBinding, now);
+  const directive = input.directive ?? "EXECUTE";
+  if (readTrustedSuccessorLineageV1(input.intent) && directive !== "CONTINUE_CLOSEOUT") {
+    throw new Error("TRUSTED_SUCCESSOR_REQUIRES_GOAL_DAG_CLOSEOUT");
+  }
+  if (directive === "CONTINUE_CLOSEOUT" && !input.intent.continuationAuthority?.goalDagCompilerInput) {
+    throw new Error("TRUSTED_DIRECTIVE_GOAL_DAG_INPUT_REQUIRED");
+  }
   assertOwnerAdmissionMatch(owner, admission);
   const executionRequest = assertVerifiedIntent(input.intent);
   const lease = admission.writerLease;
@@ -172,7 +321,7 @@ export function compileDirectiveRequestV2(input: CompileDirectiveRequestV2Input)
       repositoryBindingId: admission.repositoryBindingId,
       authorityRevision: admission.authorityRevision,
     },
-    directive: "EXECUTE",
+    directive,
     operationClass: input.intent.operationClass,
     allowedRelativePaths: [...input.intent.requestedPaths],
     expectedHead: lease.expectedHead,
@@ -315,6 +464,9 @@ export async function executeTrustedDirectiveV2(input: ExecuteTrustedDirectiveV2
   const fresh = input.runtime ? prepared : prepareTrustedDirectiveV2({ ...input, now: input.now ?? Date.now() });
   let verifiedTerminalEvidence: TurnTerminalProof["terminalEvidence"];
   let candidateBytesReceipt: CandidateBytesSinkReceiptV1 | undefined;
+  let executionProof: TurnTerminalProof | undefined;
+  let persistTerminalProof: ((proof: TurnTerminalProof) => Promise<void>) | undefined;
+  let terminalProof: TurnTerminalProof | undefined;
   const consumeCandidateSnapshot = input.onCandidateBytesSnapshot
     ? async (snapshot: CandidateBytesSnapshotV1): Promise<void> => {
       const value = await input.onCandidateBytesSnapshot!(snapshot);
@@ -328,28 +480,46 @@ export async function executeTrustedDirectiveV2(input: ExecuteTrustedDirectiveV2
       candidateBytesReceipt = receipt as CandidateBytesSinkReceiptV1;
     }
     : undefined;
-  const execution = await runtime.ingress.run(fresh.scopedBinding, fresh.executionRequest, async ({ host }) => {
+  await runtime.ingress.run(fresh.scopedBinding, fresh.executionRequest, async ({ host }) => {
     await host.start();
-    await host.startTurn([{ type: "text", text: fresh.request.parameters.action }]);
-    const proof = await host.waitForTerminal(fresh.request.timeoutMs);
-    return { host, proof };
-  }, evidence => {
+    if (host.currentState === "IDLE") {
+      await host.startTurn([{ type: "text", text: fresh.request.parameters.action }]);
+    }
+    const proof = host.currentRecoveredTerminalProof ?? await host.waitForTerminal(fresh.request.timeoutMs);
+    executionProof = proof;
+    persistTerminalProof = host.recordTerminalAfterTurn.bind(host);
+    return proof;
+  }, async evidence => {
     verifiedTerminalEvidence = {
       canonicalHead: evidence.canonicalHead,
       changedPaths: [...evidence.changedPaths],
       workspaceObservation: evidence.workspaceObservation,
     };
+    const proof = executionProof;
+    const persist = persistTerminalProof;
+    if (!proof || !persist) throw new Error("TRUSTED_DIRECTIVE_TERMINAL_HOST_NOT_BOUND");
+    if (proof.terminalEvidence) {
+      if (!sameVerifiedTerminalEvidence(proof.terminalEvidence, verifiedTerminalEvidence)) {
+        throw new Error("TRUSTED_DIRECTIVE_RECOVERY_TERMINAL_EVIDENCE_MISMATCH");
+      }
+      const savedCandidateDigest = proof.candidateContentDigest;
+      if ((savedCandidateDigest !== undefined && candidateBytesReceipt?.candidateContentDigest !== savedCandidateDigest)
+        || (savedCandidateDigest === undefined && candidateBytesReceipt !== undefined)) {
+        throw new Error("TRUSTED_DIRECTIVE_RECOVERY_CANDIDATE_IDENTITY_MISMATCH");
+      }
+      terminalProof = proof;
+    } else {
+      if (!verifiedTerminalEvidence) throw new Error("TRUSTED_DIRECTIVE_POST_RUN_SCOPE_PROOF_REQUIRED");
+      terminalProof = {
+        ...proof,
+        terminalEvidence: verifiedTerminalEvidence,
+        ...(candidateBytesReceipt ? { candidateContentDigest: candidateBytesReceipt.candidateContentDigest } : {}),
+      };
+    }
+    // Keep the per-Run local writer lock until both the immutable pending proof
+    // and Cloud terminal receipt have been written or this ingress fails closed.
+    await persist(terminalProof);
   }, consumeCandidateSnapshot);
-  // The managed-workspace lifecycle has now checked resulting changed paths
-  // against the exact lease scope. Persist terminal facts without releasing
-  // the lease; candidate acceptance and custody integration still need this
-  // exact active writer authority.
-  if (!verifiedTerminalEvidence) throw new Error("TRUSTED_DIRECTIVE_POST_RUN_SCOPE_PROOF_REQUIRED");
-  const terminalProof = {
-    ...execution.proof,
-    terminalEvidence: verifiedTerminalEvidence,
-    ...(candidateBytesReceipt ? { candidateContentDigest: candidateBytesReceipt.candidateContentDigest } : {}),
-  };
-  await execution.host.recordTerminalAfterTurn(terminalProof);
+  if (!terminalProof) throw new Error("TRUSTED_DIRECTIVE_TERMINAL_PROOF_NOT_RECORDED");
   return terminalProof;
 }

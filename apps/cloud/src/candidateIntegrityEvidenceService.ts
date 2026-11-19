@@ -213,15 +213,19 @@ export async function readCandidateIntegrityEvidenceApplicability(tx: any, input
     const parsed = parseEngineeringEvidenceDependencyAttestationV1(provenance[ENGINEERING_EVIDENCE_DEPENDENCY_ATTESTATION_V1_KEY]);
     if (canonicalJson(expected) !== canonicalJson(parsed) || Date.parse(observedAt) > input.now
       || Date.parse(expiresAt) !== Date.parse(facts.completedAt) + MAX_AGE_MS) return unavailable("CANDIDATE_INTEGRITY_ATTESTATION_INVALID");
-    if (Date.parse(expiresAt) <= input.now) return unavailable("CANDIDATE_INTEGRITY_EVIDENCE_EXPIRED", "STALE");
     validateRuntime(facts, approved);
     // Existing ledger reader is transaction-backed through the scope lock.
     return await withWriterLeaseScopeLockInTransaction(tx, facts, async store => {
       const { authority, claim } = await validateBinding(tx, store, facts);
       const device = await tx.device.findUnique({ where: { id: facts.deviceId } });
-      if (!device.desktopLeaseExpiresAt || new Date(device.desktopLeaseExpiresAt).getTime() <= input.now) return unavailable("CANDIDATE_INTEGRITY_DEVICE_LEASE_REQUIRED");
+      if (!device?.publicKeyPem) return unavailable("CANDIDATE_INTEGRITY_DEVICE_PROOF_KEY_UNAVAILABLE");
       verifyDeviceSignature(envelope, device.publicKeyPem);
       await validateStored(tx, row, envelope, approved, claim.id);
+      // Validate the signed producer row before classifying its freshness. A
+      // stale timestamp must not allow a tampered historical proof to appear
+      // as a verified stale event in Run readback.
+      if (Date.parse(expiresAt) <= input.now) return unavailable("CANDIDATE_INTEGRITY_EVIDENCE_EXPIRED", "STALE");
+      if (!device.desktopLeaseExpiresAt || new Date(device.desktopLeaseExpiresAt).getTime() <= input.now) return unavailable("CANDIDATE_INTEGRITY_DEVICE_LEASE_REQUIRED");
       const applicability = evaluateEngineeringEvidenceApplicability({ evidence: parsed.dependencies,
         current: { goalVersionId: authority.goalVersionId, repositoryBindingId: authority.repositoryBindingId,
           authorityRevision: authority.authorityRevision, deviceId: authority.deviceId, runtime: approvalDigest }, now: input.now });

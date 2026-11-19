@@ -4,7 +4,7 @@ import { createManagedExecutionAuthority } from "../src/managedExecutionAuthorit
 import { InMemoryWriterLeaseCustodyStore } from "../src/writerLeaseRecoveryService.js";
 
 describe("managed execution Cloud authority port", () => {
-  it("reads the authoritative lease and records terminal release without a second store", async () => {
+  it("reads the authoritative lease and records terminal proof without releasing before integration", async () => {
     const now = Date.now();
     const organizationId = "org-managed-authority";
     const workspaceId = "workspace-managed-authority";
@@ -36,10 +36,14 @@ describe("managed execution Cloud authority port", () => {
     const fresh = await authority.read(binding);
     expect(fresh.custody.writerAuthority).toBe("ACTIVE");
     expect(fresh.custody.lease?.leaseId).toBe(lease.leaseId);
-    await authority.release(binding, { threadId: "thread-managed-authority", turnId: "turn-managed-authority", status: "completed" });
+    const terminal = await authority.recordTerminal(binding, { threadId: "thread-managed-authority", turnId: "turn-managed-authority", status: "completed" });
+    expect(terminal.writerAuthority).toBe("ACTIVE");
+    const terminalEvent = (await store.listEvents({ organizationId, workspaceId, repositoryBindingId }))
+      .find(event => event.action === "WRITER_LEASE_TERMINAL_RECORDED");
+    expect(terminalEvent?.terminal?.executionStatus).toBe("completed");
     const after = await authority.read(binding);
-    expect(after.custody.writerAuthority).toBe("RELEASED");
-    expect(after.custody.resolutionStatus).toBe("FENCED");
+    expect(after.custody.writerAuthority).toBe("ACTIVE");
+    expect(after.custody.resolutionStatus).toBe("ACTIVE");
     expect(computeWriterLeaseDigest(lease)).toHaveLength(64);
   });
 });

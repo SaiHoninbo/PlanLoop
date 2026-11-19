@@ -122,7 +122,7 @@ export function parseDirectiveRequestV2(input: unknown): DirectiveRequestEnvelop
     throw new Error("Unsupported Bridge V2 directive request version or type");
   }
   if (typeof input.directive !== "string" || !(DIRECTIVES as readonly string[]).includes(input.directive)) throw new Error("Unsupported Bridge V2 directive");
-  if (input.directive !== "EXECUTE") throw new Error("Unsupported Bridge V2 directive execution policy");
+  if (input.directive !== "EXECUTE" && input.directive !== "CONTINUE_CLOSEOUT") throw new Error("Unsupported Bridge V2 directive execution policy");
   if (input.operationClass !== "SOURCE_MUTATION") throw new Error("Unsupported Bridge V2 operation class");
 
   const issuedAt = timestamp(input.issuedAt, "issuedAt");
@@ -158,7 +158,7 @@ export function parseDirectiveRequestV2(input: unknown): DirectiveRequestEnvelop
     expiresAt,
     timeoutMs: input.timeoutMs,
     identity: parseIdentityV2(input.identity),
-    directive: "EXECUTE",
+    directive: input.directive as BridgeDirectiveKind,
     operationClass: "SOURCE_MUTATION",
     allowedRelativePaths,
     expectedHead: input.expectedHead,

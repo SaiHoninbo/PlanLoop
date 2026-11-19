@@ -1,5 +1,13 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { once } from "node:events";
 import { createInterface, type Interface } from "node:readline";
+import { validateExecutorProcessIdentityV1, type ExecutorProcessIdentityV1 } from "./orphanDispositionEvidence.js";
+import {
+  readLocalExecutorProcessIdentityV1,
+  signalLocalExecutorProcessGroupV1,
+  verifyLocalExecutorProcessGroupStoppedV1,
+  type LocalExecutorProcessIdentityV1,
+} from "./localProcessRecoverySafety.js";
 
 export type JsonRpcId = number | string;
 export type JsonRpcMessage = Record<string, unknown>;
@@ -11,10 +19,16 @@ export interface CodexAppServerProcessOptions {
   timeoutMs?: number;
   env?: NodeJS.ProcessEnv;
   spawnImpl?: typeof spawn;
+  /** Trusted OS/Supervisor adapter; absent means process identity is NOT_PROVEN. */
+  executorProcessIdentityReader?: (input: { pid: number; cwd: string; spawnedAt: string }) => Promise<ExecutorProcessIdentityV1 | null>;
 }
 
 export interface CodexAppServerTransport {
-  start?(): Promise<void>;
+  /** Called after spawn but before initialize, so recovery identity is durable before App Server work begins. */
+  start?(afterSpawn?: () => Promise<void>): Promise<void>;
+  readExecutorProcessIdentity?(): Promise<ExecutorProcessIdentityV1 | null>;
+  readLocalExecutorProcessIdentity?(): Promise<LocalExecutorProcessIdentityV1 | null>;
+  shutdown?(): Promise<void>;
   request(method: string, params: Record<string, unknown>, timeoutMs?: number): Promise<JsonRpcMessage>;
   notify(method: string, params: Record<string, unknown>): void;
   onNotification(handler: JsonRpcNotificationHandler): () => void;
@@ -51,15 +65,24 @@ export class CodexAppServerProcess implements CodexAppServerTransport {
   private exited = false;
   private exitNotified = false;
   private stderr = "";
+  private spawnedAt?: string;
+  private localProcessIdentity?: LocalExecutorProcessIdentityV1;
 
   constructor(private readonly options: CodexAppServerProcessOptions) {
     this.spawnImpl = options.spawnImpl ?? spawn;
     this.timeoutMs = options.timeoutMs ?? 15_000;
   }
 
-  async start(): Promise<void> {
+  async start(afterSpawn?: () => Promise<void>): Promise<void> {
     if (this.child) throw new Error("Codex app-server process already started.");
-    this.child = this.spawnImpl(this.options.binaryPath, ["app-server", "--stdio"], { cwd: this.options.cwd, env: this.options.env, shell: false, stdio: ["pipe", "pipe", "pipe"] });
+    this.spawnedAt = new Date().toISOString();
+    this.child = this.spawnImpl(this.options.binaryPath, ["app-server", "--stdio"], {
+      cwd: this.options.cwd,
+      env: this.options.env,
+      shell: false,
+      detached: process.platform !== "win32",
+      stdio: ["pipe", "pipe", "pipe"],
+    });
     this.child.stderr.setEncoding("utf8");
     this.child.stderr.on("data", (chunk: string) => { this.stderr = safeStderr(`${this.stderr}${chunk}`); });
     this.child.on("error", error => {
@@ -75,8 +98,36 @@ export class CodexAppServerProcess implements CodexAppServerTransport {
     });
     this.lines = createInterface({ input: this.child.stdout });
     this.lines.on("line", line => this.receive(line));
-    await this.request("initialize", { clientInfo: { name: "planloop-codex-companion", version: "0.1.0" }, capabilities: {} });
-    this.notify("initialized", {});
+    try {
+      await afterSpawn?.();
+      await this.request("initialize", { clientInfo: { name: "planloop-codex-companion", version: "0.1.0" }, capabilities: {} });
+      this.notify("initialized", {});
+    } catch (error) {
+      try {
+        await this.shutdown();
+      } catch (shutdownError) {
+        throw new AggregateError([error, shutdownError], `CODEX_APP_SERVER_START_FAILED_AND_SHUTDOWN_NOT_PROVEN: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      throw error;
+    }
+  }
+
+  async readExecutorProcessIdentity(): Promise<ExecutorProcessIdentityV1 | null> {
+    const pid = this.child?.pid;
+    if (!pid || !this.spawnedAt || !this.options.executorProcessIdentityReader) return null;
+    const identity = await this.options.executorProcessIdentityReader({ pid, cwd: this.options.cwd, spawnedAt: this.spawnedAt });
+    if (identity === null) return null;
+    validateExecutorProcessIdentityV1(identity);
+    if (identity.pid !== pid) throw new Error("EXECUTOR_PROCESS_IDENTITY_PID_MISMATCH");
+    if (Date.parse(identity.observedAt) < Date.parse(this.spawnedAt)) throw new Error("EXECUTOR_PROCESS_IDENTITY_PRECEDES_SPAWN");
+    return identity;
+  }
+
+  async readLocalExecutorProcessIdentity(): Promise<LocalExecutorProcessIdentityV1 | null> {
+    const pid = this.child?.pid;
+    if (!pid || !this.spawnedAt) return null;
+    this.localProcessIdentity = await readLocalExecutorProcessIdentityV1({ pid, processGroupId: pid, workspacePath: this.options.cwd });
+    return this.localProcessIdentity;
   }
 
   request(method: string, params: Record<string, unknown>, timeoutMs = this.timeoutMs): Promise<JsonRpcMessage> {
@@ -108,7 +159,52 @@ export class CodexAppServerProcess implements CodexAppServerTransport {
 
   close(): void {
     this.lines?.close();
-    if (this.child && !this.exited) this.child.kill("SIGTERM");
+    if (!this.child || this.exited) return;
+    const pid = this.child.pid;
+    if (pid && process.platform !== "win32") {
+      try { process.kill(-pid, "SIGTERM"); } catch { this.child.kill("SIGTERM"); }
+    } else {
+      this.child.kill("SIGTERM");
+    }
+  }
+
+  async shutdown(): Promise<void> {
+    const child = this.child;
+    if (!child) return;
+    const identity = this.localProcessIdentity;
+    if (!this.exited) {
+      if (identity) {
+        const result = await signalLocalExecutorProcessGroupV1(identity, "SIGTERM");
+        if (result === "NOT_PROVEN") throw new Error("CODEX_PROCESS_GROUP_IDENTITY_NOT_PROVEN");
+      } else {
+        this.close();
+      }
+    }
+    const waitForExit = async (milliseconds: number): Promise<void> => {
+      if (this.exited || child.exitCode !== null) return;
+      await Promise.race([
+        once(child, "exit").then(() => undefined),
+        new Promise<void>(resolve => setTimeout(resolve, milliseconds)),
+      ]);
+    };
+    await waitForExit(1_500);
+    if (identity) {
+      let state = await verifyLocalExecutorProcessGroupStoppedV1(identity);
+      if (state !== "SAFE_TO_RESUME" && !this.exited) {
+        const result = await signalLocalExecutorProcessGroupV1(identity, "SIGKILL");
+        if (result === "NOT_PROVEN") throw new Error("CODEX_PROCESS_GROUP_TERMINATION_NOT_PROVEN");
+        await waitForExit(1_500);
+        state = await verifyLocalExecutorProcessGroupStoppedV1(identity);
+      }
+      if (state !== "SAFE_TO_RESUME") throw new Error("CODEX_PROCESS_GROUP_TERMINATION_NOT_PROVEN");
+      return;
+    }
+    if (!this.exited && child.exitCode === null) {
+      child.kill("SIGKILL");
+      await waitForExit(1_500);
+    }
+    if (!this.exited && child.exitCode === null) throw new Error("CODEX_PROCESS_GROUP_TERMINATION_NOT_PROVEN");
+    if (process.platform !== "win32") throw new Error("CODEX_PROCESS_GROUP_IDENTITY_NOT_PROVEN");
   }
 
   private receive(line: string): void {

@@ -4,7 +4,7 @@ set -euo pipefail
 MODE="${1:-run}"
 APP_NAME="PlanLoopDesktop"
 BUNDLE_ID="com.planloop.desktop"
-MIN_SYSTEM_VERSION="14.0"
+MIN_SYSTEM_VERSION="27.0"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REPO_DIR="$(cd "$ROOT_DIR/../.." && pwd)"
@@ -71,11 +71,22 @@ CODEX_ARCHIVE_NAME="codex-aarch64-apple-darwin.tar.gz"
 CODEX_ARCHIVE_URL="https://github.com/openai/codex/releases/download/$CODEX_RELEASE_TAG/$CODEX_ARCHIVE_NAME"
 CODEX_ARCHIVE_SHA256="3c45b162b7a76f51325015b1d0a8112c73219b7a9b59cd5762c37c9ba55894fa"
 CODEX_ARCHIVE_MEMBER="codex-aarch64-apple-darwin"
+# Exact executable bytes cross-checked against the signed CI artifact and its
+# signing/notarization reports for rust-v0.157.1. The digest binds version so
+# packaging never needs to execute an untrusted Codex binary to read --version.
+CODEX_RUNTIME_BINARY_SHA256_PIN="27ceb5f9b957b43a519efe4eaa3816a0bffb0a531a2c89af18840c0a3c016a7d"
+CODEX_CI_SIGNED_BINARIES_ARTIFACT_ID="10893426508"
+CODEX_CI_SIGNED_BINARIES_ZIP_SHA256="6cab611df8d1de45ccc12df55812f5c42ad4907f2342056fc135afbbb6231971"
+CODEX_CI_SIGNING_REPORT_ARTIFACT_ID="10893167918"
+CODEX_CI_SIGNING_REPORT_ZIP_SHA256="f20419f23c33a688d15d4174bd2f7ad07f2d81bab14002f8443b0ab068b94ef0"
 CODEX_RUNTIME_RELATIVE_PATH="codex/bin/codex"
 CODEX_RUNTIME_ARCHIVE_INPUT="${PLANLOOP_CODEX_RUNTIME_ARCHIVE:-}"
+CODEX_RUNTIME_SIGNED_BINARIES_ZIP_INPUT="${PLANLOOP_CODEX_RUNTIME_SIGNED_BINARIES_ZIP:-}"
+CODEX_RUNTIME_SIGNING_REPORT_ZIP_INPUT="${PLANLOOP_CODEX_RUNTIME_SIGNING_REPORT_ZIP:-}"
 CODEX_RUNTIME_TEMP_DIR=""
 CODEX_RUNTIME_ARCHIVE_PATH=""
 CODEX_RUNTIME_BIN=""
+CODEX_RUNTIME_SOURCE_KIND=""
 CODEX_RUNTIME_BINARY_SHA256=""
 CLOUDFLARED_BIN="${PLANLOOP_CLOUDFLARED_BIN:-$(command -v cloudflared 2>/dev/null || true)}"
 RIPGREP_BIN="${PLANLOOP_RIPGREP_BIN:-$(command -v rg 2>/dev/null || true)}"
@@ -260,76 +271,132 @@ prepare_node_runtime_input() {
   }
 }
 
-verify_codex_runtime_binary() {
-  local binary="$1" signature_details version_output actual_sha
+codex_runtime_signature_identity_matches() {
+  local verification_output="$1" signature_details="$2" designated_requirement="$3"
+  local required_fragment
+  local expected_fragments=(
+    'identifier codex'
+    'anchor apple generic'
+    'certificate 1[field.1.2.840.113635.100.6.2.6]'
+    'certificate leaf[field.1.2.840.113635.100.6.1.13]'
+    'certificate leaf[subject.OU] = "2DC432GLL2"'
+  )
+
+  [[ "$verification_output" == *"valid on disk"* && "$verification_output" == *"satisfies its Designated Requirement"* ]] || return 1
+  [[ "$signature_details" == *"Authority=Developer ID Application: OpenAI OpCo, LLC (2DC432GLL2)"* && "$signature_details" == *"TeamIdentifier=2DC432GLL2"* ]] || return 1
+  # Keep the original Developer ID display check and also verify that the
+  # signed designated requirement is Apple-anchored and bound to OpenAI's team.
+  for required_fragment in "${expected_fragments[@]}"; do
+    [[ "$designated_requirement" == *"$required_fragment"* ]] || return 1
+  done
+}
+
+verify_codex_runtime_signature() {
+  local binary="$1" verification_output signature_details designated_requirement
   [[ -f "$binary" && ! -L "$binary" && -x "$binary" ]] || {
     echo "Pinned Codex runtime is not an executable regular file." >&2
-    exit 1
+    return 1
   }
   lipo -verify_arch arm64 "$binary" >/dev/null || {
     echo "Pinned Codex runtime is not arm64." >&2
-    exit 1
+    return 1
   }
-  codesign --verify --strict --verbose=2 "$binary" >/dev/null 2>&1 || {
+  verification_output="$(codesign --verify --strict --verbose=2 "$binary" 2>&1)" || {
     echo "Pinned Codex runtime signature verification failed." >&2
-    exit 1
+    printf '%s\n' "$verification_output" >&2
+    return 1
   }
-  signature_details="$(codesign -dv --verbose=4 "$binary" 2>&1)"
-  [[ "$signature_details" == *"Authority=Developer ID Application: OpenAI OpCo, LLC (2DC432GLL2)"* && "$signature_details" == *"TeamIdentifier=2DC432GLL2"* ]] || {
-    echo "Pinned Codex runtime is not signed by the expected OpenAI Developer ID." >&2
-    exit 1
+  signature_details="$(codesign -dv --verbose=4 "$binary" 2>&1)" || return 1
+  designated_requirement="$(codesign -d -r- "$binary" 2>&1)" || return 1
+  codex_runtime_signature_identity_matches "$verification_output" "$signature_details" "$designated_requirement" || {
+    echo "Pinned Codex runtime does not satisfy the expected OpenAI Developer ID requirement." >&2
+    return 1
   }
-  mkdir -p "$CODEX_RUNTIME_TEMP_DIR/home" "$CODEX_RUNTIME_TEMP_DIR/codex-home"
-  chmod 700 "$CODEX_RUNTIME_TEMP_DIR/home" "$CODEX_RUNTIME_TEMP_DIR/codex-home"
-  version_output="$(env -i PATH=/usr/bin:/bin HOME="$CODEX_RUNTIME_TEMP_DIR/home" CODEX_HOME="$CODEX_RUNTIME_TEMP_DIR/codex-home" "$binary" --version 2>/dev/null)"
-  [[ "$version_output" == "codex-cli $CODEX_VERSION" ]] || {
-    echo "Pinned Codex runtime version mismatch." >&2
-    exit 1
-  }
+}
+
+verify_codex_runtime_binary() {
+  local binary="$1" actual_sha
+  verify_codex_runtime_signature "$binary" || exit 1
   actual_sha="$(sha256_file "$binary")"
-  [[ "$actual_sha" =~ ^[a-f0-9]{64}$ ]] || {
-    echo "Pinned Codex runtime binary SHA-256 is invalid." >&2
+  [[ "$actual_sha" == "$CODEX_RUNTIME_BINARY_SHA256_PIN" ]] || {
+    echo "Pinned Codex runtime executable SHA-256 mismatch." >&2
     exit 1
   }
   CODEX_RUNTIME_BINARY_SHA256="$actual_sha"
 }
 
+validate_private_codex_input() {
+  local variable_name="$1" requested="$2" resolved
+  [[ "$requested" == /private/tmp/* && -f "$requested" && ! -L "$requested" ]] || {
+    echo "$variable_name must be a regular file under /private/tmp." >&2
+    exit 1
+  }
+  resolved="$(realpath "$requested")"
+  [[ "$resolved" == /private/tmp/* ]] || {
+    echo "$variable_name resolves outside /private/tmp." >&2
+    exit 1
+  }
+  printf '%s\n' "$resolved"
+}
+
 prepare_codex_runtime_input() {
   local archive_path archive_listing verbose_listing archive_sha
+  local report_zip report_sha report_binary_sha report_team_id report_notary_sha report_notary_status
+  local expected_members actual_members
   CODEX_RUNTIME_TEMP_DIR="$(mktemp -d /private/tmp/planloop-codex-runtime.XXXXXX)"
   chmod 700 "$CODEX_RUNTIME_TEMP_DIR"
 
-  if [[ -n "$CODEX_RUNTIME_ARCHIVE_INPUT" ]]; then
-    [[ "$CODEX_RUNTIME_ARCHIVE_INPUT" == /private/tmp/* && -f "$CODEX_RUNTIME_ARCHIVE_INPUT" && ! -L "$CODEX_RUNTIME_ARCHIVE_INPUT" ]] || {
-      echo "PLANLOOP_CODEX_RUNTIME_ARCHIVE must be a regular file under /private/tmp." >&2
+  if [[ -n "$CODEX_RUNTIME_SIGNED_BINARIES_ZIP_INPUT" || -n "$CODEX_RUNTIME_SIGNING_REPORT_ZIP_INPUT" ]]; then
+    [[ -n "$CODEX_RUNTIME_SIGNED_BINARIES_ZIP_INPUT" && -n "$CODEX_RUNTIME_SIGNING_REPORT_ZIP_INPUT" && -z "$CODEX_RUNTIME_ARCHIVE_INPUT" ]] || {
+      echo "Provide both official signed-binaries and signing-report ZIPs, without the release TAR input." >&2
       exit 1
     }
-    CODEX_RUNTIME_ARCHIVE_PATH="$(realpath "$CODEX_RUNTIME_ARCHIVE_INPUT")"
-    [[ "$CODEX_RUNTIME_ARCHIVE_PATH" == /private/tmp/* ]] || {
-      echo "PLANLOOP_CODEX_RUNTIME_ARCHIVE resolves outside /private/tmp." >&2
+    archive_path="$(validate_private_codex_input PLANLOOP_CODEX_RUNTIME_SIGNED_BINARIES_ZIP "$CODEX_RUNTIME_SIGNED_BINARIES_ZIP_INPUT")"
+    report_zip="$(validate_private_codex_input PLANLOOP_CODEX_RUNTIME_SIGNING_REPORT_ZIP "$CODEX_RUNTIME_SIGNING_REPORT_ZIP_INPUT")"
+    archive_sha="$(sha256_file "$archive_path")"
+    [[ "$archive_sha" == "$CODEX_CI_SIGNED_BINARIES_ZIP_SHA256" ]] || { echo "Official Codex signed-binaries ZIP SHA-256 mismatch." >&2; exit 1; }
+    report_sha="$(sha256_file "$report_zip")"
+    [[ "$report_sha" == "$CODEX_CI_SIGNING_REPORT_ZIP_SHA256" ]] || { echo "Official Codex signing-report ZIP SHA-256 mismatch." >&2; exit 1; }
+    actual_members="$(unzip -Z1 "$archive_path" | LC_ALL=C sort)"
+    expected_members="$(printf '%s\n' codex codex-code-mode-host codex-responses-api-proxy | LC_ALL=C sort)"
+    [[ "$actual_members" == "$expected_members" ]] || { echo "Official signed-binaries ZIP has an unexpected member set." >&2; exit 1; }
+    report_binary_sha="$(unzip -p "$report_zip" codex/signature-info.yaml | awk '$1 == "file_sha256:" {print $2; exit}')"
+    report_team_id="$(unzip -p "$report_zip" codex/signature-info.yaml | awk '$1 == "team_name:" {print $2; exit}')"
+    report_notary_sha="$(unzip -p "$report_zip" codex/codex-notarization-summary.txt | awk -F= '$1 == "binary_sha256" {print $2; exit}')"
+    report_notary_status="$(unzip -p "$report_zip" codex/codex-notarization-developer-log.json | jq -er '.status')"
+    [[ "$report_binary_sha" == "$CODEX_RUNTIME_BINARY_SHA256_PIN" && "$report_notary_sha" == "$CODEX_RUNTIME_BINARY_SHA256_PIN" && "$report_team_id" == "2DC432GLL2" && "$report_notary_status" == "Accepted" ]] || {
+      echo "Official Codex signing/notarization report does not match the pinned executable identity." >&2
       exit 1
     }
+    CODEX_RUNTIME_ARCHIVE_PATH="$archive_path"
+    CODEX_RUNTIME_SOURCE_KIND="OPENAI_GITHUB_ACTIONS_SIGNED_ARTIFACT"
+    local signed_artifact_directory="$CODEX_RUNTIME_TEMP_DIR/signed-artifact"
+    mkdir -m 700 "$signed_artifact_directory"
+    # ditto preserves the signed ZIP member's macOS metadata. Do not stream
+    # the member with unzip -p; the local strict-signature probe rejected that
+    # extraction path even though the artifact digest and binary bytes matched.
+    ditto -x -k "$archive_path" "$signed_artifact_directory"
+    CODEX_RUNTIME_BIN="$signed_artifact_directory/codex"
+    [[ -f "$CODEX_RUNTIME_BIN" && ! -L "$CODEX_RUNTIME_BIN" && -x "$CODEX_RUNTIME_BIN" ]] || { echo "Codex member missing or not executable in signed artifact ZIP." >&2; exit 1; }
   else
-    CODEX_RUNTIME_ARCHIVE_PATH="$CODEX_RUNTIME_TEMP_DIR/$CODEX_ARCHIVE_NAME"
-    curl --fail --location --proto '=https' --tlsv1.2 --retry 2 --connect-timeout 20 --max-time 600 \
-      "$CODEX_ARCHIVE_URL" --output "$CODEX_RUNTIME_ARCHIVE_PATH"
+    if [[ -n "$CODEX_RUNTIME_ARCHIVE_INPUT" ]]; then
+      CODEX_RUNTIME_ARCHIVE_PATH="$(validate_private_codex_input PLANLOOP_CODEX_RUNTIME_ARCHIVE "$CODEX_RUNTIME_ARCHIVE_INPUT")"
+    else
+      CODEX_RUNTIME_ARCHIVE_PATH="$CODEX_RUNTIME_TEMP_DIR/$CODEX_ARCHIVE_NAME"
+      curl --fail --location --proto '=https' --tlsv1.2 --retry 2 --connect-timeout 20 --max-time 600 \
+        "$CODEX_ARCHIVE_URL" --output "$CODEX_RUNTIME_ARCHIVE_PATH"
+    fi
+    archive_sha="$(sha256_file "$CODEX_RUNTIME_ARCHIVE_PATH")"
+    [[ "$archive_sha" == "$CODEX_ARCHIVE_SHA256" ]] || { echo "Pinned Codex release archive SHA-256 mismatch." >&2; exit 1; }
+    archive_listing="$(tar -tzf "$CODEX_RUNTIME_ARCHIVE_PATH")"
+    verbose_listing="$(tar -tvzf "$CODEX_RUNTIME_ARCHIVE_PATH")"
+    [[ "$archive_listing" == "$CODEX_ARCHIVE_MEMBER" && "$verbose_listing" == -* && "$verbose_listing" != *$'\n'* ]] || { echo "Pinned Codex release archive has an unexpected payload." >&2; exit 1; }
+    CODEX_RUNTIME_SOURCE_KIND="OPENAI_RELEASE_TAR_GZ"
+    CODEX_RUNTIME_BIN="$CODEX_RUNTIME_TEMP_DIR/$CODEX_ARCHIVE_MEMBER"
+    tar -xOzf "$CODEX_RUNTIME_ARCHIVE_PATH" "$CODEX_ARCHIVE_MEMBER" > "$CODEX_RUNTIME_BIN"
+    chmod 755 "$CODEX_RUNTIME_BIN"
   fi
 
-  archive_sha="$(sha256_file "$CODEX_RUNTIME_ARCHIVE_PATH")"
-  [[ "$archive_sha" == "$CODEX_ARCHIVE_SHA256" ]] || {
-    echo "Pinned Codex release archive SHA-256 mismatch." >&2
-    exit 1
-  }
-  archive_listing="$(tar -tzf "$CODEX_RUNTIME_ARCHIVE_PATH")"
-  verbose_listing="$(tar -tvzf "$CODEX_RUNTIME_ARCHIVE_PATH")"
-  [[ "$archive_listing" == "$CODEX_ARCHIVE_MEMBER" && "$verbose_listing" == -* && "$verbose_listing" != *$'\n'* ]] || {
-    echo "Pinned Codex release archive has an unexpected payload." >&2
-    exit 1
-  }
-
-  CODEX_RUNTIME_BIN="$CODEX_RUNTIME_TEMP_DIR/$CODEX_ARCHIVE_MEMBER"
-  tar -xOzf "$CODEX_RUNTIME_ARCHIVE_PATH" "$CODEX_ARCHIVE_MEMBER" > "$CODEX_RUNTIME_BIN"
-  chmod 755 "$CODEX_RUNTIME_BIN"
   verify_codex_runtime_binary "$CODEX_RUNTIME_BIN"
 }
 
@@ -342,7 +409,7 @@ run_npm() {
 runtime_source_content_digest() {
   local source="$1"
   shift
-  local closure_path
+  local closure_path path
   local closure_paths=("$@")
   [[ ${#closure_paths[@]} -gt 0 ]] || {
     echo "Runtime source closure paths are empty." >&2
@@ -367,7 +434,16 @@ runtime_source_content_digest() {
     # generated file.
     {
       git ls-files --cached -z -- "${closure_paths[@]}"
-      git ls-files --others --exclude-standard -z -- "${closure_paths[@]}"
+      git ls-files --others --exclude-standard -z -- "${closure_paths[@]}" |
+        while IFS= read -r -d '' path; do
+          # macOS/NAS AppleDouble sidecars are filesystem metadata, not runtime
+          # source. Keep untracked source visible while excluding these files
+          # from the content identity.
+          case "${path##*/}" in
+            ._*) continue ;;
+          esac
+          printf '%s\0' "$path"
+        done
     } | LC_ALL=C sort -zu | while IFS= read -r -d '' path; do
       case "$path" in
         */node_modules/*|*/dist/*|*/.mcp-runtime/*|*/.codebase-memory/*|*/mcp-roots.conf|*/cloudflared/config.yml|*/cloudflared/tunnel-token.txt|*.log|*.pid|*/.DS_Store|*.zip)
@@ -668,7 +744,7 @@ compile_with_swiftc_fallback() {
 
   swiftc \
     -sdk "$sdk_path" \
-    -target arm64-apple-macosx14.0 \
+    -target "arm64-apple-macosx$MIN_SYSTEM_VERSION" \
     -module-cache-path "$module_cache" \
     -o "$APP_BINARY" \
     "${swift_sources[@]}" \
@@ -938,12 +1014,32 @@ write_staged_codex_runtime_manifest() {
   mv "$temporary" "$destination"
 }
 
+desktop_source_is_clean() {
+  local repository="$1" tracked_status untracked_non_sidecar
+  local path
+
+  tracked_status="$(git -C "$repository" status --short --untracked-files=no -- apps/desktop-macos)" || return 1
+  [[ -z "$tracked_status" ]] || return 1
+
+  # AppleDouble files are macOS filesystem metadata sidecars. Exclude only
+  # untracked basenames beginning with ._; tracked edits/deletions and all
+  # ordinary untracked source remain part of the source identity check.
+  untracked_non_sidecar="$(
+    git -C "$repository" ls-files --others --exclude-standard -z -- apps/desktop-macos |
+      while IFS= read -r -d '' path; do
+        if [[ "${path##*/}" != ._* ]]; then
+          printf 'x'
+        fi
+      done
+  )" || return 1
+  [[ -z "$untracked_non_sidecar" ]]
+}
+
 write_desktop_build_identity_manifest() {
   local destination="$APP_RESOURCES/runtime-manifest.json"
   local temporary="$destination.tmp"
-  local desktop_status source_commit source_tree
-  desktop_status="$(git -C "$REPO_DIR" status --short --untracked-files=all -- apps/desktop-macos)"
-  [[ -z "$desktop_status" ]] || {
+  local source_commit source_tree
+  desktop_source_is_clean "$REPO_DIR" || {
     echo "Desktop source is dirty; refusing to claim an exact committed build identity." >&2
     exit 1
   }
@@ -1228,15 +1324,9 @@ relocate_staged_node_dependencies() {
 
 stage_verifier_runtime_if_configured() {
   [[ -n "${PLANLOOP_VERIFIER_PRESEALED_CONTENTS:-}" ]] || return 0
-  local verifier_readback
-  verifier_readback="$(python3 "$ROOT_DIR/script/stage_verifier_runtime.py" \
+  python3 "$ROOT_DIR/script/stage_verifier_runtime.py" \
     --presealed-contents "$PLANLOOP_VERIFIER_PRESEALED_CONTENTS" \
-    --contents "$APP_BUNDLE/Contents")"
-  VERIFIER_RUNTIME_MINIMUM_SYSTEM_VERSION="$(printf '%s' "$verifier_readback" | jq -er '.minimumMacOS')"
-  [[ "$VERIFIER_RUNTIME_MINIMUM_SYSTEM_VERSION" != NOT_PROVEN ]] || {
-    echo "Verifier minimum macOS is unproven; refusing packaging." >&2
-    exit 1
-  }
+    --contents "$APP_BUNDLE/Contents" --maximum-macos "$MIN_SYSTEM_VERSION" >/dev/null
 }
 
 sign_staged_node_dependency_closure() {
@@ -1283,11 +1373,7 @@ write_info_plist() {
   /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string 0.1.0" "$INFO_PLIST"
   /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string 0.1.0" "$INFO_PLIST"
   /usr/libexec/PlistBuddy -c "Add :CFBundlePackageType string APPL" "$INFO_PLIST"
-  local declared_minimum="$MIN_SYSTEM_VERSION"
-  if [[ -n "${VERIFIER_RUNTIME_MINIMUM_SYSTEM_VERSION:-}" ]]; then
-    declared_minimum="$(python3 -c 'import sys; print(max(sys.argv[1:], key=lambda v: tuple(map(int,v.split(".")))))' "$MIN_SYSTEM_VERSION" "$VERIFIER_RUNTIME_MINIMUM_SYSTEM_VERSION")"
-  fi
-  /usr/libexec/PlistBuddy -c "Add :LSMinimumSystemVersion string $declared_minimum" "$INFO_PLIST"
+  /usr/libexec/PlistBuddy -c "Add :LSMinimumSystemVersion string $MIN_SYSTEM_VERSION" "$INFO_PLIST"
   /usr/libexec/PlistBuddy -c "Add :NSPrincipalClass string NSApplication" "$INFO_PLIST"
   /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes array" "$INFO_PLIST"
   /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0 dict" "$INFO_PLIST"
@@ -1304,7 +1390,8 @@ write_info_plist() {
 
 sign_local_bundle() {
   if [[ -n "${PLANLOOP_VERIFIER_PRESEALED_CONTENTS:-}" ]]; then
-    python3 "$ROOT_DIR/script/stage_verifier_runtime.py" --contents "$APP_BUNDLE/Contents" --verify-only >/dev/null
+    python3 "$ROOT_DIR/script/stage_verifier_runtime.py" --contents "$APP_BUNDLE/Contents" \
+      --verify-only --maximum-macos "$MIN_SYSTEM_VERSION" >/dev/null
   fi
   codesign --force --sign - --timestamp=none "$APP_RESOURCES/node" >/dev/null
   codesign --force --sign - --timestamp=none "$APP_RESOURCES/cloudflared" >/dev/null
@@ -1355,7 +1442,8 @@ sign_local_bundle() {
     exit 1
   }
   if [[ -n "${PLANLOOP_VERIFIER_PRESEALED_CONTENTS:-}" ]]; then
-    python3 "$ROOT_DIR/script/stage_verifier_runtime.py" --contents "$APP_BUNDLE/Contents" --verify-only >/dev/null
+    python3 "$ROOT_DIR/script/stage_verifier_runtime.py" --contents "$APP_BUNDLE/Contents" \
+      --verify-only --maximum-macos "$MIN_SYSTEM_VERSION" >/dev/null
   fi
 }
 

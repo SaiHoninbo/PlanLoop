@@ -27,6 +27,10 @@ import {
   executeTrustedDirectiveV2,
   type TrustedDirectiveExecutionV2OwnerContext,
 } from "./trustedDirectiveExecutionV2.js";
+import {
+  executeTrustedDirectiveContinuationAttemptV1,
+  executeTrustedGoalDagContinuationV1,
+} from "./trustedDirectiveContinuationRunnerV1.js";
 import type { TurnTerminalProof } from "./codexExecutionHost.js";
 
 /**
@@ -106,6 +110,7 @@ export interface CompanionStdioSession {
 const SAFE_SUMMARY = /^[^\u0000-\u001f\u007f]{1,512}$/u;
 const IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
 const MAX_LINE_BYTES = 1_048_576;
+const MAX_V2_IDEMPOTENCY_RESULTS = 1_024;
 
 function requireString(value: unknown, field: string): string {
   if (typeof value !== "string" || value.trim() === "" || value.length > 512 || /[\u0000-\u001f\u007f]/u.test(value)) {
@@ -285,6 +290,14 @@ function v2ExecutionFailureOutcome(error: unknown): CompanionDirectiveExecutionO
   const code = error && typeof error === "object" && "code" in error && typeof error.code === "string"
     ? error.code
     : error instanceof Error ? error.message : "";
+  if (code.includes("TRUSTED_CONTINUATION_DAG") || code.includes("TRUSTED_CONTINUATION_READONLY")) {
+    const message = "The authenticated Goal readback or a required read-only lane could not be verified; closeout is paused without executing a Writer.";
+    return { eventType: "PROGRESS", status: "PAUSED", summary: message, safeError: safeError("EXTERNAL_DEPENDENCY", message, false) };
+  }
+  if (code.includes("TRUSTED_SUCCESSOR")) {
+    const message = "The successor plan does not match the current Cloud authorization and execution scope.";
+    return { eventType: "FAILED", status: "FAILED", summary: message, safeError: safeError("UNAUTHORIZED_SCOPE", message, false) };
+  }
   if (code === "CODEX_RUNTIME_NOT_INCLUDED" || code === "CODEX_BINARY_PROVENANCE_REQUIRED") {
     const message = "The managed Codex runtime is not included in this build.";
     return { eventType: "FAILED", status: "FAILED", summary: message, safeError: safeError("EXTERNAL_DEPENDENCY", message) };
@@ -317,7 +330,7 @@ function v2DiagnosticCode(error: unknown): string {
   const candidate = error && typeof error === "object" && "code" in error && typeof error.code === "string"
     ? error.code
     : error instanceof Error ? error.message.split(":", 1)[0] ?? "" : "";
-  return /^(?:CODEX|COMPANION|EXECUTION_OWNER_V2|TRUSTED_DIRECTIVE|SOURCE_MUTATION|OWNER|CAPABILITY|LEASE|MANAGED|AUTHORITY|INVALID|REQUEST|INTERNAL|UNAUTHORIZED|BINDING)_[A-Z0-9_]{1,96}$/u.test(candidate)
+  return /^(?:CODEX|COMPANION|EXECUTION_OWNER_V2|TRUSTED_DIRECTIVE|TRUSTED_CONTINUATION|SOURCE_MUTATION|OWNER|CAPABILITY|LEASE|MANAGED|AUTHORITY|INVALID|REQUEST|INTERNAL|UNAUTHORIZED|BINDING)_[A-Z0-9_]{1,96}$/u.test(candidate)
     ? candidate
     : "V2_EXECUTION_FAILED";
 }
@@ -430,6 +443,7 @@ export function createCompanionStdioSession(options: CompanionStdioSessionOption
     : null;
   let sequence = 0;
   let queue = Promise.resolve();
+  const v2IdempotencyResults = new Map<string, { requestDigest: string; event: ExecutionEventEnvelope }>();
 
   const write = (value: unknown): void => {
     const encoded = `${JSON.stringify(value)}\n`;
@@ -447,6 +461,37 @@ export function createCompanionStdioSession(options: CompanionStdioSessionOption
       summary: error.message,
       safeError: error,
     }, sequence++, now()));
+  };
+  const emitV2Idempotently = (request: DirectiveRequestEnvelopeV2, lease: WriterLease, outcome: CompanionDirectiveExecutionOutcome): void => {
+    const requestDigest = computePayloadDigest(request);
+    const existing = v2IdempotencyResults.get(request.idempotencyKey);
+    if (existing) {
+      if (existing.requestDigest === requestDigest) {
+        write(existing.event);
+        return;
+      }
+      write(eventForV2(request, lease, {
+        eventType: "FAILED",
+        status: "FAILED",
+        summary: "The V2 idempotency key is already bound to different execution content.",
+        safeError: safeError("UNAUTHORIZED_SCOPE", "The V2 idempotency key is already bound to different execution content.", false),
+      }, sequence++, now()));
+      return;
+    }
+    if (v2IdempotencyResults.size >= MAX_V2_IDEMPOTENCY_RESULTS) {
+      write(eventForV2(request, lease, {
+        eventType: "PROGRESS",
+        status: "PAUSED",
+        summary: "The Companion V2 idempotency result window is full; reconcile before a new request.",
+        safeError: safeError("EXTERNAL_DEPENDENCY", "The Companion V2 idempotency result window is full; reconcile before a new request.", false),
+      }, sequence++, now()));
+      return;
+    }
+    const event = eventForV2(request, lease, outcome, sequence++, now());
+    // Cache before writing to the pipe: an ambiguous output failure must not
+    // permit the same live-session idempotency key to execute a second Writer.
+    v2IdempotencyResults.set(request.idempotencyKey, { requestDigest, event });
+    write(event);
   };
 
   const handle = async (line: string): Promise<void> => {
@@ -497,15 +542,35 @@ export function createCompanionStdioSession(options: CompanionStdioSessionOption
         if (!peerFeatures.value || !negotiation) throw new Error("COMPANION_BRIDGE_CAPABILITY_NEGOTIATION_REQUIRED: capability hello must precede execution");
         const missing = request.requiredCapabilities.filter(feature => !negotiation?.acceptedFeatures.includes(feature));
         if (missing.length > 0) throw new Error(`COMPANION_BRIDGE_CAPABILITY_UNSUPPORTED: ${missing.join(",")}`);
+        const priorV2Result = v2IdempotencyResults.get(request.idempotencyKey);
+        if (priorV2Result) {
+          if (priorV2Result.requestDigest === computePayloadDigest(request)) write(priorV2Result.event);
+          else emitV2Idempotently(request, lease, {
+            eventType: "FAILED",
+            status: "FAILED",
+            summary: "The V2 idempotency key is already bound to different execution content.",
+            safeError: safeError("UNAUTHORIZED_SCOPE", "The V2 idempotency key is already bound to different execution content.", false),
+          });
+          return;
+        }
+        if (v2IdempotencyResults.size >= MAX_V2_IDEMPOTENCY_RESULTS) {
+          emitV2Idempotently(request, lease, {
+            eventType: "PROGRESS",
+            status: "PAUSED",
+            summary: "The Companion V2 idempotency result window is full; reconcile before a new request.",
+            safeError: safeError("EXTERNAL_DEPENDENCY", "The Companion V2 idempotency result window is full; reconcile before a new request.", false),
+          });
+          return;
+        }
 
         const ownerContextProvider = options.trustedDirectiveV2OwnerContext;
         if (!ownerContextProvider) {
-          write(eventForV2(request, lease, {
+          emitV2Idempotently(request, lease, {
             eventType: "FAILED",
             status: "FAILED",
             summary: "Trusted execution owner context is not bound.",
             safeError: safeError("UNAUTHORIZED_SCOPE", "Trusted execution owner context is not bound.", false),
-          }, sequence++, now()));
+          });
           return;
         }
         try {
@@ -515,17 +580,69 @@ export function createCompanionStdioSession(options: CompanionStdioSessionOption
             : { createRuntime: () => options.createSourceMutationRuntime
               ? options.createSourceMutationRuntime(ownerContext)
               : getSourceMutationRuntime() };
-          const proof = await executeTrustedDirectiveV2({
+          if (request.directive === "CONTINUE_CLOSEOUT") {
+            if (!ownerContext.intent.continuationAuthority?.goalDagCompilerInput) {
+              const dependency = safeError("EXTERNAL_DEPENDENCY", "A complete Cloud Goal DAG readback is not available for this closeout.", false);
+              emitV2Idempotently(request, lease, {
+                eventType: "PROGRESS",
+                status: "PAUSED",
+                summary: dependency.message,
+                safeError: dependency,
+              });
+              return;
+            }
+            const dagResult = await executeTrustedGoalDagContinuationV1({
+              ...runtimeSource,
+              ownerContext,
+              request,
+              now: now(),
+            });
+            if (dagResult.state === "BLOCKED" || !dagResult.proof) {
+              const dependency = safeError("EXTERNAL_DEPENDENCY", "The Goal DAG remains paused because at least one required prerequisite lane is not proven.", false);
+              emitV2Idempotently(request, lease, {
+                eventType: "PROGRESS",
+                status: "PAUSED",
+                summary: dependency.message,
+                evidenceRefs: dagResult.evidenceRefs,
+                safeError: dependency,
+              });
+              return;
+            }
+            const pendingMessage = dagResult.blockers.length > 0
+              ? "The authorized Writer lane finished, but a required post-write lane remains blocked; Goal acceptance is still pending."
+              : "The authorized Writer lane finished; Goal acceptance remains pending on its independent evidence readback.";
+            const pending = safeError("EXTERNAL_DEPENDENCY", pendingMessage, false);
+            emitV2Idempotently(request, lease, {
+              eventType: "PROGRESS",
+              status: "PAUSED",
+              summary: pending.message,
+              evidenceRefs: dagResult.evidenceRefs,
+              safeError: pending,
+            });
+            return;
+          }
+          const continuation = ownerContext.intent.continuationAuthority
+            ? await executeTrustedDirectiveContinuationAttemptV1({
+              ...runtimeSource,
+              ownerContext,
+              request,
+              now: now(),
+            })
+            : null;
+          const proof = continuation?.proof ?? await executeTrustedDirectiveV2({
             ...runtimeSource,
             ...ownerContext,
             request,
             now: now(),
           });
-          write(eventForV2(request, lease, terminalProofOutcome(proof), sequence++, now()));
+          emitV2Idempotently(request, lease, {
+            ...terminalProofOutcome(proof),
+            ...(continuation ? { evidenceRefs: continuation.evidenceRefs } : {}),
+          });
         } catch (error) {
           const outcome = v2ExecutionFailureOutcome(error);
           report(new Error(v2DiagnosticCode(error)));
-          write(eventForV2(request, lease, outcome, sequence++, now()));
+          emitV2Idempotently(request, lease, outcome);
         }
         return;
       }
@@ -539,10 +656,21 @@ export function createCompanionStdioSession(options: CompanionStdioSessionOption
       const missing = request.requiredCapabilities.filter(feature => !negotiation?.acceptedFeatures.includes(feature));
       if (missing.length > 0) throw new Error(`COMPANION_BRIDGE_CAPABILITY_UNSUPPORTED: ${missing.join(",")}`);
       if (request.directive === "CONTINUE_CLOSEOUT") {
-        const runtime = await getRuntime();
-        const continueUntilStop = options.continueUntilStop ?? runtime.continueUntilStop;
+        // A bundled source-mutation runtime is not a continuation coordinator.
+        // Resolve only an owner-composed continuation, and fail with an event
+        // when the product composition did not provide one. The outer protocol
+        // catch is diagnostic-only and otherwise leaves the closeout request
+        // without a terminal response.
+        const runtime = options.runtime ?? (options.createRuntime ? await getRuntime() : null);
+        const continueUntilStop = options.continueUntilStop ?? runtime?.continueUntilStop;
         if (!continueUntilStop) {
-          emitFailure(request, lease, safeError("INTERNAL_RETRYABLE", "Continuation owner is not bound.", true));
+          const dependency = safeError("EXTERNAL_DEPENDENCY", "The managed continuation runner is not wired in this Companion build.", false);
+          write(eventFor(request, lease, {
+            eventType: "PROGRESS",
+            status: "PAUSED",
+            summary: dependency.message,
+            safeError: dependency,
+          }, sequence++, now()));
           return;
         }
         const result = await continueUntilStop();

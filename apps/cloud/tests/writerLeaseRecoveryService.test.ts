@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { computeWriterLeaseDigest } from "@planloop/shared-contracts";
 import {
   InMemoryWriterLeaseCustodyStore,
@@ -107,6 +107,104 @@ async function recordTerminal(store: InMemoryWriterLeaseCustodyStore, now = Date
 }
 
 describe("Writer lease orphan recovery authority", () => {
+  it("joins canonical terminal results to the Job lease without requiring a duplicate JSON field", async () => {
+    const request = integrationProofRequest();
+    const deviceId = "55555555-5555-4555-8555-555555555555";
+    const evidenceReference = `writer-lease-release:${request.leaseId}:${request.terminalProofDigest}`;
+    const terminalResult = {
+      jobId: request.jobId,
+      executionRunId: request.executionRunId,
+      repositoryBindingId,
+      deviceId,
+      status: "COMPLETED",
+      finalHead: lease.expectedHead,
+      changedPathsDigest: terminalFacts.changedPathsDigest,
+      terminalProofDigest: request.terminalProofDigest,
+      candidateContentDigest: request.candidateContentDigest,
+      evidenceReference,
+    };
+    const job = {
+      id: request.jobId,
+      organizationId,
+      workspaceId,
+      goalId: request.goalId,
+      repositoryBindingId,
+      executionRunId: request.executionRunId,
+      writerLeaseId: request.leaseId,
+      targetDeviceId: deviceId,
+      status: "COMPLETED",
+      terminalResult,
+    };
+    const findJob = vi.fn().mockResolvedValue(job);
+    const findCustody = vi.fn().mockResolvedValue([]);
+    const tx = {
+      $queryRaw: vi.fn().mockResolvedValue([]),
+      organization: { findUnique: async () => ({ id: organizationId, active: true }) },
+      workspace: { findUnique: async () => ({ id: workspaceId, organizationId, active: true }) },
+      engineeringExecutionJob: { findUnique: findJob },
+      goalGitCustody: { findMany: findCustody },
+      goalGitCustodyRevision: { findUnique: vi.fn() },
+    };
+    const store = new PrismaWriterLeaseCustodyStore({
+      $transaction: (work: (locked: typeof tx) => Promise<unknown>) => work(tx),
+    } as any);
+    const read = () => store.withScopeLock({ organizationId, workspaceId, repositoryBindingId },
+      locked => locked.readIntegrationProof!(request));
+
+    // A canonical ledger entry reaches the remaining custody checks.
+    await expect(read()).resolves.toBeNull();
+    expect(findCustody).toHaveBeenCalledTimes(1);
+    findCustody.mockClear();
+
+    findJob.mockResolvedValue({ ...job, terminalResult: { ...terminalResult, evidenceReference: "other-proof" } });
+    await expect(read()).resolves.toBeNull();
+    findJob.mockResolvedValue({ ...job, writerLeaseId: "other-lease" });
+    await expect(read()).resolves.toBeNull();
+    findJob.mockResolvedValue({ ...job, terminalResult: { ...terminalResult, writerLeaseId: "other-lease" } });
+    await expect(read()).resolves.toBeNull();
+    expect(findCustody).not.toHaveBeenCalled();
+  });
+
+  it("rejects a same-millisecond append across different leases in the same repository binding", async () => {
+    const createdAt = new Date("2026-08-27T00:30:00.000Z");
+    function auditRow(leaseId: string, timestamp: Date) {
+      return {
+        organizationId,
+        actorUserId: null,
+        resourceType: "WRITER_LEASE",
+        resourceId: repositoryBindingId,
+        action: "WRITER_LEASE_ISSUED",
+        createdAt: timestamp,
+        metadata: {
+          schemaVersion: 1,
+          action: "WRITER_LEASE_ISSUED",
+          organizationId,
+          workspaceId,
+          repositoryBindingId,
+          lease: { ...lease, leaseId },
+          occurredAt: lease.issuedAt,
+          currentEpoch: lease.epoch,
+          currentFencingToken: lease.fencingToken,
+          recovery: null,
+          terminal: null,
+        },
+      };
+    }
+    let requestedWhere: unknown;
+    const rows = [auditRow("lease-first", createdAt), auditRow("lease-second", createdAt)];
+    const store = new PrismaWriterLeaseCustodyStore({ auditEvent: { findMany: async ({ where }: { where: unknown }) => {
+      requestedWhere = where;
+      return rows;
+    } } } as any);
+    const scope = { organizationId, workspaceId, repositoryBindingId };
+
+    await expect(store.listEvents(scope)).rejects.toMatchObject({ code: "WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS", httpStatus: 409 });
+    expect(requestedWhere).toMatchObject({ organizationId, resourceType: "WRITER_LEASE", resourceId: repositoryBindingId });
+
+    rows[1] = auditRow("lease-second", new Date(createdAt.getTime() + 1));
+    await expect(store.listEvents(scope)).resolves.toHaveLength(2);
+  });
+
   it("allocates admission lease counters from the ledger and recovers the exact request receipt", async () => {
     const store = new InMemoryWriterLeaseCustodyStore();
     const now = Date.now();
@@ -354,6 +452,93 @@ describe("Writer lease orphan recovery authority", () => {
     expect(retry).toEqual({ ...first, status: "ALREADY_APPLIED" });
   });
 
+  it("an old reader that filters an unknown orphan event still sees the fence and rejects a successor", async () => {
+    const scope = { organizationId, workspaceId, repositoryBindingId };
+    const recoveryTime = Date.parse("2026-08-28T00:00:00.000Z");
+    const memory = new InMemoryWriterLeaseCustodyStore();
+    memory.seedLease({ organizationId, workspaceId, lease });
+    await recoverOrphanedWriter(memory, {
+      ...baseRequest,
+      actorUserId: "55555555-5555-4555-8555-555555555555",
+      now: recoveryTime,
+    });
+    const events = await memory.listEvents(scope);
+    const fenced = events.find(event => event.action === "WRITER_LEASE_FENCED");
+    expect(fenced).toBeDefined();
+    const knownRows = events.map(event => {
+      const schemaVersion = event.integrationProof !== undefined ? 7
+        : event.terminal?.candidateContentDigest !== undefined ? 6
+        : event.terminal?.testSummary !== undefined || event.terminal?.buildSummary !== undefined ? 5
+        : event.terminal?.executionStatus ? 4
+        : event.admission?.sessionId ? 3
+        : event.admission ? 2
+        : 1;
+      return {
+        organizationId,
+        actorUserId: event.actorUserId,
+        resourceType: "WRITER_LEASE",
+        resourceId: repositoryBindingId,
+        action: event.action,
+        metadata: {
+          schemaVersion,
+          action: event.action,
+          organizationId: event.organizationId,
+          workspaceId: event.workspaceId,
+          repositoryBindingId: event.repositoryBindingId,
+          lease: event.lease,
+          occurredAt: event.occurredAt,
+          currentEpoch: event.currentEpoch,
+          currentFencingToken: event.currentFencingToken,
+          recovery: event.recovery,
+          terminal: event.terminal,
+          ...(event.admission ? { admission: event.admission } : {}),
+          ...(event.integrationProof ? { integrationProof: event.integrationProof } : {}),
+        },
+        createdAt: new Date(event.occurredAt),
+      };
+    });
+    const unknownDispositionRow = {
+      ...knownRows[0],
+      action: "ORPHAN_EXECUTION_DISPOSITION",
+      metadata: { ...knownRows[0].metadata, action: "ORPHAN_EXECUTION_DISPOSITION", schemaVersion: 8 },
+    };
+    const queries: any[] = [];
+    const auditEvent = {
+      findMany: async (query: any) => {
+        queries.push(query);
+        const action = query.where.action;
+        if (typeof action === "string") {
+          return [...knownRows, unknownDispositionRow].filter(row => row.action === action
+            && (query.where.metadata?.equals === undefined
+              || row.metadata.admission?.requestId === query.where.metadata.equals));
+        }
+        return [...knownRows, unknownDispositionRow].filter(row => Array.isArray(action?.in) && action.in.includes(row.action));
+      },
+    };
+    const oldReader = new PrismaWriterLeaseCustodyStore({ auditEvent } as any);
+    expect(queries).toHaveLength(0);
+
+    await expect(issueWriterLeaseWithinLockedTransaction(oldReader, {
+      organizationId,
+      workspaceId,
+      repositoryBindingId,
+      actorUserId: "55555555-5555-4555-8555-555555555555",
+      deviceId: "66666666-6666-4666-8666-666666666666",
+      expectedHead: "a".repeat(40),
+      allowedRelativePaths: ["apps/cloud/src"],
+      scopeApprovalId: "77777777-7777-4777-8777-777777777777",
+      scopeDigest: "a".repeat(64),
+      requestId: "old-reader-successor-request",
+      requestDigest: "b".repeat(64),
+      sessionId: "88888888-8888-4888-8888-888888888888",
+      executionRunId: "77777777-7777-4777-8777-777777777777",
+      now: recoveryTime + 2_000,
+    })).rejects.toMatchObject({ code: "WRITER_LEASE_SUCCESSOR_OUT_OF_SCOPE" });
+    expect(queries.some(query => Array.isArray(query.where.action?.in)
+      && query.where.action.in.includes("WRITER_LEASE_FENCED")
+      && !query.where.action.in.includes("ORPHAN_EXECUTION_DISPOSITION"))).toBe(true);
+  });
+
   it("fails closed when a fenced predecessor coexists with any active lease", async () => {
     const store = new InMemoryWriterLeaseCustodyStore();
     store.seedLease({ organizationId, workspaceId, lease });
@@ -479,6 +664,37 @@ describe("Writer lease orphan recovery authority", () => {
     await expect(readWriterLeaseCustody(store, { organizationId, workspaceId, repositoryBindingId }, now)).resolves.toMatchObject({ resolutionStatus: "ACTIVE", writerAuthority: "ACTIVE", lease: successor });
   });
 
+  it("replays identical terminal proof facts idempotently across different Cloud receipt times", async () => {
+    const store = new InMemoryWriterLeaseCustodyStore();
+    store.seedLease({ organizationId, workspaceId, lease });
+    const firstReceiptAt = Date.parse("2026-08-27T00:30:00.000Z");
+    const first = await recordTerminal(store, firstReceiptAt);
+    const retried = await recordTerminal(store, firstReceiptAt + 1_000);
+
+    expect(retried).toMatchObject({
+      resolutionStatus: "ACTIVE",
+      writerAuthority: "ACTIVE",
+      lease: { leaseId: lease.leaseId, epoch: lease.epoch, fencingToken: lease.fencingToken },
+    });
+    expect(retried.lease?.leaseId).toBe(first.lease?.leaseId);
+    const events = await store.listEvents({ organizationId, workspaceId, repositoryBindingId });
+    expect(events.filter(event => event.action === "WRITER_LEASE_TERMINAL_RECORDED")).toHaveLength(1);
+    expect(events.find(event => event.action === "WRITER_LEASE_TERMINAL_RECORDED")?.terminal?.terminalAt)
+      .toBe(new Date(firstReceiptAt).toISOString());
+    await expect(recordWriterLeaseTerminal(store, {
+      organizationId,
+      workspaceId,
+      repositoryBindingId,
+      leaseId: lease.leaseId,
+      expectedEpoch: lease.epoch,
+      expectedFencingToken: lease.fencingToken,
+      expectedLeaseDigest: computeWriterLeaseDigest(lease),
+      ...terminalFacts,
+      terminalProofDigest: "0".repeat(64),
+      now: firstReceiptAt + 2_000,
+    })).rejects.toMatchObject({ code: "WRITER_LEASE_TERMINAL_CONFLICT" });
+  });
+
   it("keeps the exact terminal WriterLease active until Cloud proves the exact integration revision", async () => {
     const store = new InMemoryWriterLeaseCustodyStore();
     store.seedLease({ organizationId, workspaceId, lease });
@@ -515,6 +731,75 @@ describe("Writer lease orphan recovery authority", () => {
       .resolves.toMatchObject({ resolutionStatus: "ACTIVE", writerAuthority: "ACTIVE", lease: { leaseId: lease.leaseId } });
     await expect(store.listEvents({ organizationId, workspaceId, repositoryBindingId }))
       .resolves.not.toContainEqual(expect.objectContaining({ action: "WRITER_LEASE_RELEASED" }));
+  });
+
+  it("fences a terminal lease after integration custody stays unavailable and makes recovery idempotent", async () => {
+    const store = new InMemoryWriterLeaseCustodyStore();
+    store.seedLease({ organizationId, workspaceId, lease });
+    const terminalAt = Date.parse("2026-08-27T00:30:00.000Z");
+    await recordTerminal(store, terminalAt);
+
+    const releaseInput = {
+      organizationId,
+      workspaceId,
+      repositoryBindingId,
+      leaseId: lease.leaseId,
+      expectedEpoch: lease.epoch,
+      expectedFencingToken: lease.fencingToken,
+      expectedLeaseDigest: computeWriterLeaseDigest(lease),
+      ...terminalFacts,
+      now: terminalAt + 1_000,
+    };
+    await expect(releaseWriterLease(store, releaseInput))
+      .rejects.toMatchObject({ code: "WRITER_LEASE_INTEGRATION_CUSTODY_REQUIRED" });
+    await expect(readWriterLeaseCustody(store, { organizationId, workspaceId, repositoryBindingId }, terminalAt + 1_000))
+      .resolves.toMatchObject({ resolutionStatus: "ACTIVE", writerAuthority: "ACTIVE", lease: { leaseId: lease.leaseId } });
+
+    const successorAdmission = {
+      organizationId,
+      workspaceId,
+      repositoryBindingId,
+      actorUserId: "55555555-5555-4555-8555-555555555555",
+      deviceId: "66666666-6666-4666-8666-666666666666",
+      expectedHead: "a".repeat(40),
+      allowedRelativePaths: ["apps/cloud/src"],
+      scopeApprovalId: "77777777-7777-4777-8777-777777777777",
+      scopeDigest: "a".repeat(64),
+      requestId: "successor-after-terminal-wait",
+      requestDigest: "b".repeat(64),
+      now: terminalAt + 2_000,
+    };
+    await expect(store.withScopeLock!({ organizationId, workspaceId, repositoryBindingId }, locked => issueWriterLeaseWithinLockedTransaction(locked, successorAdmission)))
+      .rejects.toMatchObject({ code: "WRITER_LEASE_ACTIVE" });
+
+    const expiredAt = Date.parse(lease.expiresAt) + 1;
+    await expect(readWriterLeaseCustody(store, { organizationId, workspaceId, repositoryBindingId }, expiredAt))
+      .resolves.toMatchObject({ resolutionStatus: "EXPIRED", writerAuthority: "UNPROVEN", lease: { leaseId: lease.leaseId } });
+    await expect(store.withScopeLock!({ organizationId, workspaceId, repositoryBindingId }, locked => issueWriterLeaseWithinLockedTransaction(locked, {
+      ...successorAdmission,
+      requestId: "successor-before-fencing",
+      now: expiredAt,
+    }))).rejects.toMatchObject({ code: "WRITER_LEASE_EXPIRED_REQUIRES_FENCING" });
+
+    const recoveryRequest = {
+      ...baseRequest,
+      actorUserId: "55555555-5555-4555-8555-555555555555",
+      requestedAt: new Date(expiredAt).toISOString(),
+      expiresAt: new Date(expiredAt + 300_000).toISOString(),
+      now: expiredAt,
+    };
+    const recovered = await recoverOrphanedWriter(store, recoveryRequest);
+    expect(recovered).toMatchObject({ status: "RECOVERED", writerAuthority: "RELEASED", reason: "LEASE_EXPIRED_AND_FENCED", currentEpoch: lease.epoch + 1, currentFencingToken: lease.fencingToken + 1 });
+
+    const retry = await recoverOrphanedWriter(store, { ...recoveryRequest, now: expiredAt + 1_000 });
+    expect(retry).toMatchObject({ status: "ALREADY_APPLIED", recovery: recovered.recovery });
+    const events = await store.listEvents({ organizationId, workspaceId, repositoryBindingId });
+    expect(events.filter(event => event.action === "WRITER_LEASE_TERMINAL_RECORDED" && event.lease.leaseId === lease.leaseId)).toHaveLength(1);
+    expect(events.filter(event => event.action === "WRITER_LEASE_FENCED" && event.lease.leaseId === lease.leaseId)).toHaveLength(1);
+    expect(events.some(event => event.action === "WRITER_LEASE_RELEASED" && event.lease.leaseId === lease.leaseId)).toBe(false);
+
+    await expect(releaseWriterLease(store, { ...releaseInput, now: expiredAt + 2_000 }))
+      .rejects.toMatchObject({ code: "WRITER_LEASE_ALREADY_FENCED" });
   });
 
   it("does not release a lease for a different Goal, Job, or integration revision", async () => {

@@ -5,8 +5,9 @@ import { statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { SignJWT } from "jose";
+import { Prisma } from "@prisma/client";
 import { describe, expect, it } from "vitest";
-import { canonicalEngineeringWorkStatusObservationBytes, canonicalEngineeringWorkStatusObservationV2Bytes, canonicalExecutionAdmissionObservationV1Bytes, canonicalGoalVersionBytes, computeWriterLeaseDigest, engineeringIntentDigest, engineeringIntentToGoalContractPayloadV2, GOAL_CONTRACT_SCHEMA_VERSION_V2, type ExecutionAdmissionObservationV1ProofPayload, type GoalContractPayload, type EngineeringWorkStatusObservationV2ProofPayload } from "@planloop/shared-contracts";
+import { canonicalEngineeringWorkStatusObservationBytes, canonicalEngineeringWorkStatusObservationV2Bytes, canonicalExecutionAdmissionObservationV1Bytes, canonicalGoalVersionBytes, computePayloadDigest, computeWriterLeaseDigest, engineeringIntentDigest, engineeringIntentToGoalContractPayloadV2, GOAL_CONTRACT_SCHEMA_VERSION_V2, type ExecutionAdmissionObservationV1ProofPayload, type GoalContractPayload, type EngineeringWorkStatusObservationV2ProofPayload } from "@planloop/shared-contracts";
 import { buildCloudApp } from "../src/app.js";
 import { InMemoryDeviceStore } from "../src/deviceService.js";
 import { InMemoryAuthoritySnapshotStore } from "../src/authoritySnapshotService.js";
@@ -15,7 +16,7 @@ import { createEngineeringIntent, linkEngineeringIntentGoal } from "../src/engin
 import { admitExecutionAndIssueWriterLease } from "../src/executionAdmissionService.js";
 import { canonicalizeExecutionPlanPayload, executionPlanDigest, executionScopeDigest } from "../src/executionScopeApprovalService.js";
 import { claimPendingEngineeringExecutionJob, persistEngineeringExecutionTerminalResult } from "../src/engineeringExecutionJobService.js";
-import { PrismaWriterLeaseCustodyStore, releaseWriterLease } from "../src/writerLeaseRecoveryService.js";
+import { PrismaWriterLeaseCustodyStore, recordWriterLeaseTerminal } from "../src/writerLeaseRecoveryService.js";
 import {
   InMemoryControlPlaneStore,
   bindRepository,
@@ -83,12 +84,21 @@ function persistence() {
     return null;
   };
   const tx: any = {
-    $queryRaw: async () => [],
+    $queryRaw: async (strings: TemplateStringsArray, ...values: unknown[]) => {
+      if (strings.join("?").includes('FROM "EngineeringExecutionJob"') && strings.join("?").includes("FOR UPDATE SKIP LOCKED")) {
+        const row = findExecutionJob({ id: values[0] });
+        return row && (row.status === "PENDING" || row.status === "CLAIMED") ? [{ id: row.id }] : [];
+      }
+      return [];
+    },
     organization: { findUnique: async () => ({ id: organizationId, active: true }) },
     workspace: { findUnique: async () => ({ id: workspaceId, organizationId, active: true }) },
-    membership: { findUnique: async ({ where }: any) => where.userId_workspaceId?.userId === actorUserId && where.userId_workspaceId?.workspaceId === workspaceId ? { userId: actorUserId, workspaceId, status: "ACTIVE", role: "workspace_owner" } : null },
+    membership: { findUnique: async ({ where }: any) => where.userId_workspaceId?.userId === actorUserId && where.userId_workspaceId?.workspaceId === workspaceId ? { id: state.membershipId, userId: actorUserId, workspaceId, status: "ACTIVE", role: "workspace_owner" } : null },
     engineeringIntent: { findUnique: async ({ where }: any) => state.heads.get(where.id) ?? null, create: async ({ data }: any) => { state.heads.set(data.id, { ...data }); return data; }, update: async ({ where, data }: any) => Object.assign(state.heads.get(where.id), data) },
-    engineeringIntentRevision: { findUnique: async ({ where }: any) => state.revisions.get(`${where.intentId_revisionNumber.intentId}:${where.intentId_revisionNumber.revisionNumber}`) ?? null, create: async ({ data }: any) => { state.revisions.set(`${data.intentId}:${data.revisionNumber}`, { ...data }); return data; } },
+    engineeringIntentRevision: { findUnique: async ({ where }: any) => where.id
+      ? [...state.revisions.values()].find((revision: any) => revision.id === where.id) ?? null
+      : state.revisions.get(`${where.intentId_revisionNumber.intentId}:${where.intentId_revisionNumber.revisionNumber}`) ?? null,
+      create: async ({ data }: any) => { state.revisions.set(`${data.intentId}:${data.revisionNumber}`, { ...data }); return data; } },
     engineeringProposalDecision: { findFirst: async ({ where }: any) => [...state.decisions.values()].find((row: any) => row.intentId === where.intentId && row.intentRevision === where.intentRevision) ?? null },
     goal: { findUnique: async ({ where }: any) => state.goals.get(where.id) ?? null },
     goalVersion: {
@@ -118,7 +128,7 @@ function persistence() {
     engineeringExecutionJob: {
       findUnique: async ({ where }: any) => findExecutionJob(where),
       findFirst: async ({ where }: any) => {
-        const row = [...state.executionJobs.values()].find((job: any) => job.organizationId === where.organizationId
+        const row = [...state.executionJobs.values()].find((job: any) => (!where.id || job.id === where.id) && job.organizationId === where.organizationId
           && job.workspaceId === where.workspaceId && job.intentId === where.intentId && job.targetDeviceId === where.targetDeviceId
           && job.repositoryBindingId === where.repositoryBindingId && (where.status?.in?.includes(job.status) ?? job.status === where.status));
         if (!row) return null;
@@ -136,6 +146,9 @@ function persistence() {
         for (const [key, expected] of Object.entries(where)) {
           if (key === "status" && typeof expected === "object" && expected !== null && "in" in expected) {
             if (!(expected as any).in.includes(row.status)) return { count: 0 };
+          } else if (key === "terminalResult" && typeof expected === "object" && expected !== null
+              && "equals" in expected && expected.equals === Prisma.DbNull) {
+            if (row.terminalResult !== null) return { count: 0 };
           } else if (row[key] !== expected) return { count: 0 };
         }
         Object.assign(row, data);
@@ -282,6 +295,7 @@ describe("Engineering Work Status read-only API", () => {
     });
 
     const membershipId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    persistenceStore.state.membershipId = membershipId;
     const repositoryId = "99999999-9999-4999-8999-999999999999";
     const endpointIdentity = "endpoint_identity_work_status_mcp_e2e";
     const remoteIdentity = "https://example.invalid/planloop.git";
@@ -545,7 +559,7 @@ describe("Engineering Work Status read-only API", () => {
     });
 
     const changedPaths = ["src/fixture.ts"];
-    const changedPathsDigest = createHash("sha256").update(JSON.stringify(changedPaths)).digest("hex");
+    const changedPathsDigest = computePayloadDigest({ changedPaths: [...changedPaths].sort() });
     const testSummary = "Controlled verifier: 1 passed, 0 failed.";
     const buildSummary = "Controlled fixture build: passed.";
     const terminalProofDigest = createHash("sha256").update(JSON.stringify({
@@ -559,7 +573,7 @@ describe("Engineering Work Status read-only API", () => {
       buildSummary,
     })).digest("hex");
     const terminalAt = new Date(issuedAtMs + 1_000).toISOString();
-    const released = await releaseWriterLease(writerLeaseCustody, {
+    const terminalCustody = await recordWriterLeaseTerminal(writerLeaseCustody, {
       organizationId,
       workspaceId,
       repositoryBindingId,
@@ -577,7 +591,7 @@ describe("Engineering Work Status read-only API", () => {
       buildSummary,
       now: Date.parse(terminalAt),
     });
-    expect(released).toMatchObject({ writerAuthority: "RELEASED", lease: { leaseId: admission.writerLease.leaseId, executionRunId: admission.executionRunId } });
+    expect(terminalCustody).toMatchObject({ writerAuthority: "ACTIVE", lease: { leaseId: admission.writerLease.leaseId, executionRunId: admission.executionRunId } });
     const persistedResult = await persistEngineeringExecutionTerminalResult({
       prisma: persistenceStore,
       writerLeaseCustody,

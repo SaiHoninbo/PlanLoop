@@ -1,8 +1,8 @@
 import {
   engineeringIntentDigest,
-  parseEngineeringIntent,
+  parseEngineeringIntentByVersion,
   parseEngineeringIntentBootstrap,
-  type EngineeringIntent,
+  type EngineeringIntentPayload,
   type EngineeringIntentBootstrapContext,
 } from "@planloop/shared-contracts";
 
@@ -84,10 +84,10 @@ function validateDigest(value: string, field: string): void {
   }
 }
 
-function validatePayload(payload: unknown, expectedDigest: string): EngineeringIntent {
-  let parsed: EngineeringIntent;
+function validatePayload(payload: unknown, expectedDigest: string): EngineeringIntentPayload {
+  let parsed: EngineeringIntentPayload;
   try {
-    parsed = parseEngineeringIntent(payload);
+    parsed = parseEngineeringIntentByVersion(payload);
   } catch {
     throw new EngineeringIntentCloudError("INTENT_PAYLOAD_INVALID", "Engineering Intent payload is invalid.", 400);
   }

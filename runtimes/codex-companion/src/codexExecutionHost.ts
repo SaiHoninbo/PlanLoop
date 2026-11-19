@@ -16,6 +16,12 @@ import {
   type TurnAdmissionRequest,
 } from "./admission.js";
 import { CodexAppServerExitError, type CodexAppServerTransport, type JsonRpcMessage } from "./codexAppServerProcess.js";
+import { validateExecutorProcessIdentityV1, type ExecutorEvidencePolicyV1, type ExecutorProcessIdentityV1 } from "./orphanDispositionEvidence.js";
+import type {
+  ExecutionRunRecoveryPendingTerminalProofV1,
+  ExecutionRunRecoveryRecordV1,
+  FileExecutionRunRecoveryStoreV1,
+} from "./executionRunRecoveryStore.js";
 import type { ExecutionCommandObservationBatchV1 } from "@planloop/shared-contracts";
 import { CommandCompletionObservationV1 } from "./commandCompletionObservationV1.js";
 
@@ -24,6 +30,12 @@ export type TurnTerminalStatus = "completed" | "interrupted" | "failed" | "cance
 
 export interface CodexExecutionHostOptions {
   binding: CodexExecutionBindingInput;
+  /** Exact persisted Thread ID, supplied only after owner/Run/Lease/workspace recovery readback. */
+  resumeThreadId?: string;
+  executionRecovery?: {
+    readonly store: FileExecutionRunRecoveryStoreV1;
+    readonly record: ExecutionRunRecoveryRecordV1;
+  };
   repository: RepositoryReadback;
   lease: AuthorityLeaseSnapshot;
   transport: CodexAppServerTransport;
@@ -32,6 +44,8 @@ export interface CodexExecutionHostOptions {
   /** Production-managed runs must provide an isolated workspace proof. */
   isolatedWorkspace?: { path: string; baselineHead: string; canonicalPath?: string };
   requireIsolatedWorkspace?: boolean;
+  /** Explicit compatibility mode. UNAVAILABLE permits legacy execution but never orphan eligibility. */
+  executorEvidencePolicy?: ExecutorEvidencePolicyV1;
   /** Optional local receipt clock. Errors only discard observation metadata. */
   commandObservationNow?: () => number;
 }
@@ -60,6 +74,33 @@ export interface TurnTerminalProof {
   };
   /** Binds a locally persisted candidate snapshot to the terminal release. */
   candidateContentDigest?: string;
+}
+
+function recoveryTerminalProof(proof: TurnTerminalProof): ExecutionRunRecoveryPendingTerminalProofV1 {
+  const evidence = proof.terminalEvidence;
+  if (!evidence) throw new Error("EXECUTION_RUN_RECOVERY_TERMINAL_EVIDENCE_REQUIRED");
+  return {
+    threadId: proof.threadId,
+    turnId: proof.turnId,
+    status: proof.status,
+    testSummary: proof.testSummary ?? null,
+    buildSummary: proof.buildSummary ?? null,
+    candidateContentDigest: proof.candidateContentDigest ?? null,
+    terminalEvidence: {
+      canonicalHead: evidence.canonicalHead,
+      changedPaths: [...evidence.changedPaths].sort(),
+      workspaceObservation: {
+        branchRef: evidence.workspaceObservation.branchRef,
+        worktreeStatusDigest: evidence.workspaceObservation.worktreeStatusDigest,
+        worktreeState: evidence.workspaceObservation.worktreeState,
+        indexState: evidence.workspaceObservation.indexState,
+        currentHead: evidence.workspaceObservation.currentHead,
+        workspaceIdentity: evidence.workspaceObservation.workspaceIdentity
+          ? { ...evidence.workspaceObservation.workspaceIdentity }
+          : null,
+      },
+    },
+  };
 }
 
 interface CommandSummaryCounts {
@@ -140,7 +181,11 @@ function terminalFrom(message: JsonRpcMessage, expectedThreadId: string, expecte
 
 export class CodexExecutionHost {
   private binding: CodexExecutionBinding;
+  private recoveryRecord?: ExecutionRunRecoveryRecordV1;
+  private recoveredTerminalProof?: TurnTerminalProof;
   private state: CompanionHostState = "IDLE";
+  private executorEvidenceStatus: "NOT_PROVEN" | "STARTING" | "IDENTITY_RECORDED" = "NOT_PROVEN";
+  private readonly executorEvidenceReasonCode: string;
   private activeTurnTerminal?: Promise<TurnTerminalProof>;
   private resolveTerminal?: (proof: TurnTerminalProof) => void;
   private rejectTerminal?: (error: Error) => void;
@@ -160,6 +205,21 @@ export class CodexExecutionHost {
       if (options.isolatedWorkspace.canonicalPath && options.repositoryPath === options.isolatedWorkspace.canonicalPath) throw new Error("ISOLATED_WORKSPACE_REQUIRED: canonical repository cannot be an execution cwd.");
       if (options.isolatedWorkspace.baselineHead !== options.binding.expectedHead) throw new Error("ISOLATED_WORKSPACE_REQUIRED: workspace baseline HEAD does not match the execution binding.");
     }
+    const evidencePolicy = options.executorEvidencePolicy ?? { mode: "UNAVAILABLE" as const, reasonCode: "LEGACY_CALLER" as const };
+    if (evidencePolicy.mode !== "CAPTURE_REQUIRED" && evidencePolicy.mode !== "UNAVAILABLE") {
+      throw new Error("EXECUTOR_EVIDENCE_POLICY_INVALID");
+    }
+    this.executorEvidenceReasonCode = evidencePolicy.mode === "UNAVAILABLE" ? evidencePolicy.reasonCode : "";
+    if (options.executionRecovery) {
+      this.recoveryRecord = options.executionRecovery.record;
+      if (this.recoveryRecord.identity.executionRunId !== options.binding.executionRunId
+        || this.recoveryRecord.identity.leaseId !== options.binding.leaseId
+        || this.recoveryRecord.identity.repositoryBindingId !== options.binding.repositoryBindingId
+        || this.recoveryRecord.identity.expectedHead !== options.binding.expectedHead
+        || (options.resumeThreadId ?? null) !== this.recoveryRecord.threadId) {
+        throw new Error("EXECUTION_RUN_RECOVERY_HOST_BINDING_MISMATCH");
+      }
+    }
     this.binding = createExecutionBinding(options.binding);
     this.removeNotification = options.transport.onNotification(message => this.onNotification(message));
     this.removeExit = options.transport.onExit((code, signal) => this.onExit(code, signal));
@@ -167,22 +227,226 @@ export class CodexExecutionHost {
 
   get currentBinding(): CodexExecutionBinding { return this.binding; }
   get currentState(): CompanionHostState { return this.state; }
+  get currentRecoveredTerminalProof(): TurnTerminalProof | undefined { return this.recoveredTerminalProof; }
+  get currentExecutorEvidenceStatus(): "NOT_PROVEN" | "STARTING" | "IDENTITY_RECORDED" { return this.executorEvidenceStatus; }
+  get currentExecutorEvidenceReasonCode(): string { return this.executorEvidenceReasonCode; }
   /** Exposes the injected admission port for bounded orchestration only. */
   get admission(): CodexExecutionAdmission { return this.options.admission; }
 
   async start(): Promise<CodexExecutionBinding> {
     assertBindingIntegrity(this.binding);
+    if (this.options.resumeThreadId !== undefined
+      && (typeof this.options.resumeThreadId !== "string" || this.options.resumeThreadId.trim() === "")) {
+      throw new Error("EXECUTION_THREAD_RESUME_ID_INVALID");
+    }
+    if (this.options.resumeThreadId !== undefined && this.binding.threadId !== undefined
+      && this.options.resumeThreadId !== this.binding.threadId) {
+      throw new Error("EXECUTION_THREAD_RESUME_BINDING_MISMATCH");
+    }
     const admission: TurnAdmissionRequest = { binding: this.binding, repository: this.options.repository, lease: this.options.lease };
     await this.options.admission.admitTurnStart(admission);
+    const evidencePolicy = this.options.executorEvidencePolicy ?? { mode: "UNAVAILABLE" as const, reasonCode: "LEGACY_CALLER" as const };
     try {
-      await this.options.transport.start?.();
-      const result = await this.options.transport.request("thread/start", { cwd: this.options.repositoryPath, ephemeral: true });
-      this.binding = bindThread(this.binding, nestedThreadId(result));
+      if (this.options.executionRecovery && this.recoveryRecord) {
+        this.recoveryRecord = await this.options.executionRecovery.store.write({
+          ...this.recoveryRecord,
+          revision: this.recoveryRecord.revision + 1,
+          phase: "PROCESS_STARTING",
+          updatedAt: new Date().toISOString(),
+        });
+      }
+      // Persist the STARTING marker before creating the child process. If the
+      // companion crashes after spawn but before a process identity is saved,
+      // PROCESS_STARTING remains explicit and recovery must fail closed.
+      if (evidencePolicy.mode === "CAPTURE_REQUIRED") {
+        this.executorEvidenceStatus = "STARTING";
+        await evidencePolicy.capture.recordStarting();
+      } else {
+        this.executorEvidenceStatus = "NOT_PROVEN";
+      }
+      let processIdentity: ExecutorProcessIdentityV1 | null = null;
+      let localProcess: Awaited<ReturnType<NonNullable<CodexAppServerTransport["readLocalExecutorProcessIdentity"]>>> = null;
+      let processCheckpointed = false;
+      const checkpointSpawnedProcess = async (): Promise<void> => {
+        if (processCheckpointed) return;
+        processIdentity = await this.options.transport.readExecutorProcessIdentity?.() ?? null;
+        localProcess = await this.options.transport.readLocalExecutorProcessIdentity?.() ?? null;
+        if (this.options.executionRecovery && !localProcess) {
+          throw new Error("EXECUTION_RUN_RECOVERY_LOCAL_PROCESS_IDENTITY_NOT_PROVEN");
+        }
+        if (this.options.executionRecovery && this.recoveryRecord) {
+          this.recoveryRecord = await this.options.executionRecovery.store.write({
+            ...this.recoveryRecord,
+            revision: this.recoveryRecord.revision + 1,
+            phase: "PROCESS_STARTING",
+            process: processIdentity,
+            localProcess,
+            updatedAt: new Date().toISOString(),
+          });
+        }
+        if (evidencePolicy.mode === "CAPTURE_REQUIRED") {
+          if (!processIdentity) throw new Error("EXECUTOR_PROCESS_IDENTITY_NOT_PROVEN");
+          validateExecutorProcessIdentityV1(processIdentity);
+          await evidencePolicy.capture.recordProcessIdentity(processIdentity);
+          this.executorEvidenceStatus = "IDENTITY_RECORDED";
+        }
+        processCheckpointed = true;
+      };
+      await this.options.transport.start?.(checkpointSpawnedProcess);
+      // Legacy/test transports may not expose a spawn hook. Keep their path
+      // fail-closed, while the production transport checkpoints before init.
+      if (!processCheckpointed) await checkpointSpawnedProcess();
+      const threadId = this.options.resumeThreadId ?? this.binding.threadId;
+      let result: JsonRpcMessage;
+      if (threadId) {
+        this.binding = bindThread(this.binding, threadId);
+        this.startingTurn = true;
+        try {
+          result = await this.options.transport.request("thread/resume", { threadId, cwd: this.options.repositoryPath, excludeTurns: false });
+        } finally {
+          this.startingTurn = false;
+        }
+      } else {
+        result = await this.options.transport.request("thread/start", { cwd: this.options.repositoryPath, ephemeral: false });
+      }
+      const returnedThreadId = nestedThreadId(result);
+      if (threadId && returnedThreadId !== threadId) throw new Error("EXECUTION_THREAD_RESUME_RESULT_MISMATCH");
+      this.binding = bindThread(this.binding, returnedThreadId);
+      if (threadId && this.recoveryRecord) await this.reconcileResumedThread(result, returnedThreadId);
+      if (this.options.executionRecovery && this.recoveryRecord) {
+        const phase = threadId ? this.recoveryRecord.phase : "THREAD_STARTING" as const;
+        this.recoveryRecord = await this.options.executionRecovery.store.write({
+          ...this.recoveryRecord,
+          revision: this.recoveryRecord.revision + 1,
+          phase: this.recoveredTerminalProof ? "TURN_FINISHED_AWAITING_CLOUD" : phase,
+          threadId: returnedThreadId,
+          ...(this.recoveredTerminalProof ? { turnId: this.recoveredTerminalProof.turnId } : {}),
+          process: processIdentity,
+          localProcess,
+          updatedAt: new Date().toISOString(),
+        });
+      }
       return this.binding;
     } catch (error) {
-      this.options.transport.close();
+      if (this.executorEvidenceStatus === "STARTING") this.executorEvidenceStatus = "NOT_PROVEN";
+      try {
+        if (this.options.transport.shutdown) await this.options.transport.shutdown();
+        else this.options.transport.close();
+      } catch (shutdownError) {
+        throw new AggregateError([error, shutdownError], `EXECUTION_START_FAILED_AND_PROCESS_TERMINATION_NOT_PROVEN: ${error instanceof Error ? error.message : String(error)}`);
+      }
       throw error;
     }
+  }
+
+  private async reconcileResumedThread(result: JsonRpcMessage, expectedThreadId: string): Promise<void> {
+    const thread = result.thread && typeof result.thread === "object" && !Array.isArray(result.thread)
+      ? result.thread as Record<string, unknown>
+      : null;
+    if (!thread || thread.id !== expectedThreadId || !Array.isArray(thread.turns)) {
+      throw new Error("EXECUTION_THREAD_RESUME_READBACK_NOT_PROVEN");
+    }
+    const statusValue = thread.status;
+    const threadStatus = typeof statusValue === "string"
+      ? statusValue
+      : statusValue && typeof statusValue === "object" && !Array.isArray(statusValue)
+        ? (statusValue as Record<string, unknown>).type
+        : null;
+    const turns = thread.turns.filter((value): value is Record<string, unknown> => Boolean(value) && typeof value === "object" && !Array.isArray(value));
+    const lastTurn = turns.at(-1);
+    const originPhase = this.recoveryRecord?.recoveryOriginPhase ?? this.recoveryRecord?.phase;
+    const priorTurnId = this.recoveryRecord?.turnId ?? null;
+    if (priorTurnId && lastTurn?.id !== priorTurnId) throw new Error("EXECUTION_THREAD_RESUME_TURN_MISMATCH");
+    const pendingTerminalProof = this.recoveryRecord?.pendingTerminalProof ?? null;
+    if (pendingTerminalProof && (!lastTurn || lastTurn.id !== pendingTerminalProof.turnId
+        || lastTurn.status !== pendingTerminalProof.status
+        || pendingTerminalProof.threadId !== expectedThreadId)) {
+      throw new Error("EXECUTION_THREAD_RESUME_PENDING_TERMINAL_PROOF_MISMATCH");
+    }
+
+    if (threadStatus === "active") {
+      if (!lastTurn || lastTurn.status !== "inProgress" || typeof lastTurn.id !== "string") {
+        throw new Error("EXECUTION_THREAD_RESUME_ACTIVE_TURN_NOT_PROVEN");
+      }
+      this.binding = bindTurn(this.binding, lastTurn.id);
+      this.state = "RUNNING";
+      this.activeTurnTerminal = new Promise<TurnTerminalProof>((resolve, reject) => {
+        this.resolveTerminal = resolve;
+        this.rejectTerminal = reject;
+      });
+      this.interruptIssued = false;
+      const earlyProof = this.earlyTerminalProofs.get(lastTurn.id);
+      if (earlyProof) {
+        this.earlyTerminalProofs.delete(lastTurn.id);
+        queueMicrotask(() => this.completeTurn(earlyProof));
+      }
+      if (this.options.executionRecovery && this.recoveryRecord) {
+        this.recoveryRecord = await this.options.executionRecovery.store.write({
+          ...this.recoveryRecord,
+          revision: this.recoveryRecord.revision + 1,
+          phase: "TURN_ACTIVE",
+          threadId: expectedThreadId,
+          turnId: lastTurn.id,
+          updatedAt: new Date().toISOString(),
+        });
+      }
+      return;
+    }
+    if (threadStatus !== "idle") throw new Error("EXECUTION_THREAD_RESUME_THREAD_STATE_NOT_READY");
+
+    if (!lastTurn) {
+      if (originPhase === "THREAD_BOUND" || originPhase === "TURN_STARTING") return;
+      throw new Error("EXECUTION_THREAD_RESUME_TURN_HISTORY_MISSING");
+    }
+    if (lastTurn.status === "inProgress") throw new Error("EXECUTION_THREAD_RESUME_TURN_STATE_AMBIGUOUS");
+    if (["completed", "interrupted", "failed", "cancelled"].includes(String(lastTurn.status))
+      && typeof lastTurn.id === "string") {
+      this.earlyTerminalProofs.delete(lastTurn.id);
+      if (lastTurn.status === "completed" || this.recoveryRecord?.phase === "TURN_FINISHED_AWAITING_CLOUD"
+        || originPhase === "TURN_FINISHED_AWAITING_CLOUD") {
+        this.recoveredTerminalProof = pendingTerminalProof
+          ? {
+            threadId: pendingTerminalProof.threadId,
+            turnId: pendingTerminalProof.turnId,
+            status: pendingTerminalProof.status,
+            ...(pendingTerminalProof.testSummary ? { testSummary: pendingTerminalProof.testSummary } : {}),
+            ...(pendingTerminalProof.buildSummary ? { buildSummary: pendingTerminalProof.buildSummary } : {}),
+            terminalEvidence: pendingTerminalProof.terminalEvidence,
+            ...(pendingTerminalProof.candidateContentDigest ? { candidateContentDigest: pendingTerminalProof.candidateContentDigest } : {}),
+          }
+          : {
+            threadId: expectedThreadId,
+            turnId: lastTurn.id,
+            status: lastTurn.status as TurnTerminalStatus,
+          };
+        this.binding = bindTurn(this.binding, lastTurn.id);
+        this.state = "TERMINAL";
+        this.terminalBinding = this.binding;
+        if (this.options.executionRecovery && this.recoveryRecord) {
+          this.recoveryRecord = await this.options.executionRecovery.store.write({
+            ...this.recoveryRecord,
+            revision: this.recoveryRecord.revision + 1,
+            phase: "TURN_FINISHED_AWAITING_CLOUD",
+            threadId: expectedThreadId,
+            turnId: lastTurn.id,
+            updatedAt: new Date().toISOString(),
+          });
+        }
+      } else if (lastTurn.status === "interrupted" || lastTurn.status === "failed" || lastTurn.status === "cancelled") {
+        if (this.options.executionRecovery && this.recoveryRecord) {
+          this.recoveryRecord = await this.options.executionRecovery.store.write({
+            ...this.recoveryRecord,
+            revision: this.recoveryRecord.revision + 1,
+            phase: "TURN_INTERRUPTED",
+            threadId: expectedThreadId,
+            turnId: lastTurn.id,
+            updatedAt: new Date().toISOString(),
+          });
+        }
+      }
+      return;
+    }
+    throw new Error("EXECUTION_THREAD_RESUME_TURN_STATUS_NOT_PROVEN");
   }
 
   async startTurn(input: Array<Record<string, unknown>>): Promise<string> {
@@ -190,6 +454,15 @@ export class CodexExecutionHost {
     if (!this.binding.threadId) throw new Error("TURN_START_DENIED: thread has not been admitted.");
     const admission: TurnAdmissionRequest = { binding: this.binding, repository: this.options.repository, lease: this.options.lease };
     await this.options.admission.admitTurnStart(admission);
+    if (this.options.executionRecovery && this.recoveryRecord) {
+      this.recoveryRecord = await this.options.executionRecovery.store.write({
+        ...this.recoveryRecord,
+        revision: this.recoveryRecord.revision + 1,
+        phase: "TURN_STARTING",
+        turnId: null,
+        updatedAt: new Date().toISOString(),
+      });
+    }
     this.verificationByTurnId.clear();
     this.commandObservationsByTurnId.clear();
     this.startingTurn = true;
@@ -201,6 +474,15 @@ export class CodexExecutionHost {
     }
     this.binding = bindTurn(this.binding, nestedTurnId(result));
     this.state = "RUNNING";
+    if (this.options.executionRecovery && this.recoveryRecord) {
+      this.recoveryRecord = await this.options.executionRecovery.store.write({
+        ...this.recoveryRecord,
+        revision: this.recoveryRecord.revision + 1,
+        phase: "TURN_ACTIVE",
+        turnId: this.binding.activeTurnId!,
+        updatedAt: new Date().toISOString(),
+      });
+    }
     this.interruptIssued = false;
     this.activeTurnTerminal = new Promise<TurnTerminalProof>((resolve, reject) => { this.resolveTerminal = resolve; this.rejectTerminal = reject; });
     const earlyProof = this.earlyTerminalProofs.get(this.binding.activeTurnId!);
@@ -228,10 +510,20 @@ export class CodexExecutionHost {
 
   async waitForTerminal(timeoutMs = 20_000): Promise<TurnTerminalProof> {
     if (!this.activeTurnTerminal) throw new Error("No active turn is bound.");
-    return Promise.race([
+    const proof = await Promise.race([
       this.activeTurnTerminal,
       new Promise<TurnTerminalProof>((_, reject) => setTimeout(() => reject(new Error("TURN_TERMINAL_TIMEOUT")), timeoutMs)),
     ]);
+    if (this.options.executionRecovery && this.recoveryRecord) {
+      this.recoveryRecord = await this.options.executionRecovery.store.write({
+        ...this.recoveryRecord,
+        revision: this.recoveryRecord.revision + 1,
+        phase: "TURN_FINISHED_AWAITING_CLOUD",
+        turnId: proof.turnId,
+        updatedAt: new Date().toISOString(),
+      });
+    }
+    return proof;
   }
 
   async recordTerminalAfterTurn(proof?: TurnTerminalProof): Promise<void> {
@@ -244,14 +536,36 @@ export class CodexExecutionHost {
       if (this.options.requireIsolatedWorkspace) throw new Error("WRITER_TERMINAL_RECORD_BLOCKED: authoritative terminal recording adapter is unavailable.");
       return;
     }
+    if (this.options.executionRecovery && this.recoveryRecord) {
+      const pendingTerminalProof = recoveryTerminalProof(terminalProof);
+      this.recoveryRecord = await this.options.executionRecovery.store.write({
+        ...this.recoveryRecord,
+        revision: this.recoveryRecord.revision + 1,
+        phase: "TURN_FINISHED_AWAITING_CLOUD",
+        turnId: terminalProof.turnId,
+        pendingTerminalProof,
+        updatedAt: new Date().toISOString(),
+      });
+    }
     await this.options.admission.recordTerminalAfterTurn(this.terminalBinding, terminalProof);
+    if (this.options.executionRecovery && this.recoveryRecord) {
+      this.recoveryRecord = await this.options.executionRecovery.store.write({
+        ...this.recoveryRecord,
+        revision: this.recoveryRecord.revision + 1,
+        phase: "TERMINAL",
+        turnId: terminalProof.turnId,
+        pendingTerminalProof: null,
+        updatedAt: new Date().toISOString(),
+      });
+    }
   }
 
   async close(): Promise<void> {
     this.commandObservationsByTurnId.clear();
     this.removeNotification();
     this.removeExit();
-    this.options.transport.close();
+    if (this.options.transport.shutdown) await this.options.transport.shutdown();
+    else this.options.transport.close();
   }
 
   async assertReplacementAllowed(input: ReplacementProofInput): Promise<void> {

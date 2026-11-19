@@ -36,16 +36,31 @@ function canonicalBranch(value: unknown): string | null {
 export function runtimeBuildIdentityFromBuildEnvironment(env: {
   ZEABUR_GIT_COMMIT_SHA?: string;
   ZEABUR_GIT_BRANCH?: string;
+  RAILWAY_GIT_COMMIT_SHA?: string;
+  RAILWAY_GIT_BRANCH?: string;
 }): RuntimeBuildIdentity {
-  const commitSha = canonicalCommitSha(env.ZEABUR_GIT_COMMIT_SHA);
-  const branch = canonicalBranch(env.ZEABUR_GIT_BRANCH);
-  if (!commitSha || !branch) return unprovenRuntimeBuildIdentity();
+  const platformMetadata = [
+    [env.ZEABUR_GIT_COMMIT_SHA, env.ZEABUR_GIT_BRANCH],
+    [env.RAILWAY_GIT_COMMIT_SHA, env.RAILWAY_GIT_BRANCH],
+  ];
+  let identity: { commitSha: string; branch: string } | undefined;
+  for (const [rawCommitSha, rawBranch] of platformMetadata) {
+    if (!rawCommitSha && !rawBranch) continue;
+    const commitSha = canonicalCommitSha(rawCommitSha);
+    const branch = canonicalBranch(rawBranch);
+    // A platform must provide the complete pair. Multiple pairs must agree.
+    if (!commitSha || !branch) return unprovenRuntimeBuildIdentity();
+    if (identity && (identity.commitSha !== commitSha || identity.branch !== branch)) {
+      return unprovenRuntimeBuildIdentity();
+    }
+    identity = { commitSha, branch };
+  }
+  if (!identity) return unprovenRuntimeBuildIdentity();
   return {
     schema: RUNTIME_BUILD_IDENTITY_SCHEMA,
     version: 1,
     status: "PROVEN",
-    commitSha,
-    branch,
+    ...identity,
   };
 }
 

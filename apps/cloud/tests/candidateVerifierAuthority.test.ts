@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import { canonicalGoalVersionBytes, canonicalJson, type GoalContractPayload, type GoalContractPayloadV2 } from "@planloop/shared-contracts";
-import { readCandidateVerifierAuthority } from "../src/candidateVerifierAuthorityService.js";
+import { readCandidateVerifierAuthority, readGoalContinuationTerminalAuthorityInTransaction } from "../src/candidateVerifierAuthorityService.js";
+import { projectCandidateVerifierPostWriteGoalCoverageReadbackV1 } from "../src/candidateVerifierEvidenceReuseProjectionV1.js";
+import { projectPostWriteGoalDagReevaluationV1 } from "../src/goalContinuationDagReevaluationV1.js";
 import { buildCloudApp } from "../src/app.js";
 import { CloudDomainError } from "../src/errors.js";
 
@@ -41,6 +43,34 @@ function fixture() {
       expectedHead: job.terminalResult.finalHead, epoch: 2, fencingToken: 3 },
     terminal: { terminalProofDigest: job.terminalResult.terminalProofDigest, candidateContentDigest: job.terminalResult.candidateContentDigest,
       changedPathsDigest: job.terminalResult.changedPathsDigest, canonicalHead: job.terminalResult.finalHead, executionStatus: "completed" } };
+  const terminalAuditRow = {
+    organizationId: ids.organizationId,
+    workspaceId: ids.workspaceId,
+    actorUserId: null,
+    action: terminalEvent.action,
+    resourceType: "WRITER_LEASE",
+    resourceId: ids.bindingId,
+    createdAt: new Date("2026-10-04T00:00:03.000Z"),
+    metadata: {
+      schemaVersion: 6,
+      action: terminalEvent.action,
+      organizationId: ids.organizationId,
+      workspaceId: ids.workspaceId,
+      repositoryBindingId: ids.bindingId,
+      lease: { contractVersion: 1, messageType: "writer.lease", leaseId: job.writerLeaseId, ownerId: ids.deviceId,
+        repositoryBindingId: ids.bindingId, executionRunId: ids.executionRunId, scopeDigest: "8".repeat(64),
+        expectedHead: job.terminalResult.finalHead, allowedRelativePaths: ["src/"],
+        issuedAt: "2026-10-04T00:00:00.000Z", expiresAt: "2026-10-04T00:15:00.000Z", renewBy: "2026-10-04T00:13:00.000Z",
+        epoch: 2, fencingToken: 3 },
+      occurredAt: "2026-10-04T00:00:03.000Z",
+      currentEpoch: 2,
+      currentFencingToken: 3,
+      recovery: null,
+      terminal: { terminalProofDigest: job.terminalResult.terminalProofDigest, canonicalHead: job.terminalResult.finalHead,
+        changedPathsDigest: job.terminalResult.changedPathsDigest, terminalAt: "2026-10-04T00:00:03.000Z",
+        executionStatus: "completed", testSummary: null, buildSummary: null, candidateContentDigest: job.terminalResult.candidateContentDigest },
+    },
+  };
   const assignment = { membershipId: ids.membershipId, repositoryId: ids.repositoryId, workspaceId: ids.workspaceId };
   const device = { id: ids.deviceId, organizationId: ids.organizationId, workspaceId: ids.workspaceId, membershipId: ids.membershipId, status: "ACTIVE" };
   const tx = {
@@ -53,6 +83,7 @@ function fixture() {
     membership: { findUnique: vi.fn(async () => ({ id: ids.membershipId, workspaceId: ids.workspaceId, status: "ACTIVE", role: "workspace_owner" })) },
     device: { findUnique: vi.fn(async () => device) }, membershipRepositoryAssignment: { findUnique: vi.fn(async () => assignment) },
     engineeringExecutionJob: { findUnique: vi.fn(async () => job) },
+    auditEvent: { findMany: vi.fn(async () => [terminalAuditRow]) },
   };
   const prisma = { $transaction: vi.fn(async (callback: (value: typeof tx) => unknown) => callback(tx)) } as any;
   const custody = { listEvents: vi.fn(async () => [terminalEvent]) } as any;
@@ -80,10 +111,13 @@ describe("candidate verifier authoritative readonly composition", () => {
     expect(result).toMatchObject({ ...input, goalId: ids.goalId, goalVersionId: ids.goalVersionId, repositoryBindingId: ids.bindingId,
       candidateContentDigest: f.job.terminalResult.candidateContentDigest, writerEpoch: 2, writerFencingToken: 3, contractSchemaVersion: 1 });
     expect(result.verificationCriteria).toEqual(f.version.contractPayload.acceptanceCriteria);
+    expect(result.goalContractPayload).toEqual(f.version.contractPayload);
     expect(f.custody.listEvents).toHaveBeenCalledWith({ organizationId: ids.organizationId, workspaceId: ids.workspaceId, repositoryBindingId: ids.bindingId });
     expect(f.prisma.$transaction).toHaveBeenCalledWith(expect.any(Function), { isolationLevel: "Serializable" });
     expect(result).not.toHaveProperty("token"); expect(result).not.toHaveProperty("qemuExecutablePath");
-    for (const model of Object.values(f.tx)) expect(Object.keys(model)).toEqual(["findUnique"]);
+    for (const model of Object.values(f.tx)) {
+      expect(Object.keys(model).every(key => ["findUnique", "findMany"].includes(key))).toBe(true);
+    }
   });
 
   it.each(["organizationId", "workspaceId", "goalId", "goalVersionId", "repositoryId", "repositoryBindingId", "targetDeviceId", "executionRunId", "writerLeaseId", "status"])("rejects a mismatched Job %s", async key => {
@@ -120,6 +154,12 @@ describe("candidate verifier authoritative readonly composition", () => {
     f.tx.goalVersion.findUnique.mockImplementation(async () => ({ ...f.version, contractSchemaVersion: 2,
       contractPayload: payload, contractDigest: createHash("sha256").update(canonicalGoalVersionBytes(payload, 2)).digest("hex") } as any));
     await expect(readCandidateVerifierAuthority(f.prisma, f.custody, input)).rejects.toMatchObject({ code: "CANDIDATE_VERIFIER_CONTRACT_UNAVAILABLE" });
+    const terminal = await readGoalContinuationTerminalAuthorityInTransaction(f.tx, f.custody, input);
+    expect(terminal).toMatchObject({ jobId: ids.jobId, executionRunId: ids.executionRunId, verificationCriteria: [] });
+    expect(terminal).not.toHaveProperty("proofObligationBindings");
+    f.job.terminalResult.terminalProofDigest = "0".repeat(64);
+    await expect(readGoalContinuationTerminalAuthorityInTransaction(f.tx, f.custody, input))
+      .rejects.toMatchObject({ code: "CANDIDATE_VERIFIER_AUTHORITY_MISMATCH" });
   });
 
   it("projects the exact persisted V2 TEST binding while preserving all terminal and repository authority joins", async () => {
@@ -134,6 +174,213 @@ describe("candidate verifier authoritative readonly composition", () => {
     expect(result).not.toHaveProperty("qemuExecutablePath");
     f.v2Version.contractDigest = "0".repeat(64);
     await expect(readCandidateVerifierAuthority(f.prisma, f.custody, input)).rejects.toMatchObject({ httpStatus: 409 });
+  });
+
+  it("projects fresh post-write Goal coverage against the exact terminal candidate scope", async () => {
+    const f = v2Fixture();
+    const authority = await readCandidateVerifierAuthority(f.prisma, f.custody, input);
+    const graph = {
+      goalId: ids.goalId,
+      goalClaimCoverage: {
+        state: "PROJECTED",
+        goalVersionId: ids.goalVersionId,
+        goalVersionDigest: f.v2Version.contractDigest,
+        semanticRevision: 19,
+        projection: {
+          coverageNumerator: 0,
+          coverageDenominator: 1,
+          coverageRatio: 0,
+          coverageState: "PARTIAL",
+          unresolvedRequiredClaimIds: ["candidate-claim"],
+          conflictedRequiredClaimIds: [],
+          requiredObligationCount: 1,
+          satisfiedObligationCount: 0,
+          obligationCoverageRatio: 0,
+          unresolvedObligationIds: ["candidate-obligation"],
+          conflictedCriticalClaimIds: [],
+          closureCoverageState: "PARTIAL",
+        },
+      },
+    } as any;
+
+    const projected = projectCandidateVerifierPostWriteGoalCoverageReadbackV1(authority as any, graph, Date.parse("2026-10-04T00:00:10.000Z"));
+    expect(projected).toMatchObject({
+      schemaVersion: 1,
+      state: "PROJECTED",
+      scope: {
+        jobId: ids.jobId,
+        executionRunId: ids.executionRunId,
+        writerLeaseId: f.job.writerLeaseId,
+        terminalProofDigest: f.job.terminalResult.terminalProofDigest,
+        candidateContentDigest: f.job.terminalResult.candidateContentDigest,
+      },
+      goalVersionDigest: f.v2Version.contractDigest,
+      semanticRevision: 19,
+      readbackAt: "2026-10-04T00:00:10.000Z",
+      coverage: graph.goalClaimCoverage.projection,
+    });
+    expect(projected.sourceSnapshotDigest).toMatch(/^[a-f0-9]{64}$/u);
+
+    const mismatched = projectCandidateVerifierPostWriteGoalCoverageReadbackV1(authority as any, {
+      ...graph,
+      goalClaimCoverage: { ...graph.goalClaimCoverage, goalVersionId: "99999999-9999-4999-8999-999999999999" },
+    }, Date.parse("2026-10-04T00:00:11.000Z"));
+    expect(mismatched.state).toBe("NOT_PROVEN");
+    expect(mismatched.coverage).toBeNull();
+  });
+
+  it("uses the shared DAG compiler for post-write read-only re-evaluation without granting execution", async () => {
+    const f = v2Fixture();
+    const authority = await readCandidateVerifierAuthority(f.prisma, f.custody, input);
+    const graph = {
+      goalId: ids.goalId,
+      claims: [{ id: "persisted-candidate-claim", claimKey: "candidate-claim", proposition: f.payload.acceptanceClaims[0].proposition,
+        scope: f.payload.acceptanceClaims[0].scope, required: true, criticality: "REQUIRED", applicability: "APPLICABLE" }],
+      evidenceItems: [],
+      verifications: [],
+      edges: [],
+      evidenceDependencyApplicability: [],
+      claimEvidenceApplicability: [{ claimId: "persisted-candidate-claim", evidenceIds: [], obligationIds: ["candidate-obligation"],
+        applicability: "NOT_PROVEN", reasons: ["REQUIRED_PROOF_EVIDENCE_MISSING"], contentDigest: "a".repeat(64) }],
+      goalClaimCoverage: {
+        state: "PROJECTED",
+        goalVersionId: ids.goalVersionId,
+        goalVersionDigest: f.v2Version.contractDigest,
+        semanticRevision: 19,
+        projection: {
+          coverageNumerator: 0,
+          coverageDenominator: 1,
+          coverageRatio: 0,
+          coverageState: "PARTIAL",
+          unresolvedRequiredClaimIds: ["persisted-candidate-claim"],
+          conflictedRequiredClaimIds: [],
+          requiredObligationCount: 1,
+          satisfiedObligationCount: 0,
+          obligationCoverageRatio: 0,
+          unresolvedObligationIds: ["candidate-obligation"],
+          conflictedCriticalClaimIds: [],
+          closureCoverageState: "PARTIAL",
+        },
+      },
+    } as any;
+
+    const readback = projectPostWriteGoalDagReevaluationV1(authority as any, f.payload, graph, Date.parse("2026-10-04T00:00:10.000Z"));
+    expect(readback).toMatchObject({
+      schemaVersion: 1,
+      state: "COMPILED",
+      executionAuthority: "NONE",
+      scope: { jobId: ids.jobId, executionRunId: ids.executionRunId, candidateContentDigest: f.job.terminalResult.candidateContentDigest },
+      disposition: "VERIFICATION_REQUIRED",
+    });
+    expect(readback.lanes).toEqual(expect.arrayContaining([
+      expect.objectContaining({ laneId: "writer:goal", mode: "WRITER", status: "PASS" }),
+      expect.objectContaining({ laneId: "readonly:candidate-claim", mode: "READONLY", status: "PASS" }),
+      expect.objectContaining({ laneId: "verifier:candidate-obligation", mode: "VERIFIER", status: "BLOCKED", dependencies: ["writer:goal"] }),
+    ]));
+    expect(readback.lanes.some(lane => lane.status === "READY" || lane.status === "RUNNING")).toBe(false);
+    expect(readback.blockers).toContain("POST_WRITE_REEVALUATION_HAS_NO_EXECUTION_AUTHORITY");
+    expect(readback.sourceGraphDigest).toMatch(/^[a-f0-9]{64}$/u);
+    expect(readback.sourceSnapshotDigest).toMatch(/^[a-f0-9]{64}$/u);
+
+    const missingClaim = projectPostWriteGoalDagReevaluationV1(authority as any,
+      f.payload, { ...graph, claims: [] }, Date.parse("2026-10-04T00:00:11.000Z"));
+    expect(missingClaim.state).toBe("NOT_PROVEN");
+    expect(missingClaim.executionAuthority).toBe("NONE");
+  });
+
+  it("does not reuse Goal-wide generic evidence as exact terminal-candidate evidence", async () => {
+    const f = v2Fixture();
+    const genericPayload: GoalContractPayloadV2 = {
+      ...f.payload,
+      proofObligations: [{ obligationId: "candidate-obligation", claimId: "candidate-claim", acceptableEvidenceClasses: ["TEST"],
+        freshnessRequirement: { required: true }, independenceRequirement: { required: false }, completenessRequirement: { required: true } }],
+      verificationPolicy: { executableVerifierBindingsV1: { schemaVersion: 1, bindings: [{ obligationId: "candidate-obligation",
+        verification: { verifierId: "planloop.test.readonly.v1", verifierVersion: "1.0.0", verifierPolicyVersion: "readonly-test-v1",
+          typedParameters: {}, expectedResult: { status: "PASS" }, freeFormCommand: false } }] } },
+    };
+    f.v2Version.contractPayload = genericPayload;
+    f.v2Version.contractDigest = createHash("sha256").update(canonicalGoalVersionBytes(genericPayload, 2)).digest("hex");
+    const authority = await readCandidateVerifierAuthority(f.prisma, f.custody, input);
+    const graph = {
+      goalId: ids.goalId,
+      claims: [{ id: "persisted-candidate-claim", claimKey: "candidate-claim", proposition: genericPayload.acceptanceClaims[0].proposition,
+        scope: genericPayload.acceptanceClaims[0].scope, required: true, criticality: "REQUIRED", applicability: "APPLICABLE" }],
+      evidenceItems: [{ id: "generic-evidence", evidenceClass: "TEST", payloadDigest: "c".repeat(64), observedAt: "2026-10-04T00:00:02.000Z" }],
+      verifications: [{ id: "generic-verification", claimId: "persisted-candidate-claim", epistemicState: "SUPPORTED",
+        classificationReason: "NONE", sourceV1State: null, evidenceItemIds: ["generic-evidence"], evaluatedAt: "2026-10-04T00:00:02.000Z",
+        verifierId: "planloop.test.readonly.v1", verifierVersion: "1.0.0", independent: true, complete: true, fresh: true,
+        obligationIds: ["candidate-obligation"] }],
+      edges: [], evidenceDependencyApplicability: [],
+      claimEvidenceApplicability: [{ claimId: "persisted-candidate-claim", evidenceIds: ["generic-evidence"], obligationIds: ["candidate-obligation"],
+        applicability: "REUSABLE", reasons: ["GENERIC_GOAL_SCOPE_REUSABLE"], contentDigest: "d".repeat(64) }],
+      goalClaimCoverage: { state: "PROJECTED", goalVersionId: ids.goalVersionId, goalVersionDigest: f.v2Version.contractDigest,
+        semanticRevision: 21, projection: { coverageNumerator: 1, coverageDenominator: 1, coverageRatio: 1, coverageState: "COMPLETE",
+          unresolvedRequiredClaimIds: [], conflictedRequiredClaimIds: [], requiredObligationCount: 1, satisfiedObligationCount: 1,
+          obligationCoverageRatio: 1, unresolvedObligationIds: [], conflictedCriticalClaimIds: [], closureCoverageState: "COMPLETE" } },
+    } as any;
+    const readback = projectPostWriteGoalDagReevaluationV1(authority as any, genericPayload, graph, Date.parse("2026-10-04T00:00:10.000Z"));
+    expect(readback.state).toBe("COMPILED");
+    expect(readback.disposition).toBe("VERIFICATION_REQUIRED");
+    expect(readback.evidenceReuseEliminations).toEqual([]);
+    expect(readback.lanes).toEqual(expect.arrayContaining([
+      expect.objectContaining({ laneId: "verifier:candidate-obligation", status: "BLOCKED" }),
+    ]));
+  });
+
+  it("does not accept COMPLETE coverage for a required Claim with no proof Obligation", async () => {
+    const f = v2Fixture();
+    const contractWithoutObligation: GoalContractPayloadV2 = {
+      ...f.payload,
+      acceptanceClaims: [...f.payload.acceptanceClaims, { claimId: "required-without-proof", proposition: "still required", scope: { kind: "feature" },
+        required: true, criticality: "REQUIRED", applicability: "APPLICABLE" }],
+    };
+    f.v2Version.contractPayload = contractWithoutObligation;
+    f.v2Version.contractDigest = createHash("sha256").update(canonicalGoalVersionBytes(contractWithoutObligation, 2)).digest("hex");
+    const authority = await readCandidateVerifierAuthority(f.prisma, f.custody, input);
+    const readback = projectPostWriteGoalDagReevaluationV1(authority as any, contractWithoutObligation, {
+      goalId: ids.goalId,
+      claims: [],
+      evidenceItems: [],
+      verifications: [],
+      claimEvidenceApplicability: [],
+      goalClaimCoverage: { state: "PROJECTED", goalVersionId: ids.goalVersionId, goalVersionDigest: f.v2Version.contractDigest,
+        semanticRevision: 22, projection: { coverageNumerator: 2, coverageDenominator: 2, coverageRatio: 1, coverageState: "COMPLETE",
+          unresolvedRequiredClaimIds: [], conflictedRequiredClaimIds: [], requiredObligationCount: 1, satisfiedObligationCount: 1,
+          obligationCoverageRatio: 1, unresolvedObligationIds: [], conflictedCriticalClaimIds: [], closureCoverageState: "COMPLETE" } },
+    } as any, Date.parse("2026-10-04T00:00:13.000Z"));
+    expect(readback.state).toBe("NOT_PROVEN");
+    expect(readback.blockers).toContain("REQUIRED_CLAIM_PROOF_OBLIGATION_MISSING");
+  });
+
+  it("keeps post-write DAG NOT_PROVEN when any applicable Obligation lacks an executable Verifier binding", async () => {
+    const f = v2Fixture();
+    const incompletePayload = {
+      ...f.payload,
+      proofObligations: [...f.payload.proofObligations, {
+        obligationId: "unbound-obligation", claimId: "candidate-claim", acceptableEvidenceClasses: ["TEST"],
+        freshnessRequirement: { required: true }, independenceRequirement: { required: false }, completenessRequirement: { required: true },
+      }],
+    };
+    f.v2Version.contractPayload = incompletePayload;
+    f.v2Version.contractDigest = createHash("sha256").update(canonicalGoalVersionBytes(incompletePayload, 2)).digest("hex");
+    const authority = await readCandidateVerifierAuthority(f.prisma, f.custody, input);
+    const graph = {
+      goalId: ids.goalId,
+      claims: [{ id: "persisted-candidate-claim", claimKey: "candidate-claim", proposition: f.payload.acceptanceClaims[0].proposition,
+        scope: f.payload.acceptanceClaims[0].scope, required: true, criticality: "REQUIRED", applicability: "APPLICABLE" }],
+      evidenceItems: [], verifications: [], edges: [], evidenceDependencyApplicability: [],
+      claimEvidenceApplicability: [{ claimId: "persisted-candidate-claim", evidenceIds: [], obligationIds: ["candidate-obligation", "unbound-obligation"],
+        applicability: "NOT_PROVEN", reasons: ["REQUIRED_PROOF_EVIDENCE_MISSING"], contentDigest: "a".repeat(64) }],
+      goalClaimCoverage: { state: "PROJECTED", goalVersionId: ids.goalVersionId, goalVersionDigest: f.v2Version.contractDigest,
+        semanticRevision: 20, projection: { coverageNumerator: 0, coverageDenominator: 1, coverageRatio: 0, coverageState: "PARTIAL",
+          unresolvedRequiredClaimIds: ["persisted-candidate-claim"], conflictedRequiredClaimIds: [], requiredObligationCount: 2,
+          satisfiedObligationCount: 0, obligationCoverageRatio: 0, unresolvedObligationIds: ["candidate-obligation", "unbound-obligation"],
+          conflictedCriticalClaimIds: [], closureCoverageState: "PARTIAL" } },
+    } as any;
+    const readback = projectPostWriteGoalDagReevaluationV1(authority as any, incompletePayload, graph, Date.parse("2026-10-04T00:00:12.000Z"));
+    expect(readback.state).toBe("NOT_PROVEN");
+    expect(readback.executionAuthority).toBe("NONE");
+    expect(readback.blockers).toContain("POST_WRITE_VERIFIER_BINDING_MISSING");
   });
 
   it.each(["missing", "unknown obligation", "non-TEST", "duplicate", "free form"])("never executes a V2 %s mapping", async variant => {
@@ -161,8 +408,36 @@ describe("candidate verifier authoritative readonly composition", () => {
         headers: { authorization: "Bearer candidate-verifier-readonly-v2-capability-fixture" } });
       expect(response.statusCode).toBe(200);
       expect(response.headers["cache-control"]).toBe("no-store");
+      expect(response.json()).not.toHaveProperty("goalContractPayload");
       expect(response.json()).toMatchObject({ contractSchemaVersion: 2, contractDigest: f.v2Version.contractDigest,
-        proofObligationBindings: [{ obligationId: "candidate-obligation", claimId: "candidate-claim", semanticScope: "CANDIDATE_INTEGRITY_V1" }] });
+        proofObligationBindings: [{ obligationId: "candidate-obligation", claimId: "candidate-claim", semanticScope: "CANDIDATE_INTEGRITY_V1" }],
+        candidateIntegrityRunEvidenceReadbackV1: {
+          schemaVersion: 1,
+          state: "NOT_PROVEN",
+          producerCompletion: "NOT_PROVEN",
+          attemptAttribution: "NOT_PROVEN",
+          sourceSnapshotDigest: null,
+          evidence: [],
+        },
+        postWriteGoalCoverageReadbackV1: {
+          schemaVersion: 1,
+          state: "NOT_PROVEN",
+          scope: { jobId: ids.jobId, executionRunId: ids.executionRunId },
+          sourceSnapshotDigest: null,
+          coverage: null,
+        },
+        postWriteGoalDagReevaluationV1: {
+          schemaVersion: 1,
+          state: "NOT_PROVEN",
+          executionAuthority: "NONE",
+          scope: { jobId: ids.jobId, executionRunId: ids.executionRunId },
+          semanticRevision: null,
+          sourceGraphDigest: null,
+          sourceSnapshotDigest: null,
+          disposition: "NOT_PROVEN",
+          lanes: [],
+        },
+      });
       expect(f.prisma.$transaction).toHaveBeenCalledTimes(1);
     } finally { await app.close(); }
   });

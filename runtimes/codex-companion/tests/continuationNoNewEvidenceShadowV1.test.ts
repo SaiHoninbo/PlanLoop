@@ -16,6 +16,8 @@ import {
 } from "../src/continuationEngine.js";
 
 const now = "2026-10-04T00:00:00.000Z";
+const strategyA = `acc2-v1-${"a".repeat(64)}`;
+const strategyB = `acc2-v1-${"b".repeat(64)}`;
 test.beforeEach(() => test.mock.timers.enable({ apis: ["Date"], now: new Date(now) }));
 test.afterEach(() => test.mock.timers.reset());
 
@@ -30,7 +32,9 @@ function normalInput(): ContinuationCoordinatorInput {
     authority,
     request: { goalId: "goal-1", repositoryId: "repo-1", workspaceId: "workspace-1", scope: authority.approvedScope, capabilities: authority.allowedCapabilities, authorityRevision: 3 },
     lanes: ["a-one", "b", "a-two", "a-three"].map((laneId, index, all) => ({
-      laneId, mode: "READONLY", status: "READY", scope: ["src"], dependencies: index === 0 ? [] : [all[index - 1]],
+      laneId,
+      semanticStrategyIdV1: laneId === "b" ? strategyB : strategyA,
+      mode: "READONLY", status: "READY", scope: ["src"], dependencies: index === 0 ? [] : [all[index - 1]],
     })),
     operation: "TEST",
     executionResilience: {
@@ -50,7 +54,7 @@ function gains(attempt: InformationGainAttemptV1): InformationGainObservationV1 
   };
 }
 function shadow(reader: (attempt: InformationGainAttemptV1) => unknown | Promise<unknown> = gains): ContinuationNoNewEvidenceInputV1 {
-  return { mode: "SHADOW", strategyIdsByLane: { "a-one": "strategy-A", "b": "strategy-B", "a-two": "strategy-A", "a-three": "strategy-A" }, readProgressObservation: reader };
+  return { mode: "SHADOW", readProgressObservation: reader };
 }
 function governed(result: ContinuationCoordinatorResult & { turns?: number }) {
   return { before: result.before, after: result.after, lanes: result.lanes, results: result.results, checkpoint: result.checkpoint, ...(result.turns === undefined ? {} : { turns: result.turns }) };
@@ -68,14 +72,14 @@ test("ACC-2 source seam records strategy A without blocking any Normal READY exe
       assert.equal(Object.isFrozen(attempt), true);
       contexts.push(attempt);
       const observation = gains(attempt);
-      if (attempt.strategyId === "strategy-B") return { ...observation, gains: { ...observation.gains, NEW_ARTIFACT: { ...observation.gains.NEW_ARTIFACT, value: true } } };
+      if (attempt.strategyId === strategyB) return { ...observation, gains: { ...observation.gains, NEW_ARTIFACT: { ...observation.gains.NEW_ARTIFACT, value: true } } };
       return observation;
     }),
   }, async lane => { observedRuns.push(lane.laneId); return run(lane); });
   assert.deepEqual(observedRuns, baselineRuns);
   assert.deepEqual(governed(result), governed(baseline));
   assert.deepEqual(contexts.map(row => [row.attemptOrdinal, row.completionOrdinal]), [[1, 2], [3, 4], [5, 6], [7, 8]]);
-  assert.deepEqual(result.accelerationNoNewEvidenceV1?.wouldBlockStrategyIds, ["strategy-A"]);
+  assert.deepEqual(result.accelerationNoNewEvidenceV1?.wouldBlockStrategyIds, [strategyA]);
   assert.equal(result.accelerationNoNewEvidenceV1?.observations[2]?.disposition, "WOULD_BLOCK_STRATEGY");
   assert.equal(result.accelerationNoNewEvidenceV1?.enforcement, "DISABLED");
   assert.equal(result.accelerationNoNewEvidenceV1?.executionControl, "NONE");
@@ -88,6 +92,36 @@ test("ACC-2 missing six-dimensional evidence never interprets identical PASS res
   assert.ok(result.accelerationNoNewEvidenceV1?.observations.every(row => row.informationGain === "NOT_PROVEN"));
   assert.deepEqual(result.accelerationNoNewEvidenceV1?.wouldBlockStrategyIds, []);
   assert.equal(result.lanes.every(lane => lane.status === "PASS"), true);
+});
+
+test("ACC-2 uses the compiled Goal DAG strategy identity without an external lane mapping", async () => {
+  const strategyId = `acc2-v1-${"a".repeat(64)}`;
+  const input = normalInput();
+  input.lanes = input.lanes.map(lane => ({ ...lane, semanticStrategyIdV1: strategyId }));
+  input.accelerationNoNewEvidenceV1 = { mode: "SHADOW", readProgressObservation: gains };
+  const observed: string[] = [];
+  const result = await new ContinuationCoordinator().runUntilStop(input, async lane => {
+    observed.push(lane.semanticStrategyIdV1 ?? "missing");
+    return run(lane);
+  });
+
+  assert.deepEqual(observed, Array(4).fill(strategyId));
+  assert.deepEqual(result.accelerationNoNewEvidenceV1?.wouldBlockStrategyIds, [strategyId]);
+  assert.ok(result.accelerationNoNewEvidenceV1?.observations.every(row => row.attempt.strategyId === strategyId));
+  assert.equal(result.accelerationNoNewEvidenceV1?.executionControl, "NONE");
+});
+
+test("ACC-2 does not infer strategy identity when a lane has none", async () => {
+  const input = normalInput();
+  input.lanes = input.lanes.slice(0, 1).map(({ semanticStrategyIdV1: _identity, ...lane }) => lane);
+  let reads = 0;
+  input.accelerationNoNewEvidenceV1 = { mode: "SHADOW", readProgressObservation: () => { reads += 1; return null; } };
+  const result = await new ContinuationCoordinator().runUntilStop(input, run);
+
+  assert.equal(reads, 0);
+  assert.deepEqual(result.accelerationNoNewEvidenceV1?.wouldBlockStrategyIds, []);
+  assert.deepEqual(result.accelerationNoNewEvidenceV1?.observations, []);
+  assert.ok(result.accelerationNoNewEvidenceV1?.reasonCodes.includes("STRATEGY_NOT_MAPPED"));
 });
 
 test("ACC-2 read errors, wrong context and unknown gain break the A streak", async () => {
@@ -183,11 +217,12 @@ test("ACC-2 concurrent uses of a strategy never become a repetition", async () =
   assert.ok(result.accelerationNoNewEvidenceV1?.observations.slice(1).every(row => row.reasonCodes.includes("STRATEGY_ATTEMPTS_OVERLAP")));
 });
 
-test("ACC-2 incomplete strategy map does not guess strategy identity or invoke a provider", async () => {
+test("ACC-2 incomplete strategy identity does not invoke a provider", async () => {
   let reads = 0;
-  const result = await new ContinuationCoordinator().runUntilStop({
-    ...normalInput(), accelerationNoNewEvidenceV1: { mode: "SHADOW", strategyIdsByLane: { "a-one": "strategy-A" }, readProgressObservation: () => { reads += 1; return null; } },
-  }, run);
+  const input = normalInput();
+  input.lanes = input.lanes.map(({ semanticStrategyIdV1: _identity, ...lane }) => lane);
+  input.accelerationNoNewEvidenceV1 = { mode: "SHADOW", readProgressObservation: () => { reads += 1; return null; } };
+  const result = await new ContinuationCoordinator().runUntilStop(input, run);
   assert.equal(reads, 0);
   assert.deepEqual(result.accelerationNoNewEvidenceV1?.reasonCodes, ["STRATEGY_NOT_MAPPED"]);
   assert.equal(result.results.length, 4);
@@ -204,14 +239,13 @@ test("ACC-2 unknown run identity cannot be manufactured from a lane or provider"
   assert.equal(result.results.length, 4);
 });
 
-for (const badConfig of ["top-getter", "mapping-getter", "reader-getter", "observation-getter"] as const) {
+for (const badConfig of ["top-getter", "reader-getter", "observation-getter"] as const) {
   test(`ACC-2 ${badConfig} failure cannot change Normal execution`, async () => {
     const baseline = await new ContinuationCoordinator().runUntilStop(normalInput(), run);
     const input = normalInput();
     const config = shadow();
     if (badConfig === "top-getter") Object.defineProperty(input, "accelerationNoNewEvidenceV1", { get: () => { throw new Error("optional config failed"); } });
     else {
-      if (badConfig === "mapping-getter") Object.defineProperty(config, "strategyIdsByLane", { get: () => { throw new Error("optional mapping failed"); } });
       if (badConfig === "reader-getter") Object.defineProperty(config, "readProgressObservation", { get: () => { throw new Error("optional reader failed"); } });
       if (badConfig === "observation-getter") Object.defineProperty(config, "readProgressObservation", { value: () => Object.defineProperty({}, "attempt", { enumerable: true, get: () => { throw new Error("optional observation failed"); } }) });
       input.accelerationNoNewEvidenceV1 = config;
@@ -226,7 +260,7 @@ for (const badConfig of ["top-getter", "mapping-getter", "reader-getter", "obser
 for (const mode of ["DISABLED", "ENFORCE", "ACTIVE"] as const) {
   test(`ACC-2 injected mode ${mode} never controls execution or reads the provider`, async () => {
     let reads = 0;
-    const config = { mode, strategyIdsByLane: {}, readProgressObservation: () => { reads += 1; return null; } } as unknown as ContinuationNoNewEvidenceInputV1;
+    const config = { mode, readProgressObservation: () => { reads += 1; return null; } } as unknown as ContinuationNoNewEvidenceInputV1;
     const result = await new ContinuationCoordinator().runUntilStop({ ...normalInput(), accelerationNoNewEvidenceV1: config }, run);
     assert.equal(reads, 0);
     assert.equal(result.results.length, 4);
@@ -249,7 +283,10 @@ test("ACC-2 history is run-local and never retained across advance or checkpoint
   }
   assert.ok(saved);
   assert.equal(Object.hasOwn(saved, "accelerationNoNewEvidenceV1"), false);
-  assert.equal(JSON.stringify(saved).includes("strategy-A"), false);
+  const serializedCheckpoint = JSON.stringify(saved);
+  assert.equal(saved.lanes[0].semanticStrategyIdV1, undefined); // derived identity is recomputed from fresh Goal/Repo inputs
+  assert.equal(serializedCheckpoint.includes(strategyA), false);
+  assert.equal(serializedCheckpoint.includes("attemptOrdinal"), false); // run-local observation history is not checkpointed
   const resumed = await coordinator.resumeFromCheckpoint(saved, input.authority, input.request, run);
   assert.equal(resumed.accelerationNoNewEvidenceV1, undefined);
 });

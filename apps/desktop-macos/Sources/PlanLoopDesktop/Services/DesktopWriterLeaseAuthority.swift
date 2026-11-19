@@ -62,6 +62,15 @@ struct EngineeringExecutionJobClaim: Decodable, Equatable, Sendable {
     let status: String
     let createdAt: String
     let claimedAt: String
+    /// Present only when Cloud verified a successor's lineage against the
+    /// session-bound root before it claimed the Job.
+    let successorRootIntentId: String?
+
+    func matchesBoundRootIntent(_ rootIntentId: String) -> Bool {
+        guard !rootIntentId.isEmpty, !intentId.isEmpty else { return false }
+        if intentId == rootIntentId { return successorRootIntentId == nil }
+        return successorRootIntentId == rootIntentId
+    }
 }
 
 struct EngineeringExecutionJobResultReadback: Decodable, Equatable, Sendable {

@@ -1,11 +1,25 @@
+import { createHash } from "node:crypto";
 import type { PrismaClient } from "@prisma/client";
 import {
+  REGISTERED_CAPABILITY_IDS,
+  canonicalJson,
   admitExecutionRequest,
+  canonicalGoalVersionBytes,
+  createTypedExecutionBoundaryV1,
+  evaluateCapabilityPolicyV2,
   isRelativePathWithinAllowedPath,
+  parseGoalContractV2Payload,
   parseExecutionRequestAdmissionInput,
+  goalContinuationSuccessorAuthorizationDigestV1,
+  parseGoalContinuationSuccessorLineageV1,
+  readGoalContinuationSuccessorAuthorizationFromGoalContractV1,
+  type ControlAuthoritySnapshotV2,
   type ExecutionRequestAdmissionInput,
+  type GoalContinuationSuccessorLineageV1,
   type WriterLease,
 } from "@planloop/shared-contracts";
+import { readGoalClaimGraph } from "./claimEvidenceService.js";
+import { readEngineeringIntent } from "./engineeringIntentService.js";
 import { CloudDomainError } from "./errors.js";
 import { parseExecutionPlanV1 } from "./executionPlanV1.js";
 import { parseExecutionPlanV2 } from "./executionPlanV2.js";
@@ -36,6 +50,18 @@ export interface TrustedExecutionIntentProjection {
   directiveIntent?: TrustedDirectiveIntentV2;
 }
 
+export interface TrustedGoalDagCompilerInputEnvelopeV1 {
+  contractVersion: 1;
+  payloadDigest: string;
+  payloadBase64: string;
+}
+
+export interface TrustedSuccessorLineageEnvelopeV1 {
+  contractVersion: 1;
+  payloadDigest: string;
+  payloadBase64: string;
+}
+
 export interface TrustedDirectiveIntentV2 {
   organizationId: string;
   workspaceId: string;
@@ -53,15 +79,30 @@ export interface TrustedDirectiveIntentV2 {
   action: string;
   operationClass: "SOURCE_MUTATION";
   executionRequest: ExecutionRequestAdmissionInput;
+  /** Optional owner-side continuation seed derived from the persisted human
+   * scope approval and its exact immutable GoalVersion. */
+  continuationAuthority?: {
+    contractVersion: 1;
+    approvedByUserId: string;
+    approvedAt: string;
+    goalVersionId: string;
+    goalVersionDigest: string;
+    acceptanceCriteria: readonly { criterionId: string; required: boolean }[];
+    goalDagCompilerInput?: TrustedGoalDagCompilerInputEnvelopeV1;
+    successorLineageV1?: TrustedSuccessorLineageEnvelopeV1;
+  };
 }
 
 export interface ProjectTrustedExecutionIntentInput {
   prisma: PrismaClient;
+  engineeringIntentPrisma?: PrismaClient;
   writerLeaseCustody: WriterLeaseCustodyStore;
   organizationId: string;
   actorUserId: string;
+  actorMembershipId?: string;
   admissionRequestId: string;
   requestedPaths: readonly string[];
+  capabilityPolicyV2?: ControlAuthoritySnapshotV2;
   now?: number;
 }
 
@@ -71,6 +112,267 @@ function fail(code: string, message: string, status = 409): never {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function digest(value: string): string {
+  return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+async function projectGoalDagCompilerInputV1(input: {
+  request: ProjectTrustedExecutionIntentInput;
+  issue: WriterLeaseLedgerEvent & { admission: NonNullable<WriterLeaseLedgerEvent["admission"]> };
+  scope: any;
+  lease: WriterLease;
+  goalVersion: any;
+  goalContract: ReturnType<typeof parseGoalContractV2Payload>;
+  controlSession: any;
+  repositoryBinding: any;
+  executionRequest: ExecutionRequestAdmissionInput;
+  action: string;
+  capabilityPolicy: ControlAuthoritySnapshotV2;
+  now: number;
+}): Promise<{ goalDagCompilerInput: TrustedGoalDagCompilerInputEnvelopeV1; successorLineageV1?: TrustedSuccessorLineageEnvelopeV1 } | undefined> {
+  const engineeringPrisma = input.request.engineeringIntentPrisma as (PrismaClient & Record<string, any>) | undefined;
+  const membershipId = input.request.actorMembershipId;
+  if (!engineeringPrisma || !membershipId) return undefined;
+  try {
+    const job = await engineeringPrisma.engineeringExecutionJob?.findUnique?.({ where: { executionRunId: input.lease.executionRunId } });
+    if (!job
+      || job.status !== "RUNNING"
+      || job.executionRunId !== input.lease.executionRunId
+      || job.writerLeaseId !== input.lease.leaseId
+      || job.organizationId !== input.scope.organizationId
+      || job.workspaceId !== input.scope.workspaceId
+      || job.goalId !== input.scope.goalId
+      || job.goalVersionId !== input.scope.goalVersionId
+      || job.repositoryBindingId !== input.scope.repositoryBindingId
+      || job.repositoryId !== input.repositoryBinding.repositoryId
+      || job.targetDeviceId !== input.lease.ownerId
+      || job.intentRevisionId === undefined
+      || job.intentId === undefined) return undefined;
+
+    const intentReadback = await readEngineeringIntent(
+      engineeringPrisma,
+      job.intentId,
+      input.scope.organizationId,
+      input.scope.workspaceId,
+    );
+    const intent = intentReadback.intent.payload;
+    if (intentReadback.authority !== "CLOUD_AUTHORITATIVE"
+      || intentReadback.intent.revisionId !== job.intentRevisionId
+      || intentReadback.intent.state !== "INTENT_READY"
+      || intent.state !== "INTENT_READY"
+      || intent.intentId !== job.intentId
+      || intent.revisionIdentity.revisionId !== job.intentRevisionId
+      || intentReadback.goal.authority !== "CLOUD_AUTHORITATIVE"
+      || intentReadback.goal.linkedGoalId !== input.scope.goalId
+      || !Array.isArray(intent.requestedPaths)
+      || canonicalizeApprovedRelativePaths(intent.requestedPaths).join("\n") !== canonicalizeApprovedRelativePaths(input.request.requestedPaths).join("\n")) return undefined;
+    const successorLineageV1: GoalContinuationSuccessorLineageV1 | undefined = intent.version === 3 && intent.successorV1
+      ? parseGoalContinuationSuccessorLineageV1(intent.successorV1)
+      : undefined;
+    if (successorLineageV1) {
+      const successorAuthorization = readGoalContinuationSuccessorAuthorizationFromGoalContractV1(input.goalVersion.contractPayload, 2);
+      const plannedPaths = [...new Set(successorLineageV1.dispatchPlan.flatMap(lane => lane.scope))].sort();
+      if (successorLineageV1.successorIntentId !== job.intentId
+        || successorLineageV1.rootIntentId !== input.controlSession.projectRef
+        || successorLineageV1.goalId !== input.scope.goalId
+        || successorLineageV1.goalVersionId !== input.goalVersion.id
+        || successorLineageV1.goalVersionDigest.toLowerCase() !== input.goalVersion.contractDigest.toLowerCase()
+        || successorLineageV1.repositoryId !== input.repositoryBinding.repositoryId
+        || successorLineageV1.repositoryBindingId !== input.repositoryBinding.id
+        || successorLineageV1.authorityRevision !== input.controlSession.authorityRevision
+        || successorLineageV1.executionScopeApprovalId !== input.scope.id
+        || successorLineageV1.scopeDigest !== input.scope.scopeDigest
+        || successorLineageV1.predecessorJobId === job.id
+        || successorLineageV1.predecessorRunId === input.lease.executionRunId
+        || plannedPaths.join("\n") !== canonicalizeApprovedRelativePaths(intent.requestedPaths).join("\n")
+        || goalContinuationSuccessorAuthorizationDigestV1(successorAuthorization) !== successorLineageV1.authorizationDigest
+        || successorLineageV1.dispatchPlan.some(lane => lane.requiredCapabilities.some(capability => !successorAuthorization.allowedCapabilities.includes(capability)))) {
+        return undefined;
+      }
+    }
+
+    const receiptSessionId = input.issue.admission.sessionId;
+    if (!receiptSessionId) return undefined;
+    const graph = await readGoalClaimGraph(input.request.prisma, {
+      organizationId: input.scope.organizationId,
+      workspaceId: input.scope.workspaceId,
+      goalId: input.scope.goalId,
+      goalVersionId: input.scope.goalVersionId,
+      sessionId: receiptSessionId,
+      actorMembershipId: membershipId,
+      jobId: job.id,
+      executionRunId: input.lease.executionRunId,
+      now: input.now,
+    });
+    const coverage = graph.goalClaimCoverage;
+    if (coverage.state !== "PROJECTED"
+      || coverage.goalVersionId !== input.goalVersion.id
+      || coverage.goalVersionDigest.toLowerCase() !== input.goalVersion.contractDigest.toLowerCase()
+      || !Number.isSafeInteger(coverage.semanticRevision)) return undefined;
+
+    const claimBindings = input.goalContract.acceptanceClaims
+      .filter(claim => claim.applicability === "APPLICABLE")
+      .map(claim => {
+        const matches = graph.claims.filter((item: any) => item.claimKey === claim.claimId);
+        if (matches.length !== 1) throw new Error("TRUSTED_CONTINUATION_CLAIM_BINDING_AMBIGUOUS");
+        const persisted = matches[0];
+        if (persisted.proposition !== claim.proposition
+          || canonicalJson(persisted.scope) !== canonicalJson(claim.scope)
+          || persisted.required !== claim.required
+          || persisted.criticality !== claim.criticality
+          || persisted.applicability !== claim.applicability) throw new Error("TRUSTED_CONTINUATION_CLAIM_BINDING_MISMATCH");
+        return { contractClaimId: claim.claimId, persistedClaimId: persisted.id };
+      });
+
+    const obligationEvidence: Record<string, unknown>[] = [];
+    for (const obligation of input.goalContract.proofObligations) {
+      const claimBinding = claimBindings.find(binding => binding.contractClaimId === obligation.claimId);
+      if (!claimBinding) continue;
+      const claimApplicability = graph.claimEvidenceApplicability.find((item: any) => item.claimId === claimBinding.persistedClaimId);
+      if (!claimApplicability
+        || claimApplicability.applicability !== "REUSABLE"
+        || !claimApplicability.obligationIds.includes(obligation.obligationId)
+        || claimApplicability.evidenceIds.length !== 1) continue;
+      const verifications = graph.verifications
+        .filter((item: any) => item.claimId === claimBinding.persistedClaimId)
+        .sort((left: any, right: any) => Date.parse(right.evaluatedAt) - Date.parse(left.evaluatedAt));
+      const latest = verifications[0];
+      if (!latest
+        || verifications.filter((item: any) => item.evaluatedAt === latest.evaluatedAt).length !== 1
+        || latest.epistemicState !== "SUPPORTED"
+        || latest.fresh !== true
+        || latest.complete !== true
+        || !latest.obligationIds.includes(obligation.obligationId)
+        || latest.evidenceItemIds.length !== 1
+        || latest.evidenceItemIds[0] !== claimApplicability.evidenceIds[0]) continue;
+      const evidence = graph.evidenceItems.find((item: any) => item.id === latest.evidenceItemIds[0]);
+      if (!evidence || !/^[a-f0-9]{64}$/iu.test(evidence.payloadDigest)) continue;
+      obligationEvidence.push({
+        obligationId: obligation.obligationId,
+        contractClaimId: obligation.claimId,
+        persistedClaimId: claimBinding.persistedClaimId,
+        evidenceItemId: evidence.id,
+        evidenceDigest: evidence.payloadDigest.toLowerCase(),
+        verificationId: latest.id,
+        verificationClaimId: latest.claimId,
+        verificationEvidenceItemIds: [...latest.evidenceItemIds],
+        verificationObligationIds: [...latest.obligationIds],
+        verificationDigest: digest(canonicalJson(latest)),
+        latestForClaim: true,
+        applicability: {
+          applicability: claimApplicability.applicability,
+          reasons: [...claimApplicability.reasons],
+          contentDigest: claimApplicability.contentDigest,
+        },
+      });
+    }
+
+    const activeCapabilities = REGISTERED_CAPABILITY_IDS.filter(capability => evaluateCapabilityPolicyV2(input.capabilityPolicy, {
+      capabilityId: capability,
+      workspaceId: input.controlSession.workspaceId,
+      sessionId: input.controlSession.id,
+      deviceId: input.controlSession.deviceId,
+      repositoryId: input.controlSession.repositoryId,
+      goalRef: input.capabilityPolicy.activeGoalRef,
+      authorityRevision: input.controlSession.authorityRevision,
+    }, input.now).allowed);
+    const successorAuthorization = successorLineageV1
+      ? readGoalContinuationSuccessorAuthorizationFromGoalContractV1(input.goalVersion.contractPayload, 2)
+      : null;
+    const allowedCapabilities = successorAuthorization
+      ? activeCapabilities.filter(capability => successorAuthorization.allowedCapabilities.includes(capability))
+      : activeCapabilities;
+    const boundary = createTypedExecutionBoundaryV1({
+      goal: {
+        goalId: input.scope.goalId,
+        goalVersionId: input.goalVersion.id,
+        goalVersionDigest: input.goalVersion.contractDigest,
+        contractSchemaVersion: input.goalVersion.contractSchemaVersion,
+        contractPayload: input.goalVersion.contractPayload,
+      },
+      intent,
+      admissionInput: input.executionRequest,
+      admission: admitExecutionRequest(input.executionRequest),
+      execution: {
+        executionClass: "WRITER",
+        reviewDepth: "STANDARD",
+        deliverable: input.action,
+        sourceOfTruthPolicy: "LIVE_REPOSITORY_WITH_BOUND_GOAL",
+        mutationAllowed: true,
+        materialActionAllowed: false,
+      },
+    });
+    const compilerInput = {
+      boundary,
+      goalVersion: {
+        goalId: input.scope.goalId,
+        goalVersionId: input.goalVersion.id,
+        contractDigest: input.goalVersion.contractDigest.toLowerCase(),
+        contractSchemaVersion: input.goalVersion.contractSchemaVersion,
+      },
+      repositoryIdentity: {
+        repositoryId: input.repositoryBinding.repositoryId,
+        repositoryBindingId: input.repositoryBinding.id,
+        expectedHead: input.lease.expectedHead,
+      },
+      contractPayload: input.goalVersion.contractPayload,
+      coverageIdentity: {
+        goalVersionId: coverage.goalVersionId,
+        goalVersionDigest: coverage.goalVersionDigest,
+        semanticRevision: coverage.semanticRevision,
+      },
+      coverage: coverage.projection,
+      claimBindings,
+      obligationEvidence,
+      repairableClaimIds: [],
+      authority: {
+        valid: input.controlSession.status === "ACTIVE"
+          && input.controlSession.currentGoalRepoBindingId === input.repositoryBinding.id,
+        authorityRevision: input.controlSession.authorityRevision,
+        sourceWriterId: input.lease.leaseId,
+        allowedScope: [...input.scope.allowedRelativePaths],
+        allowedCapabilities,
+        materialOperation: null,
+      },
+      sourceReadbackV1: {
+        contractVersion: 1 as const,
+        source: "CLOUD_GOAL_CLAIM_GRAPH" as const,
+        observedAt: new Date(input.now).toISOString(),
+        organizationId: input.scope.organizationId,
+        workspaceId: input.scope.workspaceId,
+        sessionId: receiptSessionId,
+        deviceId: input.controlSession.deviceId,
+        repositoryId: input.repositoryBinding.repositoryId,
+        goalId: input.scope.goalId,
+        goalVersionId: input.goalVersion.id,
+        goalVersionDigest: input.goalVersion.contractDigest.toLowerCase(),
+        repositoryBindingId: input.repositoryBinding.id,
+        executionJobId: job.id,
+        executionRunId: input.lease.executionRunId,
+        writerLeaseId: input.lease.leaseId,
+        authorityRevision: input.controlSession.authorityRevision,
+      },
+      ...(successorLineageV1 ? { successorV1: successorLineageV1 } : {}),
+    };
+    const payload = canonicalJson(compilerInput);
+    const payloadBytes = Buffer.from(payload, "utf8");
+    if (payloadBytes.length > 1_048_576) return undefined;
+    const result = {
+      goalDagCompilerInput: { contractVersion: 1 as const, payloadDigest: digest(payload), payloadBase64: payloadBytes.toString("base64") },
+      ...(successorLineageV1 ? {
+        successorLineageV1: {
+          contractVersion: 1 as const,
+          payloadDigest: digest(canonicalJson(successorLineageV1)),
+          payloadBase64: Buffer.from(canonicalJson(successorLineageV1), "utf8").toString("base64"),
+        },
+      } : {}),
+    };
+    return result;
+  } catch {
+    return undefined;
+  }
 }
 
 function requireAdmissionIssue(
@@ -227,6 +529,85 @@ export async function projectTrustedExecutionIntent(
     fail("EXECUTION_PLAN_OPERATION_UNSUPPORTED", "the approved V2 operation class is not supported by this execution slice", 409);
   }
 
+  let continuationAuthority: TrustedDirectiveIntentV2["continuationAuthority"];
+  let continuationSource: {
+    goalVersion: any;
+    goalContract: ReturnType<typeof parseGoalContractV2Payload>;
+    controlSession: any;
+    repositoryBinding: any;
+  } | undefined;
+  if (canonicalPlan.payload.version === 2) {
+    try {
+      const receiptSessionId = issue.admission.sessionId;
+      if (!receiptSessionId) throw new Error("TRUSTED_CONTINUATION_SESSION_NOT_BOUND");
+      const [goal, goalVersion, repositoryBinding, controlSession] = await Promise.all([
+        tx.goal.findUnique({ where: { id: scope.goalId } }),
+        tx.goalVersion.findUnique({ where: { id: scope.goalVersionId } }),
+        tx.goalRepoBinding.findUnique({ where: { id: scope.repositoryBindingId } }),
+        tx.controlSession.findUnique({ where: { id: receiptSessionId } }),
+      ]);
+      if (goalVersion
+        && goal
+        && repositoryBinding
+        && controlSession
+        && goal.status === "ACTIVE"
+        && goal.runtimeDisposition == null
+        && goal.id === scope.goalId
+        && goal.organizationId === scope.organizationId
+        && goal.workspaceId === scope.workspaceId
+        && goalVersion.id === scope.goalVersionId
+        && goalVersion.goalId === scope.goalId
+        && goalVersion.organizationId === scope.organizationId
+        && goalVersion.workspaceId === scope.workspaceId
+        && goalVersion.status === "ACTIVE"
+        && goalVersion.contractSchemaVersion === 2
+        && typeof goalVersion.contractDigest === "string"
+        && /^[a-f0-9]{64}$/iu.test(goalVersion.contractDigest)) {
+        if (repositoryBinding.id !== scope.repositoryBindingId
+          || repositoryBinding.organizationId !== scope.organizationId
+          || repositoryBinding.workspaceId !== scope.workspaceId
+          || repositoryBinding.goalId !== scope.goalId
+          || repositoryBinding.goalVersionId !== scope.goalVersionId
+          || repositoryBinding.id !== issue.repositoryBindingId
+          || repositoryBinding.sessionId !== receiptSessionId
+          || controlSession.id !== receiptSessionId
+          || controlSession.status !== "ACTIVE"
+          || controlSession.organizationId !== scope.organizationId
+          || controlSession.workspaceId !== scope.workspaceId
+          || controlSession.deviceId !== lease.ownerId
+          || controlSession.currentGoalRepoBindingId !== repositoryBinding.id
+          || controlSession.repositoryId !== repositoryBinding.repositoryId) {
+          throw new Error("TRUSTED_CONTINUATION_REPOSITORY_BINDING_NOT_CURRENT");
+        }
+        const goalContract = parseGoalContractV2Payload(goalVersion.contractPayload);
+        const contractDigest = createHash("sha256")
+          .update(canonicalGoalVersionBytes(goalContract, goalVersion.contractSchemaVersion))
+          .digest("hex");
+        if (contractDigest === goalVersion.contractDigest.toLowerCase()
+          && goalContract.acceptanceClaims.some(claim => claim.required)
+          && scope.approvedByUserId === input.actorUserId
+          && scope.approvedAt instanceof Date
+          && Number.isFinite(scope.approvedAt.getTime())) {
+          continuationAuthority = {
+            contractVersion: 1,
+            approvedByUserId: scope.approvedByUserId,
+            approvedAt: scope.approvedAt.toISOString(),
+            goalVersionId: goalVersion.id,
+            goalVersionDigest: contractDigest,
+            acceptanceCriteria: goalContract.acceptanceClaims.map(claim => ({
+              criterionId: claim.claimId,
+              required: claim.required,
+            })),
+          };
+          continuationSource = { goalVersion, goalContract, controlSession, repositoryBinding };
+        }
+      }
+    } catch {
+      // Existing V2 source mutation remains available, but invalid or missing
+      // GoalVersion proof cannot seed Continuation Coordinator authority.
+    }
+  }
+
   // Construct the existing recognition input only after all persisted scope,
   // receipt, and live lease checks have succeeded. `verified: true` is the
   // result of these checks; the recognition parser does not establish it.
@@ -244,6 +625,21 @@ export async function projectTrustedExecutionIntent(
   const recognized = admitExecutionRequest(executionRequest);
   if (recognized.executionRequest !== "YES") {
     fail("EXECUTION_PLAN_ACTION_NOT_RECOGNIZED", "the approved action is not a recognized bounded imperative", 409);
+  }
+
+  if (continuationAuthority && continuationSource && input.capabilityPolicyV2) {
+    const goalDagProjection = await projectGoalDagCompilerInputV1({
+      request: input,
+      issue,
+      scope,
+      lease,
+      ...continuationSource,
+      executionRequest,
+      action,
+      capabilityPolicy: input.capabilityPolicyV2,
+      now: input.now ?? Date.now(),
+    });
+    if (goalDagProjection) continuationAuthority = { ...continuationAuthority, ...goalDagProjection };
   }
 
   if (canonicalPlan.payload.version === 2) {
@@ -265,6 +661,7 @@ export async function projectTrustedExecutionIntent(
       action: plan.action,
       operationClass: "SOURCE_MUTATION",
       executionRequest,
+      ...(continuationAuthority ? { continuationAuthority } : {}),
     };
   }
 

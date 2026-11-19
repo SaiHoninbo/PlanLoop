@@ -1,8 +1,21 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { Prisma, type PrismaClient } from "@prisma/client";
-import { engineeringIntentDigest, parseEngineeringIntentByVersion } from "@planloop/shared-contracts";
+import {
+  canonicalGoalVersionBytes,
+  computePayloadDigest,
+  engineeringIntentDigest,
+  evaluateGoalContinuationSuccessorAuthorizationV1,
+  goalContinuationSuccessorAuthorizationDigestV1,
+  goalContinuationSuccessorPlanDigestV1,
+  parseEngineeringIntentByVersion,
+  parseGoalContractPayloadByVersion,
+  parseGoalContinuationSuccessorLineageV1,
+  readGoalContinuationSuccessorAuthorizationFromGoalContractV1,
+  readGoalContinuationSuccessorAuthorizationV1,
+} from "@planloop/shared-contracts";
 import { CloudDomainError } from "./errors.js";
-import { readWriterLeaseCustody, type WriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
+import { canonicalizeApprovedRelativePaths, canonicalizeExecutionPlanPayload, executionPlanDigest, executionScopeDigest } from "./executionScopeApprovalService.js";
+import { createWriterLeaseLedgerReaderInTransaction, readWriterLeaseCustody, WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS, type WriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
 
 const DIGEST = /^[a-f0-9]{64}$/u;
 const HEAD = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/iu;
@@ -37,6 +50,27 @@ function canonicalRequestedPaths(value: readonly string[]): string[] {
   return paths.sort((left, right) => left < right ? -1 : left > right ? 1 : 0);
 }
 
+function isSuccessorWriterPlanRunnableByCompanion(payload: ReturnType<typeof parseEngineeringIntentByVersion>): boolean {
+  if (payload.version !== 3 || !payload.successorV1 || !payload.requestedPaths) return false;
+  try {
+    const lineage = parseGoalContinuationSuccessorLineageV1(payload.successorV1);
+    const lanes = lineage.dispatchPlan;
+    const writers = lanes.filter(lane => lane.mode === "WRITER");
+    const supportedModes = lanes.every(lane => lane.mode === "READONLY" || lane.mode === "WRITER");
+    const paths = canonicalRequestedPaths([...new Set(lanes.flatMap(lane => lane.scope))]);
+    const requestedPaths = canonicalRequestedPaths(payload.requestedPaths);
+    const writer = writers[0];
+    return goalContinuationSuccessorPlanDigestV1(lanes) === lineage.dispatchPlanDigest
+      && writers.length === 1 && writer?.laneId === "writer:goal"
+      && supportedModes && lanes.every(lane => !lane.materialGate)
+      && writer.requiredCapabilities.includes("LOCAL_SOURCE_WRITE")
+      && writer.requiredCapabilities.includes("TEST_BUILD")
+      && JSON.stringify(paths) === JSON.stringify(requestedPaths);
+  } catch {
+    return false;
+  }
+}
+
 /** Materialize the one Job only when the linked Intent already has one
  * unambiguous active Desktop session and current repository binding. */
 export async function createEngineeringExecutionJobForLinkedIntent(
@@ -49,6 +83,8 @@ export async function createEngineeringExecutionJobForLinkedIntent(
     intentRevisionId: string;
     requestedPaths: readonly string[];
     goalId: string;
+    /** Same-Goal Cloud-authored child Intent; the immutable Session projectRef remains the root Intent. */
+    continuationRootIntentId?: string;
   },
 ): Promise<Record<string, unknown> | null> {
   const tx = txValue as any;
@@ -58,6 +94,29 @@ export async function createEngineeringExecutionJobForLinkedIntent(
   }
   if (typeof input.actorMembershipId !== "string" || input.actorMembershipId.trim().length === 0) {
     fail("EXECUTION_JOB_ACTOR_MEMBERSHIP_REQUIRED", "an authenticated workspace membership is required to select an execution target", 403);
+  }
+  const sessionProjectRef = input.continuationRootIntentId ?? input.intentId;
+  if (input.continuationRootIntentId) {
+    if (input.continuationRootIntentId === input.intentId || !tx.engineeringIntentRevision?.findUnique) {
+      fail("SUCCESSOR_INTENT_LINEAGE_UNAVAILABLE", "a successor Job requires a distinct, verifiable root Intent lineage", 409);
+    }
+    const revision = await tx.engineeringIntentRevision.findUnique({ where: { id: input.intentRevisionId } });
+    if (!revision || revision.id !== input.intentRevisionId || revision.intentId !== input.intentId) {
+      fail("SUCCESSOR_INTENT_LINEAGE_UNAVAILABLE", "the successor Intent revision is unavailable", 409);
+    }
+    const successorIntent = (() => {
+      try { return parseEngineeringIntentByVersion(revision.payload); }
+      catch { return fail("SUCCESSOR_INTENT_LINEAGE_INVALID", "the successor Intent payload is invalid", 409); }
+    })();
+    if (successorIntent.version !== 3) fail("SUCCESSOR_INTENT_LINEAGE_INVALID", "the successor Intent must use the V3 lineage contract", 409);
+    const successorLineage = successorIntent.successorV1;
+    if (!successorLineage
+      || successorIntent.intentId !== input.intentId
+      || successorLineage.successorIntentId !== input.intentId
+      || successorLineage.rootIntentId !== input.continuationRootIntentId
+      || successorLineage.goalId !== input.goalId) {
+      fail("SUCCESSOR_INTENT_LINEAGE_INVALID", "the child Intent does not belong to the exact root Goal", 409);
+    }
   }
 
   const existing = await tx.engineeringExecutionJob.findUnique({ where: { intentId: input.intentId } });
@@ -80,7 +139,7 @@ export async function createEngineeringExecutionJobForLinkedIntent(
       organizationId: input.organizationId,
       workspaceId: input.workspaceId,
       membershipId: input.actorMembershipId,
-      projectRef: input.intentId,
+        projectRef: sessionProjectRef,
       status: "ACTIVE",
       currentGoalRepoBindingId: { not: null },
     },
@@ -92,7 +151,7 @@ export async function createEngineeringExecutionJobForLinkedIntent(
       session.organizationId !== input.organizationId ||
       session.workspaceId !== input.workspaceId ||
       session.membershipId !== input.actorMembershipId ||
-      session.projectRef !== input.intentId ||
+      session.projectRef !== sessionProjectRef ||
       session.status !== "ACTIVE" ||
       !session.currentGoalRepoBindingId
     ) continue;
@@ -136,6 +195,172 @@ export async function createEngineeringExecutionJobForLinkedIntent(
   });
 }
 
+export async function verifyGoalContinuationSuccessorJobLineageV1(input: {
+  tx: any;
+  organizationId: string;
+  workspaceId: string;
+  session: any;
+  binding: any;
+  job: any;
+  revision: any;
+  writerLeaseCustody?: Pick<WriterLeaseCustodyStore, "listEvents">;
+  now: Date;
+}): Promise<string | null> {
+  try {
+    if (!input.writerLeaseCustody || !input.session.projectRef || !input.revision) return null;
+    const payload = parseEngineeringIntentByVersion(input.revision.payload);
+    if (payload.version !== 3 || !payload.successorV1
+      || payload.intentId !== input.job.intentId
+      || payload.revisionIdentity.revisionId !== input.job.intentRevisionId
+      || engineeringIntentDigest(payload) !== input.revision.payloadDigest) return null;
+    const lineage = parseGoalContinuationSuccessorLineageV1(payload.successorV1);
+    const rootIntentId = input.session.projectRef as string;
+    if (lineage.rootIntentId !== rootIntentId || lineage.successorIntentId !== input.job.intentId
+      || lineage.goalId !== input.binding.goalId || lineage.goalVersionId !== input.binding.goalVersionId
+      || lineage.repositoryId !== input.binding.repositoryId || lineage.repositoryBindingId !== input.binding.id
+      || lineage.authorityRevision !== input.binding.authorityRevision || input.job.goalId !== input.binding.goalId
+      || input.job.goalVersionId !== input.binding.goalVersionId || input.job.repositoryBindingId !== input.binding.id
+      || input.job.targetDeviceId !== input.session.deviceId) return null;
+
+    const [intent, root, goal, goalVersion, scope] = await Promise.all([
+      input.tx.engineeringIntent.findUnique({ where: { id: input.job.intentId } }),
+      input.tx.engineeringIntent.findUnique({ where: { id: rootIntentId } }),
+      input.tx.goal.findUnique({ where: { id: input.binding.goalId } }),
+      input.tx.goalVersion.findUnique({ where: { id: input.job.goalVersionId } }),
+      input.tx.executionScopeApprovalVersion.findUnique({ where: { id: lineage.executionScopeApprovalId } }),
+    ]);
+    if (!intent || intent.id !== input.job.intentId || intent.goalId !== input.binding.goalId
+      || intent.organizationId !== input.organizationId || intent.workspaceId !== input.workspaceId
+      || intent.currentState !== "INTENT_READY" || intent.currentRevision !== payload.revisionIdentity.revisionNumber
+      || !root || root.id !== rootIntentId || root.goalId !== input.binding.goalId
+      || root.organizationId !== input.organizationId || root.workspaceId !== input.workspaceId
+      || root.currentState !== "INTENT_READY"
+      || !goal || goal.id !== input.binding.goalId || goal.organizationId !== input.organizationId
+      || goal.workspaceId !== input.workspaceId || goal.status !== "ACTIVE" || goal.runtimeDisposition != null
+      || !goalVersion || goalVersion.id !== input.binding.goalVersionId
+      || goalVersion.status !== "ACTIVE" || goalVersion.contractSchemaVersion !== 2
+      || typeof goalVersion.contractDigest !== "string" || goalVersion.contractDigest.toLowerCase() !== lineage.goalVersionDigest.toLowerCase()
+      || !scope || scope.status !== "ACTIVE" || scope.goalVersionId !== goalVersion.id
+      || scope.goalId !== input.binding.goalId || scope.organizationId !== input.organizationId || scope.workspaceId !== input.workspaceId
+      || scope.repositoryBindingId !== input.binding.id || scope.scopeDigest !== lineage.scopeDigest) return null;
+
+    const [rootRevision, predecessorJob] = await Promise.all([
+      input.tx.engineeringIntentRevision.findUnique({ where: { intentId_revisionNumber: { intentId: rootIntentId, revisionNumber: root.currentRevision } } }),
+      input.tx.engineeringExecutionJob.findUnique({ where: { id: lineage.predecessorJobId } }),
+    ]);
+    if (!rootRevision || rootRevision.id !== lineage.rootIntentRevisionId || rootRevision.payloadDigest !== lineage.rootIntentPayloadDigest
+      || !predecessorJob || predecessorJob.status !== "COMPLETED" || predecessorJob.goalId !== input.binding.goalId
+      || predecessorJob.organizationId !== input.organizationId || predecessorJob.workspaceId !== input.workspaceId
+      || predecessorJob.goalVersionId !== input.binding.goalVersionId || predecessorJob.repositoryBindingId !== input.binding.id
+      || predecessorJob.repositoryId !== input.binding.repositoryId || predecessorJob.targetDeviceId !== input.session.deviceId
+      || predecessorJob.executionRunId !== lineage.predecessorRunId || predecessorJob.terminalResult?.terminalProofDigest !== lineage.predecessorTerminalProofDigest
+      || predecessorJob.terminalResult?.jobId !== predecessorJob.id
+      || predecessorJob.terminalResult?.executionRunId !== lineage.predecessorRunId
+      || predecessorJob.terminalResult?.deviceId !== input.session.deviceId
+      || predecessorJob.terminalResult?.repositoryId !== input.binding.repositoryId
+      || predecessorJob.terminalResult?.repositoryBindingId !== input.binding.id
+      || predecessorJob.terminalResult?.status !== "COMPLETED"
+      || typeof predecessorJob.terminalResult?.candidateContentDigest !== "string" || !DIGEST.test(predecessorJob.terminalResult.candidateContentDigest)
+      || typeof predecessorJob.terminalResult?.changedPathsDigest !== "string" || !DIGEST.test(predecessorJob.terminalResult.changedPathsDigest)
+      || typeof predecessorJob.terminalResult?.finalHead !== "string" || !HEAD.test(predecessorJob.terminalResult.finalHead)) return null;
+    const [predecessorIntent, predecessorRevision] = await Promise.all([
+      input.tx.engineeringIntent.findUnique({ where: { id: predecessorJob.intentId } }),
+      input.tx.engineeringIntentRevision.findUnique({ where: { id: predecessorJob.intentRevisionId } }),
+    ]);
+    if (!predecessorIntent || !predecessorRevision || predecessorIntent.goalId !== lineage.goalId
+      || predecessorRevision.id !== predecessorJob.intentRevisionId || predecessorRevision.intentId !== predecessorIntent.id) return null;
+    const predecessorPayload = parseEngineeringIntentByVersion(predecessorRevision.payload);
+    const predecessorRootIntentId = predecessorPayload.version === 3
+      ? predecessorPayload.successorV1?.rootIntentId ?? predecessorPayload.intentId
+      : predecessorPayload.intentId;
+    if (predecessorRootIntentId !== rootIntentId
+      || engineeringIntentDigest(predecessorPayload) !== predecessorRevision.payloadDigest) return null;
+    const rootPayload = parseEngineeringIntentByVersion(rootRevision.payload);
+    if (rootPayload.version !== 3 || rootPayload.successorV1 || rootPayload.intentId !== rootIntentId
+      || rootPayload.revisionIdentity.revisionId !== rootRevision.id
+      || engineeringIntentDigest(rootPayload) !== lineage.rootIntentPayloadDigest) return null;
+
+    const goalContract = parseGoalContractPayloadByVersion(goalVersion.contractPayload, goalVersion.contractSchemaVersion);
+    if (createHash("sha256").update(canonicalGoalVersionBytes(goalContract, goalVersion.contractSchemaVersion)).digest("hex") !== goalVersion.contractDigest.toLowerCase()
+      || goalContract.verificationPolicy.source !== "planloop.engineering-intent"
+      || goalContract.verificationPolicy.intentId !== rootIntentId
+      || goalContract.verificationPolicy.intentRevisionId !== rootRevision.id) return null;
+    const rootAuthorization = readGoalContinuationSuccessorAuthorizationFromGoalContractV1(goalContract, goalVersion.contractSchemaVersion);
+    const scopeAuthorization = readGoalContinuationSuccessorAuthorizationV1(scope.planPayload);
+    if (rootAuthorization.mode !== "SAME_GOAL_BOUNDED" || scopeAuthorization.mode !== "SAME_GOAL_BOUNDED"
+      || goalContinuationSuccessorAuthorizationDigestV1(rootAuthorization) !== lineage.authorizationDigest
+      || goalContinuationSuccessorAuthorizationDigestV1(scopeAuthorization) !== lineage.authorizationDigest
+      || goalContinuationSuccessorAuthorizationDigestV1(rootPayload.successorExecutionV1) !== lineage.authorizationDigest) return null;
+
+    const approvedPaths = canonicalizeApprovedRelativePaths(scope.allowedRelativePaths);
+    const canonicalPlan = canonicalizeExecutionPlanPayload(scope.planPayload);
+    if (JSON.stringify(approvedPaths) !== JSON.stringify(scope.allowedRelativePaths)
+      || executionPlanDigest(canonicalPlan.bytes) !== scope.planDigest
+      || executionScopeDigest({ organizationId: scope.organizationId, workspaceId: scope.workspaceId,
+        goalId: scope.goalId, goalVersionId: scope.goalVersionId, repositoryBindingId: scope.repositoryBindingId,
+        planVersionId: scope.planVersionId, planDigest: scope.planDigest, scopeVersion: scope.scopeVersion,
+        allowedRelativePaths: approvedPaths }) !== scope.scopeDigest) return null;
+    const requestedPaths = canonicalRequestedPaths(payload.requestedPaths ?? []);
+    const lineagePaths = canonicalRequestedPaths([...new Set(lineage.dispatchPlan.flatMap(lane => lane.scope))]);
+    if (JSON.stringify(requestedPaths) !== JSON.stringify(lineagePaths)
+      || requestedPaths.some(path => !approvedPaths.some(allowed => path === allowed || path.startsWith(`${allowed}/`)))) return null;
+
+    const countRows = await input.tx.$queryRaw`
+      SELECT COUNT(*)::bigint AS "successorCount"
+      FROM "EngineeringIntentRevision" AS revision
+      JOIN "EngineeringIntent" AS child ON child."id" = revision."intentId"
+      WHERE child."goalId" = ${lineage.goalId}::uuid
+        AND revision."payload"->'successorV1'->>'rootIntentId' = ${rootIntentId}
+        AND revision."payload"->'successorV1'->>'authorizationDigest' = ${lineage.authorizationDigest}
+    ` as Array<{ successorCount: number | bigint }>;
+    const successorCount = Number(countRows[0]?.successorCount ?? -1);
+    if (!Number.isSafeInteger(successorCount) || successorCount < 1 || successorCount > rootAuthorization.maxSuccessorJobs!) return null;
+
+    const custodyScope = {
+      organizationId: input.organizationId,
+      workspaceId: input.workspaceId,
+      repositoryBindingId: input.binding.id,
+    };
+    const custody = await readWriterLeaseCustody(input.writerLeaseCustody, custodyScope, input.now.getTime());
+    const terminalEvents = await input.writerLeaseCustody.listEvents(custodyScope);
+    if (!terminalEvents.some(event => event.action === "WRITER_LEASE_RELEASED"
+      && event.organizationId === input.organizationId && event.workspaceId === input.workspaceId
+      && event.repositoryBindingId === input.binding.id
+      && event.lease.leaseId === predecessorJob.writerLeaseId && event.lease.executionRunId === predecessorJob.executionRunId
+      && event.lease.ownerId === input.session.deviceId
+      && event.terminal?.terminalProofDigest === lineage.predecessorTerminalProofDigest
+      && event.terminal?.candidateContentDigest === predecessorJob.terminalResult.candidateContentDigest
+      && event.terminal?.changedPathsDigest === predecessorJob.terminalResult.changedPathsDigest
+      && event.terminal?.canonicalHead === predecessorJob.terminalResult.finalHead
+      && event.terminal?.executionStatus === "completed")) return null;
+    const predecessorLeaseClosed = custody.resolutionStatus === "FENCED" && custody.writerAuthority === "RELEASED" && custody.reason === "LEASE_RELEASED"
+      && custody.lease?.leaseId === predecessorJob.writerLeaseId
+      && custody.lease?.executionRunId === predecessorJob.executionRunId;
+    const currentSuccessorLeaseMatches = Boolean((input.job.status === "RUNNING" || TERMINAL.has(input.job.status)) && input.job.writerLeaseId && input.job.executionRunId
+      && custody.lease?.leaseId === input.job.writerLeaseId && custody.lease?.executionRunId === input.job.executionRunId
+      && ((custody.resolutionStatus === "ACTIVE" && custody.writerAuthority === "ACTIVE")
+        || (custody.resolutionStatus === "FENCED" && custody.writerAuthority === "RELEASED" && custody.reason === "LEASE_RELEASED")));
+    if (!predecessorLeaseClosed && !currentSuccessorLeaseMatches) return null;
+
+    const decision = evaluateGoalContinuationSuccessorAuthorizationV1({
+      authorization: rootAuthorization,
+      now: input.now,
+      existingSuccessorJobs: successorCount - 1,
+      approvedRelativePaths: approvedPaths,
+      requestedRelativePaths: requestedPaths,
+      requiredCapabilities: [...new Set(lineage.dispatchPlan.flatMap(lane => lane.requiredCapabilities))],
+      materialGate: lineage.dispatchPlan.some(lane => lane.materialGate),
+      predecessorLeaseStatus: "RELEASED",
+    });
+    return decision.state === "AUTHORIZED" ? rootIntentId : null;
+  } catch (error) {
+    // Preserve this explicit non-retryable compatibility reason across the
+    // successor verifier; do not disguise it as an identity mismatch.
+    if (error instanceof CloudDomainError && error.code === WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS) throw error;
+    return null;
+  }
+}
+
 /** Claim one pending job only for its exact active session, device, Intent and
  * current repository binding. The status update is a compare-and-set. */
 export async function claimPendingEngineeringExecutionJob(input: {
@@ -144,6 +369,7 @@ export async function claimPendingEngineeringExecutionJob(input: {
   workspaceId: string;
   sessionId: string;
   deviceId: string;
+  writerLeaseCustody?: WriterLeaseCustodyStore;
   now?: Date;
 }): Promise<Record<string, unknown> | null> {
   const now = input.now ?? new Date();
@@ -165,8 +391,7 @@ export async function claimPendingEngineeringExecutionJob(input: {
       || binding.sessionId !== session.id
       || binding.repositoryId !== session.repositoryId
       || binding.authorityRevision !== session.authorityRevision) return null;
-    await tx.$queryRaw`SELECT "id" FROM "EngineeringExecutionJob" WHERE "targetDeviceId" = ${input.deviceId}::uuid AND "intentId" = ${session.projectRef} AND "repositoryBindingId" = ${session.currentGoalRepoBindingId}::uuid AND "status" IN ('PENDING', 'CLAIMED') ORDER BY "createdAt" ASC LIMIT 1 FOR UPDATE SKIP LOCKED`;
-    const job = await tx.engineeringExecutionJob.findFirst({
+    let job = await tx.engineeringExecutionJob.findFirst({
       where: {
         organizationId: input.organizationId,
         workspaceId: input.workspaceId,
@@ -178,6 +403,70 @@ export async function claimPendingEngineeringExecutionJob(input: {
       orderBy: { createdAt: "asc" },
       include: { intentRevision: { select: { id: true, intentId: true, payload: true, payloadDigest: true } } },
     });
+    if (job) {
+      // Lock the exact row selected above. SKIP LOCKED may return no row if
+      // another claimant owns it; never substitute a different unlocked Job.
+      const locked = await tx.$queryRaw`SELECT "id" FROM "EngineeringExecutionJob" WHERE "id" = ${job.id}::uuid AND "organizationId" = ${input.organizationId}::uuid AND "workspaceId" = ${input.workspaceId}::uuid AND "targetDeviceId" = ${input.deviceId}::uuid AND "intentId" = ${session.projectRef} AND "repositoryBindingId" = ${session.currentGoalRepoBindingId}::uuid AND "status" IN ('PENDING', 'CLAIMED') FOR UPDATE SKIP LOCKED` as Array<{ id: string }>;
+      if (locked.length !== 1 || locked[0]?.id !== job.id) return null;
+      job = await tx.engineeringExecutionJob.findFirst({
+        where: { id: job.id, organizationId: input.organizationId, workspaceId: input.workspaceId,
+          intentId: session.projectRef, targetDeviceId: input.deviceId,
+          repositoryBindingId: session.currentGoalRepoBindingId, status: { in: ["PENDING", "CLAIMED"] } },
+        include: { intentRevision: { select: { id: true, intentId: true, payload: true, payloadDigest: true } } },
+      });
+      if (!job || job.id !== locked[0].id) return null;
+    }
+    let successorRootIntentId: string | null = null;
+    if (!job && input.writerLeaseCustody && tx.engineeringExecutionJob?.findMany) {
+      const successorCandidates = await tx.engineeringExecutionJob.findMany({
+        where: {
+          organizationId: input.organizationId,
+          workspaceId: input.workspaceId,
+          goalId: binding.goalId,
+          goalVersionId: binding.goalVersionId,
+          intentId: { not: session.projectRef },
+          targetDeviceId: input.deviceId,
+          repositoryBindingId: session.currentGoalRepoBindingId,
+          status: { in: ["PENDING", "CLAIMED"] },
+        },
+        orderBy: { createdAt: "asc" },
+        take: 64,
+        include: { intentRevision: { select: { id: true, intentId: true, payload: true, payloadDigest: true } } },
+      });
+      for (const selected of successorCandidates) {
+        const locked = await tx.$queryRaw`SELECT "id" FROM "EngineeringExecutionJob" WHERE "id" = ${selected.id}::uuid AND "organizationId" = ${input.organizationId}::uuid AND "workspaceId" = ${input.workspaceId}::uuid AND "goalId" = ${binding.goalId}::uuid AND "goalVersionId" = ${binding.goalVersionId}::uuid AND "targetDeviceId" = ${input.deviceId}::uuid AND "intentId" <> ${session.projectRef} AND "repositoryBindingId" = ${session.currentGoalRepoBindingId}::uuid AND "status" IN ('PENDING', 'CLAIMED') FOR UPDATE SKIP LOCKED` as Array<{ id: string }>;
+        if (locked.length !== 1 || locked[0]?.id !== selected.id) continue;
+        const candidate = await tx.engineeringExecutionJob.findFirst({
+          where: { id: selected.id, organizationId: input.organizationId, workspaceId: input.workspaceId,
+            goalId: binding.goalId, goalVersionId: binding.goalVersionId, intentId: { not: session.projectRef },
+            targetDeviceId: input.deviceId, repositoryBindingId: session.currentGoalRepoBindingId,
+            status: { in: ["PENDING", "CLAIMED"] } },
+          include: { intentRevision: { select: { id: true, intentId: true, payload: true, payloadDigest: true } } },
+        });
+        if (!candidate || candidate.id !== locked[0].id) continue;
+        if (candidate.repositoryId !== binding.repositoryId || candidate.goalId !== binding.goalId
+          || candidate.goalVersionId !== binding.goalVersionId || !candidate.intentRevision
+          || candidate.intentRevision.id !== candidate.intentRevisionId || candidate.intentRevision.intentId !== candidate.intentId) continue;
+        const verifiedRoot = await verifyGoalContinuationSuccessorJobLineageV1({
+          tx,
+          organizationId: input.organizationId,
+          workspaceId: input.workspaceId,
+          session,
+          binding,
+          job: candidate,
+          revision: candidate.intentRevision,
+          writerLeaseCustody: createWriterLeaseLedgerReaderInTransaction(rawTx),
+          now,
+        });
+        if (verifiedRoot === session.projectRef) {
+          const payload = parseEngineeringIntentByVersion(candidate.intentRevision.payload);
+          if (!isSuccessorWriterPlanRunnableByCompanion(payload)) return null;
+          job = candidate;
+          successorRootIntentId = verifiedRoot;
+          break;
+        }
+      }
+    }
     if (!job) return null;
     if (job.repositoryId !== binding.repositoryId
       || job.goalId !== binding.goalId
@@ -195,13 +484,13 @@ export async function claimPendingEngineeringExecutionJob(input: {
     } catch {
       return null;
     }
-    if (job.status === "CLAIMED") return { ...job, requestedPaths: persistedRequestedPaths };
+    if (job.status === "CLAIMED") return { ...job, requestedPaths: persistedRequestedPaths, ...(successorRootIntentId ? { successorRootIntentId } : {}) };
     const claimed = await tx.engineeringExecutionJob.updateMany({
       where: { id: job.id, targetDeviceId: input.deviceId, status: "PENDING" },
       data: { status: "CLAIMED", claimedAt: now, updatedAt: now },
     });
     if (claimed.count !== 1) return null;
-    return { ...job, status: "CLAIMED", claimedAt: now, requestedPaths: persistedRequestedPaths };
+    return { ...job, status: "CLAIMED", claimedAt: now, requestedPaths: persistedRequestedPaths, ...(successorRootIntentId ? { successorRootIntentId } : {}) };
   }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
 }
 
@@ -221,23 +510,122 @@ export interface ExecutionJobAdmissionBindingInput {
   now: Date;
 }
 
+function requireAdmissionIntentRevision(revision: any, input: {
+  organizationId: string; workspaceId: string; intentId: string; revisionId?: string;
+}): ReturnType<typeof parseEngineeringIntentByVersion> {
+  if (!revision || revision.intentId !== input.intentId || revision.organizationId !== input.organizationId
+    || revision.workspaceId !== input.workspaceId || (input.revisionId !== undefined && revision.id !== input.revisionId)) {
+    fail("EXECUTION_JOB_INTENT_REVISION_MISMATCH", "the exact Intent revision is unavailable for Admission", 409);
+  }
+  let payload: ReturnType<typeof parseEngineeringIntentByVersion>;
+  try { payload = parseEngineeringIntentByVersion(revision.payload); }
+  catch { return fail("EXECUTION_JOB_INTENT_REVISION_MISMATCH", "the Intent revision payload is invalid", 409); }
+  if (payload.intentId !== input.intentId || payload.revisionIdentity.revisionId !== revision.id
+    || payload.revisionIdentity.revisionNumber !== revision.revisionNumber
+    || engineeringIntentDigest(payload) !== revision.payloadDigest) {
+    fail("EXECUTION_JOB_INTENT_REVISION_MISMATCH", "the Intent revision does not match its immutable payload digest", 409);
+  }
+  return payload;
+}
+
 /** Reserve the Job identity before the existing admission issues a lease or
  * executionRunId, so a second request cannot create a parallel Run. */
 export async function assertEngineeringExecutionJobAdmissionEligible(
   txValue: unknown,
-  input: Pick<ExecutionJobAdmissionBindingInput, "organizationId" | "workspaceId" | "intentId" | "goalId" | "repositoryBindingId" | "deviceId" | "requestId" | "requestDigest">,
+  input: Pick<ExecutionJobAdmissionBindingInput, "organizationId" | "workspaceId" | "intentId" | "goalId" | "repositoryBindingId" | "deviceId" | "requestId" | "requestDigest">
+    & { sessionId: string; writerLeaseCustody: Pick<WriterLeaseCustodyStore, "listEvents">; now: Date },
 ): Promise<void> {
   const tx = txValue as any;
-  if (!tx.engineeringExecutionJob?.findUnique) return;
+  const session = await tx.controlSession?.findUnique?.({ where: { id: input.sessionId } });
+  if (!session || session.status !== "ACTIVE" || session.organizationId !== input.organizationId || session.workspaceId !== input.workspaceId
+    || session.deviceId !== input.deviceId || session.currentGoalRepoBindingId !== input.repositoryBindingId) {
+    fail("EXECUTION_JOB_SESSION_MISMATCH", "the current Session no longer matches Admission", 409);
+  }
+  if (!tx.engineeringExecutionJob?.findUnique) {
+    fail("EXECUTION_JOB_PERSISTENCE_UNAVAILABLE", "authoritative Job readback is required for Admission", 503);
+  }
   await tx.$queryRaw`SELECT "id" FROM "EngineeringExecutionJob" WHERE "intentId" = ${input.intentId} AND "organizationId" = ${input.organizationId}::uuid AND "workspaceId" = ${input.workspaceId}::uuid FOR UPDATE`;
   const job = await tx.engineeringExecutionJob.findUnique({ where: { intentId: input.intentId } });
-  if (!job) return;
+  if (!job) {
+    // Legacy admission can exist without a Job, but a child Intent may never
+    // use that compatibility path to bypass successor lineage verification.
+    if (session?.projectRef && session.projectRef !== input.intentId) {
+      fail("EXECUTION_JOB_SUCCESSOR_LINEAGE_REJECTED", "a non-root Intent requires its exact authorized successor Job", 403);
+    }
+    if (!tx.engineeringIntent?.findUnique || !tx.engineeringIntentRevision?.findUnique) {
+      fail("EXECUTION_JOB_INTENT_REVISION_UNAVAILABLE", "the legacy admission Intent cannot be verified", 503);
+    }
+    await tx.$queryRaw`SELECT "id" FROM "EngineeringIntent" WHERE "id" = ${input.intentId} AND "organizationId" = ${input.organizationId}::uuid AND "workspaceId" = ${input.workspaceId}::uuid FOR UPDATE`;
+    const intent = await tx.engineeringIntent.findUnique({ where: { id: input.intentId } });
+    if (!intent || intent.id !== input.intentId || intent.organizationId !== input.organizationId || intent.workspaceId !== input.workspaceId
+      || intent.goalId !== input.goalId || intent.currentState !== "INTENT_READY" || !Number.isSafeInteger(intent.currentRevision)) {
+      fail("EXECUTION_JOB_INTENT_REVISION_MISMATCH", "the legacy admission Intent is not the current ready Goal Intent", 409);
+    }
+    const revision = await tx.engineeringIntentRevision.findUnique({ where: { intentId_revisionNumber: { intentId: input.intentId, revisionNumber: intent.currentRevision } } });
+    const payload = requireAdmissionIntentRevision(revision, input);
+    if (payload.revisionIdentity.revisionNumber !== intent.currentRevision) {
+      fail("EXECUTION_JOB_INTENT_REVISION_MISMATCH", "the legacy admission Intent revision is stale", 409);
+    }
+    if (payload.version === 3 && payload.successorV1) {
+      fail("EXECUTION_JOB_SUCCESSOR_LINEAGE_REJECTED", "a successor Intent requires its exact authorized Job", 403);
+    }
+    return;
+  }
   if (job.organizationId !== input.organizationId || job.workspaceId !== input.workspaceId || job.goalId !== input.goalId || job.repositoryBindingId !== input.repositoryBindingId || job.targetDeviceId !== input.deviceId) {
     fail("EXECUTION_JOB_ADMISSION_BINDING_MISMATCH", "the claimed job does not match the signed admission identity", 409);
   }
+  if (!tx.engineeringIntentRevision?.findUnique) {
+    fail("EXECUTION_JOB_INTENT_REVISION_UNAVAILABLE", "the admitted Job Intent revision cannot be verified", 503);
+  }
+  const revision = await tx.engineeringIntentRevision.findUnique({ where: { id: job.intentRevisionId } });
+  const payload = requireAdmissionIntentRevision(revision, { ...input, revisionId: job.intentRevisionId });
+  const isSuccessorIntent = payload.version === 3 && payload.successorV1 !== undefined;
+  if (isSuccessorIntent && !isSuccessorWriterPlanRunnableByCompanion(payload)) {
+    fail("SUCCESSOR_EXECUTION_PLAN_UNSUPPORTED", "the successor plan includes work outside the currently verified Companion Writer slice", 409);
+  }
   if (job.executionRunId !== null) {
-    if (job.status === "RUNNING" && job.repositoryObservationId === input.requestId && job.repositoryObservationDigest === input.requestDigest) return;
+    if (job.status === "RUNNING" && job.repositoryObservationId === input.requestId && job.repositoryObservationDigest === input.requestDigest) {
+      if (isSuccessorIntent) {
+        const binding = await tx.goalRepoBinding.findUnique({ where: { id: input.repositoryBindingId } });
+        const rootIntentId = await verifyGoalContinuationSuccessorJobLineageV1({ tx, organizationId: input.organizationId,
+          workspaceId: input.workspaceId, session, binding, job, revision, writerLeaseCustody: input.writerLeaseCustody, now: input.now });
+        if (rootIntentId !== session.projectRef) fail("EXECUTION_JOB_SUCCESSOR_LINEAGE_REJECTED", "the running successor Job no longer matches the authorized root Goal", 403);
+      }
+      return;
+    }
     fail("EXECUTION_JOB_RUN_REBIND_REJECTED", "an execution job already has its one Run identity", 409);
+  }
+  // The claim is bound to an immutable Intent revision. Recheck that it is
+  // still the current READY revision inside the Admission transaction so a
+  // stale Job cannot acquire a new Run/WriterLease after the Intent changes.
+  if (!tx.engineeringIntent?.findUnique || !tx.engineeringIntentRevision?.findUnique) {
+    fail("EXECUTION_JOB_INTENT_REVISION_UNAVAILABLE", "authoritative Intent revision readback is required for Admission", 503);
+  }
+  await tx.$queryRaw`SELECT "id" FROM "EngineeringIntent" WHERE "id" = ${job.intentId} AND "organizationId" = ${input.organizationId}::uuid AND "workspaceId" = ${input.workspaceId}::uuid FOR UPDATE`;
+  const intent = await tx.engineeringIntent.findUnique({ where: { id: job.intentId } });
+  if (!intent || intent.id !== input.intentId || intent.organizationId !== input.organizationId || intent.workspaceId !== input.workspaceId
+    || intent.goalId !== input.goalId || intent.currentState !== "INTENT_READY" || !revision
+    || revision.id !== job.intentRevisionId || revision.intentId !== job.intentId
+    || revision.organizationId !== input.organizationId || revision.workspaceId !== input.workspaceId
+    || revision.revisionNumber !== intent.currentRevision) {
+    fail("EXECUTION_JOB_INTENT_REVISION_MISMATCH", "the claimed Job must reference the current READY Intent revision", 409);
+  }
+  if (isSuccessorIntent || session.projectRef !== input.intentId) {
+    const binding = await tx.goalRepoBinding.findUnique({ where: { id: input.repositoryBindingId } });
+    const successorRootIntentId = await verifyGoalContinuationSuccessorJobLineageV1({
+      tx,
+      organizationId: input.organizationId,
+      workspaceId: input.workspaceId,
+      session,
+      binding,
+      job,
+      revision,
+      writerLeaseCustody: input.writerLeaseCustody,
+      now: input.now,
+    });
+    if (!successorRootIntentId || successorRootIntentId !== session.projectRef) {
+      fail("EXECUTION_JOB_SUCCESSOR_LINEAGE_REJECTED", "the claimed Intent is not authorized under this Session projectRef", 403);
+    }
   }
   if (job.status !== "CLAIMED") fail("EXECUTION_JOB_NOT_CLAIMED", "Execution Admission requires the target job to be claimed by its Desktop", 409);
 }
@@ -308,6 +696,10 @@ export async function persistEngineeringExecutionTerminalResult(input: {
   if (!DIGEST.test(result.changedPathsDigest) || !DIGEST.test(result.terminalProofDigest) || !HEAD.test(result.finalHead)
     || (result.candidateContentDigest !== undefined && !DIGEST.test(result.candidateContentDigest))) fail("EXECUTION_JOB_TERMINAL_PROOF_INVALID", "the terminal result does not contain valid proof digests and final HEAD", 400);
   if (result.changedPaths && result.changedPaths.some(path => typeof path !== "string" || path.length < 1 || path.length > 512 || path.startsWith("/") || path.split("/").some(part => part === ".." || part === "."))) fail("EXECUTION_JOB_TERMINAL_PROOF_INVALID", "changed paths are invalid", 400);
+  if (result.changedPaths !== undefined
+    && computePayloadDigest({ changedPaths: [...result.changedPaths].sort() }) !== result.changedPathsDigest) {
+    fail("EXECUTION_JOB_TERMINAL_PROOF_INVALID", "changed paths do not match their terminal digest", 400);
+  }
 
   const scope = { organizationId: result.organizationId, workspaceId: result.workspaceId, repositoryBindingId: result.repositoryBindingId };
   const events = await input.writerLeaseCustody.listEvents(scope);
@@ -360,7 +752,10 @@ export async function persistEngineeringExecutionTerminalResult(input: {
       failureReason: result.failureReason,
       terminalProofDigest: result.terminalProofDigest,
       ...(result.candidateContentDigest !== undefined ? { candidateContentDigest: result.candidateContentDigest.toLowerCase() } : {}),
-      evidenceReference: `writer-lease-terminal:${result.writerLeaseId}:${result.terminalProofDigest}`,
+      // The durable Job constraint reserves this reference namespace for the
+      // terminal/release proof pair; terminalAt may be recorded before the
+      // later release event, but the identity remains stable across both.
+      evidenceReference: `writer-lease-release:${result.writerLeaseId}:${result.terminalProofDigest}`,
       terminalAt: terminalAt.toISOString(),
     };
     if (job.terminalResult !== null) {
@@ -370,7 +765,7 @@ export async function persistEngineeringExecutionTerminalResult(input: {
     if (job.status !== "RUNNING" || !TERMINAL.has(result.status)) fail("EXECUTION_JOB_TERMINAL_STATE_INVALID", "only the active Run may receive its first terminal result", 409);
     if (terminalAt.getTime() < new Date(job.startedAt).getTime() || terminalAt.getTime() > (input.now ?? new Date()).getTime()) fail("EXECUTION_JOB_TERMINAL_PROOF_INVALID", "terminalAt is outside the admitted execution interval", 409);
     const updated = await tx.engineeringExecutionJob.updateMany({
-      where: { id: job.id, executionRunId: result.executionRunId, writerLeaseId: result.writerLeaseId, status: "RUNNING", terminalResult: null },
+      where: { id: job.id, executionRunId: result.executionRunId, writerLeaseId: result.writerLeaseId, status: "RUNNING", terminalResult: { equals: Prisma.DbNull } },
       data: { status: result.status, terminalAt, terminalResult, updatedAt: input.now ?? new Date() },
     });
     if (updated.count !== 1) fail("EXECUTION_JOB_TERMINAL_RESULT_CONFLICT", "the Job changed before the terminal result could be stored", 409);

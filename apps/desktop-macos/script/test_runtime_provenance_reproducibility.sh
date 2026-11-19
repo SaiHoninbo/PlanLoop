@@ -38,6 +38,12 @@ base_digest="$(snapshot_content_digest "$MCP_SNAPSHOT")"
 fixture="$TEMP_ROOT/closure-fixture"
 mkdir -p "$fixture"
 rsync -a "$MCP_SNAPSHOT/" "$fixture/"
+printf '%s\n' 'AppleDouble metadata fixture' > "$fixture/components/planloop-mcp/._runtime-metadata"
+[[ "$(snapshot_content_digest "$fixture")" == "$base_digest" ]] || {
+  echo "Runtime source digest changed when an untracked AppleDouble sidecar was added." >&2
+  exit 1
+}
+echo "Runtime AppleDouble sidecar exclusion: PASS"
 mkdir -p "$fixture/apps/cloud/src" "$fixture/docs/gpl-ma"
 printf '%s\n' 'unrelated fixture bytes do not belong to the runtime closure' > "$fixture/apps/cloud/src/ignored.txt"
 printf '%s\n' 'unrelated documentation bytes do not belong to the runtime closure' > "$fixture/docs/gpl-ma/ignored.txt"
@@ -56,6 +62,12 @@ base_companion_digest="$(companion_source_digest "$MCP_SNAPSHOT")"
 companion_fixture="$TEMP_ROOT/companion-closure-fixture"
 mkdir -p "$companion_fixture"
 rsync -a "$MCP_SNAPSHOT/" "$companion_fixture/"
+printf '%s\n' 'AppleDouble metadata fixture' > "$companion_fixture/runtimes/codex-companion/._companion-metadata"
+[[ "$(companion_source_digest "$companion_fixture")" == "$base_companion_digest" ]] || {
+  echo "Companion source digest changed when an untracked AppleDouble sidecar was added." >&2
+  exit 1
+}
+echo "Companion AppleDouble sidecar exclusion: PASS"
 mkdir -p "$companion_fixture/apps/cloud/src"
 printf '%s\n' 'unrelated fixture bytes do not belong to the Companion closure' > "$companion_fixture/apps/cloud/src/ignored.txt"
 [[ "$(companion_source_digest "$companion_fixture")" == "$base_companion_digest" ]] || {

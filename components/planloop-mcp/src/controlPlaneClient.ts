@@ -529,7 +529,7 @@ export class HttpControlPlaneClient implements ControlPlaneClient {
       }
       const unavailable = controller.signal.aborted
         ? new ControlledAuthorityError("CONTROL_PLANE_TIMEOUT", "Engineering work status request timed out.", 503)
-        : new ControlledAuthorityError("ENGINEERING_WORK_STATUS_UNAVAILABLE", "Engineering work status is unavailable.", 503);
+        : new ControlledAuthorityError("ENGINEERING_WORK_STATUS_TRANSPORT_UNAVAILABLE", "The Cloud work-status request could not reach a response.", 503);
       traceContext?.channel.write({ request_id: traceContext.requestId, stage: "engineering.work-status.result", http_status: null, error_code: unavailable.code, elapsed_ms: Date.now() - startedAt, readback_valid: false });
       throw unavailable;
     } finally { clearTimeout(timeout); }

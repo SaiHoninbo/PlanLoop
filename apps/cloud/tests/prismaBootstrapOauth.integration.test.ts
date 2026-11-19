@@ -1,4 +1,5 @@
-import { PrismaClient } from "@prisma/client";
+import type { PrismaClient } from "@prisma/client";
+import { freshPrismaTestDatabase } from "./helpers/freshPrismaTestDatabase.js";
 import { createHash } from "node:crypto";
 import { exportJWK, generateKeyPair, SignJWT, type JWK } from "jose";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -38,12 +39,7 @@ const trustRoot = {
 };
 
 run("bootstrap OAuth durable transaction integration", () => {
-  // Vitest still evaluates a skipped suite's registration callback while
-  // collecting tests. Do not construct Prisma with an undefined datasource
-  // in the no-database run; the suite remains genuinely skipped at runtime.
-  const prisma = process.env.TEST_DATABASE_URL
-    ? new PrismaClient({ datasources: { db: { url: process.env.TEST_DATABASE_URL } } })
-    : null;
+  let prisma: PrismaClient | undefined;
   const runtime = (operationId: string, overrides: { fetchImpl?: typeof fetch; jwks?: JWK[] } = {}): BootstrapOauthRuntime => ({
     config: {
       enabled: true,
@@ -70,7 +66,10 @@ run("bootstrap OAuth durable transaction integration", () => {
     return builder.sign(privateKey);
   };
 
-  beforeAll(async () => { await expect(prisma!.bootstrapOidcTransaction.count()).resolves.toBe(0); });
+  beforeAll(async () => {
+    prisma = await freshPrismaTestDatabase(process.env.TEST_DATABASE_URL!);
+    await expect(prisma.bootstrapOidcTransaction.count()).resolves.toBe(0);
+  }, 25_000);
   afterAll(async () => { await prisma?.$disconnect(); });
 
   it("persists state/challenge bindings without plaintext verifier material", async () => {

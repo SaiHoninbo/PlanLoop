@@ -26,8 +26,11 @@ def command(*args):
 
 
 def sha(path):
-    with open(path, "rb") as handle:
-        return hashlib.file_digest(handle, "sha256").hexdigest()
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def dependencies(path):
@@ -101,6 +104,13 @@ def manifests(contents):
     })
 
 
+def macos_version_tuple(value):
+    if not re.fullmatch(r"\d+\.\d+(?:\.\d+)?", value):
+        raise ValueError("invalid macOS version: " + value)
+    parts = tuple(map(int, value.split(".")))
+    return parts + (0,) * (3 - len(parts))
+
+
 def minimum_macos(load_commands):
     values = []
     active = None
@@ -114,10 +124,10 @@ def minimum_macos(load_commands):
             values.append(stripped.removeprefix("version "))
     if not values or any(not re.fullmatch(r"\d+\.\d+(?:\.\d+)?", value) for value in values):
         raise ValueError("minimum macOS not proven")
-    return max(values, key=lambda value: tuple(map(int, value.split("."))))
+    return max(values, key=macos_version_tuple)
 
 
-def verify(contents):
+def verify(contents, *, maximum_macos=None):
     contents = contents.resolve()
     runtime = contents / RUNTIME
     manifest = json.loads((runtime / "verifier-runtime-manifest.json").read_bytes())
@@ -156,13 +166,16 @@ def verify(contents):
             if actual.parent != libs or actual.name not in names: raise ValueError("load dependency escapes closure")
         if any(not value.startswith("@loader_path") for value in rpaths(path)):
             raise ValueError("external runtime search path")
+    minimum = max(minimums, key=macos_version_tuple)
+    if maximum_macos is not None and macos_version_tuple(minimum) > macos_version_tuple(maximum_macos):
+        raise ValueError(f"Verifier runtime requires macOS {minimum}; Desktop supports macOS {maximum_macos} and later")
     version = subprocess.check_output([str(contents / QEMU), "--version"], env={"LC_ALL": "C", "LANG": "C"}, text=True)
     return {"manifest": manifest, "libraryCount": len(names), "privateLibraryBytes": sum((libs / name).stat().st_size for name in names),
             "qemuBytes": (contents / QEMU).stat().st_size,
             "kernelBytes": paths["guestKernelSha256"].stat().st_size,
             "initrdBytes": paths["guestInitrdSha256"].stat().st_size,
             "qemuVersion": version.splitlines()[0],
-            "minimumMacOS": max(minimums, key=lambda value: tuple(map(int, value.split(".")))) if minimums else "NOT_PROVEN"}
+            "minimumMacOS": minimum}
 
 
 def stage(qemu, guest, contents):
@@ -215,10 +228,9 @@ def stage(qemu, guest, contents):
     return provenance["verification"]
 
 
-def copy_presealed(source, contents):
-    # Existing product packaging caller reuses a reviewed closure; it does not
-    # discover Homebrew or build artifacts at application startup.
-    verify(source)
+def copy_presealed(source, contents, *, maximum_macos=None):
+    # Validate the complete closure and its deployment floor before copying.
+    verify(source, maximum_macos=maximum_macos)
     for relative in ["Helpers/PlanLoopVerifier", LIBRARIES, RUNTIME + "/verifier"]:
         destination = contents / relative
         if destination.exists(): shutil.rmtree(destination)
@@ -226,7 +238,7 @@ def copy_presealed(source, contents):
         shutil.copytree(source / relative, destination)
     for relative in ["verifier-runtime-manifest.json", "verifier-build-provenance.json"]:
         shutil.copyfile(source / RUNTIME / relative, contents / RUNTIME / relative)
-    return verify(contents)
+    return verify(contents, maximum_macos=maximum_macos)
 
 
 if __name__ == "__main__":
@@ -236,10 +248,15 @@ if __name__ == "__main__":
     parser.add_argument("--guest", type=Path)
     parser.add_argument("--presealed-contents", type=Path)
     parser.add_argument("--verify-only", action="store_true")
+    parser.add_argument("--maximum-macos", help="Maximum deployment floor for a presealed or verified closure")
     args = parser.parse_args()
     contents = args.contents.resolve()
-    if args.verify_only: result = verify(contents)
-    elif args.presealed_contents: result = copy_presealed(args.presealed_contents.resolve(), contents)
-    elif args.qemu and args.guest: result = stage(args.qemu, args.guest, contents)
-    else: parser.error("provide presealed contents or exact qemu and guest artifacts")
+    if args.verify_only:
+        result = verify(contents, maximum_macos=args.maximum_macos)
+    elif args.presealed_contents:
+        result = copy_presealed(args.presealed_contents.resolve(), contents, maximum_macos=args.maximum_macos)
+    elif args.qemu and args.guest and args.maximum_macos is None:
+        result = stage(args.qemu, args.guest, contents)
+    else:
+        parser.error("provide presealed contents, --verify-only, or exact qemu and guest artifacts without --maximum-macos")
     print(json.dumps(result, sort_keys=True))

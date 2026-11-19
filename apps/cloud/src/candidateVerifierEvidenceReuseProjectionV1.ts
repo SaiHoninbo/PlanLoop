@@ -1,8 +1,15 @@
+import { createHash } from "node:crypto";
 import {
   CANDIDATE_INTEGRITY_EVIDENCE_CLASS_V1,
   CANDIDATE_INTEGRITY_SCOPE_V1,
   CANDIDATE_INTEGRITY_VERIFIER_V1,
+  canonicalJson,
+  candidateIntegrityEvidenceRequestDigestV1,
+  parseCandidateVerifierPostWriteGoalCoverageReadbackV1,
   parseCandidateIntegrityEvidenceEnvelopeV1,
+  type CandidateVerifierPostWriteGoalCoverageReadbackV1,
+  type CandidateIntegrityRunEvidenceReadbackV1,
+  type CandidateIntegrityRunEvidenceV1,
   type CandidateIntegrityRuntimeIdentityV1,
 } from "@planloop/shared-contracts";
 import type { GoalClaimGraphReadback } from "./claimEvidenceService.js";
@@ -61,6 +68,218 @@ const BINDING_FIELDS = [
   "writerEpoch", "writerFencingToken", "baselineCommit", "terminalProofDigest", "changedPathsDigest",
   "candidateContentDigest", "contractDigest",
 ] as const;
+
+function runEvidenceScope(authority: CandidateVerifierEvidenceReuseAuthorityV1): CandidateIntegrityRunEvidenceReadbackV1["scope"] {
+  return {
+    organizationId: authority.organizationId,
+    workspaceId: authority.workspaceId,
+    sessionId: authority.sessionId,
+    goalId: authority.goalId,
+    goalVersionId: authority.goalVersionId,
+    repositoryId: authority.repositoryId,
+    repositoryBindingId: authority.repositoryBindingId,
+    authorityRevision: authority.authorityRevision,
+    jobId: authority.jobId,
+    executionRunId: authority.executionRunId,
+  };
+}
+
+function postWriteCoverageScope(authority: CandidateVerifierEvidenceReuseAuthorityV1): CandidateVerifierPostWriteGoalCoverageReadbackV1["scope"] {
+  return {
+    organizationId: authority.organizationId,
+    workspaceId: authority.workspaceId,
+    sessionId: authority.sessionId,
+    membershipId: authority.membershipId,
+    deviceId: authority.deviceId,
+    goalId: authority.goalId,
+    goalVersionId: authority.goalVersionId,
+    repositoryId: authority.repositoryId,
+    repositoryBindingId: authority.repositoryBindingId,
+    authorityRevision: authority.authorityRevision,
+    jobId: authority.jobId,
+    executionRunId: authority.executionRunId,
+    writerLeaseId: authority.writerLeaseId,
+    writerEpoch: authority.writerEpoch,
+    writerFencingToken: authority.writerFencingToken,
+    terminalProofDigest: authority.terminalProofDigest,
+    candidateContentDigest: authority.candidateContentDigest,
+  };
+}
+
+export function unprovenCandidateVerifierPostWriteGoalCoverageReadbackV1(
+  authority: CandidateVerifierEvidenceReuseAuthorityV1,
+  now = Date.now(),
+): CandidateVerifierPostWriteGoalCoverageReadbackV1 {
+  return parseCandidateVerifierPostWriteGoalCoverageReadbackV1({
+    schemaVersion: 1,
+    state: "NOT_PROVEN",
+    scope: postWriteCoverageScope(authority),
+    goalVersionDigest: authority.contractDigest.toLowerCase(),
+    semanticRevision: null,
+    readbackAt: Number.isFinite(now) ? new Date(now).toISOString() : new Date(0).toISOString(),
+    sourceSnapshotDigest: null,
+    coverage: null,
+  });
+}
+
+/** Exact post-write Goal coverage from the same transactionally scoped Cloud
+ * Claim Graph read used by the candidate-verifier authority endpoint. */
+export function projectCandidateVerifierPostWriteGoalCoverageReadbackV1(
+  authority: CandidateVerifierEvidenceReuseAuthorityV1,
+  graph: GoalClaimGraphReadback,
+  now = Date.now(),
+): CandidateVerifierPostWriteGoalCoverageReadbackV1 {
+  const scope = postWriteCoverageScope(authority);
+  const goalCoverage = graph.goalClaimCoverage;
+  if (!Number.isFinite(now) || graph.goalId !== authority.goalId
+    || goalCoverage.state !== "PROJECTED"
+    || goalCoverage.goalVersionId !== authority.goalVersionId
+    || goalCoverage.goalVersionDigest !== authority.contractDigest.toLowerCase()
+    || !Number.isSafeInteger(goalCoverage.semanticRevision)
+    || !goalCoverage.projection) return unprovenCandidateVerifierPostWriteGoalCoverageReadbackV1(authority, now);
+  const semanticRevision = goalCoverage.semanticRevision!;
+  const goalVersionDigest = authority.contractDigest.toLowerCase();
+  const snapshot = { scope, goalVersionDigest, semanticRevision, coverage: goalCoverage.projection };
+  return parseCandidateVerifierPostWriteGoalCoverageReadbackV1({
+    schemaVersion: 1,
+    state: "PROJECTED",
+    scope,
+    goalVersionDigest,
+    semanticRevision,
+    readbackAt: new Date(now).toISOString(),
+    sourceSnapshotDigest: createHash("sha256").update(canonicalJson(snapshot), "utf8").digest("hex"),
+    coverage: goalCoverage.projection,
+  });
+}
+
+export function unprovenCandidateIntegrityRunEvidenceReadbackV1(
+  authority: CandidateVerifierEvidenceReuseAuthorityV1,
+  now = Date.now(),
+): CandidateIntegrityRunEvidenceReadbackV1 {
+  return {
+    schemaVersion: 1,
+    state: "NOT_PROVEN",
+    scope: runEvidenceScope(authority),
+    readbackAt: Number.isFinite(now) ? new Date(now).toISOString() : new Date(0).toISOString(),
+    sourceSnapshotDigest: null,
+    candidateIntegrityEvidenceCount: null,
+    matchingRunEvidenceCount: null,
+    producerCompletion: "NOT_PROVEN",
+    attemptAttribution: "NOT_PROVEN",
+    evidence: [],
+  };
+}
+
+/**
+ * Run-level Candidate Integrity readback over the Cloud's complete Goal
+ * EvidenceItem snapshot. A positive event is returned only when the existing
+ * producer proof and current Run applicability checks both succeed. This does
+ * not claim Continuation Lane/Attempt attribution or producer completion.
+ */
+export function projectCandidateIntegrityRunEvidenceReadbackV1(
+  authority: CandidateVerifierEvidenceReuseAuthorityV1,
+  graph: GoalClaimGraphReadback,
+  now = Date.now(),
+): CandidateIntegrityRunEvidenceReadbackV1 {
+  const unavailable = () => unprovenCandidateIntegrityRunEvidenceReadbackV1(authority, now);
+  try {
+    if (!Number.isFinite(now) || authority.contractSchemaVersion !== 2
+      || graph.goalId !== authority.goalId
+      || graph.goalClaimCoverage.state !== "PROJECTED"
+      || graph.goalClaimCoverage.goalVersionId !== authority.goalVersionId
+      || graph.goalClaimCoverage.goalVersionDigest !== authority.contractDigest.toLowerCase()
+      || !Array.isArray(graph.evidenceItems) || !Array.isArray(graph.evidenceDependencyApplicability)
+      || !Array.isArray(authority.proofObligationBindings) || !Array.isArray(authority.verificationCriteria)) return unavailable();
+
+    const candidateRows = graph.evidenceItems.filter(row => row.evidenceClass === CANDIDATE_INTEGRITY_EVIDENCE_CLASS_V1);
+    const applicabilityByEvidenceId = new Map<string, Array<(typeof graph.evidenceDependencyApplicability)[number]>>();
+    for (const applicability of graph.evidenceDependencyApplicability) {
+      const rows = applicabilityByEvidenceId.get(applicability.evidenceId) ?? [];
+      rows.push(applicability);
+      applicabilityByEvidenceId.set(applicability.evidenceId, rows);
+    }
+    const bindings = new Map(authority.proofObligationBindings.map(binding => [binding.obligationId, binding]));
+    const evidence: CandidateIntegrityRunEvidenceV1[] = [];
+    const snapshotRows: Array<Record<string, unknown>> = [];
+    const seenEvidenceIds = new Set<string>();
+    const seenRequestIds = new Set<string>();
+    let matchingRunEvidenceCount = 0;
+    for (const row of candidateRows) {
+      const applicabilityRows = applicabilityByEvidenceId.get(row.id) ?? [];
+      if (applicabilityRows.length !== 1 || !/^[a-f0-9]{64}$/i.test(applicabilityRows[0]?.contentDigest ?? "")
+        || typeof row.sourceRef !== "string" || row.sourceRef.length === 0
+        || typeof row.payloadDigest !== "string" || !/^[a-f0-9]{64}$/i.test(row.payloadDigest)) return unavailable();
+      const proof = parseCandidateIntegrityEvidenceEnvelopeV1(row.provenance.proof);
+      const facts = proof.facts;
+      snapshotRows.push({ evidenceId: row.id, payloadDigest: row.payloadDigest, cloudAcceptedAt: new Date(row.observedAt).toISOString(), sourceRef: row.sourceRef,
+        applicabilityDigest: applicabilityRows[0].contentDigest });
+      if (facts.jobId !== authority.jobId || facts.executionRunId !== authority.executionRunId) continue;
+      matchingRunEvidenceCount += 1;
+      if (BINDING_FIELDS.some(key => facts[key] !== authority[key])
+        || candidateIntegrityEvidenceRequestDigestV1(facts) !== row.payloadDigest) return unavailable();
+      if (seenEvidenceIds.has(row.id) || seenRequestIds.has(facts.requestId)) return unavailable();
+      seenEvidenceIds.add(row.id);
+      seenRequestIds.add(facts.requestId);
+      const binding = bindings.get(facts.obligationId);
+      const criterion = authority.verificationCriteria.find(item => item.criterionId === facts.obligationId);
+      const applicability = applicabilityRows[0];
+      if (!binding || binding.claimId !== facts.claimId || binding.semanticScope !== CANDIDATE_INTEGRITY_SCOPE_V1
+        || !criterion || criterion.verification.verifierId !== facts.verifierId
+        || criterion.verification.verifierVersion !== facts.verifierVersion
+        || criterion.verification.verifierPolicyVersion !== facts.verifierPolicyVersion
+        || applicability.applicability === "NOT_PROVEN") return unavailable();
+      const freshnessExpiresAt = row.freshnessExpiresAt ? new Date(row.freshnessExpiresAt).toISOString() : "";
+      if (!freshnessExpiresAt) return unavailable();
+      if (applicability.applicability === "REUSABLE" && !applicability.attestation) return unavailable();
+      const freshnessExpired = Date.parse(freshnessExpiresAt) <= now;
+      evidence.push(Object.freeze({
+        evidenceId: row.id,
+        requestId: facts.requestId,
+        laneId: `verifier:${facts.obligationId}`,
+        obligationId: facts.obligationId,
+        claimId: facts.claimId,
+        verifierId: facts.verifierId,
+        verifierVersion: facts.verifierVersion,
+        verifierPolicyVersion: facts.verifierPolicyVersion,
+        candidateContentDigest: facts.candidateContentDigest,
+        payloadDigest: row.payloadDigest,
+        eventStartedAt: facts.startedAt,
+        eventCompletedAt: facts.completedAt,
+        cloudAcceptedAt: new Date(row.observedAt).toISOString(),
+        readbackAt: new Date(now).toISOString(),
+        sourceRef: row.sourceRef,
+        freshnessExpiresAt,
+        applicability: freshnessExpired ? "STALE" : applicability.applicability,
+        applicabilityReasons: Object.freeze(freshnessExpired
+          ? [...new Set([...applicability.reasons, "CANDIDATE_INTEGRITY_EVIDENCE_EXPIRED"])]
+          : [...applicability.reasons]),
+        applicabilityDigest: applicability.contentDigest,
+        attemptAttribution: "NOT_PROVEN",
+      }));
+    }
+    const sourceSnapshotDigest = createHash("sha256").update(canonicalJson({
+      contractVersion: 1,
+      scope: runEvidenceScope(authority),
+      goalVersionDigest: graph.goalClaimCoverage.goalVersionDigest,
+      semanticRevision: graph.goalClaimCoverage.semanticRevision,
+      candidateRows: snapshotRows.sort((a, b) => String(a.evidenceId).localeCompare(String(b.evidenceId))),
+    }), "utf8").digest("hex");
+    return {
+      schemaVersion: 1,
+      state: "PROVEN_COMPLETE",
+      scope: runEvidenceScope(authority),
+      readbackAt: new Date(now).toISOString(),
+      sourceSnapshotDigest,
+      candidateIntegrityEvidenceCount: candidateRows.length,
+      matchingRunEvidenceCount,
+      producerCompletion: "NOT_PROVEN",
+      attemptAttribution: "NOT_PROVEN",
+      evidence: Object.freeze(evidence),
+    };
+  } catch {
+    return unavailable();
+  }
+}
 
 export function projectReusableCandidateIntegrityEvidenceV1(
   authority: CandidateVerifierEvidenceReuseAuthorityV1,

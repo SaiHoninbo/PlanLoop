@@ -1,19 +1,52 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import os from "node:os";
+import path from "node:path";
+import { computePayloadDigest } from "@planloop/shared-contracts";
 import {
+  CodexExecutionHost,
+  FailClosedAdmission,
+  FileExecutionRunRecoveryStoreV1,
+  executionRunRecoveryRequestedPathsDigestV1,
   ManagedExecutionWorkspaceLifecycle,
   type IsolatedWorkspace,
   type IsolatedWorkspaceProvider,
   type ManagedExecutionAuthorityPort,
   type ManagedExecutionRunBinding,
+  type CodexAppServerTransport,
+  type JsonRpcMessage,
+  type ExecutionRunRecoveryIdentityV1,
+  type ExecutionRunRecoveryRecordV1,
+  type ExecutorProcessIdentityV1,
 } from "../src/index.js";
 
-const expectedHead = "head-managed";
+const expectedHead = "a".repeat(40);
+const recoveryWorkspacePathDigest = "f".repeat(64);
 const admitted: IsolatedWorkspace = {
   path: "/tmp/managed-workspace",
   canonicalPath: "/repo/canonical",
   baselineHead: expectedHead,
 };
+
+function localProcessIdentity(): import("../src/localProcessRecoverySafety.js").LocalExecutorProcessIdentityV1 {
+  const payload = {
+    schemaVersion: 1 as const,
+    pid: 1234,
+    processGroupId: 1234,
+    leaderStartTime: "Sat Nov 14 00:00:00 2026",
+    hostBootId: "boot-id-1",
+    workspacePathDigest: recoveryWorkspacePathDigest,
+    observedAt: new Date().toISOString(),
+  };
+  return {
+    ...payload,
+    identityDigest: createHash("sha256").update(JSON.stringify([
+      payload.schemaVersion, payload.pid, payload.processGroupId, payload.leaderStartTime,
+      payload.hostBootId, payload.workspacePathDigest, payload.observedAt,
+    ])).digest("hex"),
+  };
+}
 
 const runBinding: ManagedExecutionRunBinding = {
   goalVersionId: "goal-managed",
@@ -96,6 +129,585 @@ test("managed lifecycle proves binding and active custody before invoking the ca
     `readChangedPathSnapshots:${admitted.canonicalPath}`,
     `dispose:${admitted.path}`,
   ]);
+});
+
+test("managed lifecycle reattaches an exact retained Run/worktree/Thread only after Supervisor safety readback", async () => {
+  const directory = await import("node:fs/promises").then(fs => fs.mkdtemp(path.join(os.tmpdir(), "planloop-recovery-lifecycle-")));
+  try {
+    const store = new FileExecutionRunRecoveryStoreV1(directory);
+    const scopeDigest = "c".repeat(64);
+    const recoveryIdentity: ExecutionRunRecoveryIdentityV1 = {
+      goalId: "goal-1",
+      goalVersionId: "goal-managed",
+      jobId: "job-1",
+      executionRunId: "run-1",
+      repositoryId: "repo-1",
+      repositoryBindingId: "repo-managed",
+      deviceId: "device-1",
+      sessionId: "session-1",
+      authorityRevision: 3,
+      leaseId: "lease-managed",
+      leaseEpoch: 1,
+      fencingToken: 1,
+      expectedHead,
+      scopeDigest,
+      allowedPathsDigest: computePayloadDigest(["src/file.ts"]),
+      requestedPaths: ["src/file.ts"],
+      requestedPathsDigest: executionRunRecoveryRequestedPathsDigestV1(["src/file.ts"]),
+    };
+    const executor: ExecutorProcessIdentityV1 = {
+      contractVersion: 1,
+      pid: 1234,
+      processGroupId: 1234,
+      processStartIdentityDigest: "a".repeat(64),
+      processGroupIdentityDigest: "b".repeat(64),
+      hostBootId: "boot-1",
+      supervisorId: "supervisor-1",
+      attestationDigest: "d".repeat(64),
+      observedAt: new Date().toISOString(),
+    };
+    const localProcess = localProcessIdentity();
+    let changedPaths: readonly string[] = [];
+    const worktree = provider({
+      async createNamed(head, branchRef) { return { ...admitted, baselineHead: head, branchRef }; },
+      async resumeNamed(savedPath, head, branchRef) {
+        worktree.calls.push(`resumeNamed:${savedPath}:${branchRef}`);
+        return { ...admitted, path: savedPath, baselineHead: head, branchRef };
+      },
+      async readChangedPaths(path) { return path === admitted.canonicalPath ? [] : changedPaths; },
+      async readBranch() { return "main"; },
+      async readWorktreeStatusDigest() { return "e".repeat(64); },
+      async readWorkspaceIdentity() { return { pathDigest: recoveryWorkspacePathDigest, device: "1", inode: "2" }; },
+    });
+    const binding: ManagedExecutionRunBinding = {
+      ...runBinding,
+      engineeringExecutionJobId: "job-1",
+      execution: { ...runBinding.execution, executionRunId: "run-1" },
+      branchRef: "main",
+      recoveryIdentity,
+      writerLeaseScope: {
+        executionRunId: "run-1",
+        leaseId: runBinding.execution.leaseId,
+        repositoryBindingId: runBinding.repositoryBindingId,
+        expectedHead,
+        scopeDigest,
+        allowedRelativePaths: ["src/file.ts"],
+      },
+    };
+    const lifecycle = new ManagedExecutionWorkspaceLifecycle({
+      provider: worktree,
+      authority: authority(),
+      recoveryStore: store,
+      recoverySafetyVerifier: async saved => saved.process?.processGroupIdentityDigest === executor.processGroupIdentityDigest
+        && saved.localProcess?.identityDigest === localProcess.identityDigest
+        ? "SAFE_TO_RESUME"
+        : "NOT_PROVEN",
+    });
+
+    await lifecycle.run(binding, async context => {
+      assert.equal(context.resumedFromRecovery, false);
+      const record = await context.recoveryStore!.write({
+        ...context.recoveryRecord!,
+        revision: context.recoveryRecord!.revision + 1,
+        phase: "THREAD_STARTING",
+        threadId: "thread-run-1",
+        process: executor,
+        localProcess,
+        updatedAt: new Date().toISOString(),
+      });
+      const startingTurn = await context.recoveryStore!.write({
+        ...record,
+        revision: record.revision + 1,
+        phase: "TURN_STARTING",
+        updatedAt: new Date().toISOString(),
+      });
+      const activeTurn = await context.recoveryStore!.write({
+        ...startingTurn,
+        revision: startingTurn.revision + 1,
+        phase: "TURN_ACTIVE",
+        turnId: "turn-run-1",
+        updatedAt: new Date().toISOString(),
+      });
+      await context.recoveryStore!.write({
+        ...activeTurn,
+        revision: activeTurn.revision + 1,
+        phase: "TURN_INTERRUPTED",
+        updatedAt: new Date().toISOString(),
+      });
+      assert.equal(record.identity.executionRunId, "run-1");
+      changedPaths = ["src/file.ts"];
+    });
+
+    await lifecycle.run(binding, async context => {
+      assert.equal(context.resumedFromRecovery, true);
+      assert.equal(context.repositoryPath, admitted.path);
+      assert.equal(context.recoveryRecord?.threadId, "thread-run-1");
+      assert.deepEqual(changedPaths, ["src/file.ts"]);
+    });
+    assert.equal(worktree.calls.some(call => call.startsWith("resumeNamed:")), true);
+  } finally {
+    await import("node:fs/promises").then(fs => fs.rm(directory, { recursive: true, force: true }));
+  }
+});
+
+test("an interrupted PROCESS_STARTING checkpoint without saved process identity blocks a second Writer", async () => {
+  const scopeDigest = "c".repeat(64);
+  const recoveryIdentity: ExecutionRunRecoveryIdentityV1 = {
+    goalId: "goal-1", goalVersionId: "goal-managed", jobId: "job-1", executionRunId: "run-managed",
+    repositoryId: "repo-1", repositoryBindingId: "repo-managed", deviceId: "device-1", sessionId: "session-1",
+    authorityRevision: 3, leaseId: "lease-managed", leaseEpoch: 1, fencingToken: 1, expectedHead,
+    scopeDigest, allowedPathsDigest: computePayloadDigest(["src/file.ts"]),
+    requestedPaths: ["src/file.ts"], requestedPathsDigest: executionRunRecoveryRequestedPathsDigestV1(["src/file.ts"]),
+  };
+  const record: ExecutionRunRecoveryRecordV1 = {
+    schemaVersion: 1,
+    revision: 2,
+    phase: "PROCESS_STARTING",
+    recoveryOriginPhase: null,
+    identity: recoveryIdentity,
+    workspace: {
+      canonicalRepositoryPath: admitted.canonicalPath,
+      workspacePath: admitted.path,
+      branchRef: "main",
+      baselineHead: expectedHead,
+      currentHead: expectedHead,
+      workspacePathDigest: recoveryWorkspacePathDigest,
+      filesystemDeviceId: "1",
+      filesystemInode: "2",
+      baselineStatusDigest: "e".repeat(64),
+      currentStatusDigest: "e".repeat(64),
+    },
+    threadId: null,
+    turnId: null,
+    process: null,
+    localProcess: null,
+    updatedAt: new Date().toISOString(),
+    recordDigest: "a".repeat(64),
+  };
+  const calls: string[] = [];
+  const recoveryStore = {
+    async acquireWriterLock() { calls.push("lock"); return async () => { calls.push("unlock"); }; },
+    async read() { return record; },
+    async write() { throw new Error("must not mutate an unproven startup checkpoint"); },
+  } as unknown as FileExecutionRunRecoveryStoreV1;
+  const worktree = provider({
+    async resumeNamed() { calls.push("resumeNamed"); return { ...admitted, branchRef: "main" }; },
+  });
+  const binding: ManagedExecutionRunBinding = {
+    ...runBinding,
+    engineeringExecutionJobId: "job-1",
+    recoveryIdentity,
+    branchRef: "main",
+    writerLeaseScope: {
+      executionRunId: runBinding.execution.executionRunId,
+      leaseId: runBinding.execution.leaseId,
+      repositoryBindingId: runBinding.repositoryBindingId,
+      expectedHead,
+      scopeDigest,
+      allowedRelativePaths: ["src/file.ts"],
+    },
+  };
+  let callbackCalled = false;
+  const lifecycle = new ManagedExecutionWorkspaceLifecycle({ provider: worktree, authority: authority(), recoveryStore });
+
+  await assert.rejects(
+    () => lifecycle.run(binding, async () => { callbackCalled = true; }),
+    /MANAGED_RECOVERY_PROCESS_IDENTITY_NOT_PROVEN/,
+  );
+
+  assert.equal(callbackCalled, false);
+  assert.deepEqual(calls, ["lock", "unlock"]);
+  assert.equal(worktree.calls.some(call => call.startsWith("resumeNamed:")), false);
+});
+
+test("TURN_FINISHED_AWAITING_CLOUD recovery reattaches only after process proof and preserves the saved terminal facts", async () => {
+  const directory = await import("node:fs/promises").then(fs => fs.mkdtemp(path.join(os.tmpdir(), "planloop-terminal-pending-recovery-")));
+  try {
+    const store = new FileExecutionRunRecoveryStoreV1(directory);
+    const scopeDigest = "c".repeat(64);
+    const recoveryIdentity: ExecutionRunRecoveryIdentityV1 = {
+      goalId: "goal-1", goalVersionId: "goal-managed", jobId: "job-1", executionRunId: "run-1",
+      repositoryId: "repo-1", repositoryBindingId: "repo-managed", deviceId: "device-1", sessionId: "session-1",
+      authorityRevision: 3, leaseId: "lease-managed", leaseEpoch: 1, fencingToken: 1, expectedHead,
+      scopeDigest, allowedPathsDigest: computePayloadDigest(["src/file.ts"]),
+      requestedPaths: ["src/file.ts"], requestedPathsDigest: executionRunRecoveryRequestedPathsDigestV1(["src/file.ts"]),
+    };
+    const localProcess = localProcessIdentity();
+    const terminalProof = {
+      threadId: "thread-terminal-pending",
+      turnId: "turn-terminal-pending",
+      status: "completed" as const,
+      testSummary: "Observed 1 test command completion(s): 1 exit 0, 0 non-zero or failed, 0 without an exit code.",
+      buildSummary: null,
+      candidateContentDigest: null,
+      terminalEvidence: {
+        canonicalHead: expectedHead,
+        changedPaths: ["src/file.ts"],
+        workspaceObservation: {
+          branchRef: "main",
+          worktreeStatusDigest: "e".repeat(64),
+          worktreeState: "DIRTY" as const,
+          indexState: "EMPTY" as const,
+          currentHead: expectedHead,
+          workspaceIdentity: { pathDigest: recoveryWorkspacePathDigest, device: "1", inode: "2" },
+        },
+      },
+    };
+    await store.write({
+      revision: 1,
+      phase: "TURN_FINISHED_AWAITING_CLOUD",
+      recoveryOriginPhase: null,
+      identity: recoveryIdentity,
+      workspace: {
+        canonicalRepositoryPath: admitted.canonicalPath,
+        workspacePath: admitted.path,
+        branchRef: "main",
+        baselineHead: expectedHead,
+        currentHead: expectedHead,
+        workspacePathDigest: recoveryWorkspacePathDigest,
+        filesystemDeviceId: "1",
+        filesystemInode: "2",
+        baselineStatusDigest: "e".repeat(64),
+        currentStatusDigest: "e".repeat(64),
+      },
+      threadId: terminalProof.threadId,
+      turnId: terminalProof.turnId,
+      process: null,
+      localProcess,
+      pendingTerminalProof: terminalProof,
+      updatedAt: new Date().toISOString(),
+    });
+    const changedPaths = ["src/file.ts"];
+    const worktree = provider({
+      async resumeNamed(savedPath, head, branchRef) {
+        worktree.calls.push(`resumeNamed:${savedPath}:${branchRef}`);
+        return { ...admitted, path: savedPath, baselineHead: head, branchRef };
+      },
+      async readChangedPaths(pathValue) { return pathValue === admitted.canonicalPath ? [] : changedPaths; },
+      async readWorkspaceIdentity() { return { pathDigest: recoveryWorkspacePathDigest, device: "1", inode: "2" }; },
+      async readWorktreeStatusDigest() { return "e".repeat(64); },
+    });
+    const binding: ManagedExecutionRunBinding = {
+      ...runBinding,
+      engineeringExecutionJobId: "job-1",
+      execution: { ...runBinding.execution, executionRunId: "run-1" },
+      branchRef: "main",
+      recoveryIdentity,
+      writerLeaseScope: {
+        executionRunId: "run-1", leaseId: "lease-managed", repositoryBindingId: "repo-managed",
+        expectedHead, scopeDigest, allowedRelativePaths: ["src/file.ts"],
+      },
+    };
+    const lifecycle = new ManagedExecutionWorkspaceLifecycle({
+      provider: worktree,
+      authority: authority(),
+      recoveryStore: store,
+      recoverySafetyVerifier: async record => record.localProcess ? "SAFE_TO_RESUME" : "NOT_PROVEN",
+    });
+
+    await lifecycle.run(binding, async context => {
+      assert.equal(context.resumedFromRecovery, true);
+      assert.equal(context.recoveryRecord?.phase, "RECOVERY_APPROVED");
+      assert.equal(context.recoveryRecord?.recoveryOriginPhase, "TURN_FINISHED_AWAITING_CLOUD");
+      assert.deepEqual(context.recoveryRecord?.pendingTerminalProof, terminalProof);
+      assert.equal(context.recoveryRecord?.threadId, terminalProof.threadId);
+      assert.equal(context.recoveryRecord?.turnId, terminalProof.turnId);
+    });
+
+    assert.equal(worktree.calls.some(call => call.startsWith("resumeNamed:")), true);
+    assert.deepEqual((await store.read("run-1"))?.pendingTerminalProof, terminalProof);
+  } finally {
+    await import("node:fs/promises").then(fs => fs.rm(directory, { recursive: true, force: true }));
+  }
+});
+
+test("persistent recovery store, retained worktree and Host resume continue the same Run and Thread", async () => {
+  const directory = await import("node:fs/promises").then(fs => fs.mkdtemp(path.join(os.tmpdir(), "planloop-run-thread-recovery-integration-")));
+  try {
+    const store = new FileExecutionRunRecoveryStoreV1(directory);
+    const scopeDigest = "c".repeat(64);
+    const recoveryIdentity: ExecutionRunRecoveryIdentityV1 = {
+      goalId: "goal-1", goalVersionId: "goal-managed", jobId: "job-1", executionRunId: "run-1",
+      repositoryId: "repo-1", repositoryBindingId: "repo-managed", deviceId: "device-1", sessionId: "session-1",
+      authorityRevision: 3, leaseId: "lease-managed", leaseEpoch: 1, fencingToken: 1, expectedHead,
+      scopeDigest, allowedPathsDigest: computePayloadDigest(["src/file.ts"]),
+      requestedPaths: ["src/file.ts"], requestedPathsDigest: executionRunRecoveryRequestedPathsDigestV1(["src/file.ts"]),
+    };
+    const changedPaths: string[] = [];
+    const worktree = provider({
+      async createNamed(head, branchRef) { return { ...admitted, baselineHead: head, branchRef }; },
+      async resumeNamed(savedPath, head, branchRef) {
+        worktree.calls.push(`resumeNamed:${savedPath}:${branchRef}`);
+        return { ...admitted, path: savedPath, baselineHead: head, branchRef };
+      },
+      async readChangedPaths(path) { return path === admitted.canonicalPath ? [] : changedPaths; },
+      async readWorkspaceIdentity() { return { pathDigest: recoveryWorkspacePathDigest, device: "1", inode: "2" }; },
+      async readWorktreeStatusDigest() { return "e".repeat(64); },
+    });
+    const binding: ManagedExecutionRunBinding = {
+      ...runBinding,
+      engineeringExecutionJobId: "job-1",
+      execution: { ...runBinding.execution, executionRunId: "run-1" },
+      branchRef: "main",
+      recoveryIdentity,
+      writerLeaseScope: {
+        executionRunId: "run-1", leaseId: "lease-managed", repositoryBindingId: "repo-managed",
+        expectedHead, scopeDigest, allowedRelativePaths: ["src/file.ts"],
+      },
+    };
+    const hostBinding = {
+      goalVersionId: "goal-managed",
+      repositoryBindingId: "repo-managed",
+      executionRunId: "run-1",
+      expectedHead,
+      leaseId: "lease-managed",
+      epoch: 1,
+      fencingToken: 1,
+    };
+    const serverState: { threadId: string | null; turns: Array<{ id: string; status: string }>; nextTurn: number } = {
+      threadId: null,
+      turns: [],
+      nextTurn: 1,
+    };
+    const firstProcessIdentity = localProcessIdentity();
+    const secondProcessIdentity = localProcessIdentity();
+    class RecoveryTransport implements CodexAppServerTransport {
+      readonly requests: Array<{ method: string; params: Record<string, unknown> }> = [];
+      private readonly notifications = new Set<(message: JsonRpcMessage) => void>();
+      private readonly exits = new Set<(code: number | null, signal: NodeJS.Signals | null) => void>();
+      constructor(private readonly localIdentity: ReturnType<typeof localProcessIdentity>) {}
+      async start(afterSpawn?: () => Promise<void>): Promise<void> { await afterSpawn?.(); }
+      async readLocalExecutorProcessIdentity() { return this.localIdentity; }
+      async request(method: string, params: Record<string, unknown>): Promise<JsonRpcMessage> {
+        this.requests.push({ method, params });
+        if (method === "thread/start") {
+          serverState.threadId = "thread-persisted-run-1";
+          serverState.turns = [];
+          return { thread: { id: serverState.threadId, status: "idle", turns: [] } };
+        }
+        if (method === "thread/resume") {
+          assert.equal(params.threadId, serverState.threadId);
+          return { thread: { id: serverState.threadId, status: "idle", turns: serverState.turns.map(turn => ({ ...turn })) } };
+        }
+        if (method === "turn/start") {
+          const turn = { id: `turn-${serverState.nextTurn++}`, status: "inProgress" };
+          serverState.turns.push(turn);
+          return { turn: { ...turn } };
+        }
+        throw new Error(`unexpected recovery RPC ${method}`);
+      }
+      notify(): void { /* no notifications are needed for this recovery-boundary test */ }
+      onNotification(handler: (message: JsonRpcMessage) => void): () => void { this.notifications.add(handler); return () => this.notifications.delete(handler); }
+      onExit(handler: (code: number | null, signal: NodeJS.Signals | null) => void): () => void { this.exits.add(handler); return () => this.exits.delete(handler); }
+      close(): void { /* temporary transport */ }
+      async shutdown(): Promise<void> { /* temporary transport */ }
+    }
+    const lifecycle = new ManagedExecutionWorkspaceLifecycle({
+      provider: worktree,
+      authority: authority(),
+      recoveryStore: store,
+      recoverySafetyVerifier: async record => record.localProcess ? "SAFE_TO_RESUME" : "NOT_PROVEN",
+    });
+
+    await assert.rejects(() => lifecycle.run(binding, async context => {
+      const firstHost = new CodexExecutionHost({
+        binding: hostBinding,
+        repository: context.authorityReadback.repository,
+        lease: context.lease,
+        transport: new RecoveryTransport(firstProcessIdentity),
+        admission: new FailClosedAdmission(),
+        repositoryPath: context.repositoryPath,
+        requireIsolatedWorkspace: true,
+        isolatedWorkspace: { path: context.repositoryPath, canonicalPath: context.canonicalPath, baselineHead: expectedHead },
+        executionRecovery: { store, record: context.recoveryRecord! },
+      });
+      await firstHost.start();
+      await firstHost.startTurn([{ type: "text", text: "Write the first checkpoint." }]);
+      changedPaths.push("src/file.ts");
+      serverState.turns.at(-1)!.status = "interrupted";
+      await firstHost.close();
+      throw new Error("simulated Companion process interruption after durable Run/Thread/Worktree checkpoint");
+    }), /simulated Companion process interruption/);
+
+    const afterInterruption = await store.read("run-1");
+    assert.equal(afterInterruption?.phase, "TURN_ACTIVE");
+    assert.equal(afterInterruption?.threadId, "thread-persisted-run-1");
+    assert.equal(afterInterruption?.turnId, "turn-1");
+    assert.deepEqual(changedPaths, ["src/file.ts"]);
+
+    const resumedTurnId = await lifecycle.run(binding, async context => {
+      assert.equal(context.resumedFromRecovery, true);
+      assert.equal(context.repositoryPath, admitted.path);
+      assert.deepEqual(changedPaths, ["src/file.ts"]);
+      const resumeTransport = new RecoveryTransport(secondProcessIdentity);
+      const resumedHost = new CodexExecutionHost({
+        binding: hostBinding,
+        resumeThreadId: context.recoveryRecord?.threadId ?? undefined,
+        repository: context.authorityReadback.repository,
+        lease: context.lease,
+        transport: resumeTransport,
+        admission: new FailClosedAdmission(),
+        repositoryPath: context.repositoryPath,
+        requireIsolatedWorkspace: true,
+        isolatedWorkspace: { path: context.repositoryPath, canonicalPath: context.canonicalPath, baselineHead: expectedHead },
+        executionRecovery: { store, record: context.recoveryRecord! },
+      });
+      await resumedHost.start();
+      assert.equal(resumedHost.currentBinding.threadId, "thread-persisted-run-1");
+      assert.equal((await store.read("run-1"))?.phase, "TURN_INTERRUPTED");
+      const turnId = await resumedHost.startTurn([{ type: "text", text: "Continue the same Run from its retained checkpoint." }]);
+      assert.equal(turnId, "turn-2");
+      assert.equal(resumeTransport.requests[0]?.method, "thread/resume");
+      assert.equal(resumeTransport.requests[1]?.params.threadId, "thread-persisted-run-1");
+      await resumedHost.close();
+      return turnId;
+    });
+
+    assert.equal(resumedTurnId, "turn-2");
+    assert.equal((await store.read("run-1"))?.phase, "TURN_ACTIVE");
+    assert.equal(worktree.calls.some(call => call.startsWith("resumeNamed:")), true);
+  } finally {
+    await import("node:fs/promises").then(fs => fs.rm(directory, { recursive: true, force: true }));
+  }
+});
+
+test("recovery discards only a pre-turn Thread that Codex did not persist and reuses its exact worktree", async () => {
+  const directory = await import("node:fs/promises").then(fs => fs.mkdtemp(path.join(os.tmpdir(), "planloop-empty-thread-recovery-")));
+  try {
+    const store = new FileExecutionRunRecoveryStoreV1(directory);
+    const scopeDigest = "c".repeat(64);
+    const recoveryIdentity: ExecutionRunRecoveryIdentityV1 = {
+      goalId: "goal-1", goalVersionId: "goal-managed", jobId: "job-1", executionRunId: "run-1",
+      repositoryId: "repo-1", repositoryBindingId: "repo-managed", deviceId: "device-1", sessionId: "session-1",
+      authorityRevision: 3, leaseId: "lease-managed", leaseEpoch: 1, fencingToken: 1, expectedHead,
+      scopeDigest, allowedPathsDigest: computePayloadDigest(["src/file.ts"]),
+      requestedPaths: ["src/file.ts"], requestedPathsDigest: executionRunRecoveryRequestedPathsDigestV1(["src/file.ts"]),
+    };
+    await store.write({
+      revision: 1,
+      phase: "THREAD_STARTING",
+      recoveryOriginPhase: null,
+      identity: recoveryIdentity,
+      workspace: {
+        canonicalRepositoryPath: admitted.canonicalPath,
+        workspacePath: admitted.path,
+        branchRef: "main",
+        baselineHead: expectedHead,
+        currentHead: expectedHead,
+        workspacePathDigest: recoveryWorkspacePathDigest,
+        filesystemDeviceId: "1",
+        filesystemInode: "2",
+        baselineStatusDigest: "e".repeat(64),
+        currentStatusDigest: "e".repeat(64),
+      },
+      threadId: "empty-unpersisted-thread",
+      turnId: null,
+      process: null,
+      localProcess: localProcessIdentity(),
+      updatedAt: new Date().toISOString(),
+    });
+    const worktree = provider({
+      async resumeNamed(savedPath, head, branchRef) {
+        worktree.calls.push(`resumeNamed:${savedPath}:${branchRef}`);
+        return { ...admitted, path: savedPath, baselineHead: head, branchRef };
+      },
+      async readWorkspaceIdentity() { return { pathDigest: recoveryWorkspacePathDigest, device: "1", inode: "2" }; },
+      async readWorktreeStatusDigest() { return "e".repeat(64); },
+    });
+    const binding: ManagedExecutionRunBinding = {
+      ...runBinding,
+      engineeringExecutionJobId: "job-1",
+      execution: { ...runBinding.execution, executionRunId: "run-1" },
+      branchRef: "main",
+      recoveryIdentity,
+      writerLeaseScope: {
+        executionRunId: "run-1", leaseId: "lease-managed", repositoryBindingId: "repo-managed",
+        expectedHead, scopeDigest, allowedRelativePaths: ["src/file.ts"],
+      },
+    };
+    const lifecycle = new ManagedExecutionWorkspaceLifecycle({
+      provider: worktree,
+      authority: authority(),
+      recoveryStore: store,
+      recoverySafetyVerifier: async () => "SAFE_TO_RESUME",
+    });
+
+    await lifecycle.run(binding, async context => {
+      assert.equal(context.resumedFromRecovery, true);
+      assert.equal(context.recoveryRecord?.phase, "RECOVERY_APPROVED");
+      assert.equal(context.recoveryRecord?.recoveryOriginPhase, "THREAD_STARTING");
+      assert.equal(context.recoveryRecord?.threadId, null);
+      assert.equal(context.repositoryPath, admitted.path);
+    });
+    assert.equal(worktree.calls.some(call => call.startsWith("resumeNamed:")), true);
+  } finally {
+    await import("node:fs/promises").then(fs => fs.rm(directory, { recursive: true, force: true }));
+  }
+});
+
+test("managed lifecycle refuses a saved Thread when previous process termination is unproven", async () => {
+  const directory = await import("node:fs/promises").then(fs => fs.mkdtemp(path.join(os.tmpdir(), "planloop-recovery-block-")));
+  try {
+    const store = new FileExecutionRunRecoveryStoreV1(directory);
+    const scopeDigest = "c".repeat(64);
+    const recoveryIdentity: ExecutionRunRecoveryIdentityV1 = {
+      goalId: "goal-1", goalVersionId: "goal-managed", jobId: "job-1", executionRunId: "run-1",
+      repositoryId: "repo-1", repositoryBindingId: "repo-managed", deviceId: "device-1", sessionId: "session-1",
+      authorityRevision: 3, leaseId: "lease-managed", leaseEpoch: 1, fencingToken: 1, expectedHead,
+      scopeDigest, allowedPathsDigest: computePayloadDigest(["src/file.ts"]),
+      requestedPaths: ["src/file.ts"], requestedPathsDigest: executionRunRecoveryRequestedPathsDigestV1(["src/file.ts"]),
+    };
+    const workspaceIdentity = { pathDigest: "f".repeat(64), device: "1", inode: "2" };
+    await store.write({
+      revision: 1,
+      phase: "THREAD_BOUND",
+      recoveryOriginPhase: null,
+      identity: recoveryIdentity,
+      workspace: {
+        canonicalRepositoryPath: admitted.canonicalPath,
+        workspacePath: admitted.path,
+        branchRef: "main",
+        baselineHead: expectedHead,
+        currentHead: expectedHead,
+        workspacePathDigest: workspaceIdentity.pathDigest,
+        filesystemDeviceId: workspaceIdentity.device,
+        filesystemInode: workspaceIdentity.inode,
+        baselineStatusDigest: "e".repeat(64),
+        currentStatusDigest: "e".repeat(64),
+      },
+      threadId: "thread-run-1",
+      turnId: null,
+      process: null,
+      localProcess: null,
+      updatedAt: new Date().toISOString(),
+    });
+    const worktree = provider({ async createNamed(head, branchRef) { return { ...admitted, baselineHead: head, branchRef }; } });
+    const binding: ManagedExecutionRunBinding = {
+      ...runBinding,
+      engineeringExecutionJobId: "job-1",
+      execution: { ...runBinding.execution, executionRunId: "run-1" },
+      branchRef: "main",
+      recoveryIdentity,
+      writerLeaseScope: {
+        executionRunId: "run-1",
+        leaseId: runBinding.execution.leaseId,
+        repositoryBindingId: runBinding.repositoryBindingId,
+        expectedHead,
+        scopeDigest,
+        allowedRelativePaths: ["src/file.ts"],
+      },
+    };
+    const lifecycle = new ManagedExecutionWorkspaceLifecycle({ provider: worktree, authority: authority(), recoveryStore: store });
+    let callbackCalled = false;
+    await assert.rejects(
+      () => lifecycle.run(binding, async () => { callbackCalled = true; }),
+      /MANAGED_RECOVERY_PROCESS_IDENTITY_NOT_PROVEN/,
+    );
+    assert.equal(callbackCalled, false);
+    assert.equal(worktree.calls.some(call => call.startsWith("resumeNamed:")), false);
+  } finally {
+    await import("node:fs/promises").then(fs => fs.rm(directory, { recursive: true, force: true }));
+  }
 });
 
 test("terminal release carries bounded metadata from the exact isolated workspace", async () => {

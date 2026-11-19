@@ -27,6 +27,7 @@ export const WRITER_LEASE_LEDGER_ACTIONS = [
   "WRITER_LEASE_RELEASED",
 ] as const;
 export type WriterLeaseLedgerAction = typeof WRITER_LEASE_LEDGER_ACTIONS[number];
+export const WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS = "WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS";
 const WRITER_LEASE_LEDGER_KEYS = new Set(["schemaVersion", "action", "organizationId", "workspaceId", "repositoryBindingId", "lease", "occurredAt", "actorUserId", "currentEpoch", "currentFencingToken", "recovery", "terminal"]);
 const WRITER_LEASE_LEDGER_V2_KEYS = new Set([...WRITER_LEASE_LEDGER_KEYS, "admission"]);
 const WRITER_LEASE_LEDGER_V3_KEYS = WRITER_LEASE_LEDGER_V2_KEYS;
@@ -150,6 +151,9 @@ export interface WriterLeaseLedgerStore {
   readIntegrationProof?(input: WriterLeaseIntegrationProofRequest): Promise<WriterLeaseIntegrationProof | null>;
 }
 export type WriterLeaseCustodyStore = WriterLeaseLedgerStore;
+export type WriterLeaseCustodyReadStore = Pick<WriterLeaseLedgerStore, "listEvents"> & {
+  withScopeLock?: WriterLeaseLedgerStore["withScopeLock"];
+};
 
 function requireScopeLock(store: WriterLeaseLedgerStore): NonNullable<WriterLeaseLedgerStore["withScopeLock"]> {
   if (!store.withScopeLock) throw domain("WRITER_LEASE_SERIALIZATION_REQUIRED", "writer lease mutation requires a serializable custody scope lock", 503);
@@ -558,11 +562,19 @@ function sameTerminalFacts(
   left: WriterLeaseLedgerEvent["terminal"],
   right: WriterLeaseLedgerEvent["terminal"],
 ): boolean {
+  return Boolean(sameTerminalProofFacts(left, right)
+    && left?.terminalAt === right?.terminalAt);
+}
+
+/** Server receipt time may differ on a retry; the proof-bound terminal facts remain immutable. */
+function sameTerminalProofFacts(
+  left: WriterLeaseLedgerEvent["terminal"],
+  right: WriterLeaseLedgerEvent["terminal"],
+): boolean {
   return Boolean(left && right
     && left.terminalProofDigest === right.terminalProofDigest
     && left.canonicalHead.toLowerCase() === right.canonicalHead.toLowerCase()
     && left.changedPathsDigest === right.changedPathsDigest
-    && left.terminalAt === right.terminalAt
     && (left.executionStatus ?? null) === (right.executionStatus ?? null)
     && (left.testSummary ?? null) === (right.testSummary ?? null)
     && (left.buildSummary ?? null) === (right.buildSummary ?? null)
@@ -729,15 +741,15 @@ function contractRequest(input: WriterLeaseRecoveryInput, now: number): WriterLe
   });
 }
 
-export async function readWriterLeaseCustody(store: WriterLeaseLedgerStore, scope: WriterLeaseCustodyScope, now = Date.now()): Promise<WriterLeaseCustodyReadback> {
+export async function readWriterLeaseCustody(store: WriterLeaseCustodyReadStore, scope: WriterLeaseCustodyScope, now = Date.now()): Promise<WriterLeaseCustodyReadback> {
   // RELEASED below describes the authoritative custody ledger only. It does
   // not signal or terminate a running companion; bridge event admission must
   // separately observe the newer fencing token.
-  const read = async (lockedStore: WriterLeaseLedgerStore): Promise<WriterLeaseCustodyReadback> => {
+  const read = async (lockedStore: Pick<WriterLeaseLedgerStore, "listEvents">): Promise<WriterLeaseCustodyReadback> => {
     const events = scopeEvents(await lockedStore.listEvents(scope), scope);
     return readbackFromState(scope, replay(events, now), now);
   };
-  return store.withScopeLock ? store.withScopeLock(scope, read) : read(store);
+  return store.withScopeLock ? store.withScopeLock(scope, lockedStore => read(lockedStore)) : read(store);
 }
 
 export async function recoverOrphanedWriter(store: WriterLeaseLedgerStore, input: WriterLeaseRecoveryInput): Promise<WriterLeaseRecoveryReadback> {
@@ -1023,7 +1035,7 @@ export async function recordWriterLeaseTerminal(
       && (event.action === "WRITER_LEASE_TERMINAL_RECORDED" || event.action === "WRITER_LEASE_RELEASED")
       && event.terminal !== null && event.terminal !== undefined);
     if (priorTerminal) {
-      if (!sameTerminalFacts(priorTerminal.terminal, terminal)
+      if (!sameTerminalProofFacts(priorTerminal.terminal, terminal)
         || priorTerminal.terminal?.terminalProofDigest !== input.terminalProofDigest) {
         throw domain("WRITER_LEASE_TERMINAL_CONFLICT", "WriterLease terminal facts are immutable", 409);
       }
@@ -1199,8 +1211,13 @@ class PrismaWriterLeaseLedgerStore implements WriterLeaseLedgerStore {
       || job.status !== "COMPLETED") return null;
 
     const terminal = isRecord(job.terminalResult) ? job.terminalResult : null;
+    // Terminal result persistence binds the lease in the Job's writerLeaseId
+    // and in the proof reference. Its JSON does not repeat writerLeaseId.
+    const expectedEvidenceReference = `writer-lease-release:${input.leaseId}:${input.terminalProofDigest}`;
     if (!terminal || terminal.jobId !== input.jobId || terminal.executionRunId !== input.executionRunId
-      || terminal.writerLeaseId !== input.leaseId || terminal.terminalProofDigest !== input.terminalProofDigest
+      || terminal.evidenceReference !== expectedEvidenceReference
+      || (terminal.writerLeaseId !== undefined && terminal.writerLeaseId !== input.leaseId)
+      || terminal.terminalProofDigest !== input.terminalProofDigest
       || terminal.repositoryBindingId !== input.repositoryBindingId || terminal.deviceId !== job.targetDeviceId
       || terminal.status !== "COMPLETED" || typeof terminal.finalHead !== "string"
       || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/iu.test(terminal.finalHead)
@@ -1301,22 +1318,46 @@ class PrismaWriterLeaseLedgerStore implements WriterLeaseLedgerStore {
     };
   }
 
-  async listEvents(scope: WriterLeaseCustodyScope): Promise<readonly WriterLeaseLedgerEvent[]> {
+  private async readLedger(scope: WriterLeaseCustodyScope): Promise<{ events: WriterLeaseLedgerEvent[]; lastCreatedAt: number | null }> {
     const rows = await this.db.auditEvent.findMany({ where: { organizationId: scope.organizationId, resourceType: "WRITER_LEASE", resourceId: scope.repositoryBindingId, action: { in: [...WRITER_LEASE_LEDGER_ACTIONS] } }, orderBy: [{ createdAt: "asc" }, { id: "asc" }] });
-    return rows.map((row: any) => {
+    let lastCreatedAt: number | null = null;
+    const events = rows.map((row: any) => {
       if (row.resourceId !== scope.repositoryBindingId || row.organizationId !== scope.organizationId || !isRecord(row.metadata) || row.metadata.repositoryBindingId !== scope.repositoryBindingId || row.metadata.organizationId !== scope.organizationId || row.metadata.workspaceId !== scope.workspaceId || row.metadata.action !== row.action) {
         throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease audit event scope or action does not match its resource", 500);
       }
+      const createdAt = row.createdAt instanceof Date ? row.createdAt.getTime() : Date.parse(String(row.createdAt));
+      if (!Number.isFinite(createdAt)) {
+        throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease audit creation time is invalid", 500);
+      }
+      if (lastCreatedAt !== null && createdAt <= lastCreatedAt) {
+        // A random UUID cannot prove append order for same-millisecond rows.
+        // In particular, do not use caller-supplied occurredAt to reorder them.
+        throw domain(WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS, "writer lease audit append order is ambiguous", 409);
+      }
+      lastCreatedAt = createdAt;
       const occurredAt = row.metadata.occurredAt ?? (row.createdAt instanceof Date ? row.createdAt.toISOString() : String(row.createdAt));
       return parseLedgerEvent({ ...row.metadata, actorUserId: row.actorUserId, occurredAt });
     });
+    return { events, lastCreatedAt };
+  }
+
+  async listEvents(scope: WriterLeaseCustodyScope): Promise<readonly WriterLeaseLedgerEvent[]> {
+    return (await this.readLedger(scope)).events;
   }
 
   async appendEvent(event: WriterLeaseLedgerEvent): Promise<void> {
     const parsed = parseLedgerEventForWrite(event);
-    const existing = await this.listEvents({ organizationId: parsed.organizationId, workspaceId: parsed.workspaceId, repositoryBindingId: parsed.repositoryBindingId });
-    replay([...existing, parsed], Date.now());
-    await this.db.auditEvent.create({ data: { organizationId: parsed.organizationId, actorUserId: parsed.actorUserId, action: parsed.action, resourceType: "WRITER_LEASE", resourceId: parsed.repositoryBindingId, metadata: eventMetadata(parsed) } });
+    const ledger = await this.readLedger({ organizationId: parsed.organizationId, workspaceId: parsed.workspaceId, repositoryBindingId: parsed.repositoryBindingId });
+    const now = Date.now();
+    replay([...ledger.events, parsed], now);
+    if (ledger.lastCreatedAt !== null && ledger.lastCreatedAt > now + WRITER_LEASE_RECOVERY_CLOCK_SKEW_MS) {
+      throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease audit clock is too far ahead", 500);
+    }
+    // The caller holds the custody-scope lock. Prisma's timestamp has
+    // millisecond precision, so reserve a distinct append key even if two
+    // writes happen within the same millisecond or the wall clock regresses.
+    const createdAt = new Date(Math.max(now, (ledger.lastCreatedAt ?? now - 1) + 1));
+    await this.db.auditEvent.create({ data: { organizationId: parsed.organizationId, actorUserId: parsed.actorUserId, action: parsed.action, resourceType: "WRITER_LEASE", resourceId: parsed.repositoryBindingId, metadata: eventMetadata(parsed), createdAt } });
   }
 
   async findAdmissionIssue(input: { organizationId: string; requestId: string }): Promise<WriterLeaseLedgerEvent | null> {
@@ -1395,7 +1436,10 @@ export class PrismaWriterLeaseCustodyStore implements WriterLeaseLedgerStore {
   }
 
   appendEvent(event: WriterLeaseLedgerEvent): Promise<void> {
-    return new PrismaWriterLeaseLedgerStore(this.prisma).appendEvent(event);
+    // The standalone entry point must use the same lock as all other writers;
+    // otherwise two processes could reserve the same millisecond.
+    return this.withScopeLock({ organizationId: event.organizationId, workspaceId: event.workspaceId,
+      repositoryBindingId: event.repositoryBindingId }, locked => locked.appendEvent(event));
   }
 
   findAdmissionIssue(input: { organizationId: string; requestId: string }): Promise<WriterLeaseLedgerEvent | null> {
@@ -1405,4 +1449,10 @@ export class PrismaWriterLeaseCustodyStore implements WriterLeaseLedgerStore {
   async withScopeLock<T>(scope: WriterLeaseCustodyScope, work: (store: WriterLeaseLedgerStore) => Promise<T>): Promise<T> {
     return this.prisma.$transaction((tx) => withWriterLeaseScopeLockInTransaction(tx, scope, work));
   }
+}
+
+/** Read-only ledger access that shares a caller-owned Prisma snapshot. */
+export function createWriterLeaseLedgerReaderInTransaction(tx: Prisma.TransactionClient): Pick<WriterLeaseCustodyStore, "listEvents"> {
+  const ledger = new PrismaWriterLeaseLedgerStore(tx);
+  return { listEvents: scope => ledger.listEvents(scope) };
 }

@@ -197,6 +197,7 @@ function managedAccelerationContinuation(provider: TestAccelerationProjectionPro
     status: "READY",
     dependencies: [],
     scope: ["runtimes/codex-companion"],
+    semanticStrategyIdV1: `acc2-v1-${"c".repeat(64)}`,
     requiredCapabilities: ["LOCAL_REPO_READONLY"],
   };
   return {
@@ -821,7 +822,6 @@ test("managed ACC-2 owner provider is composed and read only after Normal execut
       reads += 1;
       return {
         mode: "SHADOW",
-        strategyIdsByLane: { "managed-acc-lane": "strategy-managed-acc2" },
         readProgressObservation: (attempt: InformationGainObservationV1["attempt"]) => ({
           contractVersion: 1, attempt,
           gains: Object.fromEntries(INFORMATION_GAIN_KEYS_V1.map(key => [key, {

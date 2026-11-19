@@ -19,8 +19,28 @@ export async function readCandidateVerifierAuthority(
 /** Producer uses this same join inside its write transaction and ledger lock. */
 export async function readCandidateVerifierAuthorityInTransaction(
   tx: any,
-  writerLeaseCustody: WriterLeaseCustodyStore,
+  writerLeaseCustody: Pick<WriterLeaseCustodyStore, "listEvents">,
   input: { sessionId: string; jobId: string; executionRunId: string },
+) {
+  return readTerminalAuthorityInTransaction(tx, writerLeaseCustody, input, true);
+}
+
+/** The successor planner needs terminal provenance even when the Goal has no
+ * executable verifier binding. An empty verification list grants no verifier
+ * capability and cannot establish that any evidence is reusable. */
+export async function readGoalContinuationTerminalAuthorityInTransaction(
+  tx: any,
+  writerLeaseCustody: Pick<WriterLeaseCustodyStore, "listEvents">,
+  input: { sessionId: string; jobId: string; executionRunId: string },
+) {
+  return readTerminalAuthorityInTransaction(tx, writerLeaseCustody, input, false);
+}
+
+async function readTerminalAuthorityInTransaction(
+  tx: any,
+  writerLeaseCustody: Pick<WriterLeaseCustodyStore, "listEvents">,
+  input: { sessionId: string; jobId: string; executionRunId: string },
+  requireExecutableVerifier: boolean,
 ) {
     const readback = await readAuthoritativeGoalRepoBindingInTransaction(tx, input.sessionId, 2);
     if (!("status" in readback.goal) || readback.goal.status !== "ACTIVE" || readback.goal.planloopDisposition !== null) reject();
@@ -46,7 +66,7 @@ export async function readCandidateVerifierAuthorityInTransaction(
     const executable = "acceptanceCriteria" in payload
       ? { verificationCriteria: payload.acceptanceCriteria }
       : projectGoalV2ExecutableVerification(payload);
-    if (!executable) unavailable();
+    if (!executable && requireExecutableVerifier) unavailable();
     const terminal = job.terminalResult;
     if (!terminal || terminal.status !== "COMPLETED" || terminal.jobId !== job.id
       || terminal.executionRunId !== job.executionRunId || terminal.deviceId !== session.deviceId
@@ -80,7 +100,10 @@ export async function readCandidateVerifierAuthorityInTransaction(
       terminalProofDigest: terminal.terminalProofDigest, changedPathsDigest: terminal.changedPathsDigest,
       candidateContentDigest: terminal.candidateContentDigest,
       contractDigest: readback.goalVersion.contractDigest, contractSchemaVersion,
-      ...executable,
+      // Internal route input for the same post-write observation/compiler path.
+      // buildCloudApp removes this before serializing the authority response.
+      goalContractPayload: payload,
+      ...(executable ?? { verificationCriteria: [] }),
     };
 }
 

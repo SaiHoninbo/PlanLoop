@@ -165,6 +165,7 @@ final class DesktopStore: ObservableObject {
     private let custodyReadbackURL: URL
     private let ownerCapabilitySocketPath: URL
     private let managedCompanionWorkspaceRoot: ManagedCompanionWorkspaceRoot
+    private let runtimeLaunchMode: DesktopRuntimeLaunchMode
     let onboardingReceiptStore: ChatGPTOnboardingReceiptStore
     private(set) var onboardingReceipt: ChatGPTOnboardingReceipt?
     private var readinessCancellables = Set<AnyCancellable>()
@@ -176,6 +177,7 @@ final class DesktopStore: ObservableObject {
     private var automaticExecutionDispatchInProgress = false
     private var automaticExecutionJobId: String?
     private var automaticExecutionRequestedPaths: [String]?
+    private var automaticExecutionRetryHold = DesktopAutomaticExecutionRetryHold()
     private var automaticallyDispatchedExecutionJobIds = Set<String>()
     /// Cloud-authenticated projection is process-memory only. It is not yet
     /// sent to the construction-only child or treated as an executed directive.
@@ -216,12 +218,15 @@ final class DesktopStore: ObservableObject {
         onboardingReceiptStore: ChatGPTOnboardingReceiptStore? = nil,
         ownerCapabilitySocketPath: URL? = nil,
         managedCompanionWorkspaceRoot: ManagedCompanionWorkspaceRoot? = nil,
+        runtimeLaunchMode: DesktopRuntimeLaunchMode = .standard,
     ) {
         self.runtimeService = runtimeService ?? PlanLoopRuntimeService()
         self.tunnelService = tunnelService ?? CloudflareTunnelService()
         self.authorityBrokerService = authorityBrokerService ?? AuthorityBrokerService()
+        self.runtimeLaunchMode = runtimeLaunchMode
         self.identityLifecycleService = identityLifecycleService ?? DesktopIdentityLifecycleService(
             managedRuntimeStore: ManagedMCPRuntimeConfigurationStore(),
+            runtimeLaunchMode: runtimeLaunchMode,
         )
         self.googleAccountAuthorizationService = googleAccountAuthorizationService ?? GoogleAccountAuthorizationService()
         self.mcpCompatibilityService = mcpCompatibilityService ?? MCPCompatibilityService()
@@ -635,6 +640,10 @@ final class DesktopStore: ObservableObject {
     /// Runs the separate, user-confirmed repository location rebind action.
     /// Ordinary readiness/login actions always use `establishExistingAuthority`.
     func explicitlyRebindConfiguredRepositories() {
+        guard runtimeLaunchMode.allowsRepositoryRebind else {
+            notice = "M2-C identity validation mode forbids Repository Rebind."
+            return
+        }
         guard configuration.roots.filter({ $0.alias == "planloop" }).count == 1 else {
             notice = "需要唯一的本機 planloop Repo 設定；未呼叫 Cloud declaration。"
             return
@@ -1182,6 +1191,10 @@ final class DesktopStore: ObservableObject {
     /// admission. The current bundled child has no production V2 executor or
     /// runtime owner composition yet, so this action never dispatches Codex.
     func resolveTrustedExecutionIntentForActiveCompanion() async {
+        guard runtimeLaunchMode.allowsWriterPolling else {
+            trustedExecutionIntentStatus = "M2-C identity validation mode blocks Writer intent/admission operations."
+            return
+        }
         guard canResolveTrustedExecutionIntent,
               let ownerBinding = activeCompanionOwnerBinding,
               let admission = acceptedExecutionAdmission,
@@ -1237,6 +1250,10 @@ final class DesktopStore: ObservableObject {
     /// Manual compatibility entrypoint. Automatic Jobs use the same private
     /// execution path, but only with their exact immutable requestedPaths.
     func executeTrustedDirectiveForActiveCompanion() async {
+        guard runtimeLaunchMode.allowsWriterPolling else {
+            trustedExecutionIntentStatus = "M2-C identity validation mode blocks Writer execution."
+            return
+        }
         if let jobId = acceptedExecutionAdmission?.engineeringExecutionJobId,
            jobId == automaticExecutionJobId {
             _ = await executeTrustedDirectiveForActiveCompanion(automaticJobId: jobId)
@@ -1246,6 +1263,7 @@ final class DesktopStore: ObservableObject {
     }
 
     private func executeTrustedDirectiveForActiveCompanion(automaticJobId: String?) async -> Bool {
+        guard runtimeLaunchMode.allowsWriterPolling else { return false }
         let executionAllowed: Bool
         if automaticJobId == nil {
             executionAllowed = canExecuteTrustedDirective
@@ -1389,6 +1407,10 @@ final class DesktopStore: ObservableObject {
     /// observation, then send its token-free projection to the already-started
     /// Companion. This never runs a directive or Codex command.
     func requestExecutionAdmissionForActiveCompanion() async {
+        guard runtimeLaunchMode.allowsWriterPolling else {
+            executionAdmissionStatus = "M2-C identity validation mode blocks Writer Job/Lease admission."
+            return
+        }
         guard !automaticExecutionDispatchInProgress else { return }
         _ = await requestExecutionAdmission(claimedJob: nil, automatic: false)
     }
@@ -1397,6 +1419,7 @@ final class DesktopStore: ObservableObject {
         claimedJob suppliedJob: EngineeringExecutionJobClaim?,
         automatic: Bool,
     ) async -> Bool {
+        guard runtimeLaunchMode.allowsWriterPolling else { return false }
         if acceptedExecutionAdmission != nil, !hasLiveAcceptedExecutionAdmission {
             executionAdmissionExpiryTask?.cancel()
             executionAdmissionExpiryTask = nil
@@ -1462,6 +1485,7 @@ final class DesktopStore: ObservableObject {
             let admissionReceipt = try await identityLifecycleService.admitCurrentExecution(
                 for: ownerBinding,
                 localObservation: before,
+                claimedJob: claimedJob,
             )
             let readback = admissionReceipt.cloudReadback
             let after = try currentFreshExecutionAdmissionObservation()
@@ -1502,7 +1526,9 @@ final class DesktopStore: ObservableObject {
             executionAdmissionStatus = "Cloud 已簽發本次 lease；等待 construction-only Companion 嚴格解析獨立 execution.admission.binding。"
             return true
         } catch {
-            executionAdmissionStatus = "執行准入 fail closed；沒有把權限送給 Companion。"
+            if !automatic || !holdAutomaticExecutionForAmbiguousLease(error, ownerBinding: ownerBinding) {
+                executionAdmissionStatus = "執行准入 fail closed；沒有把權限送給 Companion。"
+            }
             return false
         }
     }
@@ -2704,6 +2730,7 @@ final class DesktopStore: ObservableObject {
     }
 
     private func scheduleAutomaticExecutionJobPoll() {
+        guard runtimeLaunchMode.allowsWriterPolling else { return }
         Task { @MainActor [weak self] in await self?.refreshCandidateIntegrityEvidence() }
         Task { @MainActor [weak self] in
             await self?.refreshPendingGoalGitCustodyPmReadbacks()
@@ -2716,6 +2743,8 @@ final class DesktopStore: ObservableObject {
     /// the existing Cloud scope, lease, trusted-intent and Companion checks
     /// remain authoritative before Codex can start.
     private func pollAutomaticExecutionJob() async {
+        guard runtimeLaunchMode.allowsWriterPolling else { return }
+        guard !automaticExecutionRetryHold.blocks(identityLifecycleService.currentAuthority) else { return }
         guard !automaticExecutionDispatchInProgress else { return }
         automaticExecutionDispatchInProgress = true
         defer { automaticExecutionDispatchInProgress = false }
@@ -2792,10 +2821,26 @@ final class DesktopStore: ObservableObject {
         } catch {
             automaticExecutionJobId = nil
             automaticExecutionRequestedPaths = nil
+            _ = holdAutomaticExecutionForAmbiguousLease(error, ownerBinding: ownerBinding)
         }
     }
 
+    private func holdAutomaticExecutionForAmbiguousLease(
+        _ error: Error,
+        ownerBinding: DesktopCompanionOwnerBinding,
+    ) -> Bool {
+        guard let authority = identityLifecycleService.currentAuthority,
+              authority.organizationId == ownerBinding.organizationId,
+              authority.workspaceId == ownerBinding.workspaceId,
+              authority.deviceId == ownerBinding.deviceId,
+              authority.sessionId == ownerBinding.sessionId,
+              automaticExecutionRetryHold.record(error, for: authority) else { return false }
+        executionAdmissionStatus = "Cloud WriterLease 歷史事件順序不明；此工作階段已停止自動領取與准入，需先查明資料。"
+        return true
+    }
+
     private func receiveCompanionExecutionAdmissionAccepted(_ data: Data) {
+        guard runtimeLaunchMode.allowsWriterPolling else { return }
         let expectedKeys: Set<String> = [
             "contractVersion", "messageType", "requestId", "executionRunId", "leaseId",
             "scopeDigest", "expectedHead", "expiresAt",
@@ -2889,6 +2934,7 @@ final class DesktopStore: ObservableObject {
     /// Binds Companion only after a fresh Cloud work-status readback proves the
     /// exact Goal/repository/HEAD and active writer fencing identity.
     private func bindCompanionOwnerIfAvailable() {
+        guard runtimeLaunchMode.allowsWriterPolling else { return }
         guard let binding = pendingCompanionOwnerBinding else { return }
         recordCompanionOwnerBindingDelivery(
             binding,
@@ -2903,6 +2949,16 @@ final class DesktopStore: ObservableObject {
         _ binding: DesktopCompanionOwnerBinding,
         succeeded: Bool,
     ) {
+        guard runtimeLaunchMode.allowsWriterPolling else {
+            stopOwnerCapabilitySocket()
+            activeCompanionOwnerBinding = nil
+            pendingCompanionOwnerBinding = nil
+            pendingCompanionExecutionAdmission = nil
+            acceptedExecutionAdmission = nil
+            writerLeaseCustodyReadback = nil
+            executionAdmissionStatus = "M2-C identity validation mode keeps Writer owner binding disabled."
+            return
+        }
         guard succeeded else {
             stopOwnerCapabilitySocket()
             activeCompanionOwnerBinding = nil
@@ -2916,7 +2972,8 @@ final class DesktopStore: ObservableObject {
         }
         if activeCompanionOwnerBinding != binding {
             clearExecutionAdmissionIfOwnerChanged(to: binding)
-            if acceptedExecutionAdmission == nil, pendingCompanionExecutionAdmission == nil {
+            if acceptedExecutionAdmission == nil, pendingCompanionExecutionAdmission == nil,
+               !automaticExecutionRetryHold.blocks(identityLifecycleService.currentAuthority) {
                 executionAdmissionStatus = "Owner binding 已更新；需對目前執行重新取得 Cloud admission。"
             }
         }
@@ -2999,6 +3056,7 @@ final class DesktopStore: ObservableObject {
     }
 
     private func startOwnerCapabilitySocketIfReady() {
+        guard runtimeLaunchMode.allowsWriterPolling else { return }
         guard ownerCapabilitySocketAdapter == nil,
               activeCompanionOwnerBinding != nil,
               identityLifecycleService.currentReadonlyCapabilityGrant() != nil,
@@ -3041,6 +3099,9 @@ final class DesktopStore: ObservableObject {
     private func handleExecutionOwnerV2Request(
         _ request: DesktopExecutionOwnerProtocolV2.Request,
     ) async throws -> Data {
+        guard runtimeLaunchMode.allowsWriterPolling else {
+            throw DesktopExecutionOwnerCallbackError("M2C_VALIDATION_WRITER_DISABLED")
+        }
         guard let owner = activeCompanionOwnerBinding,
               let admission = acceptedExecutionAdmission,
               admission.matches(ownerBinding: owner),
@@ -3446,8 +3507,10 @@ final class DesktopStore: ObservableObject {
             updatedConfiguration.enrolledDeviceId = authority.deviceId
             updatedConfiguration.activeSessionId = authority.sessionId
             configuration = updatedConfiguration
-            authorityBrokerService.start(configuration: configuration)
-            schedulePendingGoalGitCustodyPmReadback()
+            if runtimeLaunchMode.allowsWriterPolling {
+                authorityBrokerService.start(configuration: configuration)
+                schedulePendingGoalGitCustodyPmReadback()
+            }
             guard let managedRuntime = authority.managedRuntime else {
                 managedEndpointIdentity = nil
                 notice = "Cloud authority 缺少 managed MCP binding，已 fail closed"
@@ -3469,14 +3532,24 @@ final class DesktopStore: ObservableObject {
                 return
             }
             notice = "Cloud repository authority 已 materialize；Desktop 正式 runtime 使用 managed transport / local 8888。Descriptor：\(managedRuntime.descriptorURL.lastPathComponent)"
-            chatGPTReadbackIngress.beginSession()
-            chatGPTReadbackIngress.start()
+            if runtimeLaunchMode.allowsWriterPolling {
+                chatGPTReadbackIngress.beginSession()
+                chatGPTReadbackIngress.start()
+            } else {
+                chatGPTReadbackIngress.stop()
+            }
             runtimeService.startManaged(
                 configuration: configuration,
                 managedRuntime: managedRuntime,
                 readbackTraceURL: chatGPTReadbackIngress.evidenceStore.fileURL,
                 onReady: { [weak self] in
                     guard let self else { return }
+                    if self.runtimeLaunchMode.suppressesCompanion {
+                        self.tunnelService.start(configuration: self.configuration)
+                        self.notice = "M2-C identity validation: 8888 ready; Companion/Writer are suppressed, managed transport initialization proceeds."
+                        self.refreshProductReadiness()
+                        return
+                    }
                     // The Companion is a sibling execution child, not part of
                     // the 8888 authority surface. Starting it here proves the
                     // real Desktop lifecycle callsite while the child remains

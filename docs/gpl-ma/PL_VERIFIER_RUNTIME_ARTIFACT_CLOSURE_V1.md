@@ -16,7 +16,7 @@ commit/push, or Cloud/production mutations.
 | Authenticated live Cloud product E2E | NOT_PROVEN |
 | Generic project TEST execution or functional correctness | NOT_PROVEN |
 | TEST Evidence publication, Custody mutation and Fast Path | NOT_DONE / OFF |
-| Developer ID, notarization, macOS 14 release compatibility | NOT_PROVEN |
+| Internal production on company Apple Silicon Macs | Requires authenticated live acceptance |
 
 The product caller test uses the real `CandidateBoundVerifierProductV1`, E1
 readback, full materializer, product registry and QEMU process. Its Cloud
@@ -112,10 +112,18 @@ is signed inside out with a local ad hoc identity, and hashes are calculated
 from the final signed bytes. The enclosing app is signed afterward and the
 inner hashes/signatures are checked again. No `--deep` signing is used.
 
-The maximum actual Mach-O minimum OS is **macOS 27.0**. The packaging seam raises
-`LSMinimumSystemVersion` when this optional reviewed closure is included;
-without it the established Desktop minimum remains unchanged. This host-local
-artifact does not establish macOS 14 compatibility.
+The maximum actual Mach-O minimum OS of this historical closure is
+**macOS 27.0**. M2-C targets internal production on company Apple Silicon
+Macs running the current stable macOS. The Desktop bundle declares macOS
+27.0 as its deployment floor. Packaging rejects a Verifier closure with
+a higher minimum before staging and verifies the signed closure again
+after staging. Validate the actual bundle on the company Mac. Prior local
+fixture results do not grant Cloud authority.
+
+Use upstream-maintained executables and trusted guest materials where a
+reviewed closure is available. Retained, digest-pinned artifacts can be
+reused for local evidence. Formal use requires the existing Cloud approval
+for the exact executable, dependency manifest, kernel, and initrd digests.
 
 The local `.app` records `DIRTY_UNCOMMITTED` source state plus source-file hashes.
 It is a verifier artifact bundle, not a complete installable Desktop release or

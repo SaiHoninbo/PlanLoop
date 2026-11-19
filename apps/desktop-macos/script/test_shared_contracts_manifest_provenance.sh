@@ -98,4 +98,32 @@ assert_eq "CONTENT_ADDRESSED_SOURCE_SNAPSHOT" "$(jq -r '.companion.source_identi
 assert_eq "$MCP_SOURCE_HEAD_CONTEXT" "$(jq -r '.companion.source_head_context' "$manifest")" "Companion snapshot must retain candidate HEAD context"
 assert_eq "$COMPANION_SOURCE_SNAPSHOT_DIGEST" "$(jq -r '.companion.source_snapshot_digest' "$manifest")" "Companion candidate bytes must be content-addressed"
 
+# Desktop source identity ignores only untracked AppleDouble sidecars.
+identity_repo="$TEMP_ROOT/desktop-source-identity"
+mkdir -p "$identity_repo/apps/desktop-macos"
+git -C "$identity_repo" init -q
+git -C "$identity_repo" config user.name "PlanLoop Test"
+git -C "$identity_repo" config user.email "planloop-test@example.invalid"
+printf '%s\n' 'tracked source' > "$identity_repo/apps/desktop-macos/Tracked.swift"
+git -C "$identity_repo" add apps/desktop-macos/Tracked.swift
+git -C "$identity_repo" commit -qm "fixture base"
+desktop_source_is_clean "$identity_repo" || fail "clean Desktop source should be accepted"
+printf '%s\n' 'AppleDouble metadata' > "$identity_repo/apps/desktop-macos/._Tracked.swift"
+desktop_source_is_clean "$identity_repo" || fail "untracked AppleDouble sidecar should not dirty Desktop source identity"
+printf '%s\n' 'ordinary untracked source' > "$identity_repo/apps/desktop-macos/Extra.swift"
+if desktop_source_is_clean "$identity_repo"; then fail "ordinary untracked Desktop source must be rejected"; fi
+rm "$identity_repo/apps/desktop-macos/Extra.swift"
+printf '%s\n' 'modified tracked source' > "$identity_repo/apps/desktop-macos/Tracked.swift"
+if desktop_source_is_clean "$identity_repo"; then fail "modified tracked Desktop source must be rejected"; fi
+git -C "$identity_repo" checkout -- apps/desktop-macos/Tracked.swift
+printf '%s\n' 'staged tracked source' > "$identity_repo/apps/desktop-macos/Tracked.swift"
+git -C "$identity_repo" add apps/desktop-macos/Tracked.swift
+if desktop_source_is_clean "$identity_repo"; then fail "staged tracked Desktop changes must be rejected"; fi
+git -C "$identity_repo" reset -q -- apps/desktop-macos/Tracked.swift
+git -C "$identity_repo" checkout -- apps/desktop-macos/Tracked.swift
+rm "$identity_repo/apps/desktop-macos/Tracked.swift"
+if desktop_source_is_clean "$identity_repo"; then fail "deleted tracked Desktop source must be rejected"; fi
+git -C "$identity_repo" checkout -- apps/desktop-macos/Tracked.swift
+echo "Desktop source identity AppleDouble boundary: PASS"
+
 echo "Shared Contracts manifest provenance regression: PASS"

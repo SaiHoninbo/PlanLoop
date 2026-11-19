@@ -11,12 +11,11 @@ export type ContinuationNoNewEvidenceInputV1 =
   | { readonly mode: "DISABLED" }
   | {
     readonly mode: "SHADOW";
-    /** Explicit observation mapping; lane mode/result is never a strategy identity. */
-    readonly strategyIdsByLane: Readonly<Record<string, string>>;
+    /** Read-only source facts; strategy identity comes from the compiled Goal DAG lane. */
     readonly readProgressObservation: (attempt: InformationGainAttemptV1) => unknown | Promise<unknown>;
   };
 
-export type CompletedContinuationAttemptV1 = Omit<InformationGainAttemptV1, "strategyId">;
+export type CompletedContinuationAttemptV1 = Omit<InformationGainAttemptV1, "strategyId"> & { readonly strategyId?: string };
 
 export interface ContinuationProgressAttemptBufferV1 {
   readonly attempts: CompletedContinuationAttemptV1[];
@@ -47,13 +46,12 @@ export async function observeContinuationNoNewEvidenceShadowV1(
     if (config.mode !== "SHADOW") return evaluateNoNewEvidenceShadowV1(config.mode, []);
     if (buffer.truncated) return unavailable("ATTEMPT_CAPACITY_EXCEEDED");
     if (buffer.incomplete) return unavailable("PROGRESS_PROVIDER_ERROR");
-    const mapping = config.strategyIdsByLane;
     const reader = config.readProgressObservation;
-    if (!mapping || typeof mapping !== "object" || Array.isArray(mapping) || typeof reader !== "function") return unavailable("PROGRESS_PROVIDER_ERROR");
+    if (typeof reader !== "function") return unavailable("PROGRESS_PROVIDER_ERROR");
     const attempts: InformationGainAttemptV1[] = [];
     for (const completed of [...buffer.attempts].sort((a, b) => a.attemptOrdinal - b.attemptOrdinal)) {
-      const strategyId = Object.hasOwn(mapping, completed.laneId) ? mapping[completed.laneId] : undefined;
-      // Incomplete mapping cannot prove which strategy an intervening attempt used.
+      const strategyId = completed.strategyId;
+      // No external mapping may invent the identity of a Goal DAG strategy.
       if (typeof strategyId !== "string" || !IDENTIFIER.test(strategyId)) return unavailable("STRATEGY_NOT_MAPPED");
       attempts.push(Object.freeze({ ...completed, strategyId }));
     }

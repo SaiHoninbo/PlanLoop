@@ -10,12 +10,12 @@
     "private_dependencies": []
   },
   "cloudflared": {
-    "source": "Cloudflare official release:https://github.com/cloudflare/cloudflared/releases/download/2026.6.1/cloudflared-darwin-arm64.tgz",
+    "source": "Cloudflare official release:https://github.com/cloudflare/cloudflared/releases/download/2026.11.1/cloudflared-darwin-arm64.tgz",
     "archive": "cloudflared-darwin-arm64.tgz",
-    "archive_sha256": "f6d4c439c6c782b83264951d327989ce5e23373acc5942b872411601fedb020d",
-    "version": "2026.6.1",
+    "archive_sha256": "02fe4bcf08f2c09699cff30658228a739a0c47fb75f3653d1b8772a27ade4462",
+    "version": "2026.11.1",
     "architecture": "arm64",
-    "sha256": "ae6ee90188ae5833c687ce937c3693e28403677607c06c65a2ff2b6a022f50e4"
+    "sha256": "1cd7041838e5b0943378763ca86ddc0af896d1727875f36b29f5cc35eb2c4df7"
   },
   "ripgrep": {
     "source": "GitHub:BurntSushi/ripgrep release 15.1.0",
@@ -29,23 +29,22 @@
     "status": "NOT_INCLUDED"
   },
   "planloop_mcp": {
-    "source_identity_type": "CLEAN_GIT_DERIVED_RUNTIME_CLOSURE",
-    "source_head_context": "4f8d72436b439bfc7803a51dc8f42b7a134d7cef",
+    "source_identity_type": "GIT_EXACT_HEAD",
+    "source_head_context": "e4a43742399ec2a63896aadd5277fe7552cd0f1c",
     "runtime_closure_paths": [
       "components/planloop-mcp",
       "packages/planloop-review-skills",
       "packages/shared-contracts"
     ],
-    "source_commit": "4f8d72436b439bfc7803a51dc8f42b7a134d7cef",
-    "source_tree": "8dda6a833d49bdaa8b5a08e9af5a2d0fbc7ea941",
+    "source_commit": "f13402811e17251c26e3c5e7690df506f4b737c8",
+    "source_tree": "b4630266a9479b232ea8fceac6a907d72ce88e2f",
     "package_lock_sha256": "093cd8a5dfbc9063f58512afb4beae9ca34acfd3c294bc2c2a68d7b9c4e1c3fd",
     "artifact_sha256": "46d2700f964a8f1c61334711709bd9b756c2aa008d79a95fb7cc0b5c89e72b8b",
-    "source_snapshot_digest": "a1874f0f5374be131ebbbb77fe8e0ee4de555e780a85b3aac9d77e18a0dcba45",
     "runtime_module_graph_digest": "9f0da3df59b918f170171938c0f6091e10d7b2b0918d5fb4cf84d00e888facd2"
   },
   "shared_contracts": {
-    "source_commit": "4f8d72436b439bfc7803a51dc8f42b7a134d7cef",
-    "source_tree": "268729873ae5adc98d02bdd4e94f265f2740ba14",
+    "source_commit": "f13402811e17251c26e3c5e7690df506f4b737c8",
+    "source_tree": "b0c6e11f3820f56554dff0b44db937c323ba7f9e",
     "package_lock_sha256": "16365537365ead32cb72f0b9889cfeab5127a6ee9ffc1512f1fc1813399f93ed"
   },
   "review_skills": {
@@ -56,11 +55,10 @@
     "runtime_data_sha256": "a0714ef7b0c4da01057854d97fd076ae0726d49cbbc8671e545188541ac8e13d"
   },
   "companion": {
-    "source_identity_type": "CONTENT_ADDRESSED_SOURCE_SNAPSHOT",
-    "source_head_context": "4f8d72436b439bfc7803a51dc8f42b7a134d7cef",
-    "source_commit": "4f8d72436b439bfc7803a51dc8f42b7a134d7cef",
-    "source_tree": "d7fbc665220b4e5c3c5f1776c6348d4fdedd0777",
-    "source_snapshot_digest": "094a4a0eeca00084a19c5d195946c361610af1c43f88434763a599817a9c4bc9",
+    "source_identity_type": "GIT_EXACT_HEAD",
+    "source_head_context": "e4a43742399ec2a63896aadd5277fe7552cd0f1c",
+    "source_commit": "f13402811e17251c26e3c5e7690df506f4b737c8",
+    "source_tree": "87f9d289bd6b97d81fe412c7d442dd827fd8e5e4",
     "package_lock_sha256": "fab9450a293ce4df9dee01084267cd96e616bf6f75438c7c04e3b53d714623a5",
     "closure_paths": [
       "runtimes/codex-companion"

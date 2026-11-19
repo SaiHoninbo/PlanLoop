@@ -192,6 +192,22 @@ test("HttpControlPlaneClient uses the capability work-status route and forwards 
   assert.equal(seenInit?.redirect, "error");
 });
 
+test("HttpControlPlaneClient reports transport failure separately from Cloud readback errors", async () => {
+  const transport = new HttpControlPlaneClient("https://cloud.example", 1000, async () => {
+    throw new TypeError("connection refused");
+  });
+  await assert.rejects(
+    () => transport.getEngineeringWorkStatus("capability-token-1234567890", {
+      workspaceId: "22222222-2222-4222-8222-222222222222",
+      sessionId: "77777777-7777-4777-8777-777777777777",
+      intentId: "intent-work-status-transport",
+    }),
+    (error: unknown) => error instanceof ControlledAuthorityError
+      && error.code === "ENGINEERING_WORK_STATUS_TRANSPORT_UNAVAILABLE"
+      && error.httpStatus === 503,
+  );
+});
+
 test("HttpControlPlaneClient forwards the complete signed V2 binding and worktree projection", async () => {
   let seenUrl = "";
   const client = new HttpControlPlaneClient("https://cloud.example", 1000, async (url) => {

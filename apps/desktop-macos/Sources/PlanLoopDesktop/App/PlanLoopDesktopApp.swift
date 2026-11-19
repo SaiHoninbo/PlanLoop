@@ -1,4 +1,6 @@
 import AppKit
+import CodexUsageStatusCore
+import Darwin
 import Foundation
 import SwiftUI
 
@@ -8,8 +10,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var onOpenURL: ((URL) -> Void)?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.regular)
-        NSApp.activate(ignoringOtherApps: true)
+        // PlanLoop is a menu-bar application. The app delegate must not
+        // foreground a legacy document window at launch.
+        NSApp.setActivationPolicy(.accessory)
         onDidFinishLaunching?()
     }
 
@@ -25,39 +28,142 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 struct PlanLoopDesktopApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var store: DesktopStore
+    @StateObject private var hudController: PlanLoopFloatingHUDController
+    @StateObject private var usageProjection: CodexUsageProjectionProvider
+    @StateObject private var quotaSource: DesktopCodexQuotaBridgeClient
+    @StateObject private var preferences: DesktopPreferences
+    @StateObject private var localRepositories: LocalRepositoryCatalog
+    private let isIsolatedUIValidation: Bool
 
     init() {
-        let store = DesktopStore()
+        let runtimeLaunchMode = DesktopRuntimeLaunchMode.from(arguments: ProcessInfo.processInfo.arguments)
+        let profile: DesktopUIValidationProfile?
+        do {
+            profile = try DesktopUIValidationProfile.resolve(
+                environment: ProcessInfo.processInfo.environment,
+                mode: runtimeLaunchMode,
+            )
+        } catch {
+            fatalError("The requested local UI validation profile is not safe.")
+        }
+        isIsolatedUIValidation = profile != nil
+        let preferences: any DesktopPreferenceStorage = profile == nil
+            ? UserDefaults.standard : VolatileDesktopPreferences()
+        let loginItemManager: (any DesktopLoginItemManaging)? = profile == nil ? nil : IsolatedDesktopLoginItemManager()
+        let notificationCenter: (any DesktopNotificationCenterManaging)? = profile == nil ? nil : IsolatedDesktopNotificationCenter()
+        let desktopPreferences = DesktopPreferences(
+            storage: preferences,
+            loginItemManager: loginItemManager,
+            notificationCenter: notificationCenter,
+        )
+        _preferences = StateObject(wrappedValue: desktopPreferences)
+        let store = DesktopStore(
+            tunnelService: profile.map {
+                CloudflareTunnelService(tokenFileStore: EphemeralTokenFileStore(applicationSupportDirectory: $0.directory))
+            },
+            authorityBrokerService: profile.map { AuthorityBrokerService(socketPath: $0.file("authority.sock")) },
+            identityLifecycleService: profile.map { validation in
+                DesktopIdentityLifecycleService(
+                    managedRuntimeStore: ManagedMCPRuntimeConfigurationStore(runtimeDirectory: validation.directory),
+                    runtimeLaunchMode: runtimeLaunchMode,
+                    lifecycleTraceFileChannel: nil,
+                )
+            },
+            mcpCompatibilityService: profile.map {
+                MCPCompatibilityService(store: MCPCompatibilityStore(fileURL: $0.file("compatibility.json")))
+            },
+            chatGPTReadbackIngress: profile.map {
+                ChatGPTReadbackIngress(evidenceStore: ChatGPTReadbackEvidenceStore(fileURL: $0.file("mcp-trace.jsonl")))
+            },
+            configurationURL: profile?.file("configuration.json"),
+            onboardingReceiptStore: profile.map { ChatGPTOnboardingReceiptStore(fileURL: $0.file("onboarding.json")) },
+            ownerCapabilitySocketPath: profile?.file("owner.sock"),
+            runtimeLaunchMode: runtimeLaunchMode,
+        )
         _store = StateObject(wrappedValue: store)
-        appDelegate.onDidFinishLaunching = { store.autoStartIfConfigured() }
-        appDelegate.onWillTerminate = { store.stopEverything() }
+        let localRepositories = LocalRepositoryCatalog(
+            authorityRoots: store.configuration.roots,
+            fileURL: profile?.file("local-repositories.json"),
+            scratchDirectory: profile?.directory,
+        )
+        _localRepositories = StateObject(wrappedValue: localRepositories)
+        let quotaSource = DesktopCodexQuotaBridgeClient(
+            socketURL: profile?.file("account-quota.sock") ?? CodexUsageAccountQuotaBridgePaths.production(),
+        )
+        _quotaSource = StateObject(wrappedValue: quotaSource)
+        let usageProjection = CodexUsageProjectionProvider(
+            rootURL: profile?.directory.appendingPathComponent("codex-observation", isDirectory: true)
+                ?? CodexUsageProjectionProvider.resolvedObservationRoot(),
+            cursorURL: profile?.file("observer-cursor.json") ?? DesktopUsageObserverCursorLocation.production(),
+            localLedgerURL: profile?.file("token-usage-ledger.json"),
+            accountQuotaSource: quotaSource,
+        )
+        _usageProjection = StateObject(wrappedValue: usageProjection)
+        let hudController = PlanLoopFloatingHUDController(
+            store: store,
+            usageProjection: usageProjection,
+            defaults: preferences,
+        )
+        _hudController = StateObject(wrappedValue: hudController)
+        switch desktopPreferences.appearance {
+        case .system: hudController.setAppearance(nil)
+        case .dark: hudController.setAppearance(NSAppearance(named: .darkAqua))
+        case .light: hudController.setAppearance(NSAppearance(named: .aqua))
+        }
+        let sessionNotifications = DesktopSessionNotifications(preferences: desktopPreferences)
+
+        appDelegate.onDidFinishLaunching = {
+            hudController.start()
+            sessionNotifications.startObserving(usageProjection)
+            store.autoStartIfConfigured()
+        }
+        appDelegate.onWillTerminate = {
+            sessionNotifications.stop()
+            hudController.stop()
+            usageProjection.stop()
+            store.stopEverything()
+        }
         appDelegate.onOpenURL = { url in store.receiveGenesisDeepLink(url) }
     }
 
     var body: some Scene {
-        WindowGroup("PlanLoop Desktop", id: "main") {
-            ContentView(store: store)
-                .frame(minWidth: 900, minHeight: 620)
+        MenuBarExtra {
+            MenuBarView(
+                store: store,
+                hudController: hudController,
+                usageProjection: usageProjection,
+                quotaSource: quotaSource,
+                preferences: preferences,
+                localRepositories: localRepositories,
+                isIsolatedUIValidation: isIsolatedUIValidation,
+            )
+        } label: {
+            DesktopLogo(size: 22)
+                .accessibilityHidden(false)
+                .accessibilityLabel("PlanLoop")
         }
-        .commands {
-            CommandGroup(after: .newItem) {
-                Button("加入專案") { store.addFolders() }
-                    .keyboardShortcut("o", modifiers: [.command, .shift])
-            }
-            CommandGroup(replacing: .appInfo) {
-                Button("開啟 ChatGPT") { store.openGPTWebSettings() }
-            }
-        }
-
-        MenuBarExtra("PlanLoop", systemImage: "lock.shield") {
-            MenuBarView(store: store)
-        }
+        .menuBarExtraStyle(.window)
     }
 }
 
 @main
 struct PlanLoopDesktopLauncher {
     static func main() {
+        do {
+            _ = try DesktopUIValidationProfile.validateLaunch(
+                bundleURL: Bundle.main.bundleURL,
+                isValidationOnlyBundle: Bundle.main.url(
+                    forResource: DesktopUIValidationProfile.validationOnlyMarker,
+                    withExtension: "marker",
+                ) != nil,
+                environment: ProcessInfo.processInfo.environment,
+                mode: DesktopRuntimeLaunchMode.from(arguments: ProcessInfo.processInfo.arguments),
+            )
+        } catch {
+            let message = "PlanLoop validation bundle requires a private isolated profile and No-Poll mode.\n"
+            FileHandle.standardError.write(Data(message.utf8))
+            Darwin.exit(78)
+        }
         PlanLoopDesktopApp.main()
     }
 }
