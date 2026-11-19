@@ -118,6 +118,30 @@ struct OAuthPKCEClientTests {
     }
 
     @Test
+    func backgroundAuthenticationErrorReachesCaller() async {
+        let client = OAuthPKCEClient(
+            configuration: makeConfiguration(),
+            authenticationSessionFactory: { _, _, completion in
+                MockOAuthAuthenticationSession(
+                    completion: completion,
+                    callbackError: OAuthPKCEError.authorizationCancelled,
+                )
+            },
+            presentationAnchorProvider: { NSWindow() },
+        )
+        var stages: [String] = []
+        client.setTraceHandler { stages.append($0.stage) }
+
+        do {
+            _ = try await client.authorize(state: "state-1")
+            Issue.record("The authentication cancellation was not returned to the caller")
+        } catch {
+            #expect(error.localizedDescription == OAuthPKCEError.authorizationCancelled.localizedDescription)
+        }
+        #expect(stages.contains("oauth.callback.failed"))
+    }
+
+    @Test
     func callbackStateMismatchFailsClosed() async {
         let client = OAuthPKCEClient(
             configuration: makeConfiguration(),
@@ -242,6 +266,7 @@ private final class MockOAuthAuthenticationSession: OAuthAuthenticationSession {
     var presentationContextProvider: ASWebAuthenticationPresentationContextProviding?
     let completion: OAuthAuthenticationCompletion
     let callbackURL: URL?
+    let callbackError: OAuthPKCEError?
     let startResult: Bool
     private(set) var startCount = 0
     private(set) var cancelCount = 0
@@ -249,17 +274,21 @@ private final class MockOAuthAuthenticationSession: OAuthAuthenticationSession {
     init(
         completion: @escaping OAuthAuthenticationCompletion,
         callbackURL: URL? = nil,
+        callbackError: OAuthPKCEError? = nil,
         startResult: Bool = true,
     ) {
         self.completion = completion
         self.callbackURL = callbackURL
+        self.callbackError = callbackError
         self.startResult = startResult
     }
 
     func start() -> Bool {
         startCount += 1
-        if startResult, let callbackURL {
-            completion(callbackURL, nil)
+        if startResult && (callbackURL != nil || callbackError != nil) {
+            DispatchQueue.global().async { [completion, callbackURL, callbackError] in
+                completion(callbackURL, callbackError)
+            }
         }
         return startResult
     }

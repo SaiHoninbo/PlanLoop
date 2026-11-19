@@ -8,7 +8,12 @@ import { parseConfig } from "../src/config.js";
 import { createReadonlyApp } from "../src/index.js";
 import { createPolicyContext } from "../src/policy.js";
 import { FROZEN_TOOL_NAMES } from "../src/toolSurface.js";
+import { EngineeringIntentCloudClient } from "../src/pm/engineeringIntentCloudClient.js";
 import { ENGINEERING_INTENT_TOOL_NAMES, PM_INTENT_MCP_PATH } from "../src/pm/engineeringIntentMcp.js";
+import { PM_INTENT_OAUTH_SCOPE, PM_INTENT_RESOURCE_METADATA_PATH } from "../src/pm/engineeringIntentOAuth.js";
+import { ProjectsCloudClient } from "../src/projects/projectsCloudClient.js";
+import { PROJECTS_TOOL_NAMES } from "../src/projects/projectsMcp.js";
+import { createProjectsApp } from "../src/projectsRuntime.js";
 import { ENGINEERING_INTENT_KIND, ENGINEERING_INTENT_VERSION, PM_OPERATING_CONTRACT, engineeringIntentDigest, parseEngineeringIntent, pmOperatingContractDigest } from "@planloop/shared-contracts";
 
 const organizationId = "00000000-0000-4000-8000-000000000001";
@@ -66,16 +71,25 @@ function parseEvents(body: string): Array<Record<string, unknown>> {
   });
 }
 
-async function withApp(client: unknown, run: (baseUrl: string) => Promise<void>, authorizeOperation?: (operation: string) => Promise<boolean> | boolean): Promise<void> {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-intent-mcp-"));
-  const app = createReadonlyApp(await createPolicyContext(parseConfig(["--root", root])), { engineeringIntentCloudClient: client as never, authorizeOperation });
+async function withListeningApp(app: ReturnType<typeof createReadonlyApp>, run: (baseUrl: string) => Promise<void>): Promise<void> {
   const server = await new Promise<http.Server>((resolve, reject) => { const candidate = app.listen(0, "127.0.0.1", () => resolve(candidate)); candidate.once("error", reject); });
   const address = server.address(); assert.ok(address && typeof address === "object");
-  try { await run(`http://127.0.0.1:${address.port}`); } finally { await new Promise<void>(resolve => server.close(() => resolve())); await fs.rm(root, { recursive: true, force: true }); }
+  try { await run(`http://127.0.0.1:${address.port}`); } finally { await new Promise<void>(resolve => server.close(() => resolve())); }
 }
 
-async function post(baseUrl: string, pathName: string, payload: Record<string, unknown>, auth = true): Promise<{ status: number; body: string }> {
-  const response = await fetch(`${baseUrl}${pathName}`, { method: "POST", headers: { accept: "application/json, text/event-stream", "content-type": "application/json", ...(auth ? { authorization: "Bearer human-intent-write-test" } : {}) }, body: JSON.stringify(payload) });
+async function withApp(client: unknown, run: (baseUrl: string) => Promise<void>, authorizeOperation?: (operation: string) => Promise<boolean> | boolean): Promise<void> {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-intent-mcp-"));
+  try {
+    const app = createReadonlyApp(await createPolicyContext(parseConfig(["--root", root])), { engineeringIntentCloudClient: client as never, authorizeOperation });
+    await withListeningApp(app, run);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+}
+
+async function post(baseUrl: string, pathName: string, payload: Record<string, unknown>, auth: boolean | string = true): Promise<{ status: number; body: string }> {
+  const authorization = typeof auth === "string" ? auth : auth ? "Bearer human-intent-write-test" : undefined;
+  const response = await fetch(`${baseUrl}${pathName}`, { method: "POST", headers: { accept: "application/json, text/event-stream", "content-type": "application/json", ...(authorization ? { authorization } : {}) }, body: JSON.stringify(payload) });
   return { status: response.status, body: await response.text() };
 }
 
@@ -148,4 +162,129 @@ test("PM operations honor injected capability admission and deny before Cloud", 
     assert.equal(allowed.status, 200);
     assert.doesNotMatch(allowed.body, /FORBIDDEN/);
   }, operation => operation === "pm.planloop_pm_context_get");
+});
+
+test("cloud-native PM authenticates before MCP, discovers an empty workspace, and creates its first Intent independently of Projects", async () => {
+  const publicOrigin = "https://mcp.example.test";
+  const cloudUrl = "https://cloud.example.test";
+  const metadataUri = `${publicOrigin}${PM_INTENT_RESOURCE_METADATA_PATH}`;
+  const bearer = "Bearer human-intent-write-test";
+  const projectsBearer = "Bearer projects-test";
+  const workspaceContext = {
+    authority: "CLOUD_AUTHORITATIVE",
+    source: "CLOUD_CONTROL_PLANE",
+    workspaces: [{ organizationId, workspaceId, membershipId: "00000000-0000-4000-8000-000000000003", role: "member", displayName: "First workspace" }],
+    executionAuthorized: false,
+  };
+  const calls: string[] = [];
+  let permission = true;
+  let executionAuthorized = false;
+  let created = false;
+  const engineeringIntentCloudClient = new EngineeringIntentCloudClient({
+    baseUrl: cloudUrl,
+    fetchImpl: async (url, init) => {
+      const { origin, pathname, searchParams } = new URL(String(url));
+      assert.equal(origin, cloudUrl);
+      assert.equal(new Headers(init?.headers).get("authorization"), bearer);
+      calls.push(`${init?.method} ${pathname}`);
+      if (pathname === "/v1/pm/bootstrap" && searchParams.size === 0) {
+        return permission
+          ? Response.json({ ...workspaceContext, executionAuthorized })
+          : Response.json({ error: "ACCESS_TOKEN_NOT_AUTHORIZED" }, { status: 401 });
+      }
+      if (pathname === "/v1/engineering-intents" && init?.method === "POST") {
+        assert.equal(created, false);
+        assert.deepEqual(JSON.parse(String(init.body)), { organizationId, workspaceId, payload: intent, payloadDigest: engineeringIntentDigest(intent) });
+        created = true;
+        return Response.json({ authority: "CLOUD_AUTHORITATIVE" }, { status: 201 });
+      }
+      assert.equal(pathname, "/v1/pm/bootstrap");
+      assert.equal(searchParams.get("intentId"), intent.intentId);
+      assert.equal(searchParams.get("workspaceId"), workspaceId);
+      assert.equal(created, true);
+      return Response.json(bootstrap);
+    },
+  });
+  const projectsClient = new ProjectsCloudClient({
+    baseUrl: cloudUrl,
+    fetchImpl: async (url, init) => {
+      assert.equal(new URL(String(url)).pathname, "/v1/identity/validate");
+      return new Headers(init?.headers).get("authorization") === projectsBearer
+        ? Response.json({ identity: {} })
+        : Response.json({ error: "ACCESS_TOKEN_NOT_AUTHORIZED" }, { status: 401 });
+    },
+  });
+  const app = createProjectsApp({
+    host: "127.0.0.1",
+    port: 0,
+    publicOrigin,
+    profile: "cloud_native",
+    projectsCloudUrl: cloudUrl,
+    engineeringIntentMcpOAuth: { publicOrigin, oauthIssuer: cloudUrl, oauthScopes: [PM_INTENT_OAUTH_SCOPE] },
+  }, { cloudClient: projectsClient, engineeringIntentCloudClient });
+
+  await withListeningApp(app, async baseUrl => {
+    const metadata = await fetch(`${baseUrl}${PM_INTENT_RESOURCE_METADATA_PATH}`);
+    assert.equal(metadata.status, 200);
+    assert.deepEqual(await metadata.json(), {
+      resource: `${publicOrigin}${PM_INTENT_MCP_PATH}`,
+      authorization_servers: [cloudUrl],
+      scopes_supported: [PM_INTENT_OAUTH_SCOPE],
+      bearer_methods_supported: ["header"],
+    });
+    const list = { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} };
+    const missing = await fetch(`${baseUrl}${PM_INTENT_MCP_PATH}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(list),
+    });
+    assert.equal(missing.status, 401);
+    assert.equal(missing.headers.get("www-authenticate"), `Bearer realm="planloop-engineering-intent", resource_metadata="${metadataUri}"`);
+    assert.deepEqual(await missing.json(), { error: "AUTH_REQUIRED" });
+    assert.equal(calls.length, 0);
+
+    permission = false;
+    const rejected = await post(baseUrl, PM_INTENT_MCP_PATH, {
+      jsonrpc: "2.0", id: 2, method: "initialize", params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "1" } },
+    });
+    assert.equal(rejected.status, 401);
+    assert.deepEqual(JSON.parse(rejected.body), { error: "AUTH_REQUIRED" });
+    permission = true;
+    executionAuthorized = true;
+    assert.equal((await post(baseUrl, PM_INTENT_MCP_PATH, list)).status, 502);
+    executionAuthorized = false;
+
+    const listed = await post(baseUrl, PM_INTENT_MCP_PATH, list);
+    assert.equal(listed.status, 200);
+    const pmTools = (parseEvents(listed.body)[0]?.result as { tools: Array<{ name: string; securitySchemes: unknown }> }).tools;
+    assert.deepEqual(pmTools.map(tool => tool.name), ENGINEERING_INTENT_TOOL_NAMES);
+    assert.ok(pmTools.every(tool => JSON.stringify(tool.securitySchemes) === JSON.stringify([{ type: "oauth2", scopes: [PM_INTENT_OAUTH_SCOPE] }])));
+
+    const contextCall = { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "planloop_pm_context_get", arguments: {} } };
+    const context = await post(baseUrl, PM_INTENT_MCP_PATH, contextCall);
+    assert.equal(context.status, 200);
+    assert.deepEqual((parseEvents(context.body)[0]?.result as { structuredContent: unknown }).structuredContent, workspaceContext);
+    assert.ok(calls.every(call => call === "GET /v1/pm/bootstrap"));
+
+    const partial = await post(baseUrl, PM_INTENT_MCP_PATH, { ...contextCall, params: { ...contextCall.params, arguments: { workspaceId } } });
+    assert.equal(partial.status, 200);
+    assert.equal((parseEvents(partial.body)[0]?.result as { isError: boolean }).isError, true);
+
+    const first = await post(baseUrl, PM_INTENT_MCP_PATH, {
+      jsonrpc: "2.0", id: 4, method: "tools/call",
+      params: { name: "planloop_engineering_intent_create", arguments: { organizationId, workspaceId, payload: intent, payloadDigest: engineeringIntentDigest(intent) } },
+    });
+    assert.equal(first.status, 200);
+    const saved = (parseEvents(first.body)[0]?.result as { structuredContent: { pm_context: typeof bootstrap } }).structuredContent.pm_context;
+    assert.equal(saved.intent.id, intent.intentId);
+    assert.equal(saved.authority.executionAuthorized, false);
+    assert.deepEqual(calls.slice(-3), ["GET /v1/pm/bootstrap", "POST /v1/engineering-intents", "GET /v1/pm/bootstrap"]);
+
+    const wrongAudience = await post(baseUrl, "/mcp", list);
+    assert.equal(wrongAudience.status, 401);
+    const projects = await post(baseUrl, "/mcp", list, projectsBearer);
+    assert.equal(projects.status, 200);
+    const projectsTools = (parseEvents(projects.body)[0]?.result as { tools: Array<{ name: string }> }).tools;
+    assert.deepEqual(projectsTools.map(tool => tool.name), PROJECTS_TOOL_NAMES);
+  });
 });

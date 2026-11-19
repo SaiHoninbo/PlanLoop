@@ -14,7 +14,14 @@ struct DesktopOverviewView: View {
     private var statuses: [OverviewConnection] {
         let codex = usageProjection.snapshot.availability
         let connector = store.mcpCompatibilityState.connectorSync
-        let cloud = store.identityLifecycleService.snapshot.state
+        let identity = store.identityLifecycleService.snapshot
+        let cloud = identity.state
+        let cloudStatus = switch cloud {
+        case .active: "已連線"
+        case .awaitingFirstWork: "已登入，尚無工作"
+        case .authenticating, .enrolling, .awaitingApproval: cloud.title
+        default: "尚未連線"
+        }
         let companion = store.runtimeService.isCompanionRunning
         return [
             OverviewConnection(
@@ -26,8 +33,8 @@ struct DesktopOverviewView: View {
                 tone: connector == .current ? .good : connector == .outdated ? .attention : .unknown,
             ),
             OverviewConnection(
-                name: "PlanLoop Cloud", icon: "cloud", value: cloud == .active ? "已連線" : cloud == .authenticating || cloud == .enrolling ? "連線中" : "尚未連線",
-                tone: cloud == .active ? .good : cloud == .failed || cloud == .revoked ? .attention : .unknown,
+                name: "PlanLoop Cloud", icon: "cloud", value: cloudStatus,
+                tone: identity.isAccountSignedIn ? .good : cloud == .failed || cloud == .revoked ? .attention : .unknown,
             ),
             OverviewConnection(
                 name: "本機 Companion", icon: "desktopcomputer", value: companion ? "執行中" : "未啟動",

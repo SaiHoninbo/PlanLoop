@@ -5,6 +5,7 @@ import {
   type EngineeringIntentPayload,
   type EngineeringIntentBootstrapContext,
 } from "@planloop/shared-contracts";
+import * as z from "zod";
 
 const MAX_BEARER_BYTES = 8_192;
 const DEFAULT_TIMEOUT_MS = 5_000;
@@ -12,6 +13,21 @@ const DEFAULT_MAX_RESPONSE_BYTES = 512 * 1024;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
 const INTENT_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u;
 const DIGEST = /^[a-f0-9]{64}$/iu;
+
+const workspaceContextSchema = z.object({
+  authority: z.literal("CLOUD_AUTHORITATIVE"),
+  source: z.literal("CLOUD_CONTROL_PLANE"),
+  workspaces: z.array(z.object({
+    organizationId: z.string().regex(UUID),
+    workspaceId: z.string().regex(UUID),
+    membershipId: z.string().regex(UUID),
+    role: z.string().regex(/^.{1,64}$/u),
+    displayName: z.string().regex(/^.{1,256}$/u).nullable(),
+  })),
+  executionAuthorized: z.literal(false),
+});
+
+export type EngineeringIntentWorkspaceContext = z.infer<typeof workspaceContextSchema>;
 
 export interface EngineeringIntentCreateRequest {
   organizationId: string;
@@ -179,6 +195,15 @@ export class EngineeringIntentCloudClient {
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  async readWorkspaceContext(bearer: string): Promise<EngineeringIntentWorkspaceContext> {
+    const payload = await this.request(bearer, "/v1/pm/bootstrap", { method: "GET" });
+    const context = workspaceContextSchema.safeParse(payload);
+    if (!context.success) {
+      throw new EngineeringIntentCloudError("CLOUD_RESPONSE_INVALID", "Cloud PM workspace context is malformed.", 502);
+    }
+    return context.data;
   }
 
   async readBootstrap(bearer: string, intentId: string, workspaceId: string): Promise<EngineeringIntentBootstrapContext> {

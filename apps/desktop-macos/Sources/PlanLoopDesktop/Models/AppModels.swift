@@ -219,6 +219,7 @@ struct AuthorityBrokerSnapshot {
 enum DesktopIdentityLifecycleState: String {
     case notConfigured = "NOT_CONFIGURED"
     case authenticating = "AUTHENTICATING"
+    case awaitingFirstWork = "AWAITING_FIRST_WORK"
     case enrolling = "ENROLLING"
     case awaitingApproval = "AWAITING_APPROVAL"
     case active = "ACTIVE"
@@ -230,6 +231,7 @@ enum DesktopIdentityLifecycleState: String {
         switch self {
         case .notConfigured: return "未設定"
         case .authenticating: return "登入中"
+        case .awaitingFirstWork: return "尚無工作"
         case .enrolling: return "裝置註冊中"
         case .awaitingApproval: return "等待 Cloud 核准"
         case .active: return "Cloud authority active"
@@ -246,4 +248,11 @@ struct DesktopIdentityLifecycleSnapshot {
     var sessionId: String = ""
     var lastHeartbeatAt: Date?
     var message: String = "尚未建立 Desktop identity lifecycle"
+
+    var isAccountSignedIn: Bool {
+        switch state {
+        case .awaitingFirstWork, .enrolling, .awaitingApproval, .active: return true
+        default: return false
+        }
+    }
 }

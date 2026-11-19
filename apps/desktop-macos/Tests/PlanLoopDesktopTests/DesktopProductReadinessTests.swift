@@ -35,6 +35,17 @@ struct DesktopProductReadinessTests {
     }
 
     @Test
+    func signedInEmptyWorkspaceOffersRefreshBeforeRepositorySetup() {
+        let identity = DesktopIdentityLifecycleSnapshot(state: .awaitingFirstWork)
+        let snapshot = resolve(roots: [], identity: identity, tunnel: TunnelSnapshot(state: .notConfigured))
+
+        #expect(identity.isAccountSignedIn)
+        #expect(snapshot.state == .needsFirstWork)
+        #expect(snapshot.title == "尚無工作")
+        #expect(snapshot.primaryActionTitle == "更新工作狀態")
+    }
+
+    @Test
     func receiptWithoutConnectorProofIsReadyButUnverified() throws {
         let receipt = try ChatGPTOnboardingReceipt(endpoint: "https://mcp.example.test/mcp")
         let snapshot = resolve(receipt: receipt)

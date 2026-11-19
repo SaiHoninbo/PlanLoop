@@ -6,6 +6,7 @@ import Foundation
 enum DesktopProductReadiness: String, Codable, Equatable, Sendable {
     case needsRepo = "NEEDS_REPO"
     case needsAuthority = "NEEDS_AUTHORITY"
+    case needsFirstWork = "NEEDS_FIRST_WORK"
     case starting = "STARTING"
     case degraded = "DEGRADED"
     case needsChatGPTConnection = "NEEDS_CHATGPT_CONNECTION"
@@ -16,6 +17,7 @@ enum DesktopProductReadiness: String, Codable, Equatable, Sendable {
         switch self {
         case .needsRepo: return "加入你的專案"
         case .needsAuthority: return "連接此 Mac"
+        case .needsFirstWork: return "尚無工作"
         case .starting: return "正在準備"
         case .degraded: return "需要重新連線"
         case .needsChatGPTConnection: return "連接 ChatGPT"
@@ -28,6 +30,7 @@ enum DesktopProductReadiness: String, Codable, Equatable, Sendable {
         switch self {
         case .needsRepo: return "選擇一個本機專案，PlanLoop 會在本機保存必要的連線設定。"
         case .needsAuthority: return "登入 PlanLoop，讓此 Mac 建立安全連線。"
+        case .needsFirstWork: return "已登入 PlanLoop。可以先在帳號頁註冊此 Mac，並在建立工作後更新狀態。"
         case .starting: return "正在啟動安全的本機 readonly 連線。"
         case .degraded: return "連線目前不完整；可以重新連線，既有設定會保留。"
         case .needsChatGPTConnection: return "在 ChatGPT 的 Settings → Apps 連接 PlanLoop，完成 Scan Tools。"
@@ -40,6 +43,7 @@ enum DesktopProductReadiness: String, Codable, Equatable, Sendable {
         switch self {
         case .needsRepo: return "加入專案"
         case .needsAuthority: return "登入 PlanLoop"
+        case .needsFirstWork: return "更新工作狀態"
         case .starting: return "準備中…"
         case .degraded: return "重新連線"
         case .needsChatGPTConnection, .readyChatGPTUnverified: return "連接 ChatGPT"
@@ -51,6 +55,7 @@ enum DesktopProductReadiness: String, Codable, Equatable, Sendable {
         switch self {
         case .needsRepo: return "folder.badge.plus"
         case .needsAuthority: return "link"
+        case .needsFirstWork: return "tray"
         case .starting: return "arrow.triangle.2.circlepath"
         case .degraded: return "arrow.clockwise"
         case .needsChatGPTConnection: return "bubble.left.and.bubble.right"
@@ -112,7 +117,7 @@ enum DesktopOnboardingProgress {
         switch snapshot.state {
         case .needsRepo:
             return .joinProject
-        case .needsAuthority, .starting, .degraded:
+        case .needsAuthority, .needsFirstWork, .starting, .degraded:
             return .connectMac
         case .needsChatGPTConnection:
             return .connectChatGPT
@@ -149,7 +154,9 @@ enum DesktopProductReadinessResolver {
         onboardingReceipt: ChatGPTOnboardingReceipt?,
     ) -> DesktopProductReadinessSnapshot {
         let state: DesktopProductReadiness
-        if roots.isEmpty {
+        if identity.state == .awaitingFirstWork {
+            state = .needsFirstWork
+        } else if roots.isEmpty {
             state = .needsRepo
         } else if identity.state == .authenticating || identity.state == .enrolling || identity.state == .awaitingApproval ||
                     runtime.state == .starting || tunnel.state == .starting {

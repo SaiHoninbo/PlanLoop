@@ -97,6 +97,23 @@ export function createNativeHumanAuthProductionWiring(
     config,
     store: new PrismaNativeHumanAuthStore(prisma),
     identityStore: new PrismaNativeHumanAuthIdentityStore(prisma),
+    ...(config.pmOAuthResource ? {
+      pmTokenRevocations: {
+        async isRevoked(tokenId: string): Promise<boolean> {
+          return (await prisma.auditEvent.findUnique({ where: { id: tokenId }, select: { id: true } })) !== null;
+        },
+        async revoke({ tokenId, organizationId, userId }: { tokenId: string; organizationId: string; userId: string }): Promise<void> {
+          await prisma.auditEvent.upsert({
+            where: { id: tokenId },
+            create: {
+              id: tokenId, organizationId, actorUserId: userId,
+              action: "NATIVE_PM_OAUTH_REVOKED", resourceType: "OAUTH_ACCESS_TOKEN", resourceId: tokenId, metadata: {},
+            },
+            update: {},
+          });
+        },
+      },
+    } : {}),
     ...(passwordConfig ? (() => {
       const passwordStore = new PrismaPasswordCredentialStore(prisma);
       const passwordRuntime = { config: passwordConfig, store: passwordStore };

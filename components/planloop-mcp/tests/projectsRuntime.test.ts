@@ -136,6 +136,9 @@ test("cloud-native profile is deployable on the platform PORT and never selects 
     "PLANLOOP_PROJECTS_CLOUD_URL",
     "PLANLOOP_CLOUD_URL",
     "PLANLOOP_PROJECTS_AUTH_MODE",
+    "MCP_PM_PUBLIC_ORIGIN",
+    "MCP_PM_OAUTH_ISSUER",
+    "MCP_PM_OAUTH_SCOPES",
   ] as const;
   const previous = Object.fromEntries(names.map(name => [name, process.env[name]]));
   try {
@@ -147,6 +150,9 @@ test("cloud-native profile is deployable on the platform PORT and never selects 
     process.env.PLANLOOP_CLOUD_URL = "https://planloop.foodiebro.tech";
     delete process.env.PLANLOOP_PROJECTS_CLOUD_URL;
     delete process.env.PLANLOOP_PROJECTS_AUTH_MODE;
+    delete process.env.MCP_PM_PUBLIC_ORIGIN;
+    delete process.env.MCP_PM_OAUTH_ISSUER;
+    delete process.env.MCP_PM_OAUTH_SCOPES;
 
     const config = parseProjectsRuntimeConfig([]);
     assert.equal(config.profile, "cloud_native");
@@ -155,6 +161,16 @@ test("cloud-native profile is deployable on the platform PORT and never selects 
     assert.equal(config.publicOrigin, "https://mcp.example.test");
     assert.equal(config.projectsCloudUrl, "https://planloop.foodiebro.tech");
     assert.equal(config.authMode, "direct_bearer");
+    assert.equal(config.engineeringIntentMcpOAuth, undefined);
+
+    process.env.MCP_PM_PUBLIC_ORIGIN = "https://mcp.example.test";
+    assert.throws(() => parseProjectsRuntimeConfig([]), /MCP_PM_OAUTH_ISSUER are required/);
+    process.env.MCP_PM_OAUTH_ISSUER = "https://planloop.foodiebro.tech";
+    assert.deepEqual(parseProjectsRuntimeConfig([]).engineeringIntentMcpOAuth, {
+      publicOrigin: "https://mcp.example.test",
+      oauthIssuer: "https://planloop.foodiebro.tech",
+      oauthScopes: ["planloop.pm"],
+    });
 
     process.env.PLANLOOP_PROJECTS_AUTH_MODE = "cloudflare_access";
     assert.throws(() => parseProjectsRuntimeConfig([]), /PlanLoop bearer auth only/);
@@ -184,6 +200,16 @@ test("cloud-native health readback identifies the remote MCP profile", async () 
       toolCount: 5,
       profile: "cloud_native",
     });
+    const pmMetadata = await fetch(`${baseUrl}/.well-known/oauth-protected-resource/pm/mcp`);
+    assert.equal(pmMetadata.status, 404);
+    await pmMetadata.text();
+    const pm = await fetch(`${baseUrl}/pm/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+    assert.equal(pm.status, 404);
+    await pm.text();
   });
 });
 

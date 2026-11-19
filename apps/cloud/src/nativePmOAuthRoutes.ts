@@ -1,0 +1,157 @@
+import type { FastifyInstance, FastifyReply } from "fastify";
+import { z } from "zod";
+import { CloudDomainError } from "./errors.js";
+import {
+  assertNativePmConsentTransaction,
+  completeNativePmToken,
+  revokeNativePmBearer,
+  startNativeHumanAuthorization,
+  type NativeHumanAuthRuntime,
+} from "./nativeHumanAuthService.js";
+import {
+  CHATGPT_PM_CLIENT_ID,
+  CHATGPT_PM_REDIRECT_URI,
+  NATIVE_PM_CONSENT_PATH,
+  NATIVE_PM_OAUTH_SCOPE,
+  nativePmAuthorizationCallback,
+  nativePmAuthorizationServerMetadata,
+} from "./nativePmOAuth.js";
+
+const state = z.string().min(1).max(2_048).regex(/^[^\u0000-\u001f\u007f]+$/u);
+const callback = z.object({
+  client_id: z.literal(CHATGPT_PM_CLIENT_ID),
+  redirect_uri: z.literal(CHATGPT_PM_REDIRECT_URI),
+  state,
+});
+const authorization = callback.extend({
+  resource: z.string().min(1).max(512),
+  response_type: z.literal("code"),
+  code_challenge: z.string().min(43).max(128),
+  code_challenge_method: z.literal("S256"),
+  scope: z.literal(NATIVE_PM_OAUTH_SCOPE),
+}).strict();
+const token = z.object({
+  grant_type: z.literal("authorization_code"),
+  client_id: z.literal(CHATGPT_PM_CLIENT_ID),
+  redirect_uri: z.literal(CHATGPT_PM_REDIRECT_URI),
+  resource: z.string().min(1).max(512),
+  code: z.string().min(1).max(4_096),
+  code_verifier: z.string().min(43).max(128),
+}).strict();
+const revocation = z.object({
+  client_id: z.literal(CHATGPT_PM_CLIENT_ID),
+  token: z.string().min(1).max(8_192),
+  token_type_hint: z.literal("access_token").optional(),
+}).strict();
+const consent = z.object({ transaction_id: z.string().min(1).max(1024), state }).strict();
+
+function parseForm(body: unknown): Record<string, string> {
+  if (typeof body !== "string") throw new CloudDomainError("INVALID_REQUEST", "a form body is required", 400);
+  const values = new URLSearchParams(body);
+  if (new Set(values.keys()).size !== [...values.keys()].length) {
+    throw new CloudDomainError("INVALID_REQUEST", "form fields must occur once", 400);
+  }
+  return Object.fromEntries(values);
+}
+
+function escapeHtml(value: string): string {
+  return value.replace(/&/gu, "&amp;").replace(/</gu, "&lt;").replace(/>/gu, "&gt;").replace(/"/gu, "&quot;").replace(/'/gu, "&#39;");
+}
+
+function consentHeaders(reply: FastifyReply): FastifyReply {
+  return reply.header("referrer-policy", "no-referrer")
+    .header("x-content-type-options", "nosniff")
+    .header("content-security-policy", "default-src 'none'; form-action 'self' https://chatgpt.com/connector_platform_oauth_redirect; frame-ancestors 'none'; base-uri 'none'")
+    .type("text/html; charset=utf-8");
+}
+
+function consentPage(transactionId: string, stateValue: string): string {
+  const binding = `<input type="hidden" name="transaction_id" value="${escapeHtml(transactionId)}"><input type="hidden" name="state" value="${escapeHtml(stateValue)}">`;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Authorize ChatGPT in PlanLoop</title></head><body><main>
+<h1>Authorize ChatGPT in PlanLoop</h1>
+<p>ChatGPT can read your PlanLoop workspaces and engineering work context, create a work draft, and append revisions. Repository access and execution still require their own authorization.</p>
+<form method="post" action="/v1/auth/human/password" autocomplete="on">${binding}
+<label>Email <input type="email" name="email" required maxlength="320" autocomplete="username"></label>
+<label>Password <input type="password" name="password" required maxlength="512" autocomplete="current-password"></label>
+<button type="submit" name="pm_consent" value="approve">Sign in and authorize</button></form>
+<form method="post" action="/v1/auth/pm/cancel">${binding}<button type="submit">Cancel</button></form></main></body></html>`;
+}
+
+export function registerNativePmOAuthRoutes(app: FastifyInstance, runtime: NativeHumanAuthRuntime | undefined): void {
+  const resource = runtime?.config.pmOAuthResource;
+  if (!runtime || !resource || !runtime.passwordAuth || !runtime.pmTokenRevocations) return;
+  const { issuer } = runtime.config;
+
+  app.get("/.well-known/oauth-authorization-server", async (_request, reply) => {
+    return reply.header("cache-control", "no-store").send(nativePmAuthorizationServerMetadata(issuer));
+  });
+
+  app.get("/v1/auth/pm/authorize", async (request, reply) => {
+    reply.header("cache-control", "no-store").header("referrer-policy", "no-referrer");
+    const trusted = callback.safeParse(request.query);
+    if (!trusted.success) return reply.code(400).send({ error: "invalid_request" });
+    try {
+      const query = authorization.parse(request.query);
+      if (query.resource !== resource) return reply.redirect(nativePmAuthorizationCallback(issuer, query.state, { error: "invalid_target" }));
+      const result = await startNativeHumanAuthorization(runtime, {
+        responseType: query.response_type, clientId: query.client_id, redirectUri: query.redirect_uri,
+        scope: query.scope, state: query.state, resource: query.resource,
+        codeChallenge: query.code_challenge, codeChallengeMethod: query.code_challenge_method,
+      });
+      return reply.redirect(result.authorizationUrl);
+    } catch (error) {
+      const code = error instanceof CloudDomainError && error.httpStatus >= 500 ? "temporarily_unavailable" : "invalid_request";
+      return reply.redirect(nativePmAuthorizationCallback(issuer, trusted.data.state, { error: code }));
+    }
+  });
+
+  app.get(NATIVE_PM_CONSENT_PATH, async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      const query = consent.parse(request.query);
+      await assertNativePmConsentTransaction(runtime, query.transaction_id, query.state);
+      return consentHeaders(reply).send(consentPage(query.transaction_id, query.state));
+    } catch {
+      return consentHeaders(reply).code(400).send("PlanLoop could not verify this authorization request. Start again from ChatGPT.");
+    }
+  });
+
+  app.post("/v1/auth/pm/cancel", async (request, reply) => {
+    reply.header("cache-control", "no-store").header("referrer-policy", "no-referrer");
+    try {
+      const body = consent.parse(parseForm(request.body));
+      await assertNativePmConsentTransaction(runtime, body.transaction_id, body.state);
+      return reply.redirect(nativePmAuthorizationCallback(issuer, body.state, { error: "access_denied" }));
+    } catch {
+      return reply.code(400).send({ error: "invalid_request" });
+    }
+  });
+
+  app.post("/v1/auth/pm/token", async (request, reply) => {
+    reply.header("cache-control", "no-store").header("pragma", "no-cache");
+    try {
+      const body = token.parse(parseForm(request.body));
+      if (body.resource !== resource) return reply.code(400).send({ error: "invalid_target" });
+      return reply.send(await completeNativePmToken(runtime, {
+        grantType: body.grant_type, clientId: body.client_id, redirectUri: body.redirect_uri,
+        code: body.code, codeVerifier: body.code_verifier, resource: body.resource,
+      }));
+    } catch (error) {
+      if (error instanceof CloudDomainError && error.httpStatus >= 500) return reply.code(503).send({ error: "temporarily_unavailable" });
+      const code = error instanceof z.ZodError || (error instanceof CloudDomainError && error.httpStatus === 400) ? "invalid_request" : "invalid_grant";
+      return reply.code(400).send({ error: code });
+    }
+  });
+
+  app.post("/v1/auth/pm/revoke", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      const body = revocation.parse(parseForm(request.body));
+      await revokeNativePmBearer(runtime, body.token);
+      return reply.code(200).send();
+    } catch (error) {
+      if (error instanceof z.ZodError || (error instanceof CloudDomainError && error.httpStatus === 400)) return reply.code(400).send({ error: "invalid_request" });
+      return reply.code(503).send({ error: "temporarily_unavailable" });
+    }
+  });
+}

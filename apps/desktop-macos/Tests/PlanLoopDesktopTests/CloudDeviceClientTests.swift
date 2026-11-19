@@ -262,6 +262,47 @@ struct CloudDeviceClientTests {
     }
 
     @Test
+    func registrationReadbackRequiresExactMembershipAndActiveDevice() async throws {
+        let deviceId = "00000000-0000-0000-0000-000000000001"
+        let organizationId = "00000000-0000-0000-0000-000000000002"
+        let workspaceId = "00000000-0000-0000-0000-000000000003"
+        let membershipId = "00000000-0000-0000-0000-000000000004"
+        let differentMembership = "00000000-0000-0000-0000-000000000005"
+        let client = traceClient(collector: LockedTraceCollector())
+        let cases = [
+            (membershipId, "ACTIVE", true),
+            (differentMembership, "ACTIVE", false),
+            (membershipId, "REVOKED", false),
+        ]
+
+        for (returnedMembership, status, expected) in cases {
+            let item = [
+                "deviceId": deviceId,
+                "organizationId": organizationId,
+                "workspaceId": workspaceId,
+                "membershipId": returnedMembership,
+                "status": status,
+            ]
+            let payload = try JSONSerialization.data(withJSONObject: ["devices": [item]])
+            TraceURLProtocol.reset(statusCode: 200, payload: payload)
+            let registered = try await client.isRegisteredDeviceActive(
+                accessToken: "access-token",
+                deviceId: deviceId,
+                organizationId: organizationId,
+                workspaceId: workspaceId,
+                membershipId: membershipId,
+            )
+
+            #expect(registered == expected)
+            let request = try #require(TraceURLProtocol.lastRequest)
+            #expect(request.httpMethod == "GET")
+            #expect(request.url?.path == "/v1/workspaces/\(workspaceId)/memberships/\(membershipId)/devices")
+            #expect(request.url?.query == "organizationId=\(organizationId)")
+            #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer access-token")
+        }
+    }
+
+    @Test
     func enrollmentRequestsNeverSendInternalBetaRecoveryHeader() throws {
         let client = CloudDeviceClient(
             baseURL: URL(string: "https://cloud.example")!,

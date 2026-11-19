@@ -1,10 +1,12 @@
 import * as z from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import {
   EngineeringIntentCloudClient,
   EngineeringIntentCloudError,
   type EngineeringIntentCreateRequest,
   type EngineeringIntentRevisionAppendRequest,
+  type EngineeringIntentWorkspaceContext,
 } from "./engineeringIntentCloudClient.js";
 import { buildPmIntentWwwAuthenticate } from "./engineeringIntentOAuth.js";
 
@@ -79,6 +81,7 @@ export type EngineeringIntentMcpContext = {
   bearer: string;
   resourceMetadataUri?: string;
   oauthScopes?: readonly string[];
+  workspaceContext?: EngineeringIntentWorkspaceContext;
   /** Request-scoped capability admission; absent means legacy/non-formal lane. */
   authorizeOperation?: (operation: string) => Promise<boolean> | boolean;
 };
@@ -125,12 +128,23 @@ function metadata(readOnly: boolean, idempotent: boolean, scopes?: readonly stri
 
 export function registerEngineeringIntentTools(server: McpServer, context: EngineeringIntentMcpContext): void {
   server.registerTool("planloop_pm_context_get", {
-    description: "Read the Cloud-authoritative Engineering Intent PM bootstrap for a workspace. This is a read-only projection for Web GPT PM session resume and write acknowledgement reconciliation; it does not authorize Goal execution.",
-    inputSchema: contextGetInput,
+    description: context.workspaceContext
+      ? "Read your authorized PlanLoop workspaces with no arguments, or provide both intentId and workspaceId to read the Cloud-authoritative PM context for an existing Engineering Intent. This does not authorize Goal execution."
+      : "Read the Cloud-authoritative Engineering Intent PM bootstrap for a workspace. This is a read-only projection for Web GPT PM session resume and write acknowledgement reconciliation; it does not authorize Goal execution.",
+    inputSchema: context.workspaceContext ? contextGetInput.partial() : contextGetInput,
     ...metadata(true, true, context.oauthScopes),
-  }, async ({ intentId, workspaceId }) => {
+  }, async ({ intentId, workspaceId }: Partial<z.infer<typeof contextGetInput>>): Promise<CallToolResult> => {
     try {
       await requireCapability(context, "pm.planloop_pm_context_get");
+      if (intentId === undefined && workspaceId === undefined && context.workspaceContext) {
+        return {
+          structuredContent: context.workspaceContext,
+          content: [{ type: "text", text: "Cloud-authoritative PM workspaces read." }],
+        };
+      }
+      if (intentId === undefined || workspaceId === undefined) {
+        throw new EngineeringIntentCloudError("CLOUD_REQUEST_FAILED", "Provide both intentId and workspaceId, or neither.", 400);
+      }
       const bootstrap = await requireClient(context).readBootstrap(context.bearer, intentId, workspaceId);
       return { structuredContent: bootstrap as unknown as Record<string, unknown>, content: [{ type: "text", text: "Cloud-authoritative PM context read." }] };
     } catch (error) {

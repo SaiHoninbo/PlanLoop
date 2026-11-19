@@ -2,6 +2,9 @@ import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { Request, Response } from "express";
 import type { Server as HttpServer } from "node:http";
+import { EngineeringIntentCloudClient } from "./pm/engineeringIntentCloudClient.js";
+import { mountEngineeringIntentRoutes } from "./pm/engineeringIntentHttp.js";
+import { PM_INTENT_OAUTH_SCOPE, resolveEngineeringIntentMcpOAuth, type EngineeringIntentMcpOAuthConfig } from "./pm/engineeringIntentOAuth.js";
 import { buildProjectsMcpServer, normalizeProjectsToolsListWireBody, parseProjectsBearer } from "./projects/projectsMcp.js";
 import { ProjectsCloudClient, ProjectsCloudError, type ProjectsCloudClientOptions } from "./projects/projectsCloudClient.js";
 
@@ -28,10 +31,12 @@ export interface ProjectsRuntimeConfig {
   projectsCloudTimeoutMs?: number;
   oauthIssuer?: string;
   oauthScopes?: string[];
+  engineeringIntentMcpOAuth?: EngineeringIntentMcpOAuthConfig;
 }
 
 export interface ProjectsRuntimeDependencies {
   cloudClient?: ProjectsCloudClient;
+  engineeringIntentCloudClient?: EngineeringIntentCloudClient;
 }
 
 export type ProjectsAuthMode = "direct_bearer" | "cloudflare_access";
@@ -133,6 +138,8 @@ export function parseProjectsRuntimeConfig(argv: string[] = process.argv.slice(2
   if (profile === "cloud_native" && !projectsCloudUrl) {
     throw new Error("Cloud-native MCP runtime requires PLANLOOP_PROJECTS_CLOUD_URL or PLANLOOP_CLOUD_URL.");
   }
+  const pmConfigured = [process.env.MCP_PM_PUBLIC_ORIGIN, process.env.MCP_PM_OAUTH_ISSUER, process.env.MCP_PM_OAUTH_SCOPES]
+    .some(value => Boolean(value?.trim()));
   return {
     host,
     port,
@@ -144,6 +151,12 @@ export function parseProjectsRuntimeConfig(argv: string[] = process.argv.slice(2
     projectsCloudTimeoutMs: envInteger("PLANLOOP_PROJECTS_CLOUD_TIMEOUT_MS", 5_000, 100, 30_000),
     oauthIssuer: parseIssuer(process.env.PLANLOOP_PROJECTS_OAUTH_ISSUER),
     oauthScopes: (process.env.PLANLOOP_PROJECTS_OAUTH_SCOPES ?? "openid profile").split(/\s+/u).filter(Boolean),
+    engineeringIntentMcpOAuth: profile === "cloud_native" && pmConfigured
+      ? resolveEngineeringIntentMcpOAuth({ host, port }, {
+          ...process.env,
+          MCP_PM_OAUTH_SCOPES: process.env.MCP_PM_OAUTH_SCOPES ?? PM_INTENT_OAUTH_SCOPE,
+        })
+      : undefined,
   };
 }
 
@@ -207,7 +220,8 @@ async function handleProjectsMcpRequest(req: Request, res: Response, run: () => 
 }
 
 /**
- * Build the standalone Cloud-authoritative Projects MCP app.
+ * Build the standalone Cloud-authoritative Projects MCP app and the optional
+ * PM surface for the cloud-native profile.
  *
  * There is intentionally no createPolicyContext(), filesystem root, console,
  * control-plane exchange, or engineering MCP registry in this function.
@@ -223,6 +237,27 @@ export function createProjectsApp(config: ProjectsRuntimeConfig, dependencies: P
   const app = createMcpExpressApp({ host: config.host, allowedHosts });
   const resourceUri = `${config.publicOrigin}${PROJECTS_RUNTIME_MCP_PATH}`;
   const resourceMetadataUri = `${config.publicOrigin}${PROJECTS_RESOURCE_METADATA_PATH}`;
+
+  if (config.profile === "cloud_native" && config.engineeringIntentMcpOAuth) {
+    const oauth = config.engineeringIntentMcpOAuth;
+    const cloudUrl = config.projectsCloudUrl;
+    if (!cloudUrl || new URL(oauth.oauthIssuer).origin !== cloudUrl) {
+      throw new Error("PM OAuth issuer must belong to the configured PlanLoop Cloud origin.");
+    }
+    if (oauth.publicOrigin !== config.publicOrigin || !oauth.publicOrigin.startsWith("https://")) {
+      throw new Error("PM public origin must match the cloud-native MCP HTTPS origin.");
+    }
+    if (oauth.oauthScopes.length !== 1 || oauth.oauthScopes[0] !== PM_INTENT_OAUTH_SCOPE) {
+      throw new Error(`Cloud-native PM requires the ${PM_INTENT_OAUTH_SCOPE} scope.`);
+    }
+    const pmClient = dependencies.engineeringIntentCloudClient
+      ?? new EngineeringIntentCloudClient({ baseUrl: cloudUrl, timeoutMs: config.projectsCloudTimeoutMs });
+    mountEngineeringIntentRoutes(app, {
+      cloudClient: pmClient,
+      oauth,
+      readWorkspaceContext: bearer => pmClient.readWorkspaceContext(bearer),
+    });
+  }
 
   app.get("/health", (_req: Request, res: Response) => {
     res.json({
