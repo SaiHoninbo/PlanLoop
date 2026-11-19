@@ -99,6 +99,40 @@ describe("cloud runtime configuration", () => {
     expect(() => loadRuntimeConfig({ ...base, PLANLOOP_CLOUDFLARE_EMAIL_API_TOKEN: "email-token" })).toThrowError("PLANLOOP_CLOUDFLARE_EMAIL_ACCOUNT_ID");
   });
 
+  it("enables PM OAuth only for the exact HTTPS resource with native password login", async () => {
+    const resource = "https://native-mcp.example.test/pm/mcp";
+    const env = {
+      NODE_ENV: "test",
+      SUBJECT_HASH_SECRET_V1: "test-subject-hash-secret-for-local-validation",
+      PLANLOOP_NATIVE_HUMAN_AUTH_ENABLED: "true",
+      PLANLOOP_NATIVE_HUMAN_AUTH_ISSUER: "https://auth.example.test",
+      PLANLOOP_NATIVE_HUMAN_AUTH_AUDIENCE: "planloop-desktop",
+      PLANLOOP_NATIVE_HUMAN_AUTH_ORGANIZATION_ID: "00000000-0000-4000-8000-000000000001",
+      PLANLOOP_NATIVE_HUMAN_AUTH_SIGNING_SECRET_V1: "native-signing-secret-32-bytes-long!",
+      PLANLOOP_PASSWORD_AUTH_ENABLED: "true",
+      PLANLOOP_PM_OAUTH_RESOURCE: resource,
+    };
+    expect(() => loadRuntimeConfig({ ...env, PLANLOOP_NATIVE_HUMAN_AUTH_ENABLED: "false" })).toThrowError();
+    expect(() => loadRuntimeConfig({ ...env, PLANLOOP_PASSWORD_AUTH_ENABLED: "false" })).toThrowError("requires native password");
+    expect(() => loadRuntimeConfig({ ...env, PLANLOOP_PM_OAUTH_RESOURCE: "https://native-mcp.example.test/mcp" })).toThrowError("exact public HTTPS /pm/mcp URL");
+    const config = loadRuntimeConfig(env);
+    expect(config.nativeHumanAuth?.pmOAuthResource).toBe(resource);
+    expect(config.nativeHumanAuthDelivery).toBeNull();
+    const records = new Set<string>();
+    const db = { auditEvent: {
+      findUnique: async ({ where }: { where: { id: string } }) => records.has(where.id) ? { id: where.id } : null,
+      upsert: async ({ create }: { create: { id: string; action: string } }) => {
+        expect(create.action).toBe("NATIVE_PM_OAUTH_REVOKED");
+        records.add(create.id);
+      },
+    } } as never;
+    const runtime = createNativeHumanAuthProductionWiring(config.nativeHumanAuth!, config.nativeHumanAuthDelivery, env, db, config.passwordAuth);
+    const tokenId = "00000000-0000-4000-8000-000000000002";
+    expect(await runtime.pmTokenRevocations?.isRevoked(tokenId)).toBe(false);
+    await runtime.pmTokenRevocations?.revoke({ tokenId, organizationId: config.nativeHumanAuth!.organizationId, userId: tokenId });
+    expect(await runtime.pmTokenRevocations?.isRevoked(tokenId)).toBe(true);
+  });
+
   it("enables the native account route in a production server configured for password only", async () => {
     const { app } = await createProductionServer({
       NODE_ENV: "production",

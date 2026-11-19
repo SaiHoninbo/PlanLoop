@@ -1,4 +1,4 @@
-import { createNativeApiTestRuntime, issueNativeApiTestBearer } from "./helpers/nativeApiAuthFixture.js";
+import { createNativeApiTestRuntime, issueNativeApiTestBearer, NATIVE_API_TEST_ISSUER } from "./helpers/nativeApiAuthFixture.js";
 import { createHash, createSecretKey } from "node:crypto";
 import { SignJWT } from "jose";
 import { describe, expect, it } from "vitest";
@@ -7,6 +7,8 @@ import { buildCloudApp } from "../src/app.js";
 import { InMemoryDeviceStore } from "../src/deviceService.js";
 import { InMemoryProviderCandidateStore, type ProviderCandidate } from "../src/providerBinding.js";
 import { createEngineeringIntent } from "../src/engineeringIntentService.js";
+import { createOrReplacePlanLoopPasswordCredential, InMemoryPasswordCredentialLifecycleStore } from "../src/passwordAuthService.js";
+import { CHATGPT_PM_CLIENT_ID, CHATGPT_PM_REDIRECT_URI, NATIVE_PM_OAUTH_SCOPE } from "../src/nativePmOAuth.js";
 
 const organizationId = "11111111-1111-4111-8111-111111111111";
 const workspaceId = "22222222-2222-4222-8222-222222222222";
@@ -94,6 +96,160 @@ function draftPayload() {
 }
 
 describe("Engineering Intent Cloud API", () => {
+  it("connects the ChatGPT public client, creates the first draft, and rejects revoked and cross-resource grants", async () => {
+    const resource = "https://planloop-cloud-native-mcp-production.up.railway.app/pm/mcp";
+    const email = "pm-member@example.test";
+    const password = "isolated-PM-fixture-password-2026";
+    const native = createNativeApiTestRuntime(organizationId, { userId: actorUserId, membershipId: actorMembershipId, email });
+    native.config.pmOAuthResource = resource;
+    const clock = { now: Date.now() };
+    native.now = () => clock.now;
+    const credentials = new InMemoryPasswordCredentialLifecycleStore();
+    const passwordRuntime = { config: { enabled: true as const }, store: credentials };
+    native.passwordAuth = passwordRuntime;
+    await createOrReplacePlanLoopPasswordCredential(passwordRuntime, { userId: actorUserId, password });
+    const revoked = new Set<string>();
+    native.pmTokenRevocations = {
+      isRevoked: async tokenId => revoked.has(tokenId),
+      revoke: async ({ tokenId }) => { revoked.add(tokenId); },
+    };
+    let metadataReads = 0;
+    native.pmClientMetadataFetch = async (url, options) => {
+      expect(url).toBe(CHATGPT_PM_CLIENT_ID);
+      expect(options?.redirect).toBe("error");
+      metadataReads += 1;
+      return Response.json({
+        client_id: CHATGPT_PM_CLIENT_ID, redirect_uris: [CHATGPT_PM_REDIRECT_URI],
+        grant_types: ["authorization_code", "refresh_token"], response_types: ["code"],
+        token_endpoint_auth_method: "private_key_jwt", token_endpoint_auth_methods_supported: ["none", "private_key_jwt"],
+      });
+    };
+    const store = persistence();
+    let active = true;
+    const workspace = {
+      organizationId, workspaceId, membershipId: actorMembershipId, role: "workspace_owner", displayName: "PM Fixture",
+    };
+    const app = buildCloudApp({
+      nativeHumanAuth: native,
+      providerStore: new InMemoryProviderCandidateStore([]),
+      deviceStore: new InMemoryDeviceStore(),
+      engineeringIntentPrisma: store,
+      goalBindingPrisma: store,
+      resolveMembership: async (_identity, requestedWorkspace) => ({
+        membershipActive: active && requestedWorkspace === workspaceId,
+        membershipId: actorMembershipId, role: workspace.role, userId: actorUserId,
+      }),
+      resolveFreshSessionWorkspaces: async () => ({
+        identityResolution: "NEW_ONLY", userId: actorUserId, truncated: false,
+        workspaces: active ? [{ ...workspace, status: "ACTIVE" }] : [],
+      }),
+    });
+    const verifier = "fixture-pm-code-verifier".padEnd(44, "x");
+    const authorizationQuery = {
+      client_id: CHATGPT_PM_CLIENT_ID, redirect_uri: CHATGPT_PM_REDIRECT_URI,
+      response_type: "code", scope: NATIVE_PM_OAUTH_SCOPE, resource, state: "pm-state",
+      code_challenge_method: "S256", code_challenge: createHash("sha256").update(verifier).digest("base64url"),
+    };
+    const getAuthorization = (overrides = {}) => app.inject({
+      method: "GET", url: "/v1/auth/pm/authorize?" + new URLSearchParams({ ...authorizationQuery, ...overrides }),
+    });
+    const form = (url: string, values: Record<string, string>) => app.inject({
+      method: "POST", url, headers: { "content-type": "application/x-www-form-urlencoded" },
+      payload: new URLSearchParams(values).toString(),
+    });
+    try {
+      const discovery = await app.inject("/.well-known/oauth-authorization-server");
+      expect(discovery.json()).toMatchObject({
+        issuer: NATIVE_API_TEST_ISSUER, authorization_response_iss_parameter_supported: true,
+        client_id_metadata_document_supported: true, token_endpoint_auth_methods_supported: ["none"],
+        scopes_supported: [NATIVE_PM_OAUTH_SCOPE], code_challenge_methods_supported: ["S256"],
+      });
+      expect(discovery.json()).not.toHaveProperty("registration_endpoint");
+      const unsafeClient = await getAuthorization({ client_id: "https://unregistered.example.test/client.json" });
+      const unsafeCallback = await getAuthorization({ redirect_uri: CHATGPT_PM_REDIRECT_URI + "/other" });
+      expect([unsafeClient.statusCode, unsafeCallback.statusCode]).toEqual([400, 400]);
+      const wrongResource = await getAuthorization({ resource: resource.replace("/pm/mcp", "/mcp") });
+      expect(new URL(wrongResource.headers.location!).searchParams.get("error")).toBe("invalid_target");
+      expect(new URL(wrongResource.headers.location!).searchParams.get("iss")).toBe(NATIVE_API_TEST_ISSUER);
+      expect(metadataReads).toBe(0);
+      const started = await getAuthorization();
+      const consentUrl = new URL(started.headers.location!);
+      expect(consentUrl.pathname).toBe("/v1/auth/pm/consent");
+      expect(metadataReads).toBe(1);
+      const consent = await app.inject(consentUrl.pathname + consentUrl.search);
+      expect(consent.body).toContain("Sign in and authorize");
+      expect(consent.body).not.toContain("Use email verification");
+      const fields = { transaction_id: consentUrl.searchParams.get("transaction_id")!, state: authorizationQuery.state };
+      const cancelled = await form("/v1/auth/pm/cancel", fields);
+      expect(new URL(cancelled.headers.location!).searchParams.get("error")).toBe("access_denied");
+      const withoutConsent = await form("/v1/auth/human/password", { ...fields, email, password });
+      expect(withoutConsent.statusCode).toBe(400);
+      const permit = await form("/v1/auth/human/password", { ...fields, email, password, pm_consent: "approve" });
+      const callback = new URL(permit.headers.location!);
+      expect(callback.origin + callback.pathname).toBe(CHATGPT_PM_REDIRECT_URI);
+      expect(callback.searchParams.get("state")).toBe(authorizationQuery.state);
+      expect(callback.searchParams.get("iss")).toBe(NATIVE_API_TEST_ISSUER);
+      const exchange = {
+        grant_type: "authorization_code", client_id: CHATGPT_PM_CLIENT_ID, redirect_uri: CHATGPT_PM_REDIRECT_URI,
+        resource, code: callback.searchParams.get("code")!, code_verifier: verifier,
+      };
+      const invalidPkce = await form("/v1/auth/pm/token", { ...exchange, code_verifier: "a".repeat(44) });
+      expect(invalidPkce.json()).toEqual({ error: "invalid_grant" });
+      const crossResource = await form("/v1/auth/pm/token", { ...exchange, resource: resource.replace("/pm/mcp", "/mcp") });
+      expect(crossResource.json()).toEqual({ error: "invalid_target" });
+      const granted = await form("/v1/auth/pm/token", exchange);
+      expect(granted.statusCode).toBe(200);
+      const grant = granted.json();
+      expect(grant).toMatchObject({ token_type: "Bearer", expires_in: 600, scope: NATIVE_PM_OAUTH_SCOPE });
+      expect(grant).not.toHaveProperty("refresh_token");
+      expect((await form("/v1/auth/pm/token", exchange)).json()).toEqual({ error: "invalid_grant" });
+      const headers = { authorization: "Bearer " + grant.access_token };
+      expect(store.state.heads.size).toBe(0);
+      const workspaces = await app.inject({ method: "GET", url: "/v1/pm/bootstrap", headers });
+      expect(workspaces.json()).toEqual({
+        authority: "CLOUD_AUTHORITATIVE", source: "CLOUD_CONTROL_PLANE", executionAuthorized: false, workspaces: [workspace],
+      });
+      expect((await app.inject({ method: "GET", url: "/v1/account", headers })).statusCode).toBe(401);
+      const payload = draftPayload();
+      const created = await app.inject({
+        method: "POST", url: "/v1/engineering-intents", headers,
+        payload: { organizationId, workspaceId, payload, payloadDigest: engineeringIntentDigest(payload as any) },
+      });
+      expect(created.statusCode).toBe(201);
+      expect(created.json()).toMatchObject({ intent: { id: payload.intentId, revision: 1, state: "INTENT_DRAFT" } });
+      const read = await app.inject({ method: "GET", url: "/v1/pm/bootstrap?intentId=" + payload.intentId + "&workspaceId=" + workspaceId, headers });
+      expect(read.json()).toMatchObject({ authority: { executionAuthorized: false }, intent: { id: payload.intentId } });
+      const linked = await app.inject({
+        method: "POST", url: "/v1/engineering-intents/" + payload.intentId + "/goal-link", headers,
+        payload: { organizationId, workspaceId, expectedCurrentRevision: 1, goalId: actorMembershipId },
+      });
+      expect(linked.statusCode).toBe(401);
+      expect(linked.json()).toEqual({ error: "ACCESS_TOKEN_NOT_AUTHORIZED" });
+      const revised = { ...payload, revisionIdentity: { ...payload.revisionIdentity, revisionNumber: 2, revisionId: "revision-api-2", reason: "PM_INTENT_RESOLUTION_ERROR" } };
+      const revision = { organizationId, workspaceId, expectedCurrentRevision: 1, payload: revised, payloadDigest: engineeringIntentDigest(revised as any) };
+      const revisionPath = "/v1/engineering-intents/" + payload.intentId + "/revisions";
+      const forbiddenDecision = await app.inject({
+        method: "POST", url: revisionPath, headers,
+        payload: { ...revision, proposalDecision: { baseRevision: 1, frozenScopeDigest: "a".repeat(64) } },
+      });
+      expect(forbiddenDecision.json()).toEqual({ error: "PM_OAUTH_SCOPE_INSUFFICIENT" });
+      expect((await app.inject({ method: "POST", url: revisionPath, headers, payload: revision })).statusCode).toBe(201);
+      active = false;
+      expect((await app.inject({ method: "GET", url: "/v1/pm/bootstrap", headers })).statusCode).toBe(403);
+      active = true;
+      clock.now += 601_000;
+      expect((await app.inject({ method: "GET", url: "/v1/pm/bootstrap", headers })).statusCode).toBe(401);
+      clock.now -= 601_000;
+      const revocation = { client_id: CHATGPT_PM_CLIENT_ID, token: grant.access_token, token_type_hint: "access_token" };
+      expect((await form("/v1/auth/pm/revoke", revocation)).statusCode).toBe(200);
+      expect((await form("/v1/auth/pm/revoke", revocation)).statusCode).toBe(200);
+      expect(revoked.size).toBe(1);
+      expect((await app.inject({ method: "GET", url: "/v1/pm/bootstrap", headers })).statusCode).toBe(401);
+    } finally {
+      await app.close();
+    }
+  });
+
   it("authenticates create and PM bootstrap readback without granting execution", async () => {
     const persistenceStore = persistence();
     let role: "workspace_member" | "workspace_owner" = "workspace_member";

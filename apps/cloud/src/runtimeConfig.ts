@@ -3,6 +3,7 @@ import type { PlatformBootstrapConfig } from "./platformBootstrapService.js";
 import type { BootstrapOauthConfig } from "./bootstrapOauthService.js";
 import type { ProviderBindingReconciliationConfig } from "./providerBindingReconciliationService.js";
 import type { NativeHumanAuthConfig } from "./nativeHumanAuthService.js";
+import { parseNativePmResource } from "./nativePmOAuth.js";
 import type { PasswordAuthConfig } from "./passwordAuthService.js";
 import type { CloudflareEmailVerificationDeliveryConfig } from "./cloudflareEmailVerificationDelivery.js";
 import { canonicalProviderReconciliationMetadata, CANONICAL_PROVIDER_ORGANIZATION_SLUG } from "./providerBindingReconciliationService.js";
@@ -291,6 +292,10 @@ function loadNativeHumanAuthConfig(
     throw new Error("PLANLOOP_NATIVE_HUMAN_AUTH_ISSUER must be a safe HTTPS issuer");
   }
   const audience = requiredEnv(env, "PLANLOOP_NATIVE_HUMAN_AUTH_AUDIENCE", gate);
+  const pmResource = env.PLANLOOP_PM_OAUTH_RESOURCE?.trim();
+  if (pmResource && (!passwordAuthEnabled || new URL(issuer).origin !== issuer)) {
+    throw new Error("PLANLOOP_PM_OAUTH_RESOURCE requires native password authentication and an HTTPS origin issuer");
+  }
   const organizationId = assertUuid(requiredEnv(env, "PLANLOOP_NATIVE_HUMAN_AUTH_ORGANIZATION_ID", gate), "PLANLOOP_NATIVE_HUMAN_AUTH_ORGANIZATION_ID");
   const signingSecret = requiredEnv(env, "PLANLOOP_NATIVE_HUMAN_AUTH_SIGNING_SECRET_V1", gate);
   if (Buffer.byteLength(signingSecret, "utf8") < 32) throw new Error("PLANLOOP_NATIVE_HUMAN_AUTH_SIGNING_SECRET_V1 must contain at least 256 bits");
@@ -319,6 +324,7 @@ function loadNativeHumanAuthConfig(
       organizationId,
       subjectHashSecret,
       signingSecret,
+      ...(pmResource ? { pmOAuthResource: parseNativePmResource(pmResource) } : {}),
     },
     delivery,
   };
@@ -422,6 +428,7 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): CloudRu
   const humanAuthMode = loadHumanAuthMode(env);
   const passwordAuth = loadPasswordAuthConfig(env);
   const nativeHumanAuth = loadNativeHumanAuthConfig(env, subjectHashSecret, passwordAuth !== null);
+  if (env.PLANLOOP_PM_OAUTH_RESOURCE?.trim() && !nativeHumanAuth) throw new Error("PLANLOOP_PM_OAUTH_RESOURCE requires native human authentication");
   if (platformBootstrap?.firstUser && nativeHumanAuth && platformBootstrap.firstUser.organizationId !== nativeHumanAuth.config.organizationId) {
     throw new Error("PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_ID must match the native human auth organization");
   }

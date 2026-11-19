@@ -81,9 +81,11 @@ import { assertNativePluginIdentity } from "./pluginHumanBearerExchangeService.j
 import {
   changeNativeHumanPassword,
   completeNativeHumanToken,
+  isNativePmIdentity,
   normalizeCanonicalHumanEmail,
   readNativeHumanProviderMetadata,
   requestNativeHumanVerificationCode,
+  validateNativePmBearer,
   resolveNativeHumanPrincipalByEmail,
   resolveNativeHumanPrincipalFromValidatedBearer,
   startNativeHumanAuthorization,
@@ -96,6 +98,8 @@ import {
   type NativeHumanAuthorizationRequest,
   type NativeHumanTokenRequest,
 } from "./nativeHumanAuthService.js";
+import { nativePmAuthorizationCallback } from "./nativePmOAuth.js";
+import { registerNativePmOAuthRoutes } from "./nativePmOAuthRoutes.js";
 import { createOrReplacePlanLoopPasswordCredential } from "./passwordAuthService.js";
 import { readDeploymentCustody, type DeploymentCustodyStore } from "./deploymentCustodyService.js";
 import type { NativeIdentityStateReader } from "./nativeIdentityStateService.js";
@@ -214,6 +218,7 @@ const nativeHumanPasswordVerificationSchema = z.object({
   state: z.string().min(1).max(2_048),
   email: z.string().trim().min(1).max(320),
   password: z.string().min(1).max(512),
+  pm_consent: z.literal("approve").optional(),
 }).strict();
 
 const nativeHumanPasswordChangeSchema = z.object({
@@ -780,6 +785,20 @@ async function validateHumanBearer(
   return validateNativePlanLoopHumanBearer(token, dependencies.nativeHumanAuth);
 }
 
+/** Only PM context, creation and revision handlers use this dedicated acceptance path. */
+async function validateEngineeringIntentBearer(
+  request: { headers: { authorization?: unknown } },
+  dependencies: Pick<CloudAppDependencies, "nativeHumanAuth">,
+): Promise<ValidatedCloudIdentity> {
+  try {
+    return await validateHumanBearer(request, dependencies);
+  } catch (error) {
+    const runtime = dependencies.nativeHumanAuth;
+    if (!runtime?.config.pmOAuthResource || !(error instanceof CloudDomainError) || error.code !== "ACCESS_TOKEN_NOT_AUTHORIZED") throw error;
+    return validateNativePmBearer(bearer(request), runtime);
+  }
+}
+
 function assertCloudAdministrationMutationOrigin(request: { headers: Record<string, unknown>; protocol?: string }): void {
   const origin = request.headers.origin;
   // Bearer-only API clients have no ambient browser credentials. Browser
@@ -1094,6 +1113,8 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     }
   });
 
+  registerNativePmOAuthRoutes(app, dependencies.nativeHumanAuth);
+
   /** Product OAuth always uses PlanLoop native identity and the existing PKCE contract. */
   app.get("/v1/auth/human/authorize", async (request, reply) => {
     try {
@@ -1164,9 +1185,12 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         state: body.state,
         email: body.email,
         password: body.password,
+        pmConsent: body.pm_consent === "approve",
       });
       if (wantsJson(request)) return reply.send(result);
-      return reply.redirect(desktopCallbackUrl(result.redirectUri, result.code, result.state));
+      return reply.header("referrer-policy", "no-referrer").redirect(result.issuer
+        ? nativePmAuthorizationCallback(result.issuer, result.state, { code: result.code })
+        : desktopCallbackUrl(result.redirectUri, result.code, result.state));
     } catch (error) {
       const domain = asCloudError(error, "PASSWORD_AUTH_REJECTED", 401);
       console.warn(JSON.stringify({
@@ -2460,7 +2484,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     try {
       if (!dependencies.engineeringIntentPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "Engineering Intent persistence is not configured", 503);
       const body = engineeringIntentCreateSchema.parse(request.body);
-      const identity = await validateHumanBearer(request, dependencies);
+      const identity = await validateEngineeringIntentBearer(request, dependencies);
       if (identity.organizationId !== body.organizationId) throw new CloudDomainError("ORGANIZATION_MISMATCH", "human identity is not in the requested organization", 403);
       const membership = await dependencies.resolveMembership(identity, body.workspaceId);
       if (!membership.membershipActive || !membership.userId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active workspace membership is required", 403);
@@ -2493,7 +2517,10 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       if (!dependencies.engineeringIntentPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "Engineering Intent persistence is not configured", 503);
       const params = { intentId: engineeringIntentIdSchema.parse(request.params.intentId) };
       const body = engineeringIntentRevisionSchema.parse(request.body);
-      const identity = await validateHumanBearer(request, dependencies);
+      const identity = await validateEngineeringIntentBearer(request, dependencies);
+      if (body.proposalDecision && isNativePmIdentity(identity)) {
+        throw new CloudDomainError("PM_OAUTH_SCOPE_INSUFFICIENT", "a PM credential cannot approve a proposal decision", 403);
+      }
       if (identity.organizationId !== body.organizationId) throw new CloudDomainError("ORGANIZATION_MISMATCH", "human identity is not in the requested organization", 403);
       const membership = await dependencies.resolveMembership(identity, body.workspaceId);
       if (!membership.membershipActive || !membership.userId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active workspace membership is required", 403);
@@ -2574,8 +2601,32 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     reply.header("cache-control", "no-store");
     try {
       if (!dependencies.engineeringIntentPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "Engineering Intent persistence is not configured", 503);
+      const queryless = z.object({}).strict().safeParse(request.query).success;
+      if (queryless) {
+        const runtime = dependencies.nativeHumanAuth;
+        if (!runtime?.config.pmOAuthResource) throw new CloudDomainError("INVALID_REQUEST", "Intent and workspace are required", 400);
+        if (!dependencies.resolveFreshSessionWorkspaces) throw new CloudDomainError("RUNTIME_NOT_READY", "workspace readback is not configured", 503);
+        const identity = await validateNativePmBearer(bearer(request), runtime);
+        const resolved = await dependencies.resolveFreshSessionWorkspaces(identity);
+        if (resolved.identityResolution !== "NEW_ONLY" || resolved.userId !== identity.claims.pl_user || resolved.truncated) {
+          throw new CloudDomainError("PM_WORKSPACE_CONTEXT_UNAVAILABLE", "a complete workspace projection is required", 403);
+        }
+        const workspaces = resolved.workspaces.flatMap(workspace =>
+          workspace.status === "ACTIVE" && workspace.organizationId === identity.organizationId && workspace.membershipId
+            ? [{
+              organizationId: workspace.organizationId,
+              workspaceId: workspace.workspaceId,
+              membershipId: workspace.membershipId,
+              role: workspace.role,
+              displayName: workspace.displayName ?? null,
+            }]
+            : [],
+        );
+        if (!workspaces.length) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active workspace membership is required", 403);
+        return reply.send({ authority: "CLOUD_AUTHORITATIVE", source: "CLOUD_CONTROL_PLANE", workspaces, executionAuthorized: false });
+      }
       const query = pmBootstrapQuerySchema.parse(request.query);
-      const identity = await validateHumanBearer(request, dependencies);
+      const identity = await validateEngineeringIntentBearer(request, dependencies);
       const membership = await dependencies.resolveMembership(identity, query.workspaceId);
       if (!membership.membershipActive) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active workspace membership is required", 403);
       return reply.send(projectPmBootstrap(await readEngineeringIntent(dependencies.engineeringIntentPrisma, query.intentId, identity.organizationId, query.workspaceId)));
