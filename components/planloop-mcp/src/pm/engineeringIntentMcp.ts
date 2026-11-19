@@ -75,6 +75,32 @@ const contextGetInput = z.object({ intentId, workspaceId: uuid }).strict();
 const createInput = z.object({ organizationId: uuid, workspaceId: uuid, payload: z.unknown(), payloadDigest: digest }).strict();
 const appendInput = z.object({ intentId, organizationId: uuid, workspaceId: uuid, expectedCurrentRevision: z.number().int().positive(), payload: z.unknown(), payloadDigest: digest }).strict();
 const output = z.object({ pm_context: z.unknown() }).strict();
+const workspaceContextOutput = z.object({
+  authority: z.literal("CLOUD_AUTHORITATIVE"),
+  source: z.literal("CLOUD_CONTROL_PLANE"),
+  workspaces: z.array(z.object({
+    organizationId: uuid,
+    workspaceId: uuid,
+    membershipId: uuid,
+    role: z.string().min(1).max(64),
+    displayName: z.string().min(1).max(256).nullable(),
+  }).strict()).max(32),
+  executionAuthorized: z.literal(false),
+}).strict();
+const intentContextOutput = z.object({
+  kind: z.string(),
+  version: z.number(),
+  operatingContract: z.unknown(),
+  identity: z.unknown(),
+  intent: z.unknown(),
+  goal: z.unknown(),
+  baton: z.unknown(),
+  nextAction: z.string(),
+  responsibility: z.unknown(),
+  unresolved: z.unknown(),
+  provenance: z.unknown(),
+  authority: z.object({ executionAuthorized: z.literal(false) }).strict(),
+}).passthrough();
 
 export type EngineeringIntentMcpContext = {
   cloudClient?: EngineeringIntentCloudClient;
@@ -132,6 +158,7 @@ export function registerEngineeringIntentTools(server: McpServer, context: Engin
       ? "Read your authorized PlanLoop workspaces with no arguments, or provide both intentId and workspaceId to read the Cloud-authoritative PM context for an existing Engineering Intent. This does not authorize Goal execution."
       : "Read the Cloud-authoritative Engineering Intent PM bootstrap for a workspace. This is a read-only projection for Web GPT PM session resume and write acknowledgement reconciliation; it does not authorize Goal execution.",
     inputSchema: context.workspaceContext ? contextGetInput.partial() : contextGetInput,
+    outputSchema: context.workspaceContext ? workspaceContextOutput : intentContextOutput,
     ...metadata(true, true, context.oauthScopes),
   }, async ({ intentId, workspaceId }: Partial<z.infer<typeof contextGetInput>>): Promise<CallToolResult> => {
     try {
@@ -139,14 +166,14 @@ export function registerEngineeringIntentTools(server: McpServer, context: Engin
       if (intentId === undefined && workspaceId === undefined && context.workspaceContext) {
         return {
           structuredContent: context.workspaceContext,
-          content: [{ type: "text", text: "Cloud-authoritative PM workspaces read." }],
+          content: [{ type: "text", text: JSON.stringify(context.workspaceContext) }],
         };
       }
       if (intentId === undefined || workspaceId === undefined) {
         throw new EngineeringIntentCloudError("CLOUD_REQUEST_FAILED", "Provide both intentId and workspaceId, or neither.", 400);
       }
       const bootstrap = await requireClient(context).readBootstrap(context.bearer, intentId, workspaceId);
-      return { structuredContent: bootstrap as unknown as Record<string, unknown>, content: [{ type: "text", text: "Cloud-authoritative PM context read." }] };
+      return { structuredContent: bootstrap as unknown as Record<string, unknown>, content: [{ type: "text", text: JSON.stringify(bootstrap) }] };
     } catch (error) {
       return safeErrorResponse(error, context);
     }
@@ -161,7 +188,8 @@ export function registerEngineeringIntentTools(server: McpServer, context: Engin
     try {
       await requireCapability(context, "pm.planloop_engineering_intent_create");
       const request: EngineeringIntentCreateRequest = { organizationId, workspaceId, payload, payloadDigest };
-      return { structuredContent: { pm_context: await requireClient(context).createIntent(context.bearer, request) }, content: [{ type: "text", text: "Engineering Intent created in Cloud." }] };
+      const pmContext = await requireClient(context).createIntent(context.bearer, request);
+      return { structuredContent: { pm_context: pmContext }, content: [{ type: "text", text: JSON.stringify({ pm_context: pmContext }) }] };
     } catch (error) {
       return safeErrorResponse(error, context);
     }
@@ -176,7 +204,8 @@ export function registerEngineeringIntentTools(server: McpServer, context: Engin
     try {
       await requireCapability(context, "pm.planloop_engineering_intent_revision_append");
       const request: EngineeringIntentRevisionAppendRequest = { intentId, organizationId, workspaceId, expectedCurrentRevision, payload, payloadDigest };
-      return { structuredContent: { pm_context: await requireClient(context).appendRevision(context.bearer, request) }, content: [{ type: "text", text: "Engineering Intent revision appended in Cloud." }] };
+      const pmContext = await requireClient(context).appendRevision(context.bearer, request);
+      return { structuredContent: { pm_context: pmContext }, content: [{ type: "text", text: JSON.stringify({ pm_context: pmContext }) }] };
     } catch (error) {
       return safeErrorResponse(error, context);
     }
