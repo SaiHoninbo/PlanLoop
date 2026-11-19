@@ -256,14 +256,28 @@ test("cloud-native PM authenticates before MCP, discovers an empty workspace, an
 
     const listed = await post(baseUrl, PM_INTENT_MCP_PATH, list);
     assert.equal(listed.status, 200);
-    const pmTools = (parseEvents(listed.body)[0]?.result as { tools: Array<{ name: string; securitySchemes: unknown }> }).tools;
+    const pmTools = (parseEvents(listed.body)[0]?.result as {
+      tools: Array<{
+        name: string;
+        securitySchemes: unknown;
+        inputSchema: { properties: Record<string, unknown>; required?: string[] };
+        outputSchema?: { properties: Record<string, unknown> };
+      }>;
+    }).tools;
     assert.deepEqual(pmTools.map(tool => tool.name), ENGINEERING_INTENT_TOOL_NAMES);
     assert.ok(pmTools.every(tool => JSON.stringify(tool.securitySchemes) === JSON.stringify([{ type: "oauth2", scopes: [PM_INTENT_OAUTH_SCOPE] }])));
+    assert.ok(pmTools.every(tool => tool.outputSchema && typeof tool.outputSchema === "object"));
+    const workspaceTool = pmTools.find(tool => tool.name === "planloop_pm_context_get")!;
+    assert.deepEqual(Object.keys(workspaceTool.inputSchema.properties).sort(), ["intentId", "workspaceId"]);
+    assert.ok(!workspaceTool.inputSchema.required || workspaceTool.inputSchema.required.length === 0);
+    assert.deepEqual(Object.keys(workspaceTool.outputSchema.properties).sort(), ["authority", "executionAuthorized", "source", "workspaces"]);
 
     const contextCall = { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "planloop_pm_context_get", arguments: {} } };
     const context = await post(baseUrl, PM_INTENT_MCP_PATH, contextCall);
     assert.equal(context.status, 200);
-    assert.deepEqual((parseEvents(context.body)[0]?.result as { structuredContent: unknown }).structuredContent, workspaceContext);
+    const contextResult = (parseEvents(context.body)[0]?.result as { structuredContent: unknown; content: Array<{ text: string }> });
+    assert.deepEqual(contextResult.structuredContent, workspaceContext);
+    assert.deepEqual(JSON.parse(contextResult.content[0]!.text), workspaceContext);
     assert.ok(calls.every(call => call === "GET /v1/pm/bootstrap"));
 
     const partial = await post(baseUrl, PM_INTENT_MCP_PATH, { ...contextCall, params: { ...contextCall.params, arguments: { workspaceId } } });
@@ -275,7 +289,9 @@ test("cloud-native PM authenticates before MCP, discovers an empty workspace, an
       params: { name: "planloop_engineering_intent_create", arguments: { organizationId, workspaceId, payload: intent, payloadDigest: engineeringIntentDigest(intent) } },
     });
     assert.equal(first.status, 200);
-    const saved = (parseEvents(first.body)[0]?.result as { structuredContent: { pm_context: typeof bootstrap } }).structuredContent.pm_context;
+    const createResult = (parseEvents(first.body)[0]?.result as { structuredContent: { pm_context: typeof bootstrap }; content: Array<{ text: string }> });
+    const saved = createResult.structuredContent.pm_context;
+    assert.deepEqual(JSON.parse(createResult.content[0]!.text), createResult.structuredContent);
     assert.equal(saved.intent.id, intent.intentId);
     assert.equal(saved.authority.executionAuthorized, false);
     assert.deepEqual(calls.slice(-3), ["GET /v1/pm/bootstrap", "POST /v1/engineering-intents", "GET /v1/pm/bootstrap"]);
