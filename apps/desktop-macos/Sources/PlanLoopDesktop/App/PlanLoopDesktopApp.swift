@@ -62,13 +62,12 @@ struct PlanLoopDesktopApp: App {
                 CloudflareTunnelService(tokenFileStore: EphemeralTokenFileStore(applicationSupportDirectory: $0.directory))
             },
             authorityBrokerService: profile.map { AuthorityBrokerService(socketPath: $0.file("authority.sock")) },
-            identityLifecycleService: profile.map { validation in
-                DesktopIdentityLifecycleService(
-                    managedRuntimeStore: ManagedMCPRuntimeConfigurationStore(runtimeDirectory: validation.directory),
-                    runtimeLaunchMode: runtimeLaunchMode,
-                    lifecycleTraceFileChannel: nil,
-                )
-            },
+            identityLifecycleService: DesktopIdentityLifecycleService(
+                managedRuntimeStore: profile.map { ManagedMCPRuntimeConfigurationStore(runtimeDirectory: $0.directory) }
+                    ?? ManagedMCPRuntimeConfigurationStore(),
+                runtimeLaunchMode: runtimeLaunchMode,
+                lifecycleTraceFileChannel: profile == nil ? (try? LifecycleTraceFileChannel()) : nil,
+            ),
             mcpCompatibilityService: profile.map {
                 MCPCompatibilityService(store: MCPCompatibilityStore(fileURL: $0.file("compatibility.json")))
             },

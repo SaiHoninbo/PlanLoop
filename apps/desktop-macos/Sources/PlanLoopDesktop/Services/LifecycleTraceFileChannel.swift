@@ -53,6 +53,7 @@ final class LifecycleTraceFileChannel: @unchecked Sendable {
         "deviceEnrollment.status.started",
         "deviceEnrollment.status.rejected",
         "deviceEnrollment.status.accepted",
+        "deviceEnrollment.firstWork.confirmed",
         "desktopLease.acquire.started",
         "desktopLease.acquire.rejected",
         "desktopLease.acquire.accepted",

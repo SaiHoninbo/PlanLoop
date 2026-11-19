@@ -3542,6 +3542,32 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
         let _: DesktopLeaseReleaseResponse = try await execute(request, operation: .desktopLeaseRelease)
     }
 
+    func isRegisteredDeviceActive(
+        accessToken: String,
+        deviceId: String,
+        organizationId: String,
+        workspaceId: String,
+        membershipId: String,
+    ) async throws -> Bool {
+        guard [deviceId, organizationId, workspaceId, membershipId].allSatisfy({ UUID(uuidString: $0) != nil }) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        let path = "v1/workspaces/\(workspaceId)/memberships/\(membershipId)/devices"
+        guard var components = URLComponents(url: baseURL.appendingPathComponent(path), resolvingAgainstBaseURL: false) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        components.queryItems = [URLQueryItem(name: "organizationId", value: organizationId)]
+        guard let url = components.url else { throw CloudDeviceClientError.invalidResponse }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+        request.httpMethod = "GET"
+        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        let response: DesktopDeviceListResponse = try await execute(request, redactingCredential: accessToken)
+        let matches = response.devices.filter { $0.deviceId == deviceId }
+        guard matches.count == 1, let device = matches.first else { return false }
+        return device.organizationId == organizationId && device.workspaceId == workspaceId
+            && device.membershipId == membershipId && device.status == "ACTIVE"
+    }
+
     func fetchProductionRuntimeBuildIdentity(accessToken: String) async throws -> CloudRuntimeBuildIdentityReadback {
         var request = bearerRequest(path: "v1/admin/runtime/readback", accessToken: accessToken)
         request.httpMethod = "GET"
@@ -4700,6 +4726,18 @@ struct RepositoryBindingBody: Encodable {
     let expectedLocationRevision: Int
     let expectedRegistryRevision: Int
     let expectedAuthorityRevision: Int
+}
+
+private struct DesktopDeviceListResponse: Decodable {
+    struct Device: Decodable {
+        let deviceId: String
+        let organizationId: String
+        let workspaceId: String
+        let membershipId: String?
+        let status: String
+    }
+
+    let devices: [Device]
 }
 
 private struct DesktopLeaseReleaseResponse: Decodable {

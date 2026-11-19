@@ -1830,16 +1830,74 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(persisted.dropFirst(readbackIndex + 1).first == "freshSessionWorkContext.intent.missing")
         #expect(persisted.dropFirst(readbackIndex + 2).first == "freshSessionWorkContext.awaitingFirstWork")
 
+        cloud.requestStatus = "PENDING"
+        cloud.deviceStatus = "PENDING"
+        service.registerFirstWorkDevice()
+        service.registerFirstWorkDevice()
+        try await waitUntil { service.hasPendingEnrollmentApproval }
+
+        #expect(cloud.challengeRequestCount == 1)
+        #expect(cloud.enrollmentRequestCount == 1)
+        #expect(service.snapshot.isAccountSignedIn)
+        #expect(cloud.approvalCount == 0)
+        #expect(cloud.leaseAcquireCount == 0)
+
+        await service.approvePendingEnrollment()
+
+        #expect(cloud.approvalCount == 1)
+        #expect(service.snapshot.state == .awaitingFirstWork)
+        #expect(service.snapshot.deviceId == FixedLifecycleIdentity.device)
+        #expect(service.snapshot.sessionId.isEmpty)
+        #expect(service.currentAuthority == nil)
+        #expect(cloud.leaseAcquireCount == 0)
+        #expect(cloud.createdSessionCount == 0)
+        #expect(cloud.endpointRegistrationCount == 0)
+        #expect(cloud.heartbeatCount == 0)
+        #expect(tokenStore.boundValue == nil)
+
+        cloud.challengeError = CloudDeviceClientError.rejectedWithCode(409, "ACTIVE_DEVICE_REENROLLMENT_FORBIDDEN")
         cloud.freshSessionReadback = try Self.bootstrapFreshSessionReadback()
         service.refreshFirstWork(configuration: configuration)
         try await waitUntil { service.snapshot.state == .active }
 
         #expect(oauth.authorizeCount == 1)
         #expect(cloud.freshSessionRequestCount == 2)
-        #expect(cloud.challengeRequestCount == 1)
+        #expect(cloud.challengeRequestCount == 2)
+        #expect(cloud.enrollmentRequestCount == 1)
+        #expect(cloud.leaseAcquireCount == 1)
         #expect(cloud.createdSessionCount == 1)
         #expect(service.currentAuthority?.projectRef == "intent-1")
         #expect(tokenStore.boundValue != nil)
+        service.stop()
+    }
+
+    @Test
+    func firstWorkRejectsMismatchedEnrollmentApprovalWhileKeepingAccountSignedIn() async throws {
+        let cloud = MockLifecycleCloud()
+        cloud.freshSessionReadback = try Self.bootstrapFreshSessionReadback(hasIntent: false)
+        cloud.requestStatus = "PENDING"
+        cloud.deviceStatus = "PENDING"
+        cloud.approvalResponseDeviceId = "00000000-0000-0000-0000-000000000099"
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: BoundMemoryOAuthTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            lifecycleTraceFileChannel: nil,
+        )
+
+        service.start(configuration: .cleanInstallBootstrap())
+        try await waitUntil { service.snapshot.state == .awaitingFirstWork }
+        service.registerFirstWorkDevice()
+        try await waitUntil { service.hasPendingEnrollmentApproval }
+        await service.approvePendingEnrollment()
+
+        #expect(service.snapshot.isAccountSignedIn)
+        #expect(service.snapshot.deviceId.isEmpty)
+        #expect(!service.hasPendingEnrollmentApproval)
+        #expect(service.currentAuthority == nil)
+        #expect(cloud.leaseAcquireCount == 0)
+        #expect(cloud.createdSessionCount == 0)
         service.stop()
     }
 

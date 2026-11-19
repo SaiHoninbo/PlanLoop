@@ -30,7 +30,7 @@ enum DesktopProductReadiness: String, Codable, Equatable, Sendable {
         switch self {
         case .needsRepo: return "選擇一個本機專案，PlanLoop 會在本機保存必要的連線設定。"
         case .needsAuthority: return "登入 PlanLoop，讓此 Mac 建立安全連線。"
-        case .needsFirstWork: return "已登入 PlanLoop。工作建立後，可更新工作狀態以繼續連接此 Mac。"
+        case .needsFirstWork: return "已登入 PlanLoop。可以先在帳號頁註冊此 Mac，並在建立工作後更新狀態。"
         case .starting: return "正在啟動安全的本機 readonly 連線。"
         case .degraded: return "連線目前不完整；可以重新連線，既有設定會保留。"
         case .needsChatGPTConnection: return "在 ChatGPT 的 Settings → Apps 連接 PlanLoop，完成 Scan Tools。"

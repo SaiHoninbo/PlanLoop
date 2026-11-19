@@ -26,8 +26,14 @@ struct AccountTabView: View {
     var body: some View {
         let identity = identityService.snapshot
         let deviceIsBound = identity.state == .active && !identity.deviceId.isEmpty
+        let isAwaitingFirstWork = identity.state == .awaitingFirstWork
+        let deviceIsRegistered = isAwaitingFirstWork && !identity.deviceId.isEmpty
+        let hasPendingEnrollment = identityService.hasPendingEnrollmentApproval
         let deviceStatus = switch identity.state {
         case .active where deviceIsBound: "已綁定"
+        case .awaitingFirstWork where deviceIsRegistered: "已註冊"
+        case .awaitingFirstWork where identityService.isRegisteringFirstWorkDevice: "註冊中"
+        case .awaitingFirstWork where hasPendingEnrollment: "等待核准"
         case .awaitingFirstWork, .enrolling: "尚未完成註冊"
         case .awaitingApproval: "等待核准"
         default: "尚未確認"
@@ -111,23 +117,27 @@ struct AccountTabView: View {
                     AccountConnectionCard(
                         icon: "laptopcomputer", title: "此 Mac", subtitle: "This Mac",
                         status: deviceStatus,
-                        isReady: deviceIsBound,
+                        isReady: deviceIsBound || deviceIsRegistered,
                     ) {
-                        if identityService.hasPendingEnrollmentApproval {
+                        if hasPendingEnrollment {
                             Button("核准此 Mac") { store.approvePendingEnrollment() }
                                 .disabled(identityService.isApprovingPendingEnrollment || isIsolatedUIValidation)
+                        } else if isAwaitingFirstWork && !deviceIsRegistered && !identityService.isRegisteringFirstWorkDevice {
+                            Button("註冊此 Mac") { identityService.registerFirstWorkDevice() }
+                                .disabled(isIsolatedUIValidation)
+                                .accessibilityIdentifier("planloop.account.register-device")
                         }
                     }
                 }
-                if identity.state == .awaitingFirstWork {
+                if isAwaitingFirstWork {
                     HStack {
-                        Label("工作區尚無工作", systemImage: "tray")
+                        Label(identity.message, systemImage: "tray")
                             .accessibilityIdentifier("planloop.account.empty-workspace")
                         Spacer()
                         Button("更新工作狀態") {
                             identityService.refreshFirstWork(configuration: store.configuration)
                         }
-                            .disabled(isIsolatedUIValidation)
+                        .disabled(identityService.isRegisteringFirstWorkDevice || identityService.isApprovingPendingEnrollment || isIsolatedUIValidation)
                     }
                     .font(.callout)
                     .foregroundStyle(DesktopPalette.muted)

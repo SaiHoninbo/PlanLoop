@@ -71,6 +71,16 @@ protocol DesktopManagedTransportBootstrapCloudAPI: Sendable {
     ) async throws -> ManagedTransportBootstrapResponse
 }
 
+protocol DesktopDeviceRegistrationReadbackCloudAPI: Sendable {
+    func isRegisteredDeviceActive(
+        accessToken: String,
+        deviceId: String,
+        organizationId: String,
+        workspaceId: String,
+        membershipId: String,
+    ) async throws -> Bool
+}
+
 /// Optional, explicit transport for the one-time Genesis provider adoption.
 /// It is deliberately not part of `DesktopIdentityCloudAPI`, so normal
 /// identity lifecycle implementations and mocks cannot accidentally acquire
@@ -216,6 +226,7 @@ protocol AsyncDesktopBoundOAuthCredentialPersistence: DesktopBoundOAuthCredentia
 
 extension CloudDeviceClient: DesktopIdentityCloudAPI {}
 extension CloudDeviceClient: DesktopManagedTransportBootstrapCloudAPI {}
+extension CloudDeviceClient: DesktopDeviceRegistrationReadbackCloudAPI {}
 extension CloudDeviceClient: DesktopProviderGoalAdoptionCloudAPI {}
 extension CloudDeviceClient: DesktopGenesisAdmissionCloudAPI {}
 extension CloudDeviceClient: DesktopRepositoryBindingCloudAPI {}
@@ -289,12 +300,17 @@ struct DesktopBootstrapConfiguration {
 }
 
 private struct PendingEnrollmentApprovalContext: Sendable {
+    enum Continuation: Sendable {
+        case firstWork
+        case controlSession(DesktopIdentityLifecycleConfiguration, OAuthProviderMetadata, DesktopRepositoryAuthorityOperation)
+    }
+
+    let id = UUID()
     let accessToken: String
     let requestId: String
     let deviceId: String
-    let configuration: DesktopIdentityLifecycleConfiguration
-    let provider: OAuthProviderMetadata
-    let repositoryOperation: DesktopRepositoryAuthorityOperation
+    let cloudBaseURL: URL
+    let continuation: Continuation
 }
 
 private struct ActiveDesktopLeaseContext: Sendable {
@@ -506,6 +522,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
 
     @Published private(set) var snapshot = DesktopIdentityLifecycleSnapshot()
     @Published private(set) var isApprovingPendingEnrollment = false
+    @Published private(set) var isRegisteringFirstWorkDevice = false
 
     var hasPendingEnrollmentApproval: Bool { pendingEnrollmentContext != nil }
 
@@ -547,6 +564,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         let cloudBaseURL: URL
         let workspace: FreshSessionWorkContextDiscoveryWorkspaceCandidate
         let credential: StoredOAuthCredential
+        var registeredDeviceId = ""
     }
     // An authenticated workspace can exist before device or execution authority.
     private var firstWorkSession: FirstWorkSession?
@@ -585,7 +603,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         },
         managedRuntimeStore: ManagedMCPRuntimeConfigurationStoring? = nil,
         runtimeLaunchMode: DesktopRuntimeLaunchMode = .standard,
-        lifecycleTraceFileChannel: LifecycleTraceFileChannel? = try? LifecycleTraceFileChannel(),
+        lifecycleTraceFileChannel: LifecycleTraceFileChannel? = nil,
         heartbeatIntervalNanoseconds: UInt64 = 30_000_000_000,
     ) {
         self.identity = identity
@@ -2267,7 +2285,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
     }
 
     func refreshFirstWork(configuration: DesktopConfiguration) {
-        guard let firstWorkSession else { return }
+        guard let firstWorkSession, !isRegisteringFirstWorkDevice, !isApprovingPendingEnrollment else { return }
         start(configuration: configuration, repositoryOperation: .establishExistingAuthority, resuming: firstWorkSession)
     }
 
@@ -2757,7 +2775,11 @@ final class DesktopIdentityLifecycleService: ObservableObject {
 
     private func waitForFirstWork(_ session: FirstWorkSession) {
         firstWorkSession = session
-        snapshot = DesktopIdentityLifecycleSnapshot(state: .awaitingFirstWork, message: "工作區尚無工作")
+        snapshot = DesktopIdentityLifecycleSnapshot(
+            state: .awaitingFirstWork,
+            deviceId: session.registeredDeviceId,
+            message: "工作區尚無工作",
+        )
         trace("freshSessionWorkContext.awaitingFirstWork")
         let timeToExpiry = session.credential.expiresAt.timeIntervalSinceNow
         firstWorkExpiryTask = Task { @MainActor [weak self] in
@@ -2767,8 +2789,8 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                 return
             }
             guard let self else { return }
-            self.clearFirstWorkSession()
-            self.snapshot = DesktopIdentityLifecycleSnapshot(state: .stopped, message: "PlanLoop 登入已到期")
+            self.stop()
+            self.snapshot.message = "PlanLoop 登入已到期"
         }
     }
 
@@ -2776,6 +2798,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         firstWorkExpiryTask?.cancel()
         firstWorkExpiryTask = nil
         firstWorkSession = nil
+        isRegisteringFirstWorkDevice = false
     }
 
     private func run(
@@ -2884,6 +2907,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                     cloudBaseURL: bootstrapConfiguration.cloudBaseURL,
                     workspace: workspace,
                     credential: credential,
+                    registeredDeviceId: resuming?.registeredDeviceId ?? "",
                 ))
                 return
             case .configured(let resolved):
@@ -2904,60 +2928,100 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         try Task.checkCancellation()
         activeCloud = cloud
         activeLifecycleConfiguration = configuration
+        snapshot.state = .enrolling
+        snapshot.message = "正在建立 Cloud enrollment challenge…"
+        let access = EnrollmentAccess(
+            cloud: cloud,
+            accessToken: accessToken,
+            organizationId: configuration.organizationId,
+            workspaceId: configuration.workspaceId,
+            membershipId: configuration.membershipId,
+        )
+        switch try await requestDeviceRegistration(access) {
+        case .pending(let deviceId, let requestId):
+            pendingEnrollmentContext = PendingEnrollmentApprovalContext(
+                accessToken: accessToken,
+                requestId: requestId,
+                deviceId: deviceId,
+                cloudBaseURL: configuration.cloudBaseURL,
+                continuation: .controlSession(configuration, provider, repositoryOperation),
+            )
+            snapshot.deviceId = deviceId
+            snapshot.state = .awaitingApproval
+            snapshot.message = "等待 workspace owner／admin 核准；請按「核准此裝置 enrollment」；heartbeat 與 session 均保持停止"
+        case .approved(let deviceId), .alreadyActive(let deviceId):
+            snapshot.deviceId = deviceId
+            try await acquireDesktopLeaseIfAvailable(
+                cloud: cloud,
+                accessToken: accessToken,
+                deviceId: deviceId,
+                configuration: configuration,
+            )
+            try await establishActiveAuthorityWithStageTrace(
+                cloud: cloud,
+                accessToken: accessToken,
+                deviceId: deviceId,
+                deviceStatus: "ACTIVE",
+                configuration: configuration,
+                provider: provider,
+                repositoryOperation: repositoryOperation,
+            )
+        }
+    }
+
+    private struct EnrollmentAccess {
+        let cloud: any DesktopIdentityCloudAPI
+        let accessToken: String
+        let organizationId: String
+        let workspaceId: String
+        let membershipId: String
+    }
+
+    private enum DeviceRegistration {
+        case pending(deviceId: String, requestId: String)
+        case approved(deviceId: String)
+        case alreadyActive(deviceId: String)
+    }
+
+    private func requestDeviceRegistration(_ access: EnrollmentAccess) async throws -> DeviceRegistration {
         let deviceId: String
         let idempotencyKey: String
         if let asyncIdentity = identity as? any AsyncDesktopDeviceIdentity {
             deviceId = try await asyncIdentity.deviceIdAsync()
             idempotencyKey = try await asyncIdentity.enrollmentIdempotencyKeyAsync(
-                membershipId: configuration.membershipId,
+                membershipId: access.membershipId,
             )
         } else {
             deviceId = try identity.deviceId()
-            idempotencyKey = try identity.enrollmentIdempotencyKey(membershipId: configuration.membershipId)
+            idempotencyKey = try identity.enrollmentIdempotencyKey(membershipId: access.membershipId)
         }
 
-        snapshot.state = .enrolling
-        snapshot.deviceId = deviceId
-        snapshot.message = "正在建立 Cloud enrollment challenge…"
+        try Task.checkCancellation()
         let challenge: EnrollmentChallengeResponse
         trace("deviceEnrollment.challenge.started")
         do {
-            challenge = try await cloud.requestEnrollmentChallenge(
-                accessToken: accessToken,
+            challenge = try await access.cloud.requestEnrollmentChallenge(
+                accessToken: access.accessToken,
                 deviceId: deviceId,
-                organizationId: configuration.organizationId,
-                workspaceId: configuration.workspaceId,
-                membershipId: configuration.membershipId,
+                organizationId: access.organizationId,
+                workspaceId: access.workspaceId,
+                membershipId: access.membershipId,
             )
         } catch {
             if let cloudError = error as? CloudDeviceClientError, cloudError.statusCode != nil {
                 trace("deviceEnrollment.challenge.rejected")
                 if cloudError.isActiveDeviceReenrollmentForbidden {
+                    try Task.checkCancellation()
                     trace("deviceEnrollment.activeDeviceRecovery.started")
-                    snapshot.message = "Cloud 已確認此 installation 的 ACTIVE device，正在恢復既有 authority session…"
-                    try await acquireDesktopLeaseIfAvailable(
-                        cloud: cloud,
-                        accessToken: accessToken,
-                        deviceId: deviceId,
-                        configuration: configuration,
-                    )
-                    try await establishActiveAuthorityWithStageTrace(
-                        cloud: cloud,
-                        accessToken: accessToken,
-                        deviceId: deviceId,
-                        deviceStatus: "ACTIVE",
-                        configuration: configuration,
-                        provider: provider,
-                        repositoryOperation: repositoryOperation,
-                    )
-                    return
+                    return .alreadyActive(deviceId: deviceId)
                 }
             }
             throw error
         }
+        try Task.checkCancellation()
         guard challenge.deviceId == deviceId,
-              challenge.organizationId == configuration.organizationId,
-              challenge.workspaceId == configuration.workspaceId else {
+              challenge.organizationId == access.organizationId,
+              challenge.workspaceId == access.workspaceId else {
             throw DesktopIdentityLifecycleError.responseBindingMismatch
         }
         trace("deviceEnrollment.challenge.accepted")
@@ -2966,12 +3030,12 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         trace("deviceEnrollment.submission.started")
         let enrollment: EnrollmentResponse
         do {
-            enrollment = try await cloud.enroll(
-                accessToken: accessToken,
+            enrollment = try await access.cloud.enroll(
+                accessToken: access.accessToken,
                 deviceId: deviceId,
-                organizationId: configuration.organizationId,
-                workspaceId: configuration.workspaceId,
-                membershipId: configuration.membershipId,
+                organizationId: access.organizationId,
+                workspaceId: access.workspaceId,
+                membershipId: access.membershipId,
                 idempotencyKey: idempotencyKey,
                 challengeId: challenge.challengeId,
                 nonce: challenge.nonce,
@@ -2983,19 +3047,21 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             }
             throw error
         }
+        try Task.checkCancellation()
         guard enrollment.deviceId == deviceId else { throw DesktopIdentityLifecycleError.responseBindingMismatch }
         trace("deviceEnrollment.submission.accepted")
 
         trace("deviceEnrollment.status.started")
         let status: EnrollmentStatusResponse
         do {
-            status = try await cloud.enrollmentStatus(accessToken: accessToken, requestId: enrollment.requestId)
+            status = try await access.cloud.enrollmentStatus(accessToken: access.accessToken, requestId: enrollment.requestId)
         } catch {
             if let cloudError = error as? CloudDeviceClientError, cloudError.statusCode != nil {
                 trace("deviceEnrollment.status.rejected")
             }
             throw error
         }
+        try Task.checkCancellation()
         guard status.requestId == enrollment.requestId,
               status.deviceId == deviceId else {
             throw DesktopIdentityLifecycleError.responseBindingMismatch
@@ -3003,17 +3069,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         switch status.requestStatus {
         case "PENDING":
             trace("deviceEnrollment.status.accepted")
-            snapshot.state = .awaitingApproval
-            pendingEnrollmentContext = PendingEnrollmentApprovalContext(
-                accessToken: accessToken,
-                requestId: enrollment.requestId,
-                deviceId: deviceId,
-                configuration: configuration,
-                provider: provider,
-                repositoryOperation: repositoryOperation,
-            )
-            snapshot.message = "等待 workspace owner／admin 核准；請按「核准此裝置 enrollment」；heartbeat 與 session 均保持停止"
-            return
+            return .pending(deviceId: deviceId, requestId: enrollment.requestId)
         case "REJECTED", "EXPIRED", "CANCELLED":
             trace("deviceEnrollment.status.rejected")
             throw DesktopIdentityLifecycleError.deviceNotActive
@@ -3023,41 +3079,101 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                 throw DesktopIdentityLifecycleError.deviceNotActive
             }
             trace("deviceEnrollment.status.accepted")
+            return .approved(deviceId: deviceId)
         default:
             trace("deviceEnrollment.status.rejected")
             throw DesktopIdentityLifecycleError.responseBindingMismatch
         }
 
-        try await acquireDesktopLeaseIfAvailable(
-            cloud: cloud,
-            accessToken: accessToken,
-            deviceId: deviceId,
-            configuration: configuration,
+    }
+
+    func registerFirstWorkDevice() {
+        guard let session = firstWorkSession,
+              session.credential.isReusable(clockSkew: 0),
+              let membershipId = session.workspace.membershipId,
+              session.registeredDeviceId.isEmpty,
+              pendingEnrollmentContext == nil,
+              !isRegisteringFirstWorkDevice else { return }
+        let access = EnrollmentAccess(
+            cloud: cloudFactory(session.cloudBaseURL, identity),
+            accessToken: session.credential.tokens.accessToken,
+            organizationId: session.credential.organizationId,
+            workspaceId: session.workspace.workspaceId.lowercased(),
+            membershipId: membershipId.lowercased(),
         )
-        try await establishActiveAuthorityWithStageTrace(
-            cloud: cloud,
-            accessToken: accessToken,
-            deviceId: deviceId,
-            deviceStatus: status.deviceStatus,
-            configuration: configuration,
-            provider: provider,
-            repositoryOperation: repositoryOperation,
-        )
+        isRegisteringFirstWorkDevice = true
+        snapshot.message = "工作區尚無工作"
+        lifecycleTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if !Task.isCancelled { self.isRegisteringFirstWorkDevice = false }
+            }
+            do {
+                switch try await self.requestDeviceRegistration(access) {
+                case .pending(let deviceId, let requestId):
+                    self.pendingEnrollmentContext = PendingEnrollmentApprovalContext(
+                        accessToken: access.accessToken,
+                        requestId: requestId,
+                        deviceId: deviceId,
+                        cloudBaseURL: session.cloudBaseURL,
+                        continuation: .firstWork,
+                    )
+                case .approved(let deviceId):
+                    self.confirmFirstWorkDevice(deviceId)
+                case .alreadyActive(let deviceId):
+                    guard let readback = access.cloud as? any DesktopDeviceRegistrationReadbackCloudAPI,
+                          try await readback.isRegisteredDeviceActive(
+                              accessToken: access.accessToken,
+                              deviceId: deviceId,
+                              organizationId: access.organizationId,
+                              workspaceId: access.workspaceId,
+                              membershipId: access.membershipId,
+                          ) else {
+                        throw DesktopIdentityLifecycleError.responseBindingMismatch
+                    }
+                    try Task.checkCancellation()
+                    self.confirmFirstWorkDevice(deviceId)
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.reportFirstWorkRegistrationFailure(error)
+            }
+        }
+    }
+
+    private func confirmFirstWorkDevice(_ deviceId: String) {
+        guard firstWorkSession?.credential.isReusable(clockSkew: 0) == true else { return }
+        firstWorkSession?.registeredDeviceId = deviceId
+        snapshot.deviceId = deviceId
+        snapshot.message = "工作區尚無工作"
+        trace("deviceEnrollment.firstWork.confirmed")
+    }
+
+    private func reportFirstWorkRegistrationFailure(_ error: Error) {
+        if (error as? CloudDeviceClientError)?.statusCode == 401 {
+            failClosed("PlanLoop 登入已失效")
+        } else {
+            snapshot.message = "工作區尚無工作。未能確認此 Mac 的註冊：\(error.localizedDescription)"
+        }
     }
 
     func approvePendingEnrollment() async {
         guard let context = pendingEnrollmentContext, !isApprovingPendingEnrollment else { return }
         isApprovingPendingEnrollment = true
-        defer { isApprovingPendingEnrollment = false }
+        defer {
+            if pendingEnrollmentContext?.id == context.id {
+                pendingEnrollmentContext = nil
+                isApprovingPendingEnrollment = false
+            }
+        }
 
         do {
-            let cloud = cloudFactory(context.configuration.cloudBaseURL, identity)
-            activeCloud = cloud
-            activeLifecycleConfiguration = context.configuration
+            let cloud = cloudFactory(context.cloudBaseURL, identity)
             let approval = try await cloud.approveEnrollment(
                 accessToken: context.accessToken,
                 requestId: context.requestId,
             )
+            guard pendingEnrollmentContext?.id == context.id else { return }
             guard approval.requestId == context.requestId,
                   approval.deviceId == context.deviceId,
                   approval.status == "ACTIVE" else {
@@ -3068,6 +3184,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                 accessToken: context.accessToken,
                 requestId: context.requestId,
             )
+            guard pendingEnrollmentContext?.id == context.id else { return }
             guard status.requestId == context.requestId,
                   status.deviceId == context.deviceId,
                   status.requestStatus == "APPROVED",
@@ -3075,26 +3192,35 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                 throw DesktopIdentityLifecycleError.responseBindingMismatch
             }
 
-            try await acquireDesktopLeaseIfAvailable(
-                cloud: cloud,
-                accessToken: context.accessToken,
-                deviceId: context.deviceId,
-                configuration: context.configuration,
-            )
-            try await establishActiveAuthorityWithStageTrace(
-                cloud: cloud,
-                accessToken: context.accessToken,
-                deviceId: context.deviceId,
-                deviceStatus: status.deviceStatus,
-                configuration: context.configuration,
-                provider: context.provider,
-                repositoryOperation: context.repositoryOperation,
-            )
-            activeCredential = await readBoundCredential()
-            pendingEnrollmentContext = nil
+            switch context.continuation {
+            case .firstWork:
+                confirmFirstWorkDevice(status.deviceId)
+            case .controlSession(let configuration, let provider, let repositoryOperation):
+                activeCloud = cloud
+                activeLifecycleConfiguration = configuration
+                try await acquireDesktopLeaseIfAvailable(
+                    cloud: cloud,
+                    accessToken: context.accessToken,
+                    deviceId: context.deviceId,
+                    configuration: configuration,
+                )
+                try await establishActiveAuthorityWithStageTrace(
+                    cloud: cloud,
+                    accessToken: context.accessToken,
+                    deviceId: context.deviceId,
+                    deviceStatus: status.deviceStatus,
+                    configuration: configuration,
+                    provider: provider,
+                    repositoryOperation: repositoryOperation,
+                )
+                activeCredential = await readBoundCredential()
+            }
         } catch {
-            pendingEnrollmentContext = nil
-            failClosed(error.localizedDescription)
+            guard pendingEnrollmentContext?.id == context.id else { return }
+            switch context.continuation {
+            case .firstWork: reportFirstWorkRegistrationFailure(error)
+            case .controlSession: failClosed(error.localizedDescription)
+            }
         }
     }
 
