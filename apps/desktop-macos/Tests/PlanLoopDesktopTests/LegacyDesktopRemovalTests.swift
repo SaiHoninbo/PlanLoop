@@ -12,9 +12,7 @@ struct LegacyDesktopRemovalTests {
             .deletingLastPathComponent()
         let appSourceURL = packageRoot
             .appendingPathComponent("Sources/PlanLoopDesktop/App/PlanLoopDesktopApp.swift")
-        let packageURL = packageRoot.appendingPathComponent("Package.swift")
         let appSource = try String(contentsOf: appSourceURL, encoding: .utf8)
-        let packageManifest = try String(contentsOf: packageURL, encoding: .utf8)
         let sourceRoot = packageRoot.appendingPathComponent("Sources/PlanLoopDesktop", isDirectory: true)
         let enumerator = try #require(FileManager.default.enumerator(at: sourceRoot, includingPropertiesForKeys: nil))
         var sourceTexts: [String] = [appSource]
@@ -28,8 +26,6 @@ struct LegacyDesktopRemovalTests {
         #expect(appSource.contains("MenuBarExtra {"))
         #expect(appSource.contains(".menuBarExtraStyle(.window)"))
         #expect(appSource.contains("CodexUsageProjectionProvider"))
-        #expect(packageManifest.contains("revision: \"da16867331636fb8c6b1e60620c55b3d951892eb\""))
-        #expect(!packageManifest.contains(".package(path:"))
         #expect(!appSource.contains("WindowGroup"))
         #expect(!appSource.contains("ContentView("))
         #expect(!productSource.contains("WindowGroup"))
@@ -37,6 +33,29 @@ struct LegacyDesktopRemovalTests {
         #expect(!productSource.contains("Open PlanLoop Desktop"))
         #expect(!productSource.contains("開啟 PlanLoop Desktop"))
         #expect(!productSource.contains("setActivationPolicy(.regular)"))
+    }
+
+    @Test
+    func codexUsageStatusUsesTheResolvedRemoteRevision() throws {
+        let packageRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let packageManifest = try String(contentsOf: packageRoot.appendingPathComponent("Package.swift"), encoding: .utf8)
+        let resolvedData = try Data(contentsOf: packageRoot.appendingPathComponent("Package.resolved"))
+        let resolved = try #require(JSONSerialization.jsonObject(with: resolvedData) as? [String: Any])
+        let pins = try #require(resolved["pins"] as? [[String: Any]])
+        let pin = try #require(pins.first { $0["identity"] as? String == "codexusagestatus" })
+        let state = try #require(pin["state"] as? [String: Any])
+        let revision = try #require(state["revision"] as? String)
+        let location = "https://github.com/SaiHoninbo/CodexUsageStatus.git"
+
+        #expect(pin["kind"] as? String == "remoteSourceControl")
+        #expect(pin["location"] as? String == location)
+        #expect(revision.wholeMatch(of: /[0-9a-f]{40}/) != nil)
+        #expect(packageManifest.contains("url: \"\(location)\""))
+        #expect(packageManifest.contains("revision: \"\(revision)\""))
+        #expect(!packageManifest.contains(".package(path:"))
     }
 
     @Test

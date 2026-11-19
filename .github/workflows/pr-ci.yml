@@ -226,14 +226,14 @@ jobs:
 
   desktop:
     name: Desktop Swift contracts
-    runs-on: macos-15
+    runs-on: xcode-27
     timeout-minutes: 20
     steps:
       - name: Check out pull request
         uses: actions/checkout@v4
 
       - name: Run Desktop Swift tests
-        run: swift test --package-path apps/desktop-macos
+        run: swift test --package-path apps/desktop-macos --only-use-versions-from-resolved-file
 
   repository-integrity:
     name: Repository integrity
