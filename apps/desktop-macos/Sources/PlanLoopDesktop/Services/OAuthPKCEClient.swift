@@ -118,7 +118,7 @@ struct OAuthPKCETraceEvent: Equatable, Sendable {
     let detail: String
 }
 
-typealias OAuthAuthenticationCompletion = (URL?, Error?) -> Void
+typealias OAuthAuthenticationCompletion = @Sendable (URL?, Error?) -> Void
 typealias OAuthAuthenticationSessionFactory = @MainActor (
     URL,
     String?,
@@ -202,25 +202,20 @@ final class OAuthPKCEClient: NSObject, ASWebAuthenticationPresentationContextPro
                     request.url,
                     callbackURLScheme,
                 ) { [weak self] callback, error in
-                    let hasCallback = callback != nil
-                    let errorType = error.map { String(reflecting: type(of: $0)) }
-                    if let error {
-                        continuation.resume(throwing: error)
-                    } else if let callback {
-                        continuation.resume(returning: callback)
-                    } else {
-                        continuation.resume(throwing: OAuthPKCEError.invalidCallback)
-                    }
+                    // AuthenticationServices can complete on an XPC reply queue.
                     Task { @MainActor [weak self] in
-                        if let errorType {
-                            self?.trace("oauth.callback.failed", detail: "errorType=\(errorType)")
-                        } else if hasCallback {
-                            self?.trace("oauth.callback.received", detail: "hasURL=true")
-                        } else {
-                            self?.trace("oauth.callback.failed", detail: "errorType=missingCallback")
-                        }
                         self?.authenticationSession = nil
                         self?.currentPresentationAnchor = nil
+                        if let error {
+                            self?.trace("oauth.callback.failed", detail: "errorType=\(String(reflecting: type(of: error)))")
+                            continuation.resume(throwing: error)
+                        } else if let callback {
+                            self?.trace("oauth.callback.received", detail: "hasURL=true")
+                            continuation.resume(returning: callback)
+                        } else {
+                            self?.trace("oauth.callback.failed", detail: "errorType=missingCallback")
+                            continuation.resume(throwing: OAuthPKCEError.invalidCallback)
+                        }
                     }
                 }
                 trace("oauth.authenticationSession.created")

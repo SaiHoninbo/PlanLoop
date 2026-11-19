@@ -108,6 +108,13 @@ struct AccountTabView: View {
                         }
                     }
                 }
+                if identityService.snapshot.state == .failed {
+                    Label(identityService.snapshot.message, systemImage: "exclamationmark.circle")
+                        .font(.callout)
+                        .foregroundStyle(DesktopPalette.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("planloop.account.connection-error")
+                }
             }
             .padding(20)
         }
