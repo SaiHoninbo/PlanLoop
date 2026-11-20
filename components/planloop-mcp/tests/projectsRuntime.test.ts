@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import {
+  PROJECTS_INTERACTIVE_SURFACE_MIME_TYPE,
+  PROJECTS_INTERACTIVE_SURFACE_URI,
+} from "../src/apps/projectsInteractiveSurface.js";
 import { createProjectsApp, parseProjectsRuntimeConfig } from "../src/projectsRuntime.js";
 import { ProjectsCloudError } from "../src/projects/projectsCloudClient.js";
 import { PROJECTS_TOOL_NAMES, PROJECTS_TOOL_SECURITY_SCHEMES } from "../src/projects/projectsMcp.js";
@@ -239,6 +243,84 @@ test("cloud-native MCP transport uses the PlanLoop bearer and never requires a C
     assert.equal(response.status, 200);
     assert.equal(seenBearer, "Bearer planloop-native-test");
     assert.match(await response.text(), /projects_list/);
+  });
+});
+
+test("cloud-native Projects supports 2026-07-28 discovery and tools without changing bearer admission", async () => {
+  const bearer = "Bearer planloop-native-test";
+  const passed: string[] = [];
+  const client = {
+    ...fakeClient,
+    validateHumanIdentity: async (authorization: string) => {
+      if (authorization !== bearer) throw new ProjectsCloudError("AUTH_REQUIRED", "Projects bearer rejected.", 401);
+    },
+    listProjects: async (authorization: string, requestedWorkspace: string) => {
+      assert.equal(authorization, bearer);
+      assert.equal(requestedWorkspace, workspaceId);
+      passed.push(requestedWorkspace);
+      return [];
+    },
+  };
+  await withConfiguredApp({
+    host: "127.0.0.1",
+    port: 0,
+    publicOrigin: "https://mcp.example.test",
+    profile: "cloud_native",
+    oauthIssuer: "https://auth.example.test",
+  }, client, async baseUrl => {
+    const version = "2026-07-28";
+    function modern(method: string, params: Record<string, unknown> = {}, authorization = bearer) {
+      const operationName = method === "resources/read" ? params.uri : params.name;
+      return postWithHeaders(baseUrl, {
+        jsonrpc: "2.0", id: 1, method,
+        params: { ...params, _meta: {
+          "io.modelcontextprotocol/protocolVersion": version,
+          "io.modelcontextprotocol/clientCapabilities": {},
+        } },
+      }, {
+        accept: "application/json",
+        "content-type": "application/json",
+        authorization,
+        "mcp-protocol-version": version,
+        "mcp-method": method,
+        ...(typeof operationName === "string" ? { "mcp-name": operationName } : {}),
+      });
+    }
+
+    const unauthorized = await modern("server/discover", {}, "Bearer other-audience");
+    assert.equal(unauthorized.status, 401);
+    assert.match(unauthorized.headers.get("www-authenticate") ?? "", /oauth-protected-resource/);
+    await unauthorized.text();
+
+    const discovery = await modern("server/discover");
+    assert.equal(discovery.status, 200, await discovery.clone().text());
+    assert.deepEqual((await discovery.json()).result.supportedVersions, [version]);
+
+    const listed = await modern("tools/list");
+    assert.equal(listed.status, 200);
+    const tools = (await listed.json()).result.tools as Array<{
+      name: string;
+      securitySchemes: unknown;
+      _meta: { securitySchemes: unknown };
+    }>;
+    assert.deepEqual(tools.map(tool => tool.name), PROJECTS_TOOL_NAMES);
+    for (const tool of tools) {
+      assert.deepEqual(tool.securitySchemes, PROJECTS_TOOL_SECURITY_SCHEMES);
+      assert.deepEqual(tool._meta.securitySchemes, PROJECTS_TOOL_SECURITY_SCHEMES);
+    }
+
+    const resource = await modern("resources/read", { uri: PROJECTS_INTERACTIVE_SURFACE_URI });
+    assert.equal(resource.status, 200, await resource.clone().text());
+    const contents = (await resource.json()).result.contents as Array<{ uri: string; mimeType: string; text: string }>;
+    assert.equal(contents.length, 1);
+    assert.equal(contents[0]?.uri, PROJECTS_INTERACTIVE_SURFACE_URI);
+    assert.equal(contents[0]?.mimeType, PROJECTS_INTERACTIVE_SURFACE_MIME_TYPE);
+    assert.match(contents[0]?.text ?? "", /Cloud-backed cards/);
+
+    const result = await modern("tools/call", { name: "projects_list", arguments: { workspaceId } });
+    assert.equal(result.status, 200);
+    assert.deepEqual((await result.json()).result.structuredContent, { projects: [] });
+    assert.deepEqual(passed, [workspaceId]);
   });
 });
 

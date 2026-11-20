@@ -5,7 +5,13 @@ import type { Server as HttpServer } from "node:http";
 import { EngineeringIntentCloudClient } from "./pm/engineeringIntentCloudClient.js";
 import { mountEngineeringIntentRoutes } from "./pm/engineeringIntentHttp.js";
 import { PM_INTENT_OAUTH_SCOPE, resolveEngineeringIntentMcpOAuth, type EngineeringIntentMcpOAuthConfig } from "./pm/engineeringIntentOAuth.js";
-import { buildProjectsMcpServer, normalizeProjectsToolsListWireBody, parseProjectsBearer } from "./projects/projectsMcp.js";
+import {
+  createModernProtocolHandler,
+  isModernProtocolRequest,
+  validateProtocolVersionHeader,
+  writeProtocolVersionHeaderError,
+} from "./modernProtocolAdapter.js";
+import { buildModernProjectsMcpServer, buildProjectsMcpServer, normalizeProjectsToolsListWireBody, parseProjectsBearer } from "./projects/projectsMcp.js";
 import { ProjectsCloudClient, ProjectsCloudError, type ProjectsCloudClientOptions } from "./projects/projectsCloudClient.js";
 
 /** Configuration for the standalone Projects product runtime.
@@ -291,7 +297,28 @@ export function createProjectsApp(config: ProjectsRuntimeConfig, dependencies: P
         : parseProjectsBearer(req.headers.authorization);
       if (!cloudClient) throw new ProjectsCloudError("CLOUD_UNAVAILABLE", "Projects Cloud is not configured.", 503);
       await cloudClient.validateHumanIdentity(bearer);
-      const server = buildProjectsMcpServer({ cloudClient, bearer, resourceMetadataUri });
+      const context = { cloudClient, bearer, resourceMetadataUri };
+      if (config.profile === "cloud_native") {
+        const version = validateProtocolVersionHeader(req.headers["mcp-protocol-version"]);
+        if (!version.valid) {
+          writeProtocolVersionHeaderError(res, version);
+          return;
+        }
+        if (version.value === "2026-07-28" && req.headers["mcp-session-id"] !== undefined) {
+          writeProtocolVersionHeaderError(res, {
+            valid: false, code: -32602, reason: "malformed",
+            message: "MCP 2026-07-28 requests must not carry a protocol session identifier.",
+          });
+          return;
+        }
+        if (await isModernProtocolRequest(req, req.body)) {
+          const handler = createModernProtocolHandler(context, buildModernProjectsMcpServer);
+          await handleProjectsMcpRequest(req, res, () => handler.handle(req, res, req.body));
+          return;
+        }
+      }
+
+      const server = buildProjectsMcpServer(context);
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
       res.on("close", () => { void transport.close(); void server.close(); });
       await server.connect(transport);

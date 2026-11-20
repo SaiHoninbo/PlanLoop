@@ -1,4 +1,5 @@
 import * as z from "zod";
+import { McpServer as ModernMcpServer } from "@modelcontextprotocol/server";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import {
   ProjectsCloudClient,
@@ -10,6 +11,7 @@ import {
 import { PROJECTS_INTERACTIVE_SURFACE_HTML, PROJECTS_INTERACTIVE_SURFACE_DOMAIN, PROJECTS_INTERACTIVE_SURFACE_MIME_TYPE, PROJECTS_INTERACTIVE_SURFACE_URI } from "../apps/projectsInteractiveSurface.js";
 
 export const PROJECTS_MCP_PATH = "/projects/mcp";
+const serverInfo = { name: "planloop-projects", version: "1.0.0" };
 export const PROJECTS_TOOL_NAMES = [
   "projects_list",
   "project_create",
@@ -237,9 +239,18 @@ export function normalizeProjectsToolsListWireBody(body: string): string {
 }
 
 export function buildProjectsMcpServer(context: ProjectsServerContext): McpServer {
-  const server = new McpServer({ name: "planloop-projects", version: "1.0.0" }, { capabilities: { logging: {} } });
+  const server = new McpServer(serverInfo, { capabilities: { logging: {} } });
   registerProjectsResource(server);
   registerProjectsTools(server, context);
+  return server;
+}
+
+export function buildModernProjectsMcpServer(context: ProjectsServerContext): ModernMcpServer {
+  const server = new ModernMcpServer(serverInfo, { capabilities: { logging: {} } });
+  // Both SDKs support these Zod tool and static resource registrations.
+  const registry = server as unknown as McpServer;
+  registerProjectsResource(registry);
+  registerProjectsTools(registry, context);
   return server;
 }
 
