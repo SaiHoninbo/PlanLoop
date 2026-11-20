@@ -1,8 +1,12 @@
+import { toNodeHandler } from "@modelcontextprotocol/node";
+import { createMcpHandler } from "@modelcontextprotocol/server";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { Express, Request, Response } from "express";
+import { isModernProtocolRequest, validateProtocolVersionHeader, writeProtocolVersionHeaderError } from "../modernProtocolAdapter.js";
 import { EngineeringIntentCloudError, type EngineeringIntentWorkspaceContext } from "./engineeringIntentCloudClient.js";
 import {
   buildEngineeringIntentMcpServer,
+  buildModernEngineeringIntentMcpServer,
   normalizeEngineeringIntentToolsListWireBody,
   parseEngineeringIntentBearer,
   PM_INTENT_MCP_PATH,
@@ -81,14 +85,45 @@ export function mountEngineeringIntentRoutes(
     try {
       const bearer = parseEngineeringIntentBearer(req.headers.authorization);
       const workspaceContext = await readWorkspaceContext?.(bearer);
-      const server = buildEngineeringIntentMcpServer({
+      const context: EngineeringIntentMcpContext = {
         cloudClient,
         bearer,
         resourceMetadataUri,
         oauthScopes: oauth?.oauthScopes,
         workspaceContext,
         authorizeOperation,
-      });
+      };
+
+      // The Cloud-native PM endpoint has both transport versions. The local
+      // PM route keeps its existing SDK and authentication behavior.
+      if (readWorkspaceContext) {
+        const version = validateProtocolVersionHeader(req.headers["mcp-protocol-version"]);
+        if (!version.valid) {
+          writeProtocolVersionHeaderError(res, version);
+          return;
+        }
+        if (version.value === "2026-07-28" && req.headers["mcp-session-id"] !== undefined) {
+          writeProtocolVersionHeaderError(res, {
+            valid: false, code: -32602, reason: "malformed",
+            message: "MCP 2026-07-28 requests must not carry a protocol session identifier.",
+          });
+          return;
+        }
+        if (await isModernProtocolRequest(req, req.body)) {
+          const handler = createMcpHandler(() => buildModernEngineeringIntentMcpServer(context), {
+            legacy: "reject", responseMode: "json",
+          });
+          const handle = toNodeHandler(handler);
+          try {
+            await handleEngineeringIntentToolsListRequest(req, res, oauth?.oauthScopes, () => handle(req, res, req.body));
+          } finally {
+            await handler.close();
+          }
+          return;
+        }
+      }
+
+      const server = buildEngineeringIntentMcpServer(context);
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
       res.on("close", () => { void transport.close(); void server.close(); });
       await server.connect(transport);
