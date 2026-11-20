@@ -473,7 +473,7 @@ const engineeringWorkStatusQuerySchema = z.object({
   observationDeviceKeySignature: z.string().regex(/^[A-Za-z0-9_-]{86}$/u).optional(),
 }).strict();
 const pmBootstrapQuerySchema = z.object({ intentId: engineeringIntentIdSchema, workspaceId: uuid }).strict();
-const genesisAdmissionSchema = z.object({ operationId: uuid, organizationId: uuid, workspaceId: uuid, repositoryId: uuid, sessionId: uuid, deviceId: uuid, membershipId: uuid, goalId: uuid.optional(), goalVersionId: uuid.optional(), goalVersion: z.number().int().positive().optional(), goalContractDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(), goalContractPayload: z.unknown().optional(), goalContractSchemaVersion: z.number().int().positive().optional(), goalRef: z.string().trim().min(1).max(256).optional(), goalRepoBindingId: uuid.optional(), expectedAuthorityRevision: z.number().int().positive(), canonicalRemoteIdentity: z.string().trim().min(1).max(2048), branch: z.string().trim().min(1).max(255), inheritedHead: z.string().trim().min(1).max(256), inheritedStatusDigest: z.string().regex(/^[a-f0-9]{64}$/), providerGoalId: z.string().trim().min(1).max(256).optional(), providerThreadId: z.string().trim().min(1).max(512).optional(), providerThreadBindingId: uuid.optional(), providerAttestationId: uuid.optional(), providerEvidenceDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(), deviceRepositoryLocationId: uuid, deviceRepositoryLocationRevision: z.number().int().positive(), deviceRepositoryPathDigest: z.string().regex(/^[a-f0-9]{64}$/), deviceRepositoryObservedAt: z.string().datetime({ offset: true }), proofRequestId: uuid, proofNonce: z.string().regex(/^[A-Za-z0-9_-]{8,256}$/), proofIssuedAt: z.string().datetime({ offset: true }), deviceProofDigest: z.string().regex(/^[a-f0-9]{64}$/), deviceKeySignature: z.string().regex(/^[A-Za-z0-9_-]{80,128}$/).optional(), requestDigest: z.string().regex(/^[a-f0-9]{64}$/).optional() }).strict();
+const genesisAdmissionSchema = z.object({ operationId: uuid, organizationId: uuid, workspaceId: uuid, repositoryId: uuid, sessionId: uuid, deviceId: uuid, membershipId: uuid, goalId: uuid.optional(), goalVersionId: uuid.optional(), goalVersion: z.number().int().positive().optional(), goalContractDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(), goalContractPayload: z.unknown().optional(), goalContractSchemaVersion: z.number().int().positive().optional(), goalRef: z.string().trim().min(1).max(256).optional(), goalRepoBindingId: uuid.optional(), expectedAuthorityRevision: z.number().int().positive(), canonicalRemoteIdentity: z.string().trim().min(1).max(2048), branch: z.string().trim().min(1).max(255), inheritedHead: z.string().trim().min(1).max(256), inheritedStatusDigest: z.string().regex(/^[a-f0-9]{64}$/), providerGoalId: z.string().trim().min(1).max(256).optional(), providerThreadId: z.string().trim().min(1).max(512).optional(), providerThreadBindingId: uuid.optional(), providerAttestationId: uuid.optional(), providerEvidenceDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(), deviceRepositoryLocationId: uuid, deviceRepositoryLocationRevision: z.number().int().positive(), deviceRepositoryPathDigest: z.string().regex(/^[a-f0-9]{64}$/), deviceRepositoryObservedAt: z.string().datetime({ offset: true }), proofRequestId: uuid, proofNonce: z.string().regex(/^[A-Za-z0-9_-]{8,256}$/), proofIssuedAt: z.string().datetime({ offset: true }), linkReadyIntent: z.literal(true).optional(), deviceProofDigest: z.string().regex(/^[a-f0-9]{64}$/), deviceKeySignature: z.string().regex(/^[A-Za-z0-9_-]{80,128}$/).optional(), requestDigest: z.string().regex(/^[a-f0-9]{64}$/).optional() }).strict();
 const engineeringExecutionJobClaimSchema = z.object({ workspaceId: uuid, sessionId: uuid, deviceId: uuid }).strict();
 const executionRunRecoveryQuerySchema = z.object({ workspaceId: uuid, sessionId: uuid, executionRunId: uuid }).strict();
 const engineeringExecutionJobTerminalResultSchema = z.object({
@@ -530,6 +530,7 @@ const genericProviderGoalAdoptionSchema = z.object({
   inheritedStatusDigest: z.string().regex(/^[a-f0-9]{64}$/i),
   goalContractDigest: z.string().regex(/^[a-f0-9]{64}$/i),
   providerAttestationRequest: z.unknown(),
+  includeCapabilityPolicyV2: z.literal(true).optional(),
 }).strict();
 const repositoryDeclarationSchema = z.object({
   organizationId: uuid,
@@ -2051,6 +2052,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       let body;
       try {
         body = parseControlAccessExchangeRequest(request.body);
+        if (body.includeCapabilityPolicyV2) throw new Error("The legacy exchange does not issue V2 policy");
       } catch {
         throw new CloudDomainError("INVALID_CONTROL_ACCESS_EXCHANGE_REQUEST", "control access exchange request is invalid", 400);
       }
@@ -2118,6 +2120,22 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
           },
         },
       );
+      if (body.includeCapabilityPolicyV2) {
+        const store = dependencies.controlPlaneStore;
+        if (!store.readCapabilityPolicyV2ForSession) throw new CloudDomainError("RUNTIME_NOT_READY", "V2 capability policy is unavailable", 503);
+        const now = Date.now();
+        const authority = await introspectReadonlyCapability(result.capabilityToken, store, now);
+        const policy = parseControlAuthoritySnapshotV2(await store.readCapabilityPolicyV2ForSession(authority.sessionId, now));
+        if (policy.sessionId !== authority.sessionId || policy.workspaceId !== authority.workspaceId
+          || policy.deviceId !== authority.deviceId || policy.repositoryId !== authority.repositoryId
+          || policy.activeGoalRef !== authority.activeGoalRef || policy.authorityRevision !== authority.authorityRevision
+          || policy.canonicalAlias !== authority.canonicalAlias || policy.canonicalRepoPathHash !== authority.canonicalRepoPathHash
+          || policy.locationRevision !== authority.locationRevision || policy.registryRevision !== authority.registryRevision
+          || Date.parse(policy.expiresAt) > Date.parse(result.expiresAt)) {
+          throw new CloudDomainError("CAPABILITY_STALE", "V2 capability policy has stale repository authority", 409);
+        }
+        return reply.code(201).send({ ...result, capabilityPolicyV2: policy });
+      }
       return reply.code(201).send(result);
     } catch (error) {
       const domain = asCloudError(error, "PLUGIN_AUTH_EXCHANGE_REJECTED", 403);
@@ -3369,8 +3387,12 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       if (!membership.membershipActive || !membership.userId || membership.membershipId !== body.membershipId || !["workspace_owner", "workspace_admin"].includes(membership.role)) {
         throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
       }
-      const result = await adoptGenericProviderGoal(dependencies.goalBindingPrisma, membership.userId, body);
-      return reply.code(201).send(result);
+      const { includeCapabilityPolicyV2, ...requestBody } = body;
+      const result = await adoptGenericProviderGoal(dependencies.goalBindingPrisma, membership.userId, requestBody);
+      const capabilityPolicyV2 = includeCapabilityPolicyV2 && dependencies.controlPlaneStore?.readCapabilityPolicyV2ForSession
+        ? await dependencies.controlPlaneStore.readCapabilityPolicyV2ForSession(result.sessionId, Date.now())
+        : undefined;
+      return reply.code(201).send({ ...result, ...(capabilityPolicyV2 ? { capabilityPolicyV2 } : {}) });
     } catch (error) {
       const domain = asCloudError(error, "GENERIC_PROVIDER_GOAL_ADOPTION_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });

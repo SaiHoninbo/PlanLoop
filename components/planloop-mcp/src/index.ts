@@ -1026,10 +1026,14 @@ export function createReadonlyApp(
           config.endpointIdentity,
           repositoryAlias,
           traceContext,
+          config.port === MANAGED_RUNTIME_PORT,
         );
         const authority = await controlPlaneClient.introspectCapability(exchange.capabilityToken, traceContext);
         try {
-          requestPolicyContext = await createControlledPolicyContext(config, authority, policyContext.searchEngine);
+          const policyConfig = exchange.capabilityPolicyV2
+            ? { ...config, capabilityPolicyV2: exchange.capabilityPolicyV2 }
+            : config;
+          requestPolicyContext = await createControlledPolicyContext(policyConfig, authority, policyContext.searchEngine);
           requestPolicyContext = { ...requestPolicyContext, capabilityToken: exchange.capabilityToken };
           requestPolicyContext = await attachAuthoritativeGoalReadback(
             requestPolicyContext,

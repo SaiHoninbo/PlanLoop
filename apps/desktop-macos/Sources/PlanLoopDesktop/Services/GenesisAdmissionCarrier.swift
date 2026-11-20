@@ -25,7 +25,7 @@ struct GenesisAdmissionIntent: Codable, Equatable, Sendable {
     let issuedAt: String
     let expiresAt: String
     let goalRef: String
-    let goalContractPayload: GoalContractPayload
+    let goalContractPayload: GenesisGoalContractPayload
     let contractSchemaVersion: Int
     let repositoryClaim: GenesisAdmissionRepositoryClaim
 
@@ -36,7 +36,7 @@ struct GenesisAdmissionIntent: Codable, Equatable, Sendable {
         issuedAt: String,
         expiresAt: String,
         goalRef: String,
-        goalContractPayload: GoalContractPayload,
+        goalContractPayload: GenesisGoalContractPayload,
         contractSchemaVersion: Int,
         repositoryClaim: GenesisAdmissionRepositoryClaim,
         version: Int = genesisAdmissionIntentVersion,
@@ -168,6 +168,10 @@ final class GenesisAdmissionDeepLinkReceiver: @unchecked Sendable {
         try validate(object)
         guard let intent = try? JSONDecoder().decode(GenesisAdmissionIntent.self, from: data) else { throw GenesisAdmissionCarrierError.malformedPayload }
         guard intent.version == genesisAdmissionIntentVersion, intent.kind == genesisAdmissionIntentKind else { throw GenesisAdmissionCarrierError.unsupportedIntent }
+        guard intent.contractSchemaVersion == intent.goalContractPayload.schemaVersion,
+              intent.goalContractPayload.isValidForSubmission else {
+            throw GenesisAdmissionCarrierError.invalidField("goalContractPayload")
+        }
         guard let issued = parseTimestamp(intent.issuedAt), let expires = parseTimestamp(intent.expiresAt), expires > issued,
               expires.timeIntervalSince(issued) <= genesisAdmissionIntentMaxLifetime else { throw GenesisAdmissionCarrierError.lifetimeInvalid }
         guard expires > now else { throw GenesisAdmissionCarrierError.expired }
@@ -188,7 +192,7 @@ final class GenesisAdmissionDeepLinkReceiver: @unchecked Sendable {
         }
         for field in ["issuedAt", "expiresAt"] { try boundedText(root[field], field, maximum: 64) }
         try boundedText(root["goalRef"], "goalRef", maximum: 256)
-        guard let schema = root["contractSchemaVersion"] as? Int, schema > 0 else { throw GenesisAdmissionCarrierError.invalidField("contractSchemaVersion") }
+        guard let schema = root["contractSchemaVersion"] as? Int, [1, 2].contains(schema) else { throw GenesisAdmissionCarrierError.invalidField("contractSchemaVersion") }
         guard let claim = root["repositoryClaim"] as? [String: Any] else { throw GenesisAdmissionCarrierError.invalidField("repositoryClaim") }
         try exact(claim, ["repositoryAlias", "canonicalRemoteIdentity", "branch", "inheritedHead", "inheritedStatusDigest"])
         try boundedText(claim["repositoryAlias"], "repositoryClaim.repositoryAlias", maximum: 64)
@@ -200,7 +204,7 @@ final class GenesisAdmissionDeepLinkReceiver: @unchecked Sendable {
         try boundedText(claim["branch"], "repositoryClaim.branch", maximum: 255)
         try boundedText(claim["inheritedHead"], "repositoryClaim.inheritedHead", maximum: 256)
         guard let digest = claim["inheritedStatusDigest"] as? String, digest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil else { throw GenesisAdmissionCarrierError.invalidField("repositoryClaim.inheritedStatusDigest") }
-        try validateContract(root["goalContractPayload"])
+        if schema == 1 { try validateContract(root["goalContractPayload"]) }
     }
 
     private func validateContract(_ value: Any?) throws {

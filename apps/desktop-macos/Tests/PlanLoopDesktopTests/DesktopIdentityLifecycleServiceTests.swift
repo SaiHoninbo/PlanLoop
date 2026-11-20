@@ -2698,8 +2698,8 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(cloud.managedTransportBootstrapRequestCount == 1)
     }
 
-    @Test
-    func successorAdmissionUsesChildIntentAfterCheckingRootReadback() async throws {
+    @Test(arguments: [true, false])
+    func successorAdmissionUsesChildIntentAfterCheckingRootReadback(hasOwner: Bool) async throws {
         let cloud = MockLifecycleCloudWithExecutionJobs()
         let (service, rootURL) = try await startGenesisAuthorizedLifecycle(cloud: cloud, includeFilesystemIdentity: true)
         defer {
@@ -2741,9 +2741,16 @@ struct DesktopIdentityLifecycleServiceTests {
         ))
         #expect(binding.root.filesystemDeviceId != nil)
         #expect(binding.root.filesystemInode != nil)
+        let existingOwner = hasOwner ? owner : nil
+        if !hasOwner {
+            await #expect(throws: DesktopIdentityLifecycleError.self) {
+                _ = try await service.admitCurrentExecution(for: nil, localObservation: observation)
+            }
+            #expect(cloud.preparedAdmissionIntentIds.isEmpty)
+        }
 
         await #expect(throws: MockAdmissionError.self) {
-            _ = try await service.admitCurrentExecution(for: owner, localObservation: observation, claimedJob: job)
+            _ = try await service.admitCurrentExecution(for: existingOwner, localObservation: observation, claimedJob: job)
         }
         #expect(cloud.lastEngineeringWorkStatusBranch == "main")
         #expect(cloud.preparedAdmissionIntentIds == ["successor-intent"])
@@ -2751,7 +2758,7 @@ struct DesktopIdentityLifecycleServiceTests {
         cloud.allowAdmissionPrepare = true
         for _ in 0..<2 {
             await #expect(throws: URLError.self) {
-                _ = try await service.admitCurrentExecution(for: owner, localObservation: observation, claimedJob: job)
+                _ = try await service.admitCurrentExecution(for: existingOwner, localObservation: observation, claimedJob: job)
             }
         }
         #expect(cloud.preparedAdmissionIntentIds == ["successor-intent", "successor-intent"])
@@ -2774,11 +2781,11 @@ struct DesktopIdentityLifecycleServiceTests {
             successorRootIntentId: authority.projectRef,
         )
         await #expect(throws: DesktopIdentityLifecycleError.self) {
-            _ = try await service.admitCurrentExecution(for: owner, localObservation: observation, claimedJob: differentJob)
+            _ = try await service.admitCurrentExecution(for: existingOwner, localObservation: observation, claimedJob: differentJob)
         }
         #expect(cloud.submittedAdmissionBodies.count == 2)
         await #expect(throws: URLError.self) {
-            _ = try await service.admitCurrentExecution(for: owner, localObservation: observation, claimedJob: job)
+            _ = try await service.admitCurrentExecution(for: existingOwner, localObservation: observation, claimedJob: job)
         }
         #expect(cloud.preparedAdmissionIntentIds == ["successor-intent", "successor-intent"])
         #expect(cloud.submittedAdmissionBodies == Array(repeating: Data("successor-intent".utf8), count: 3))
@@ -3724,6 +3731,91 @@ struct DesktopIdentityLifecycleServiceTests {
     }
 
     @Test
+    func confirmedFirstWorkRetriesExactRequestsAndAdoptsOnlyOneCodexGoal() async throws {
+        let cloud = MockLifecycleCloudWithProviderAdoption()
+        let configuration = Self.configuration()
+        let rootURL = try temporaryRepositoryDirectory()
+        defer { try? FileManager.default.removeItem(at: rootURL) }
+        let root = RepoRoot(
+            alias: "planloop", path: rootURL.path,
+            normalizedRemoteIdentity: "https://github.com/example/planloop", defaultBranch: "main",
+            observedHead: String(repeating: "a", count: 40), observedStatusDigest: String(repeating: "b", count: 64),
+        )
+        cloud.repositoryDiscoveryEntries = [MockLifecycleCloud.discoveryEntry(
+            repositoryId: "00000000-0000-4000-8000-000000000021", alias: root.alias,
+            remote: root.normalizedRemoteIdentity!, pathHash: repositoryPathHash(rootURL), locationRevision: 1,
+        )]
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(), tokenStore: try Self.boundTokenStore(),
+            cloudFactory: { _, _ in cloud }, oauthFactory: { _ in MockLifecycleOAuth() },
+            heartbeatIntervalNanoseconds: 1_000_000,
+        )
+        defer { service.stop() }
+        service.start(configuration: Self.configuration(roots: [root]))
+        try await waitUntil { service.snapshot.state == .active }
+        let claim = Self.genesisIntent(repositoryAlias: root.alias, inheritedHead: root.observedHead!, inheritedStatusDigest: root.observedStatusDigest!).repositoryClaim
+        let intent = GenesisAdmissionIntent(
+            messageId: "first-work", correlationId: "first-work-correlation",
+            idempotencyKey: "88888888-8888-4888-8888-888888888888",
+            issuedAt: ISO8601DateFormatter().string(from: Date()),
+            expiresAt: ISO8601DateFormatter().string(from: Date().addingTimeInterval(600)),
+            goalRef: configuration.projectRef,
+            goalContractPayload: .semantic([
+                "objective": .string("Run the scoped first work"), "constraints": .array([]),
+                "nonGoals": .array([]), "stopConditions": .array([]),
+                "acceptanceClaims": .array([]), "proofObligations": .array([]),
+                "verificationPolicy": .object(["source": .string("planloop.engineering-intent"),
+                    "intentId": .string(configuration.projectRef), "intentRevisionId": .string("revision-2")]),
+            ]),
+            contractSchemaVersion: 2, repositoryClaim: claim,
+        )
+        var preparations = 0
+        var observations = 0
+        func attempt() async throws -> ProviderGoalAdoptionResponse {
+            try await service.completeConfirmedFirstWork(
+                intent: intent, repositoryRoot: root,
+                prepareGoal: { objective in
+                    preparations += 1
+                    return PreparedDesktopCodexGoal(providerGoalId: "00000000-0000-4000-8000-000000000031",
+                        providerThreadId: "00000000-0000-4000-8000-000000000032", objective: objective)
+                },
+                observeGoal: { prepared in
+                    observations += 1
+                    return DesktopCodexGoalReadback(providerGoalId: prepared.providerGoalId,
+                        providerThreadId: prepared.providerThreadId, objective: prepared.objective,
+                        observedState: "ACTIVE", observedAt: "2026-09-05T00:00:03.000Z",
+                        providerEvidenceDigest: String(repeating: "c", count: 64))
+                },
+            )
+        }
+
+        cloud.genesisError = CloudDeviceClientError.invalidResponse
+        await #expect(throws: CloudDeviceClientError.self) { _ = try await attempt() }
+        let first = try #require(cloud.lastGenesisInput)
+        #expect(preparations == 0)
+        cloud.genesisError = nil
+        cloud.adoptionError = CloudDeviceClientError.invalidResponse
+        await #expect(throws: CloudDeviceClientError.self) { _ = try await attempt() }
+        #expect(cloud.lastGenesisInput?.operationId == first.operationId)
+        #expect(cloud.lastGenesisInput?.proofRequestId == first.proofRequestId)
+        #expect(cloud.lastGenesisInput?.proofIssuedAt == first.proofIssuedAt)
+        let originalProof = try #require(cloud.adoptionInputs.first)
+        cloud.adoptionError = nil
+        let adopted = try await attempt()
+        #expect(cloud.adoptionInputs.count == 2)
+        #expect(cloud.adoptionInputs.last?.attestationRequestId == originalProof.attestationRequestId)
+        #expect(cloud.adoptionInputs.last?.providerEvidenceDigest == originalProof.providerEvidenceDigest)
+        #expect(cloud.genesisCallCount == 2)
+        #expect(preparations == 1)
+        #expect(observations == 1)
+        #expect(service.currentAuthority?.activeGoalRef == adopted.providerGoalId)
+        #expect(service.currentAuthority?.goalRepoBindingId == adopted.goalRepoBindingId)
+        #expect(service.currentAuthority?.authorityRevision == adopted.authorityRevision)
+        let heartbeatCount = cloud.heartbeatCount
+        try await waitUntil { cloud.heartbeatCount > heartbeatCount }
+    }
+
+    @Test
     func explicitGenesisBindsAnUnboundSessionAndUsesThePostBindRevision() async throws {
         let rootURL = try temporaryRepositoryDirectory()
         defer { try? FileManager.default.removeItem(at: rootURL) }
@@ -4084,7 +4176,7 @@ struct DesktopIdentityLifecycleServiceTests {
             issuedAt: "2026-09-05T00:00:00.000Z",
             expiresAt: "2099-09-05T00:00:00.000Z",
             goalRef: "goal/genesis-1",
-            goalContractPayload: GoalContractPayload(
+            goalContractPayload: .legacy(GoalContractPayload(
                 objective: "Create the first Goal",
                 acceptanceCriteria: [GoalAcceptanceCriterion(
                     criterionId: "criterion-1",
@@ -4102,7 +4194,7 @@ struct DesktopIdentityLifecycleServiceTests {
                 nonGoals: ["provider-adoption"],
                 stopConditions: ["authority-mismatch"],
                 verificationPolicy: ["mode": .string("strict")],
-            ),
+            )),
             contractSchemaVersion: 1,
             repositoryClaim: GenesisAdmissionRepositoryClaim(
                 repositoryAlias: repositoryAlias,
@@ -5367,7 +5459,7 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
         genesisCallCount += 1
         lastGenesisInput = input
         if let genesisError { throw genesisError }
-        let object: [String: Any] = [
+        var object: [String: Any] = [
             "created": true,
             "genesisId": "00000000-0000-4000-8000-000000000011",
             "guardId": "00000000-0000-4000-8000-000000000012",
@@ -5387,6 +5479,7 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
             "auditDigest": String(repeating: "2", count: 64),
             "createdAt": "2026-09-05T00:00:02.000Z",
         ]
+        if input.linkReadyIntent == true { object["goalContractDigest"] = String(repeating: "d", count: 64) }
         return try JSONDecoder().decode(
             GenesisAdmissionResponse.self,
             from: JSONSerialization.data(withJSONObject: object),
@@ -5450,6 +5543,44 @@ private final class MockLifecycleCandidateVerifierCloud: MockLifecycleCloud, Des
         guard let candidateReadback, candidateReadback.sessionId == capability.sessionId,
               candidateReadback.jobId == jobId, candidateReadback.executionRunId == executionRunId else { throw CloudDeviceClientError.invalidResponse }
         return candidateReadback
+    }
+}
+
+private final class MockLifecycleCloudWithProviderAdoption: MockLifecycleCloud, DesktopProviderGoalAdoptionCloudAPI, @unchecked Sendable {
+    var adoptionError: Error?
+    var adoptionInputs: [InitialProviderGoalAdoptionInput] = []
+
+    func adoptInitialProviderGoal(accessToken: String, input: InitialProviderGoalAdoptionInput) async throws -> ProviderGoalAdoptionResponse {
+        adoptionInputs.append(input)
+        if let adoptionError { throw adoptionError }
+        let binding = "00000000-0000-4000-8000-000000000041"
+        let threadBinding = "00000000-0000-4000-8000-000000000042"
+        let revision = input.expectedAuthorityRevision + 1
+        let attestation: [String: Any] = [
+            "attestationId": "00000000-0000-4000-8000-000000000043", "organizationId": input.organizationId,
+            "workspaceId": input.workspaceId, "goalId": input.goalId, "goalRepoBindingId": binding,
+            "providerThreadBindingId": threadBinding, "sessionId": input.sessionId, "deviceId": input.deviceId,
+            "membershipId": input.membershipId, "repositoryId": input.repositoryId, "goalVersionId": input.goalVersionId,
+            "goalVersion": input.goalVersion, "goalContractDigest": input.goalContractDigest, "providerGoalId": input.providerGoalId,
+            "providerThreadId": input.providerThreadId, "objective": input.providerObjective, "observedState": "ACTIVE",
+            "observedAt": input.providerObservedAt, "expiresAt": "2099-09-05T00:10:00.000Z",
+            "providerEvidenceDigest": input.providerEvidenceDigest, "canonicalRemoteIdentity": input.canonicalRemoteIdentity,
+            "branch": input.branch, "inheritedHead": input.inheritedHead, "inheritedStatusDigest": input.inheritedStatusDigest,
+            "authorityRevision": revision, "deviceRepositoryLocationId": "00000000-0000-4000-8000-000000000005",
+            "deviceRepositoryLocationRevision": 1, "deviceRepositoryPathDigest": String(repeating: "a", count: 64),
+            "deviceRepositoryObservedAt": "2026-08-09T00:00:00.000Z", "provenanceKind": "DEVICE_ATTESTED_PROVIDER_OBSERVATION",
+            "proofRequestId": input.attestationRequestId, "proofIssuedAt": input.attestationIssuedAt,
+            "deviceProofDigest": String(repeating: "e", count: 64), "attestedByUserId": "00000000-0000-4000-8000-000000000013",
+            "createdAt": input.attestationIssuedAt,
+        ]
+        let response: [String: Any] = [
+            "classification": "PROVIDER_GOAL_GENERIC_ADOPTED", "goalId": input.goalId, "goalVersionId": input.goalVersionId,
+            "goalVersion": input.goalVersion, "predecessorGoalRepoBindingId": input.goalRepoBindingId,
+            "goalRepoBindingId": binding, "providerThreadBindingId": threadBinding, "sessionId": input.sessionId,
+            "providerGoalId": input.providerGoalId, "providerThreadId": input.providerThreadId, "authorityRevision": revision,
+            "attestation": ["classification": "VALID", "continueSameGoal": true, "attestation": attestation],
+        ]
+        return try JSONDecoder().decode(ProviderGoalAdoptionResponse.self, from: JSONSerialization.data(withJSONObject: response))
     }
 }
 

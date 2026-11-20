@@ -1,6 +1,7 @@
 import { createHash, createPublicKey, randomUUID, verify as verifySignature } from "node:crypto";
 import type { PrismaClient } from "@prisma/client";
-import { canonicalGoalVersionBytes, parseGoalContractPayloadByVersion, predecessorAnchorFromVerificationPolicy } from "@planloop/shared-contracts";
+import { canonicalGoalVersionBytes, ENGINEERING_INTENT_KIND, parseGoalContractPayloadByVersion, predecessorAnchorFromVerificationPolicy } from "@planloop/shared-contracts";
+import { linkEngineeringIntentGoalInTransaction } from "./engineeringIntentService.js";
 import { CloudDomainError } from "./errors.js";
 
 type Db = PrismaClient & Record<string, any>;
@@ -16,7 +17,7 @@ const GENESIS_INPUT_KEYS = new Set([
   "goalContractDigest", "goalContractPayload", "goalContractSchemaVersion", "goalRef", "goalRepoBindingId", "expectedAuthorityRevision", "canonicalRemoteIdentity", "branch", "inheritedHead", "inheritedStatusDigest",
   "providerGoalId", "providerThreadId", "providerThreadBindingId", "providerAttestationId", "providerEvidenceDigest", "deviceRepositoryLocationId",
   "deviceRepositoryLocationRevision", "deviceRepositoryPathDigest", "deviceRepositoryObservedAt", "proofRequestId", "proofNonce", "proofIssuedAt",
-  "deviceProofDigest", "deviceKeySignature", "requestDigest",
+  "deviceProofDigest", "deviceKeySignature", "requestDigest", "linkReadyIntent",
 ]);
 
 export interface GenesisAdmissionRequest {
@@ -55,6 +56,8 @@ export interface GenesisAdmissionRequest {
   deviceProofDigest?: string;
   deviceKeySignature?: string;
   requestDigest?: string;
+  /** Signed opt-in for linking the exact ready Intent before provider adoption. */
+  linkReadyIntent?: true;
 }
 
 export interface GenesisAdmissionReadback {
@@ -70,6 +73,7 @@ export interface GenesisAdmissionReadback {
   goalId: string;
   goalVersionId: string;
   goalVersion: number;
+  goalContractDigest?: string;
   goalRepoBindingId: string;
   authorityRevision: number;
   requestDigest: string;
@@ -146,6 +150,10 @@ function assertInput(input: GenesisAdmissionRequest): void {
   for (const name of ["operationId", "organizationId", "workspaceId", "repositoryId", "sessionId", "deviceId", "membershipId", "deviceRepositoryLocationId"] as const) assertUuid(input[name], name);
   for (const name of ["goalId", "goalVersionId", "goalRepoBindingId", "providerThreadBindingId", "providerAttestationId"] as const) if (input[name] !== undefined) assertUuid(input[name] as string, name);
   const zeroToOne = isZeroToOneRequest(input);
+  if (input.linkReadyIntent !== undefined
+    && (input.linkReadyIntent !== true || !zeroToOne || input.goalContractSchemaVersion !== 2)) {
+    fail("GENESIS_REQUEST_INVALID", "linkReadyIntent requires an explicit initial Goal V2 admission", 400);
+  }
   if (!zeroToOne && hasAnyExistingChainField(input)) {
     if (!input.goalId || !input.goalVersionId || input.goalVersion === undefined || !input.goalContractDigest || !input.goalRepoBindingId) fail("GENESIS_REQUEST_INVALID", "existing Goal, GoalVersion, and GoalRepoBinding identifiers must be supplied together", 400);
   }
@@ -279,7 +287,7 @@ function resultDigest(row: any, payload: string): string {
   return digest({ genesisId: row.id, guardId: row.guardId, operationId: row.operationId, requestDigest: row.requestDigest, payloadDigest: payload });
 }
 
-function mapReadback(bootstrap: any, audit: any, created: boolean): GenesisAdmissionReadback {
+function mapReadback(bootstrap: any, audit: any, created: boolean, linkReadyIntent: boolean): GenesisAdmissionReadback {
   return {
     created,
     genesisId: bootstrap.id,
@@ -293,6 +301,7 @@ function mapReadback(bootstrap: any, audit: any, created: boolean): GenesisAdmis
     goalId: bootstrap.goalId,
     goalVersionId: bootstrap.goalVersionId,
     goalVersion: bootstrap.goalVersion,
+    ...(linkReadyIntent ? { goalContractDigest: bootstrap.goalContractDigest } : {}),
     goalRepoBindingId: bootstrap.goalRepoBindingId,
     authorityRevision: bootstrap.authorityRevision,
     requestDigest: bootstrap.requestDigest,
@@ -313,7 +322,7 @@ async function replayIfExact(tx: Tx, actorUserId: string, request: GenesisAdmiss
   if (existingGuard.requestDigest !== digestValue || bootstrap.requestDigest !== digestValue || audit.requestDigest !== digestValue) fail("GENESIS_IDEMPOTENCY_CONFLICT", "operationId was reused with a different Genesis request");
   const payload = payloadDigest(bootstrap);
   if (payload !== audit.payloadDigest || resultDigest(bootstrap, payload) !== bootstrap.resultDigest || auditDigest(bootstrap, payload, auditMetadata(bootstrap)) !== audit.auditDigest) fail("GENESIS_INTEGRITY_FAILURE", "Genesis audit integrity verification failed");
-  return mapReadback(bootstrap, audit, false);
+  return mapReadback(bootstrap, audit, false, request.linkReadyIntent === true);
 }
 
 async function transact(prisma: Db, actorUserId: string, request: GenesisAdmissionRequest): Promise<GenesisAdmissionReadback> {
@@ -395,6 +404,11 @@ async function transact(prisma: Db, actorUserId: string, request: GenesisAdmissi
     if (zeroToOne) {
       const payload = parseGoalContractPayloadByVersion(request.goalContractPayload, request.goalContractSchemaVersion as number);
       const contractSchemaVersion = request.goalContractSchemaVersion as number;
+      const { source, intentId, intentRevisionId } = payload.verificationPolicy;
+      if (request.linkReadyIntent && (source !== ENGINEERING_INTENT_KIND || typeof intentId !== "string"
+          || typeof intentRevisionId !== "string" || intentId !== session.projectRef || intentId !== request.goalRef)) {
+        fail("INTENT_GOAL_PROVENANCE_INVALID", "the confirmed Intent must be the current Desktop session work", 409);
+      }
       const computedContractDigest = createHash("sha256").update(canonicalGoalVersionBytes(payload, contractSchemaVersion)).digest("hex");
       if (request.goalContractDigest !== undefined && request.goalContractDigest !== computedContractDigest) fail("GENESIS_CONTRACT_DIGEST_MISMATCH", "goalContractDigest does not match the canonical Goal contract", 400);
       const nextAuthorityRevision = request.expectedAuthorityRevision + 1;
@@ -402,6 +416,12 @@ async function transact(prisma: Db, actorUserId: string, request: GenesisAdmissi
       const createdVersion = await tx.goalVersion.create({ data: { id: randomUUID(), organizationId: request.organizationId, workspaceId: request.workspaceId, goalId: createdGoal.id, version: 1, status: "ACTIVE", contractPayload: payload, contractDigest: computedContractDigest, contractSchemaVersion, createdByUserId: actorUserId } });
       const createdBinding = await tx.goalRepoBinding.create({ data: { id: randomUUID(), organizationId: request.organizationId, workspaceId: request.workspaceId, sessionId: request.sessionId, goalId: createdGoal.id, goalVersionId: createdVersion.id, goalVersion: 1, legacyActiveGoalRef: effectiveGoalRef, repositoryId: request.repositoryId, canonicalRemoteIdentity: request.canonicalRemoteIdentity, branch: request.branch, inheritedHead: request.inheritedHead, inheritedStatusDigest: request.inheritedStatusDigest, authorityRevision: nextAuthorityRevision, boundByUserId: actorUserId } });
       await tx.controlSession.update({ where: { id: request.sessionId }, data: { activeGoalRef: effectiveGoalRef, currentGoalRepoBindingId: createdBinding.id, currentGoalRepoBindingOrganizationId: request.organizationId, currentGoalRepoBindingWorkspaceId: request.workspaceId, repositoryId: request.repositoryId, authorityRevision: nextAuthorityRevision } });
+      if (request.linkReadyIntent && typeof intentId === "string" && typeof intentRevisionId === "string") {
+        await linkEngineeringIntentGoalInTransaction(tx, actorUserId, {
+          organizationId: request.organizationId, workspaceId: request.workspaceId,
+          actorMembershipId: request.membershipId, intentId, goalId: createdGoal.id,
+        }, { revisionId: intentRevisionId });
+      }
       goal = createdGoal;
       goalVersion = createdVersion;
       binding = createdBinding;
@@ -429,7 +449,7 @@ async function transact(prisma: Db, actorUserId: string, request: GenesisAdmissi
     const bootstrap = await tx.genesisBootstrap.create({ data: { ...base, resultDigest: finalResultDigest } });
     const metadata = auditMetadata(bootstrap);
     const audit = await tx.genesisAuditEvent.create({ data: { id: randomUUID(), genesisId, guardId, operationId: request.operationId, organizationId: request.organizationId, workspaceId: request.workspaceId, actorUserId, action: "GENESIS_ADMITTED", requestDigest: digestValue, payloadDigest: payload, auditDigest: auditDigest(bootstrap, payload, metadata), metadata, sequence: 1, previousDigest: null, createdAt } });
-    return mapReadback(bootstrap, audit, true);
+    return mapReadback(bootstrap, audit, true, request.linkReadyIntent === true);
   }, { isolationLevel: "Serializable" });
 }
 

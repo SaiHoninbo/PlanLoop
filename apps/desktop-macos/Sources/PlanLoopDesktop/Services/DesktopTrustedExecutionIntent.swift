@@ -126,20 +126,31 @@ enum DesktopAutomaticExecutionDispatchPolicy {
         authority: DesktopIdentityAuthority,
         intentId: String,
     ) -> Bool {
+        matches(job: job, authority: authority, intentId: intentId)
+            && matchesAuthority(authority, ownerBinding: ownerBinding, intentId: intentId)
+    }
+
+    static func matches(
+        job: EngineeringExecutionJobClaim,
+        authority: DesktopIdentityAuthority,
+        intentId: String,
+    ) -> Bool {
         UUID(uuidString: job.jobId) != nil
             && job.status == "CLAIMED"
             && job.executionRunId == nil
+            && authority.deviceStatus == "ACTIVE"
+            && authority.sessionStatus == "ACTIVE"
+            && authority.projectRef == intentId
             && job.matchesBoundRootIntent(intentId)
             && DesktopTrustedExecutionPathSelection.canonicalSubset(
                 job.requestedPaths,
                 of: job.requestedPaths,
             ) == job.requestedPaths
-            && job.deviceId == ownerBinding.deviceId
-            && job.repositoryId == ownerBinding.repositoryId
-            && job.repositoryBindingId == ownerBinding.goalRepoBindingId
-            && job.goalId == ownerBinding.goalId
-            && job.goalVersionId == ownerBinding.goalVersionId
-            && matchesAuthority(authority, ownerBinding: ownerBinding, intentId: intentId)
+            && job.deviceId == authority.deviceId
+            && job.repositoryId == authority.repositoryId
+            && job.repositoryBindingId == authority.goalRepoBindingId
+            && job.goalId == authority.goalId
+            && job.goalVersionId == authority.goalVersionId
     }
 }
 

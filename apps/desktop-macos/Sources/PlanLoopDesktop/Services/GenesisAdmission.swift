@@ -90,6 +90,106 @@ struct GoalContractPayload: Codable, Equatable, Sendable {
     let verificationPolicy: [String: GenesisJSONValue]
 }
 
+/// Keep the Cloud-validated V2 fields intact for signed Genesis requests.
+/// The carrier validates the wire shape. Cloud validates claim and proof semantics.
+enum GenesisGoalContractPayload: Codable, Equatable, Sendable {
+    case legacy(GoalContractPayload)
+    case semantic([String: GenesisJSONValue])
+
+    var schemaVersion: Int {
+        switch self {
+        case .legacy: return 1
+        case .semantic: return 2
+        }
+    }
+
+    var objective: String {
+        switch self {
+        case .legacy(let payload): return payload.objective
+        case .semantic(let payload):
+            if case .string(let text) = payload["objective"] { return text }
+            return ""
+        }
+    }
+
+    var engineeringIntentRef: String? {
+        guard case .semantic(let payload) = self,
+              case .object(let policy) = payload["verificationPolicy"],
+              case .string("planloop.engineering-intent") = policy["source"],
+              case .string(let intentId) = policy["intentId"], !intentId.isEmpty,
+              case .string(let revisionId) = policy["intentRevisionId"], !revisionId.isEmpty else { return nil }
+        return intentId
+    }
+
+    var isValidForSubmission: Bool {
+        guard !objective.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        switch self {
+        case .legacy(let payload):
+            return payload.acceptanceCriteria.allSatisfy { criterion in
+                [
+                    criterion.criterionId, criterion.description, criterion.verification.verifierId,
+                    criterion.verification.verifierVersion, criterion.verification.verifierPolicyVersion,
+                ].allSatisfy { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                    && !criterion.verification.freeFormCommand
+            }
+        case .semantic(let payload):
+            return Self.hasSemanticShape(payload)
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let payload = try [String: GenesisJSONValue](from: decoder)
+        if payload["acceptanceClaims"] != nil || payload["proofObligations"] != nil {
+            guard Self.hasSemanticShape(payload) else {
+                throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Invalid Goal V2 payload"))
+            }
+            self = .semantic(payload)
+        } else {
+            self = .legacy(try GoalContractPayload(from: decoder))
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        switch self {
+        case .legacy(let payload): try payload.encode(to: encoder)
+        case .semantic(let payload): try payload.encode(to: encoder)
+        }
+    }
+
+    private static func hasSemanticShape(_ payload: [String: GenesisJSONValue]) -> Bool {
+        let requiredStrings = ["constraints", "nonGoals", "stopConditions"]
+        let optionalStrings = [
+            "invariants", "forbiddenEffects", "realityRequirements", "capabilityRequirements",
+            "authorityRequirements", "assumptions", "uncertainties",
+        ]
+        let requiredObjects = ["acceptanceClaims", "proofObligations"]
+        let optionalObjects = ["semanticDeclarations", "uiSemanticIdentities"]
+        let keys = Set(requiredStrings + optionalStrings + requiredObjects + optionalObjects
+                       + ["objective", "verificationPolicy", "uiSourceSemanticBinding"])
+        guard Set(payload.keys).isSubset(of: keys),
+              case .string(let objective) = payload["objective"], !objective.isEmpty, objective.count <= 4096,
+              case .object = payload["verificationPolicy"] else { return false }
+        if let binding = payload["uiSourceSemanticBinding"] {
+            guard case .object = binding else { return false }
+        }
+        if case .object(let policy) = payload["verificationPolicy"],
+           case .string("planloop.engineering-intent") = policy["source"] {
+            guard case .string(let intentId) = policy["intentId"], !intentId.isEmpty,
+                  case .string(let revisionId) = policy["intentRevisionId"], !revisionId.isEmpty else { return false }
+        }
+        let isStringList: (String) -> Bool = { key in
+            guard case .array(let values) = payload[key] else { return false }
+            return values.count <= 512 && values.allSatisfy { if case .string = $0 { return true }; return false }
+        }
+        let isObjectList: (String) -> Bool = { key in
+            guard case .array(let values) = payload[key] else { return false }
+            return values.count <= 512 && values.allSatisfy { if case .object = $0 { return true }; return false }
+        }
+        return requiredStrings.allSatisfy(isStringList) && optionalStrings.filter { payload[$0] != nil }.allSatisfy(isStringList)
+            && requiredObjects.allSatisfy(isObjectList) && optionalObjects.filter { payload[$0] != nil }.allSatisfy(isObjectList)
+    }
+}
+
 /// Explicit, bounded input for creating the first Cloud-authoritative Goal
 /// chain. Operation/proof identifiers are injectable for idempotent retries;
 /// defaults only generate opaque protocol identifiers and never infer a Goal.
@@ -114,8 +214,9 @@ struct InitialGenesisAdmissionInput: Equatable, Sendable {
     let proofNonce: String
     let proofIssuedAt: String
     let goalRef: String
-    let goalContractPayload: GoalContractPayload
+    let goalContractPayload: GenesisGoalContractPayload
     let goalContractSchemaVersion: Int
+    let linkReadyIntent: Bool?
 
     init(
         organizationId: String,
@@ -134,8 +235,9 @@ struct InitialGenesisAdmissionInput: Equatable, Sendable {
         deviceRepositoryPathDigest: String,
         deviceRepositoryObservedAt: String,
         goalRef: String,
-        goalContractPayload: GoalContractPayload,
+        goalContractPayload: GenesisGoalContractPayload,
         goalContractSchemaVersion: Int,
+        linkReadyIntent: Bool? = nil,
         operationId: String = UUID().uuidString.lowercased(),
         proofRequestId: String = UUID().uuidString.lowercased(),
         proofNonce: String = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased(),
@@ -163,6 +265,7 @@ struct InitialGenesisAdmissionInput: Equatable, Sendable {
         self.goalRef = goalRef
         self.goalContractPayload = goalContractPayload
         self.goalContractSchemaVersion = goalContractSchemaVersion
+        self.linkReadyIntent = linkReadyIntent
     }
 }
 
@@ -175,8 +278,9 @@ struct GenesisAdmissionRequestBody: Encodable, Sendable {
     let sessionId: String
     let deviceId: String
     let membershipId: String
-    let goalContractPayload: GoalContractPayload
+    let goalContractPayload: GenesisGoalContractPayload
     let goalContractSchemaVersion: Int
+    let linkReadyIntent: Bool?
     let goalRef: String
     let expectedAuthorityRevision: Int
     let canonicalRemoteIdentity: String
@@ -204,6 +308,7 @@ struct GenesisAdmissionRequestBody: Encodable, Sendable {
         membershipId = input.membershipId
         goalContractPayload = input.goalContractPayload
         goalContractSchemaVersion = input.goalContractSchemaVersion
+        linkReadyIntent = input.linkReadyIntent
         goalRef = input.goalRef
         expectedAuthorityRevision = input.expectedAuthorityRevision
         canonicalRemoteIdentity = input.canonicalRemoteIdentity
@@ -373,6 +478,7 @@ struct GenesisAdmissionResponse: Decodable, Equatable, Sendable {
     let goalId: String
     let goalVersionId: String
     let goalVersion: Int
+    let goalContractDigest: String?
     let goalRepoBindingId: String
     let authorityRevision: Int
     let capabilityPolicyV2: CapabilityPolicyV2Snapshot?
@@ -383,7 +489,7 @@ struct GenesisAdmissionResponse: Decodable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey, CaseIterable {
         case created, genesisId, guardId, operationId, organizationId, workspaceId, repositoryId,
-             actorUserId, status, goalId, goalVersionId, goalVersion, goalRepoBindingId,
+             actorUserId, status, goalId, goalVersionId, goalVersion, goalContractDigest, goalRepoBindingId,
              authorityRevision, capabilityPolicyV2, requestDigest, resultDigest, auditDigest, createdAt
     }
 
@@ -402,6 +508,7 @@ struct GenesisAdmissionResponse: Decodable, Equatable, Sendable {
         goalId = try value.decode(String.self, forKey: .goalId)
         goalVersionId = try value.decode(String.self, forKey: .goalVersionId)
         goalVersion = try value.decode(Int.self, forKey: .goalVersion)
+        goalContractDigest = try value.decodeIfPresent(String.self, forKey: .goalContractDigest)
         goalRepoBindingId = try value.decode(String.self, forKey: .goalRepoBindingId)
         authorityRevision = try value.decode(Int.self, forKey: .authorityRevision)
         capabilityPolicyV2 = try value.decodeIfPresent(CapabilityPolicyV2Snapshot.self, forKey: .capabilityPolicyV2)

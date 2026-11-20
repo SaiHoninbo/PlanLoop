@@ -65,7 +65,7 @@ export interface EngineeringWorkStatusClientQuery {
 export interface ControlPlaneClient {
   exchangeAccessAssertion(assertion: string, endpointIdentity: string, repositoryAlias?: string, traceContext?: McpTraceContext): Promise<ControlAccessExchangeResponse>;
   /** Exchange an approved external OIDC bearer for a short-lived capability. */
-  exchangePluginHumanBearer?(bearer: string, endpointIdentity: string, repositoryAlias?: string, traceContext?: McpTraceContext): Promise<ControlAccessExchangeResponse>;
+  exchangePluginHumanBearer?(bearer: string, endpointIdentity: string, repositoryAlias?: string, traceContext?: McpTraceContext, includeCapabilityPolicyV2?: boolean): Promise<ControlAccessExchangeResponse>;
   exchangeDiscoveryAssertion(assertion: string, endpointIdentity: string, traceContext?: McpTraceContext): Promise<WorkspaceRepoDiscoveryExchange>;
   introspectCapability(token: string, traceContext?: McpTraceContext): Promise<ControlAuthoritySnapshot>;
   getAuthoritativeGoalRepoBindingReadback(token: string, sessionId: string, traceContext?: McpTraceContext): Promise<AuthoritativeGoalRepoBindingReadback>;
@@ -178,7 +178,7 @@ export class HttpControlPlaneClient implements ControlPlaneClient {
     }
   }
 
-  async exchangePluginHumanBearer(bearer: string, endpointIdentity: string, repositoryAlias?: string, traceContext?: McpTraceContext): Promise<ControlAccessExchangeResponse> {
+  async exchangePluginHumanBearer(bearer: string, endpointIdentity: string, repositoryAlias?: string, traceContext?: McpTraceContext, includeCapabilityPolicyV2 = false): Promise<ControlAccessExchangeResponse> {
     // Keep the adapter strict even when called without parsePluginHumanBearer;
     // an arbitrary value must never be forwarded as an Authorization header.
     if (
@@ -203,7 +203,11 @@ export class HttpControlPlaneClient implements ControlPlaneClient {
         // trace payload. Cloud performs all identity, membership, device,
         // session, repository, and Goal authorization checks.
         headers: { authorization: bearer, "content-type": "application/json" },
-        body: JSON.stringify({ exchangeVersion: 1, endpointIdentity, ...(repositoryAlias ? { repositoryAlias } : {}) }),
+        body: JSON.stringify({
+          exchangeVersion: 1, endpointIdentity,
+          ...(repositoryAlias ? { repositoryAlias } : {}),
+          ...(includeCapabilityPolicyV2 ? { includeCapabilityPolicyV2: true } : {}),
+        }),
         signal: controller.signal,
         redirect: "error",
       });

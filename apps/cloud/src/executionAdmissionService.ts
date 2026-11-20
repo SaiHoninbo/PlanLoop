@@ -142,7 +142,8 @@ export async function admitExecutionAndIssueWriterLease(input: AdmitExecutionInp
     const tx = rawTx as any;
     // Serialize a requestId across bindings so an altered retry cannot evade
     // the prior receipt lookup by changing the request's repository locator.
-    await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${requestIdLockKey}, 0))`;
+    // PostgreSQL's lock function returns void, which Prisma cannot decode.
+    await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${requestIdLockKey}, 0))::text`;
 
     const custodyScope = {
       organizationId: input.organizationId,

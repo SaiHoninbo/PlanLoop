@@ -1,5 +1,6 @@
 import { createHash, generateKeyPairSync, randomUUID, sign as signMessage } from "node:crypto";
 import { describe, expect, it } from "vitest";
+import { engineeringIntentDigest, engineeringIntentToGoalContractPayloadV2, parseEngineeringIntent, type EngineeringIntent } from "@planloop/shared-contracts";
 import { admitGenesis, canonicalGenesisDeviceProofBytes, canonicalGenesisRequestDigest, type GenesisAdmissionRequest } from "../src/genesisService.js";
 
 const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
@@ -46,24 +47,41 @@ function resignZeroRequest(input: GenesisAdmissionRequest, privateKey: any): Gen
   return { ...input, deviceProofDigest: sha256(Buffer.from(proofBytes).toString("utf8")), deviceKeySignature: signMessage(null, Buffer.from(proofBytes), privateKey).toString("base64url") };
 }
 
-function zeroToOnePrisma(actorUserId: string, input: GenesisAdmissionRequest, devicePublicKeyPem?: string) {
-  const state: any = { goals: [], versions: [], bindings: [], sessionUpdates: [], guards: [], bootstraps: [], audits: [] };
+function zeroToOnePrisma(actorUserId: string, input: GenesisAdmissionRequest, devicePublicKeyPem?: string, intent?: EngineeringIntent) {
+  const state: any = { goals: [], versions: [], bindings: [], sessionUpdates: [], guards: [], bootstraps: [], audits: [], jobs: [] };
+  const intentHead = intent ? { id: intent.intentId, organizationId: input.organizationId, workspaceId: input.workspaceId,
+    currentRevision: intent.revisionIdentity.revisionNumber, currentState: intent.state, goalId: null, createdAt: new Date(), updatedAt: new Date() } : null;
   const organization = { id: input.organizationId, active: true };
   const workspace = { id: input.workspaceId, organizationId: input.organizationId, active: true };
   const membership = { id: input.membershipId, workspaceId: input.workspaceId, userId: actorUserId, status: "ACTIVE", role: "workspace_owner" };
-  const session = { id: input.sessionId, organizationId: input.organizationId, workspaceId: input.workspaceId, deviceId: input.deviceId, membershipId: input.membershipId, repositoryId: input.repositoryId, activeGoalRef: null, currentGoalRepoBindingId: null, authorityRevision: input.expectedAuthorityRevision, status: "ACTIVE" };
+  const session = { id: input.sessionId, organizationId: input.organizationId, workspaceId: input.workspaceId, deviceId: input.deviceId, membershipId: input.membershipId, repositoryId: input.repositoryId, projectRef: intent?.intentId, activeGoalRef: null, currentGoalRepoBindingId: null, authorityRevision: input.expectedAuthorityRevision, status: "ACTIVE" };
   const device = { id: input.deviceId, organizationId: input.organizationId, workspaceId: input.workspaceId, membershipId: input.membershipId, publicKeyPem: devicePublicKeyPem, status: "ACTIVE", desktopLeaseExpiresAt: new Date(Date.now() + 60_000) };
   const repository = { id: input.repositoryId, organizationId: input.organizationId, workspaceId: input.workspaceId, status: "ACTIVE", normalizedRemoteIdentity: input.canonicalRemoteIdentity, defaultBranch: input.branch };
   const location = { id: input.deviceRepositoryLocationId, organizationId: input.organizationId, workspaceId: input.workspaceId, membershipId: input.membershipId, deviceId: input.deviceId, repositoryId: input.repositoryId, locationRevision: input.deviceRepositoryLocationRevision, canonicalRepoPathHash: input.deviceRepositoryPathDigest, observedAt: new Date(input.deviceRepositoryObservedAt) };
   const tx: any = {
     $queryRaw: async () => [],
     organization: { findUnique: async () => organization }, workspace: { findUnique: async () => workspace }, membership: { findUnique: async () => membership },
-    controlSession: { findUnique: async () => ({ ...session }), update: async ({ data }: any) => { Object.assign(session, data); state.sessionUpdates.push(data); return { ...session }; } },
+    controlSession: { findUnique: async () => ({ ...session }), findMany: async () => [{ ...session }], update: async ({ data }: any) => { Object.assign(session, data); state.sessionUpdates.push(data); return { ...session }; } },
     device: { findUnique: async () => device }, logicalRepository: { findUnique: async () => repository },
     membershipRepositoryAssignment: { findUnique: async () => ({ membershipId: input.membershipId, repositoryId: input.repositoryId }) },
-    deviceRepositoryLocation: { findUnique: async () => location }, goal: { findUnique: async () => null, create: async ({ data }: any) => { state.goals.push(data); return data; } },
-    goalVersion: { findUnique: async () => null, create: async ({ data }: any) => { if (state.failVersionCreate) throw new Error("simulated GoalVersion failure"); state.versions.push(data); return data; } },
-    goalRepoBinding: { findUnique: async () => null, create: async ({ data }: any) => { state.bindings.push(data); return data; } },
+    deviceRepositoryLocation: { findUnique: async () => location },
+    goal: { findUnique: async ({ where }: any) => state.goals.find((row: any) => row.id === where.id) ?? null, create: async ({ data }: any) => { state.goals.push(data); return data; } },
+    goalVersion: { findUnique: async () => null, findFirst: async () => state.versions.at(-1) ?? null, create: async ({ data }: any) => { if (state.failVersionCreate) throw new Error("simulated GoalVersion failure"); state.versions.push(data); return data; } },
+    goalRepoBinding: { findUnique: async ({ where }: any) => state.bindings.find((row: any) => row.id === where.id) ?? null, create: async ({ data }: any) => { state.bindings.push(data); return data; } },
+    engineeringIntent: {
+      findUnique: async ({ where }: any) => intentHead?.id === where.id ? intentHead : null,
+      update: async ({ data }: any) => Object.assign(intentHead!, data),
+    },
+    engineeringIntentRevision: {
+      findUnique: async () => intent ? { id: intent.revisionIdentity.revisionId, intentId: intent.intentId,
+        organizationId: input.organizationId, workspaceId: input.workspaceId,
+        revisionNumber: intent.revisionIdentity.revisionNumber, payload: intent, payloadDigest: engineeringIntentDigest(intent) } : null,
+    },
+    engineeringExecutionJob: {
+      findUnique: async ({ where }: any) => state.jobs.find((row: any) => row.intentId === where.intentId) ?? null,
+      create: async ({ data }: any) => { state.jobs.push(data); return data; },
+    },
+    auditEvent: { create: async ({ data }: any) => data },
     providerThreadBinding: { findUnique: async () => null }, providerGoalBindingAttestation: { findUnique: async () => null }, providerGoalBindingAttestationNonce: { findUnique: async () => null },
     genesisGuard: {
       findFirst: async () => state.guards[0] ?? null, findUnique: async ({ where }: any) => state.guards.find((row: any) => row.operationId === where.operationId) ?? null,
@@ -81,10 +99,14 @@ function zeroToOnePrisma(actorUserId: string, input: GenesisAdmissionRequest, de
   const prisma: any = {
     state,
     $transaction: async (callback: any) => {
-      const snapshot = { goals: [...state.goals], versions: [...state.versions], bindings: [...state.bindings], sessionUpdates: [...state.sessionUpdates], guards: [...state.guards], bootstraps: [...state.bootstraps], audits: [...state.audits] };
+      const snapshot = { goals: [...state.goals], versions: [...state.versions], bindings: [...state.bindings], sessionUpdates: [...state.sessionUpdates], guards: [...state.guards], bootstraps: [...state.bootstraps], audits: [...state.audits], jobs: [...state.jobs] };
+      const priorSession = { ...session };
+      const priorIntent = intentHead ? { ...intentHead } : null;
       try { return await callback(tx); }
       catch (error) {
         for (const [key, rows] of Object.entries(snapshot)) { state[key].splice(0, state[key].length, ...(rows as any[])); }
+        Object.assign(session, priorSession);
+        if (intentHead && priorIntent) Object.assign(intentHead, priorIntent);
         throw error;
       }
     },
@@ -128,6 +150,35 @@ describe("Genesis request contract", () => {
     expect(result.goalVersion).toBe(1);
     expect(result.goalRepoBindingId).toBe(prisma.state.bindings[0].id);
     expect(result.authorityRevision).toBe(2);
+  });
+
+  it("links the current confirmed Intent without issuing a Job on the pre-adoption binding", async () => {
+    const { input, actorUserId, devicePublicKeyPem, devicePrivateKey } = zeroToOneRequest();
+    const intent = parseEngineeringIntent({
+      kind: "planloop.engineering-intent", version: 1, intentId: "existing-work", state: "INTENT_READY",
+      originalHumanIntentReference: "request-1", problem: "Verify the existing handoff", desiredOutcome: "Complete the scoped work",
+      currentReality: "The work was confirmed", targetCapability: "Link the active session to the exact confirmed work",
+      engineeringDelta: "Update the declared contract", requestedPaths: ["docs/planloop.md"],
+      nonGoals: [], assumptions: [], unresolvedMaterialDecisions: [], engineeringQuestions: [],
+      acceptance: [{ criterionId: "valid-contract", description: "Verify the declared change", required: true,
+        verification: { verifierId: "existing-verifier", verifierVersion: "1", verifierPolicyVersion: "1", typedParameters: {}, expectedResult: {}, freeFormCommand: false } }],
+      revisionIdentity: { revisionId: "intent-rev-2", revisionNumber: 2, reason: "VERIFICATION_GAP" },
+    });
+    const contract = engineeringIntentToGoalContractPayloadV2(intent);
+    const linked = resignZeroRequest({ ...input, goalRef: intent.intentId, goalContractPayload: contract, goalContractSchemaVersion: 2, linkReadyIntent: true }, devicePrivateKey);
+    const stale = zeroToOnePrisma(actorUserId, linked, devicePublicKeyPem, {
+      ...intent, revisionIdentity: { ...intent.revisionIdentity, revisionId: "intent-rev-3", revisionNumber: 3 },
+    });
+    await expect(admitGenesis(stale, actorUserId, linked)).rejects.toMatchObject({ code: "INTENT_REVISION_CONFLICT" });
+    expect(stale.state.goals).toHaveLength(0);
+    expect(stale.state.jobs).toHaveLength(0);
+    expect(stale.state.guards).toHaveLength(0);
+
+    const prisma = zeroToOnePrisma(actorUserId, linked, devicePublicKeyPem, intent);
+    await expect(admitGenesis(prisma, actorUserId, linked)).resolves.toMatchObject({ created: true });
+    expect(prisma.state.jobs).toHaveLength(0);
+    expect((await admitGenesis(prisma, actorUserId, linked)).created).toBe(false);
+    expect(prisma.state.jobs).toHaveLength(0);
   });
 
   it("returns an exact replay and rejects a conflicting replay/duplicate active Genesis", async () => {

@@ -4,10 +4,18 @@ import {
   GOAL_SEMANTIC_CLASSES_V2,
   parseGoalUiSemanticIdentitiesV2,
   parseGoalContractV2Payload,
+  type GoalAcceptanceClaim,
   type GoalContractPayloadV2,
+  type GoalProofObligation,
   type GoalSemanticClassV2,
   type GoalUiSemanticIdentityV2,
 } from "./goalContractV2.js";
+import {
+  admitCandidateIntegrityObligationV1,
+  CANDIDATE_INTEGRITY_EVIDENCE_CLASS_V1,
+  CANDIDATE_INTEGRITY_SCOPE_V1,
+} from "./candidateIntegrityEvidenceV1.js";
+import { GOAL_EXECUTABLE_VERIFIER_BINDINGS_V1_KEY } from "./goalExecutableVerifierBindingV1.js";
 import {
   assertUiSourceSemanticBindingReferences,
   parseUiSourceSemanticBindingV1,
@@ -201,6 +209,8 @@ export interface EngineeringIntentV2 extends Omit<EngineeringIntent, "version"> 
   readonly semanticRequirements: readonly EngineeringIntentSemanticRequirementV2[];
   readonly uiSemanticIdentities?: readonly EngineeringIntentUiSemanticIdentityV2[];
   readonly uiSourceSemanticBinding?: UiSourceSemanticBindingV1;
+  /** An explicit criterion for the approved candidate integrity verifier. */
+  readonly candidateIntegrityCriterionId?: string;
 }
 
 /** Cloud-authored, versioned child Intent bound to one exact predecessor terminal. */
@@ -234,6 +244,7 @@ export interface PmEngineeringIntentProjection {
   readonly semanticRequirements?: readonly EngineeringIntentSemanticRequirementV2[];
   readonly uiSemanticIdentities?: readonly EngineeringIntentUiSemanticIdentityV2[];
   readonly uiSourceSemanticBinding?: UiSourceSemanticBindingV1;
+  readonly candidateIntegrityCriterionId?: string;
   readonly operatingContract: PmOperatingContract;
   readonly nextAction: "CONTINUE_DRAFT" | "REQUEST_ENGINEERING_READBACK" | "REQUEST_HUMAN_DECISION" | "ADMIT_GOAL";
 }
@@ -257,6 +268,7 @@ export interface CodexEngineeringIntentProjection {
   readonly semanticRequirements?: readonly EngineeringIntentSemanticRequirementV2[];
   readonly uiSemanticIdentities?: readonly EngineeringIntentUiSemanticIdentityV2[];
   readonly uiSourceSemanticBinding?: UiSourceSemanticBindingV1;
+  readonly candidateIntegrityCriterionId?: string;
   /** Whether Codex must remain in the readonly engineering-fact consult path. */
   readonly readonlyConsultRequired: boolean;
   /** Intent readiness permits Goal admission, but does not authorize execution. */
@@ -308,7 +320,7 @@ const INTENT_KEYS = [
 ] as const;
 const INTENT_OPTIONAL_KEYS = ["requestedPaths"] as const;
 const INTENT_V2_KEYS = [...INTENT_KEYS, "semanticRequirements"] as const;
-const INTENT_V2_OPTIONAL_KEYS = [...INTENT_OPTIONAL_KEYS, "uiSemanticIdentities", "uiSourceSemanticBinding"] as const;
+const INTENT_V2_OPTIONAL_KEYS = [...INTENT_OPTIONAL_KEYS, "uiSemanticIdentities", "uiSourceSemanticBinding", "candidateIntegrityCriterionId"] as const;
 const INTENT_V3_KEYS = [...INTENT_V2_KEYS, "successorExecutionV1"] as const;
 const INTENT_V3_OPTIONAL_KEYS = [...INTENT_V2_OPTIONAL_KEYS, "successorV1"] as const;
 const SEMANTIC_REQUIREMENT_V2_KEYS = ["semanticId", "statement", "semanticClass", "closureBlocking"] as const;
@@ -488,6 +500,29 @@ function parseEngineeringIntentSemanticRequirementV2(value: unknown, index: numb
   };
 }
 
+function candidateIntegrityProjection(acceptance: readonly GoalAcceptanceCriterion[], criterionId: string) {
+  const criterion = acceptance.find(value => value.criterionId === criterionId);
+  if (!criterion?.required) throw new Error("candidateIntegrityCriterionId must select a required acceptance criterion");
+  const claim: GoalAcceptanceClaim = {
+    claimId: criterionId,
+    proposition: criterion.description,
+    scope: { kind: CANDIDATE_INTEGRITY_SCOPE_V1 },
+    required: true,
+    criticality: "REQUIRED",
+    applicability: "APPLICABLE",
+  };
+  const obligation: GoalProofObligation = {
+    obligationId: `${criterionId}:proof`,
+    claimId: criterionId,
+    acceptableEvidenceClasses: [CANDIDATE_INTEGRITY_EVIDENCE_CLASS_V1],
+    freshnessRequirement: { required: true },
+    independenceRequirement: { required: false },
+    completenessRequirement: { required: true, kind: CANDIDATE_INTEGRITY_SCOPE_V1 },
+  };
+  admitCandidateIntegrityObligationV1(claim, obligation, criterion.verification);
+  return { claim, obligation, binding: { obligationId: obligation.obligationId, verification: criterion.verification } };
+}
+
 export function parseEngineeringIntentV2(input: unknown): EngineeringIntentV2 {
   const root = record(input, "EngineeringIntentV2");
   exactWithOptional(root, INTENT_V2_KEYS, INTENT_V2_OPTIONAL_KEYS, "EngineeringIntentV2");
@@ -516,13 +551,19 @@ export function parseEngineeringIntentV2(input: unknown): EngineeringIntentV2 {
   delete common.semanticRequirements;
   delete common.uiSemanticIdentities;
   delete common.uiSourceSemanticBinding;
+  delete common.candidateIntegrityCriterionId;
   const base = parseEngineeringIntent(common);
+  const candidateIntegrityCriterionId = Object.prototype.hasOwnProperty.call(root, "candidateIntegrityCriterionId")
+    ? id(root.candidateIntegrityCriterionId, "candidateIntegrityCriterionId")
+    : undefined;
+  if (candidateIntegrityCriterionId !== undefined) candidateIntegrityProjection(base.acceptance, candidateIntegrityCriterionId);
   return {
     ...base,
     version: ENGINEERING_INTENT_VERSION_V2,
     semanticRequirements: semanticRequirements.sort((left, right) => left.semanticId < right.semanticId ? -1 : left.semanticId > right.semanticId ? 1 : 0),
     ...(uiSemanticIdentities === undefined ? {} : { uiSemanticIdentities }),
     ...(uiSourceSemanticBinding === undefined ? {} : { uiSourceSemanticBinding }),
+    ...(candidateIntegrityCriterionId === undefined ? {} : { candidateIntegrityCriterionId }),
   };
 }
 
@@ -713,6 +754,7 @@ export function projectEngineeringIntentForPm(intent: EngineeringIntentPayload):
     ...("semanticRequirements" in intent ? { semanticRequirements: intent.semanticRequirements } : {}),
     ...("uiSemanticIdentities" in intent ? { uiSemanticIdentities: intent.uiSemanticIdentities } : {}),
     ...("uiSourceSemanticBinding" in intent ? { uiSourceSemanticBinding: intent.uiSourceSemanticBinding } : {}),
+    ...("candidateIntegrityCriterionId" in intent ? { candidateIntegrityCriterionId: intent.candidateIntegrityCriterionId } : {}),
     operatingContract: PM_OPERATING_CONTRACT,
     nextAction: nextAction(intent.state),
   };
@@ -740,6 +782,7 @@ export function projectEngineeringIntentForCodex(intent: EngineeringIntentPayloa
     ...("semanticRequirements" in intent ? { semanticRequirements: intent.semanticRequirements } : {}),
     ...("uiSemanticIdentities" in intent ? { uiSemanticIdentities: intent.uiSemanticIdentities } : {}),
     ...("uiSourceSemanticBinding" in intent ? { uiSourceSemanticBinding: intent.uiSourceSemanticBinding } : {}),
+    ...("candidateIntegrityCriterionId" in intent ? { candidateIntegrityCriterionId: intent.candidateIntegrityCriterionId } : {}),
     readonlyConsultRequired: needsEngineeringReadback,
     goalAdmissionEligible,
     executionAuthority: "NOT_PROVEN",
@@ -781,9 +824,12 @@ export function engineeringIntentToGoalContractPayloadV2(intent: EngineeringInte
   const successorLineage = intent.version === ENGINEERING_INTENT_VERSION_V3 ? intent.successorV1 : undefined;
   const contractIntentId = successorLineage?.rootIntentId ?? intent.intentId;
   const contractIntentRevisionId = successorLineage?.rootIntentRevisionId ?? intent.revisionIdentity.revisionId;
+  const integrity = intent.version !== ENGINEERING_INTENT_VERSION && intent.candidateIntegrityCriterionId !== undefined
+    ? candidateIntegrityProjection(intent.acceptance, intent.candidateIntegrityCriterionId)
+    : undefined;
   const base = {
     objective: intent.desiredOutcome,
-    acceptanceClaims: intent.acceptance.map((criterion) => ({
+    acceptanceClaims: intent.acceptance.map((criterion) => integrity?.claim.claimId === criterion.criterionId ? integrity.claim : ({
       claimId: criterion.criterionId,
       proposition: criterion.description,
       scope: { criterionId: criterion.criterionId },
@@ -791,7 +837,7 @@ export function engineeringIntentToGoalContractPayloadV2(intent: EngineeringInte
       criticality: criterion.required ? "REQUIRED" : "OPTIONAL",
       applicability: "APPLICABLE",
     })),
-    proofObligations: intent.acceptance.map((criterion) => ({
+    proofObligations: intent.acceptance.map((criterion) => integrity?.obligation.claimId === criterion.criterionId ? integrity.obligation : ({
       obligationId: `${criterion.criterionId}:proof`,
       claimId: criterion.criterionId,
       acceptableEvidenceClasses: ["VERIFICATION", "TEST", "ARTIFACT"],
@@ -806,6 +852,7 @@ export function engineeringIntentToGoalContractPayloadV2(intent: EngineeringInte
       source: ENGINEERING_INTENT_KIND,
       intentId: contractIntentId,
       intentRevisionId: contractIntentRevisionId,
+      ...(integrity ? { [GOAL_EXECUTABLE_VERIFIER_BINDINGS_V1_KEY]: { schemaVersion: 1, bindings: [integrity.binding] } } : {}),
       ...(intent.version === ENGINEERING_INTENT_VERSION_V3 ? { successorExecutionV1: intent.successorExecutionV1 } : {}),
     },
     realityRequirements: [intent.currentReality],

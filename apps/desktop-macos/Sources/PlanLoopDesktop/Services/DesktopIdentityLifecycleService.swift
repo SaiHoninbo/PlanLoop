@@ -573,6 +573,16 @@ final class DesktopIdentityLifecycleService: ObservableObject {
     /// authority session is active. It is never persisted or sent to a child.
     private var activeReadonlyCapabilityGrant: DesktopReadonlyCapabilityGrant?
     private var activeLifecycleConfiguration: DesktopIdentityLifecycleConfiguration?
+    private struct ConfirmedFirstWork {
+        let intentDigest: String
+        let sessionId: String
+        var genesisInput: InitialGenesisAdmissionInput?
+        var genesisReceipt: GenesisAdmissionResponse?
+        var preparedGoal: PreparedDesktopCodexGoal?
+        var adoptionInput: InitialProviderGoalAdoptionInput?
+    }
+    private var confirmedFirstWork: ConfirmedFirstWork?
+    private var isCompletingFirstWork = false
     private var pendingEnrollmentContext: PendingEnrollmentApprovalContext?
     private var activeDesktopLease: ActiveDesktopLeaseContext?
     /// Cleanup is intentionally asynchronous so stopping authority never
@@ -843,22 +853,10 @@ final class DesktopIdentityLifecycleService: ObservableObject {
     /// current Goal/Repo observation; its `executionAuthority` field is never
     /// treated as admission authority.
     func admitCurrentExecution(
-        for ownerBinding: DesktopCompanionOwnerBinding,
+        for ownerBinding: DesktopCompanionOwnerBinding?,
         localObservation: EngineeringRepositoryObservation,
         claimedJob: EngineeringExecutionJobClaim? = nil,
     ) async throws -> DesktopExecutionAdmissionReceipt {
-        func ownerMatches(_ authority: DesktopIdentityAuthority) -> Bool {
-            authority.deviceId == ownerBinding.deviceId
-                && authority.sessionId == ownerBinding.sessionId
-                && authority.organizationId == ownerBinding.organizationId
-                && authority.workspaceId == ownerBinding.workspaceId
-                && authority.authorityRevision == ownerBinding.authorityRevision
-                && (authority.repositoryId == nil || authority.repositoryId == ownerBinding.repositoryId)
-                && (authority.goalId == nil || authority.goalId == ownerBinding.goalId)
-                && (authority.goalVersionId == nil || authority.goalVersionId == ownerBinding.goalVersionId)
-                && (authority.goalRepoBindingId == nil || authority.goalRepoBindingId == ownerBinding.goalRepoBindingId)
-        }
-
         guard localObservation.status == .fresh,
               let currentBranch = localObservation.currentBranch,
               let currentHead = localObservation.currentHead,
@@ -866,34 +864,50 @@ final class DesktopIdentityLifecycleService: ObservableObject {
               currentHead.range(of: "^(?:[a-f0-9]{40}|[a-f0-9]{64})$", options: .regularExpression) != nil,
               currentStatusDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
               let authority = activeAuthority,
-              ownerMatches(authority),
               authority.deviceStatus == "ACTIVE",
               authority.sessionStatus == "ACTIVE",
               let credential = activeCredential,
               credential.isReusable(),
               let configuration = activeLifecycleConfiguration,
-              configuration.workspaceId == ownerBinding.workspaceId,
+              configuration.workspaceId == authority.workspaceId,
+              let goalId = authority.goalId ?? ownerBinding?.goalId,
+              let goalVersionId = authority.goalVersionId ?? ownerBinding?.goalVersionId,
+              let repositoryId = authority.repositoryId ?? ownerBinding?.repositoryId,
+              let goalRepoBindingId = authority.goalRepoBindingId ?? ownerBinding?.goalRepoBindingId,
               let cloud = activeCloud as? any DesktopExecutionAdmissionCloudAPI else {
             throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
         }
 
+        if let ownerBinding {
+            guard ownerBinding.deviceId == authority.deviceId,
+                  ownerBinding.sessionId == authority.sessionId,
+                  ownerBinding.organizationId == authority.organizationId,
+                  ownerBinding.workspaceId == authority.workspaceId,
+                  ownerBinding.authorityRevision == authority.authorityRevision,
+                  ownerBinding.repositoryId == repositoryId,
+                  ownerBinding.goalId == goalId,
+                  ownerBinding.goalVersionId == goalVersionId,
+                  ownerBinding.goalRepoBindingId == goalRepoBindingId else {
+                throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+            }
+        } else if claimedJob == nil {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
         if let claimedJob {
-            guard DesktopAutomaticExecutionDispatchPolicy.matches(
-                job: claimedJob,
-                ownerBinding: ownerBinding,
-                authority: authority,
-                intentId: configuration.projectRef,
-            ) else {
+            guard DesktopAutomaticExecutionDispatchPolicy.matches(job: claimedJob, authority: authority, intentId: configuration.projectRef) else {
                 throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
             }
         }
+        let bindingId = ownerBinding?.bindingId ?? DesktopCompanionOwnerBinding.identifier(
+            sessionId: authority.sessionId, authorityRevision: authority.authorityRevision,
+        )
         let admissionIntentId = claimedJob?.intentId ?? configuration.projectRef
 
         // Resolve an ambiguous previous HTTP outcome with the exact original
         // request before creating a new requestId/nonce pair. Never regenerate
         // the Cloud idempotency identity during reconciliation.
         if let pending = pendingExecutionAdmission {
-            guard pending.ownerBindingId == ownerBinding.bindingId else {
+            guard pending.ownerBindingId == bindingId else {
                 pendingExecutionAdmission = nil
                 throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
             }
@@ -910,9 +924,11 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                 )
                 guard activeAuthority == authority,
                       activeCredential?.tokens.accessToken == credential.tokens.accessToken,
-                      activeLifecycleConfiguration?.workspaceId == ownerBinding.workspaceId,
+                      activeLifecycleConfiguration?.workspaceId == authority.workspaceId,
                       result.requestId == pending.preparedRequest.requestId,
-                      result.writerLease.repositoryBindingId == ownerBinding.goalRepoBindingId,
+                      (claimedJob == nil || result.engineeringExecutionJobId == claimedJob?.jobId),
+                      result.writerLease.ownerId == authority.deviceId,
+                      result.writerLease.repositoryBindingId == goalRepoBindingId,
                       result.writerLease.expectedHead == pending.preparedRequest.expectedHead,
                       result.writerLease.expectedHead == currentHead,
                       let leaseExpiry = Self.parseExecutionAdmissionTimestamp(result.writerLease.expiresAt),
@@ -920,7 +936,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                     pendingExecutionAdmission = nil
                     throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
                 }
-                pendingExecutionAdmission = nil
+                if ownerBinding != nil { pendingExecutionAdmission = nil }
                 return DesktopExecutionAdmissionReceipt(
                     cloudReadback: result,
                     repositoryObservation: pending.preparedRequest.repositoryObservation,
@@ -941,19 +957,19 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         )
         guard activeAuthority == authority,
               activeCredential?.tokens.accessToken == credential.tokens.accessToken,
-              activeLifecycleConfiguration?.workspaceId == ownerBinding.workspaceId,
+              activeLifecycleConfiguration?.workspaceId == authority.workspaceId,
               workStatus.freshness == "FRESH",
               workStatus.localObservationAttestation.status == "ATTESTED",
-              workStatus.identity.organizationId == ownerBinding.organizationId,
-              workStatus.identity.workspaceId == ownerBinding.workspaceId,
-              workStatus.identity.sessionId == ownerBinding.sessionId,
-              workStatus.identity.deviceId == ownerBinding.deviceId,
-              workStatus.identity.authorityRevision == ownerBinding.authorityRevision,
-              workStatus.goal.goalId == ownerBinding.goalId,
-              workStatus.goal.goalVersionId == ownerBinding.goalVersionId,
+              workStatus.identity.organizationId == authority.organizationId,
+              workStatus.identity.workspaceId == authority.workspaceId,
+              workStatus.identity.sessionId == authority.sessionId,
+              workStatus.identity.deviceId == authority.deviceId,
+              workStatus.identity.authorityRevision == authority.authorityRevision,
+              workStatus.goal.goalId == goalId,
+              workStatus.goal.goalVersionId == goalVersionId,
               workStatus.goal.intentId == configuration.projectRef,
-              workStatus.repository.repositoryId == ownerBinding.repositoryId,
-              workStatus.repository.repositoryBindingId == ownerBinding.goalRepoBindingId,
+              workStatus.repository.repositoryId == repositoryId,
+              workStatus.repository.repositoryBindingId == goalRepoBindingId,
               workStatus.repository.currentBranch == currentBranch,
               workStatus.repository.currentHead?.lowercased() == currentHead.lowercased(),
               workStatus.repository.currentStatusDigest == currentStatusDigest,
@@ -967,22 +983,21 @@ final class DesktopIdentityLifecycleService: ObservableObject {
 
         let prepared = try await cloud.prepareExecutionAdmission(
             organizationId: authority.organizationId,
-            workspaceId: ownerBinding.workspaceId,
-            sessionId: ownerBinding.sessionId,
+            workspaceId: authority.workspaceId,
+            sessionId: authority.sessionId,
             intentId: admissionIntentId,
-            deviceId: ownerBinding.deviceId,
+            deviceId: authority.deviceId,
             currentBranch: currentBranch,
             currentHead: currentHead,
             currentStatusDigest: currentStatusDigest,
             v2Context: v2Context,
         )
         guard activeAuthority == authority,
-              activeCredential?.tokens.accessToken == credential.tokens.accessToken,
-              ownerMatches(activeAuthority ?? authority) else {
+              activeCredential?.tokens.accessToken == credential.tokens.accessToken else {
             throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
         }
         pendingExecutionAdmission = PendingExecutionAdmission(
-            ownerBindingId: ownerBinding.bindingId,
+            ownerBindingId: bindingId,
             intentId: admissionIntentId,
             jobId: claimedJob?.jobId,
             preparedRequest: prepared,
@@ -994,16 +1009,18 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             )
             guard activeAuthority == authority,
                   activeCredential?.tokens.accessToken == credential.tokens.accessToken,
-                  activeLifecycleConfiguration?.workspaceId == ownerBinding.workspaceId,
+                  activeLifecycleConfiguration?.workspaceId == authority.workspaceId,
                   result.requestId == prepared.requestId,
-                  result.writerLease.repositoryBindingId == ownerBinding.goalRepoBindingId,
+                  (claimedJob == nil || result.engineeringExecutionJobId == claimedJob?.jobId),
+                  result.writerLease.ownerId == authority.deviceId,
+                  result.writerLease.repositoryBindingId == goalRepoBindingId,
                   result.writerLease.expectedHead == currentHead,
                   let leaseExpiry = Self.parseExecutionAdmissionTimestamp(result.writerLease.expiresAt),
                   leaseExpiry > Date() else {
                 pendingExecutionAdmission = nil
                 throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
             }
-            pendingExecutionAdmission = nil
+            if ownerBinding != nil { pendingExecutionAdmission = nil }
             return DesktopExecutionAdmissionReceipt(
                 cloudReadback: result,
                 repositoryObservation: prepared.repositoryObservation,
@@ -1013,6 +1030,12 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                 pendingExecutionAdmission = nil
             }
             throw error
+        }
+    }
+
+    func confirmExecutionAdmissionDelivery(requestId: String) {
+        if pendingExecutionAdmission?.preparedRequest.requestId == requestId {
+            pendingExecutionAdmission = nil
         }
     }
 
@@ -2338,6 +2361,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         heartbeatTask = nil
         releaseDesktopLeaseIfHeld()
         pendingExecutionAdmission = nil
+        confirmedFirstWork = nil
         activeAuthority = nil
         activeCloud = nil
         activeCredential = nil
@@ -2377,6 +2401,113 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             throw DesktopIdentityLifecycleError.providerGoalAdoptionUnavailable
         }
         return try await adoptionCloud.adoptInitialProviderGoal(accessToken: accessToken, input: input)
+    }
+
+    /// Continues the one explicitly confirmed PM work item. Retain exact
+    /// request identities across retries within the active Desktop session.
+    func completeConfirmedFirstWork(
+        intent: GenesisAdmissionIntent,
+        repositoryRoot: RepoRoot,
+        prepareGoal: (String) async throws -> PreparedDesktopCodexGoal,
+        observeGoal: (PreparedDesktopCodexGoal) async throws -> DesktopCodexGoalReadback,
+    ) async throws -> ProviderGoalAdoptionResponse {
+        guard !isCompletingFirstWork,
+              intent.goalContractPayload.engineeringIntentRef == intent.goalRef,
+              let authority = activeAuthority, authority.projectRef == intent.goalRef,
+              let adoptionCloud = activeCloud as? any DesktopProviderGoalAdoptionCloudAPI else {
+            throw DesktopIdentityLifecycleError.providerGoalAdoptionUnavailable
+        }
+        let digest = try GenesisAdmissionIntentCanonicalizer.digest(for: intent)
+        if let attempt = confirmedFirstWork {
+            guard attempt.intentDigest == digest, attempt.sessionId == authority.sessionId else {
+                throw DesktopIdentityLifecycleError.responseBindingMismatch
+            }
+        } else {
+            guard let expiresAt = Self.parseISO8601(intent.expiresAt), expiresAt > Date() else {
+                throw GenesisAdmissionCarrierError.expired
+            }
+            confirmedFirstWork = ConfirmedFirstWork(intentDigest: digest, sessionId: authority.sessionId)
+        }
+        isCompletingFirstWork = true
+        defer { isCompletingFirstWork = false }
+
+        let genesis: GenesisAdmissionResponse
+        if let receipt = confirmedFirstWork?.genesisReceipt {
+            genesis = receipt
+        } else {
+            genesis = try await admitInitialGenesis(intent: intent, repositoryRoot: repositoryRoot)
+            guard confirmedFirstWork?.intentDigest == digest else { throw CancellationError() }
+            confirmedFirstWork?.genesisReceipt = genesis
+        }
+
+        guard let current = activeAuthority, current.sessionId == authority.sessionId, current.deviceStatus == "ACTIVE",
+              current.activeGoalRef == intent.goalRef, current.repositoryId == genesis.repositoryId,
+              current.goalId == genesis.goalId, current.goalVersionId == genesis.goalVersionId,
+              current.goalRepoBindingId == genesis.goalRepoBindingId, current.authorityRevision == genesis.authorityRevision,
+              let contractDigest = genesis.goalContractDigest,
+              contractDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil else {
+            throw DesktopIdentityLifecycleError.responseBindingMismatch
+        }
+
+        let input: InitialProviderGoalAdoptionInput
+        if let retained = confirmedFirstWork?.adoptionInput {
+            input = retained
+        } else {
+            let objective = intent.goalContractPayload.objective
+            let prepared: PreparedDesktopCodexGoal
+            if let retained = confirmedFirstWork?.preparedGoal {
+                prepared = retained
+            } else {
+                prepared = try await prepareGoal(objective)
+                guard activeAuthority == current, confirmedFirstWork?.intentDigest == digest,
+                      prepared.matches(objective: objective) else { throw DesktopIdentityLifecycleError.responseBindingMismatch }
+                confirmedFirstWork?.preparedGoal = prepared
+            }
+            let provider = try await observeGoal(prepared)
+            let claim = intent.repositoryClaim
+            guard activeAuthority == current, confirmedFirstWork?.intentDigest == digest, provider.matches(prepared),
+                  let observedAt = Self.parseISO8601(provider.observedAt), let createdAt = Self.parseISO8601(genesis.createdAt),
+                  observedAt > createdAt, repositoryRoot.normalizedRemoteIdentity == claim.canonicalRemoteIdentity,
+                  repositoryRoot.defaultBranch == claim.branch, repositoryRoot.observedHead == claim.inheritedHead,
+                  repositoryRoot.observedStatusDigest == claim.inheritedStatusDigest else {
+                throw DesktopIdentityLifecycleError.responseBindingMismatch
+            }
+            let timestamp = ISO8601DateFormatter()
+            timestamp.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            input = InitialProviderGoalAdoptionInput(
+                organizationId: current.organizationId, workspaceId: current.workspaceId, goalId: genesis.goalId,
+                goalVersionId: genesis.goalVersionId, goalVersion: genesis.goalVersion, goalRepoBindingId: genesis.goalRepoBindingId,
+                goalContractDigest: contractDigest, providerGoalId: provider.providerGoalId, providerThreadId: provider.providerThreadId,
+                sessionId: current.sessionId, deviceId: current.deviceId, membershipId: current.membershipId,
+                repositoryId: genesis.repositoryId, expectedAuthorityRevision: current.authorityRevision,
+                canonicalRemoteIdentity: claim.canonicalRemoteIdentity, branch: claim.branch,
+                inheritedHead: claim.inheritedHead, inheritedStatusDigest: claim.inheritedStatusDigest,
+                providerObjective: objective, providerObservedAt: provider.observedAt, providerEvidenceDigest: provider.providerEvidenceDigest,
+                attestationRequestId: UUID().uuidString.lowercased(), attestationIssuedAt: timestamp.string(from: Date()),
+                attestationNonce: UUID().uuidString.lowercased(), includeCapabilityPolicyV2: current.managedRuntime == nil ? nil : true,
+            )
+            confirmedFirstWork?.adoptionInput = input
+        }
+
+        guard activeAuthority == current, let credential = activeCredential, credential.isReusable() else {
+            throw DesktopIdentityLifecycleError.responseBindingMismatch
+        }
+        let response = try await adoptionCloud.adoptInitialProviderGoal(accessToken: credential.tokens.accessToken, input: input)
+        guard confirmedFirstWork?.intentDigest == digest, response.goalId == current.goalId,
+              response.goalVersionId == current.goalVersionId, response.predecessorGoalRepoBindingId == current.goalRepoBindingId,
+              response.sessionId == current.sessionId, response.providerGoalId == input.providerGoalId,
+              response.providerThreadId == input.providerThreadId, response.authorityRevision == current.authorityRevision + 1,
+              response.goalRepoBindingId != genesis.goalRepoBindingId,
+              current.managedRuntime == nil || response.capabilityPolicyV2 != nil else {
+            throw DesktopIdentityLifecycleError.responseBindingMismatch
+        }
+        _ = try reconcileActiveAuthority(
+            current, repositoryId: current.repositoryId, activeGoalRef: response.providerGoalId,
+            authorityRevision: response.authorityRevision, capabilityPolicyV2: response.capabilityPolicyV2,
+            goalRepoBindingId: response.goalRepoBindingId,
+        )
+        confirmedFirstWork = nil
+        return response
     }
 
     /// Creates the first Cloud-authoritative Goal only when an explicit caller
@@ -2445,6 +2576,11 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             throw DesktopIdentityLifecycleError.responseBindingMismatch
         }
 
+        let intentRef = intent.goalContractPayload.engineeringIntentRef
+        if let intentRef, intentRef != configuration.projectRef || intentRef != intent.goalRef {
+            throw DesktopIdentityLifecycleError.responseBindingMismatch
+        }
+
         var authority = initialAuthority
         if let boundRepositoryId = authority.repositoryId {
             // A session bound to a different repository is never silently
@@ -2487,7 +2623,19 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             )
         }
 
-        let input = InitialGenesisAdmissionInput(
+        let retained = isCompletingFirstWork ? confirmedFirstWork?.genesisInput : nil
+        if let retained {
+            guard retained.sessionId == authority.sessionId, retained.repositoryId == binding.repositoryId,
+                  retained.expectedAuthorityRevision == authority.authorityRevision,
+                  retained.deviceRepositoryLocationId == binding.deviceRepositoryLocationId,
+                  retained.deviceRepositoryLocationRevision == binding.locationRevision,
+                  retained.deviceRepositoryPathDigest == binding.canonicalRepoPathHash,
+                  retained.deviceRepositoryObservedAt == binding.deviceRepositoryObservedAt,
+                  retained.operationId == intent.idempotencyKey else {
+                throw DesktopIdentityLifecycleError.responseBindingMismatch
+            }
+        }
+        let input = retained ?? InitialGenesisAdmissionInput(
             organizationId: authority.organizationId,
             workspaceId: authority.workspaceId,
             repositoryId: binding.repositoryId,
@@ -2506,8 +2654,10 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             goalRef: intent.goalRef,
             goalContractPayload: intent.goalContractPayload,
             goalContractSchemaVersion: intent.contractSchemaVersion,
+            linkReadyIntent: intentRef == nil ? nil : true,
             operationId: intent.idempotencyKey,
         )
+        if isCompletingFirstWork { confirmedFirstWork?.genesisInput = input }
         let response = try await genesisCloud.admitInitialGenesis(
             accessToken: credential.tokens.accessToken,
             input: input,
@@ -2572,6 +2722,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             response.repositoryId == input.repositoryId &&
             response.goalVersion == 1 &&
             response.authorityRevision == input.expectedAuthorityRevision + 1 &&
+            (input.linkReadyIntent != true || response.goalContractDigest?.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil) &&
             identifiers.allSatisfy { UUID(uuidString: $0) != nil } &&
             digests.allSatisfy { $0.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil } &&
             parseISO8601(response.createdAt) != nil
@@ -2650,7 +2801,11 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             pendingExecutionAdmission = nil
         }
         activeAuthority = updated
+        activeReadonlyCapabilityGrant = nil
         onAuthorityChanged?(updated)
+        if let cloud = activeCloud, let configuration = activeLifecycleConfiguration {
+            startHeartbeat(cloud: cloud, authority: updated, configuration: configuration)
+        }
         return updated
     }
 
@@ -3872,6 +4027,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         heartbeatTask = nil
         releaseDesktopLeaseIfHeld()
         pendingExecutionAdmission = nil
+        confirmedFirstWork = nil
         activeAuthority = nil
         activeCloud = nil
         activeCredential = nil

@@ -77,6 +77,26 @@ describe("GenesisAdmissionIntent", () => {
     expect(genesisAdmissionIntentDigest(value)).toBe("0a6932c18a5bff01970f21244fbb8339f68211c4b07efe749a361804dfdfb16a");
   });
 
+  it("preserves the declared V2 Goal contract and rejects a version mismatch", () => {
+    const now = new Date("2026-09-05T00:01:00.000Z");
+    const v1 = intent();
+    const goalContractPayload = {
+      objective: payload.objective,
+      acceptanceClaims: [],
+      proofObligations: [],
+      constraints: payload.constraints,
+      nonGoals: payload.nonGoals,
+      stopConditions: payload.stopConditions,
+      verificationPolicy: { source: "planloop.engineering-intent", intentId: "existing-intent", intentRevisionId: "revision-2" },
+    };
+    const v2 = parseGenesisAdmissionIntent({ ...v1, contractSchemaVersion: 2, goalContractPayload }, { now });
+    expect(decodeGenesisAdmissionIntent(encodeGenesisAdmissionIntent(v2), { now })).toEqual(v2);
+    expect(v2.goalContractPayload).toEqual(goalContractPayload);
+    expect(() => parseGenesisAdmissionIntent({ ...v1, contractSchemaVersion: 2 }, { now })).toThrow();
+    expect(() => parseGenesisAdmissionIntent({ ...v2, contractSchemaVersion: 1 }, { now })).toThrow();
+    expect(() => parseGenesisAdmissionIntent({ ...v2, contractSchemaVersion: 3 }, { now })).toThrow(/unsupported Goal contract/u);
+  });
+
   it("fails closed for unknown, expired, malformed, and conflicting fields", () => {
     const value = intent();
     expect(() => parseGenesisAdmissionIntent({ ...value, extra: true }, { now: new Date("2026-09-05T00:01:00.000Z") })).toThrow(/unknown field/u);

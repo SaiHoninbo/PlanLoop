@@ -54,7 +54,7 @@ struct DesktopCompanionOwnerBinding: Equatable, Sendable {
         }
         let expiry = min(cloudExpiry, now.addingTimeInterval(300))
         guard expiry > now else { return nil }
-        self.bindingId = "owner-binding-\(readback.identity.sessionId)-\(readback.identity.authorityRevision)"
+        self.bindingId = Self.identifier(sessionId: authority.sessionId, authorityRevision: authority.authorityRevision)
         self.organizationId = readback.identity.organizationId
         self.workspaceId = readback.identity.workspaceId
         self.sessionId = readback.identity.sessionId
@@ -70,6 +70,47 @@ struct DesktopCompanionOwnerBinding: Equatable, Sendable {
         self.writerFencingToken = fencingToken
         self.issuedAt = now
         self.expiresAt = expiry
+    }
+
+    /// The first Job creates its WriterLease before a Companion owner can
+    /// exist. Build the owner from that authenticated Cloud response.
+    init?(
+        authority: DesktopIdentityAuthority,
+        admitted: ExecutionAdmissionCloudReadback,
+        job: EngineeringExecutionJobClaim,
+        now: Date = Date(),
+    ) {
+        let lease = admitted.writerLease
+        guard let intentId = authority.projectRef,
+              DesktopAutomaticExecutionDispatchPolicy.matches(job: job, authority: authority, intentId: intentId),
+              admitted.engineeringExecutionJobId == job.jobId,
+              admitted.contractVersion == 1, admitted.messageType == "execution.admission.result",
+              lease.contractVersion == 1, lease.messageType == "writer.lease",
+              lease.ownerId == authority.deviceId, lease.repositoryBindingId == job.repositoryBindingId,
+              lease.executionRunId == admitted.executionRunId, lease.scopeDigest == admitted.scopeDigest,
+              DesktopTrustedExecutionPathSelection.canonicalSubset(job.requestedPaths, of: lease.allowedRelativePaths) == job.requestedPaths,
+              Self.isHeadDigest(lease.expectedHead), lease.epoch > 0, lease.fencingToken > 0,
+              let leaseExpiry = Self.parse(lease.expiresAt), leaseExpiry > now else { return nil }
+        self.bindingId = Self.identifier(sessionId: authority.sessionId, authorityRevision: authority.authorityRevision)
+        self.organizationId = authority.organizationId
+        self.workspaceId = authority.workspaceId
+        self.sessionId = authority.sessionId
+        self.deviceId = authority.deviceId
+        self.repositoryId = job.repositoryId
+        self.goalId = job.goalId
+        self.goalVersionId = job.goalVersionId
+        self.goalRepoBindingId = job.repositoryBindingId
+        self.expectedHead = lease.expectedHead
+        self.authorityRevision = authority.authorityRevision
+        self.writerLeaseId = lease.leaseId
+        self.writerEpoch = lease.epoch
+        self.writerFencingToken = lease.fencingToken
+        self.issuedAt = now
+        self.expiresAt = min(leaseExpiry, now.addingTimeInterval(300))
+    }
+
+    static func identifier(sessionId: String, authorityRevision: Int) -> String {
+        "owner-binding-\(sessionId)-\(authorityRevision)"
     }
 
     /// JSON-safe bridge representation. No access token, cookie, secret,

@@ -564,35 +564,53 @@ export async function readEngineeringIntent(prisma: PrismaClient, intentId: stri
 
 export async function linkEngineeringIntentGoal(prisma: PrismaClient, actorUserId: string, input: EngineeringIntentGoalLinkInput): Promise<EngineeringIntentReadback> {
   const client = db(prisma);
-  return (client.$transaction as any)(async (tx: Tx) => {
-    const head = await lockHead(tx, assertIntentId(input.intentId));
-    if (!head) domain("INTENT_NOT_FOUND", "Engineering Intent was not found", 404);
-    assertScope(head, input.organizationId, input.workspaceId);
-    if (head.currentRevision !== input.expectedCurrentRevision) domain("INTENT_REVISION_CONFLICT", "Engineering Intent head is stale; Goal linkage was not changed", 409);
-    const revision = await tx.engineeringIntentRevision.findUnique({ where: { intentId_revisionNumber: { intentId: head.id, revisionNumber: head.currentRevision } } });
-    if (!revision) domain("INTENT_READBACK_CONTRADICTION", "current Engineering Intent revision is missing", 503);
-    const parsed = parsedPayload(revision.payload, revision.payloadDigest).payload;
-    if (parsed.state !== "INTENT_READY") domain("INTENT_NOT_READY", "Goal linkage requires INTENT_READY", 409);
-    if (head.goalId && head.goalId !== input.goalId) domain("INTENT_GOAL_LINK_CONFLICT", "Engineering Intent is already linked to a different Goal", 409);
-    const goal = await tx.goal.findUnique({ where: { id: input.goalId } });
-    if (!goal) domain("GOAL_NOT_FOUND", "linked Goal was not found", 404);
-    const linkedGoal = goal as any;
-    assertScope(linkedGoal, input.organizationId, input.workspaceId, "GOAL_SCOPE_MISMATCH");
-    let contract: GoalContractPayloadV2;
-    try { contract = engineeringIntentToGoalContractPayloadV2(parsed); } catch { domain("INTENT_GOAL_PROVENANCE_INVALID", "Intent cannot be linked because its Goal contract is invalid", 409); }
-    if (parsed.version === ENGINEERING_INTENT_VERSION_V3 && parsed.successorV1) {
-      domain("SUCCESSOR_INTENT_CLOUD_AUTHORED_ONLY", "successor Intent lineage cannot be linked through the public Intent API", 403);
-    }
-    await assertLinkedGoalVersion(tx, head, revision, linkedGoal, contract, parsed, head.goalId === linkedGoal.id);
-    const policy = contract.verificationPolicy;
-    if (policy.source !== ENGINEERING_INTENT_KIND || policy.intentId !== head.id || policy.intentRevisionId !== revision.id) domain("INTENT_GOAL_PROVENANCE_INVALID", "GoalVersion provenance does not reference this Intent revision", 409);
-    // Re-linking the same Goal is a validated no-op.  This keeps the linkage
-    // operation idempotent instead of advancing head timestamps or emitting
-    // duplicate audit evidence for an already-authoritative relationship.
-    if (head.goalId !== linkedGoal.id) {
-      await tx.engineeringIntent.update({ where: { id: head.id }, data: { goalId: linkedGoal.id, updatedAt: new Date() } });
-      await appendAudit(tx, actorUserId, head.organizationId, head.id, "ENGINEERING_INTENT_GOAL_LINKED", { revision: head.currentRevision, revisionId: revision.id, goalId: linkedGoal.id });
-    }
+  return (client.$transaction as any)((tx: Tx) => linkEngineeringIntentGoalInTransaction(
+    tx, actorUserId, input, { revisionNumber: input.expectedCurrentRevision },
+  ));
+}
+
+/** The authenticated Genesis operation can link its newly created Goal in the
+ * same transaction. Both entry points pin the current authoritative revision. */
+export async function linkEngineeringIntentGoalInTransaction(
+  txValue: unknown,
+  actorUserId: string,
+  input: Omit<EngineeringIntentGoalLinkInput, "expectedCurrentRevision">,
+  expectedRevision: { revisionNumber: number } | { revisionId: string },
+): Promise<EngineeringIntentReadback> {
+  const tx = txValue as Tx;
+  const head = await lockHead(tx, assertIntentId(input.intentId));
+  if (!head) domain("INTENT_NOT_FOUND", "Engineering Intent was not found", 404);
+  assertScope(head, input.organizationId, input.workspaceId);
+  if ("revisionNumber" in expectedRevision && head.currentRevision !== expectedRevision.revisionNumber) domain("INTENT_REVISION_CONFLICT", "Engineering Intent head is stale; Goal linkage was not changed", 409);
+  const revision = await tx.engineeringIntentRevision.findUnique({ where: { intentId_revisionNumber: { intentId: head.id, revisionNumber: head.currentRevision } } });
+  if (!revision) domain("INTENT_READBACK_CONTRADICTION", "current Engineering Intent revision is missing", 503);
+  if ("revisionId" in expectedRevision && revision.id !== expectedRevision.revisionId) domain("INTENT_REVISION_CONFLICT", "Engineering Intent head is stale; Goal linkage was not changed", 409);
+  const parsed = parsedPayload(revision.payload, revision.payloadDigest).payload;
+  if (parsed.state !== "INTENT_READY") domain("INTENT_NOT_READY", "Goal linkage requires INTENT_READY", 409);
+  if (head.goalId && head.goalId !== input.goalId) domain("INTENT_GOAL_LINK_CONFLICT", "Engineering Intent is already linked to a different Goal", 409);
+  const goal = await tx.goal.findUnique({ where: { id: input.goalId } });
+  if (!goal) domain("GOAL_NOT_FOUND", "linked Goal was not found", 404);
+  const linkedGoal = goal as any;
+  assertScope(linkedGoal, input.organizationId, input.workspaceId, "GOAL_SCOPE_MISMATCH");
+  let contract: GoalContractPayloadV2;
+  try { contract = engineeringIntentToGoalContractPayloadV2(parsed); } catch { domain("INTENT_GOAL_PROVENANCE_INVALID", "Intent cannot be linked because its Goal contract is invalid", 409); }
+  if (parsed.version === ENGINEERING_INTENT_VERSION_V3 && parsed.successorV1) {
+    domain("SUCCESSOR_INTENT_CLOUD_AUTHORED_ONLY", "successor Intent lineage cannot be linked through the public Intent API", 403);
+  }
+  await assertLinkedGoalVersion(tx, head, revision, linkedGoal, contract, parsed, head.goalId === linkedGoal.id);
+  const policy = contract.verificationPolicy;
+  if (policy.source !== ENGINEERING_INTENT_KIND || policy.intentId !== head.id || policy.intentRevisionId !== revision.id) domain("INTENT_GOAL_PROVENANCE_INVALID", "GoalVersion provenance does not reference this Intent revision", 409);
+  const requestedPaths = parsed.requestedPaths;
+  if (!requestedPaths?.length) domain("EXECUTION_JOB_REQUESTED_PATHS_REQUIRED", "an execution Job requires a bounded per-run requested path set", 409);
+  // Record the Goal linkage once. A retry can still create its Job after
+  // provider adoption has established the runnable binding.
+  if (head.goalId !== linkedGoal.id) {
+    await tx.engineeringIntent.update({ where: { id: head.id }, data: { goalId: linkedGoal.id, updatedAt: new Date() } });
+    await appendAudit(tx, actorUserId, head.organizationId, head.id, "ENGINEERING_INTENT_GOAL_LINKED", { revision: head.currentRevision, revisionId: revision.id, goalId: linkedGoal.id });
+  }
+  // The Job's repository binding is immutable. Provider adoption replaces
+  // the Genesis binding, so create the Job only after that transition.
+  if (linkedGoal.codexGoalId) {
     await createEngineeringExecutionJobForLinkedIntent(tx, {
       organizationId: head.organizationId,
       workspaceId: head.workspaceId,
@@ -600,10 +618,10 @@ export async function linkEngineeringIntentGoal(prisma: PrismaClient, actorUserI
       intentId: head.id,
       intentRevisionId: revision.id,
       goalId: linkedGoal.id,
-      requestedPaths: parsed.requestedPaths ?? [],
+      requestedPaths,
     });
-    return readbackInTransaction(tx, head.id, input);
-  });
+  }
+  return readbackInTransaction(tx, head.id, input);
 }
 
 export async function createGoalContinuationSuccessorIntentJobInTransaction(

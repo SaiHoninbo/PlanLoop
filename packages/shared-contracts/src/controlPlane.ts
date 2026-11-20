@@ -1,3 +1,5 @@
+import { parseControlAuthoritySnapshotV2, type ControlAuthoritySnapshotV2 } from "./capabilityPolicy.js";
+
 export const CONTROL_PLANE_CONTRACT_VERSION = 1 as const;
 export const CONTROL_ACCESS_EXCHANGE_VERSION = 1 as const;
 export const READONLY_CAPABILITY_SCOPE = "readonly_filesystem" as const;
@@ -11,12 +13,14 @@ export interface ControlAccessExchangeRequest {
   endpointIdentity: string;
   /** Explicit repository selection for public request-scoped routing. */
   repositoryAlias?: string;
+  includeCapabilityPolicyV2?: true;
 }
 
 export interface ControlAccessExchangeResponse {
   exchangeVersion: typeof CONTROL_ACCESS_EXCHANGE_VERSION;
   capabilityToken: string;
   expiresAt: string;
+  capabilityPolicyV2?: ControlAuthoritySnapshotV2;
 }
 
 export interface ControlAuthoritySnapshot {
@@ -107,8 +111,8 @@ function assertStrictKeys(input: Record<string, unknown>, keys: ReadonlySet<stri
   }
 }
 
-const EXCHANGE_REQUEST_KEYS = new Set(["exchangeVersion", "endpointIdentity", "repositoryAlias"]);
-const EXCHANGE_RESPONSE_KEYS = new Set(["exchangeVersion", "capabilityToken", "expiresAt"]);
+const EXCHANGE_REQUEST_KEYS = new Set(["exchangeVersion", "endpointIdentity", "repositoryAlias", "includeCapabilityPolicyV2"]);
+const EXCHANGE_RESPONSE_KEYS = new Set(["exchangeVersion", "capabilityToken", "expiresAt", "capabilityPolicyV2"]);
 
 export function parseControlAccessExchangeRequest(input: unknown): ControlAccessExchangeRequest {
   if (!isRecord(input)) throw new Error("Invalid control access exchange request");
@@ -116,12 +120,16 @@ export function parseControlAccessExchangeRequest(input: unknown): ControlAccess
   if (input.exchangeVersion !== CONTROL_ACCESS_EXCHANGE_VERSION) {
     throw new Error("Unsupported control access exchange version");
   }
+  if (input.includeCapabilityPolicyV2 !== undefined && input.includeCapabilityPolicyV2 !== true) {
+    throw new Error("Invalid capability policy request");
+  }
   return {
     exchangeVersion: CONTROL_ACCESS_EXCHANGE_VERSION,
     endpointIdentity: requiredOpaqueString(input.endpointIdentity, "endpointIdentity"),
     ...(input.repositoryAlias === undefined
       ? {}
       : { repositoryAlias: requiredRepositoryAlias(input.repositoryAlias) }),
+    ...(input.includeCapabilityPolicyV2 === true ? { includeCapabilityPolicyV2: true } : {}),
   };
 }
 
@@ -134,10 +142,13 @@ export function parseControlAccessExchangeResponse(input: unknown): ControlAcces
   const capabilityToken = requiredOpaqueString(input.capabilityToken, "capabilityToken");
   const expiresAt = requiredString(input.expiresAt, "expiresAt");
   if (!Number.isFinite(Date.parse(expiresAt))) throw new Error("Invalid control access exchange expiry");
+  const policy = input.capabilityPolicyV2 === undefined ? undefined : parseControlAuthoritySnapshotV2(input.capabilityPolicyV2);
+  if (policy && Date.parse(policy.expiresAt) > Date.parse(expiresAt)) throw new Error("Capability policy outlives its exchange");
   return {
     exchangeVersion: CONTROL_ACCESS_EXCHANGE_VERSION,
     capabilityToken,
     expiresAt,
+    ...(policy ? { capabilityPolicyV2: policy } : {}),
   };
 }
 

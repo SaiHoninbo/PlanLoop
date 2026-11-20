@@ -40,6 +40,7 @@ import { executionRunRecoveryRequestedPathsDigestV1 } from "./executionRunRecove
 import { CandidateBytesEscrowSinkV1 } from "./candidateBytesEscrowSinkV1.js";
 import { FileExecutionRunRecoveryStoreV1 } from "./executionRunRecoveryStore.js";
 import { verifyLocalWriterProcessGroupStoppedV1 } from "./localProcessRecoverySafety.js";
+import { runCodexGoalAdoptionCommand } from "./codexGoalAdoption.js";
 
 const MAX_CONSTRUCTION_BOOTSTRAP_FRAME_BYTES = 256 * 1024;
 
@@ -562,8 +563,15 @@ async function* remainingLines(iterator: AsyncIterator<string>): AsyncGenerator<
 }
 
 if (isDirectEntrypoint()) {
-  runBundledCompanionEntrypoint().catch(error => {
-    const message = error instanceof Error ? error.message : "companion bootstrap failed";
+  const mode = process.argv[2];
+  const adoption = mode === "--prepare-provider-goal" || mode === "--observe-provider-goal";
+  const launch = adoption
+    ? runCodexGoalAdoptionCommand(mode)
+    : runBundledCompanionEntrypoint();
+  launch.catch(error => {
+    const message = error instanceof Error
+      ? adoption ? safeProtocolDiagnostic(error) : error.message
+      : "companion bootstrap failed";
     process.stderr.write(`${message.slice(0, 512)}\n`);
     process.exitCode = 1;
   });

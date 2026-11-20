@@ -72,7 +72,47 @@ struct GenesisAdmissionCarrierTests {
         let receiver = GenesisAdmissionDeepLinkReceiver(now: { Date("2026-09-05T00:01:00.000Z") })
         let pending = try receiver.receive(url)
 
-        #expect(pending.intent.goalContractPayload.acceptanceCriteria.isEmpty)
+        guard case .legacy(let payload) = pending.intent.goalContractPayload else {
+            Issue.record("Expected an unchanged V1 carrier")
+            return
+        }
+        #expect(payload.acceptanceCriteria.isEmpty)
+    }
+
+    @Test
+    func preservesGoalV2PolicyThroughTheExistingCarrier() throws {
+        let receiver = GenesisAdmissionDeepLinkReceiver(now: { Date("2026-09-05T00:01:00.000Z") })
+        var raw = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(makeIntent())) as? [String: Any])
+        raw["contractSchemaVersion"] = 2
+        let semantic: [String: Any] = [
+            "objective": "Carry an explicitly bound verifier",
+            "acceptanceClaims": [],
+            "proofObligations": [],
+            "constraints": [],
+            "nonGoals": [],
+            "stopConditions": [],
+            "verificationPolicy": ["source": "planloop.engineering-intent", "intentId": "existing-intent", "intentRevisionId": "revision-2"],
+        ]
+        raw["goalContractPayload"] = semantic
+        func url(for body: [String: Any]) throws -> URL {
+            let encoded = try JSONSerialization.data(withJSONObject: body).base64EncodedString()
+                .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
+                .replacingOccurrences(of: "=", with: "")
+            return try #require(URL(string: "planloop://genesis/admit?intent=\(encoded)"))
+        }
+
+        let intent = try receiver.receive(url(for: raw)).intent
+        #expect(intent.goalContractPayload.schemaVersion == 2)
+        #expect(intent.goalContractPayload.objective == "Carry an explicitly bound verifier")
+        let json = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(intent.goalContractPayload)) as? NSDictionary)
+        #expect(json == semantic as NSDictionary)
+
+        var wrong = raw
+        wrong["contractSchemaVersion"] = 1
+        #expect(throws: GenesisAdmissionCarrierError.self) { try receiver.receive(url(for: wrong)) }
+        wrong["contractSchemaVersion"] = 2
+        wrong["goalContractPayload"] = semantic.filter { $0.key != "proofObligations" }
+        #expect(throws: GenesisAdmissionCarrierError.self) { try receiver.receive(url(for: wrong)) }
     }
 
     @Test
@@ -115,14 +155,14 @@ struct GenesisAdmissionCarrierTests {
             issuedAt: "2026-09-05T00:00:00.000Z",
             expiresAt: expiresAt,
             goalRef: goalRef,
-            goalContractPayload: GoalContractPayload(
+            goalContractPayload: .legacy(GoalContractPayload(
                 objective: "Create the first Goal",
                 acceptanceCriteria: acceptanceCriteria,
                 constraints: ["readonly-source-evidence"],
                 nonGoals: ["provider-adoption"],
                 stopConditions: ["authority-mismatch"],
                 verificationPolicy: ["mode": .string("strict")],
-            ),
+            )),
             contractSchemaVersion: 1,
             repositoryClaim: GenesisAdmissionRepositoryClaim(
                 repositoryAlias: "planloop",
