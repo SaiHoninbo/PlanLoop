@@ -306,7 +306,11 @@ const capabilityPolicyUpdateSchema = z.object({
 const capabilityPolicyQuerySchema = z.object({ organizationId: uuid }).strict();
 const goalVersionCreateSchema = z.object({ goalId: uuid, workspaceId: uuid, version: z.number().int().positive(), contractPayload: z.unknown(), contractSchemaVersion: z.number().int().positive(), status: z.enum(["DRAFT", "ACTIVE", "SUPERSEDED", "ARCHIVED"]).optional() }).strict();
 const goalBindingRequestSchema = z.object({ workspaceId: uuid, sessionId: uuid, goalId: uuid, goalVersionId: uuid, expectedAuthorityRevision: z.number().int().positive(), repositoryId: uuid, canonicalRemoteIdentity: z.string().min(1), branch: z.string().min(1), inheritedHead: z.string().min(1), inheritedStatusDigest: z.string().min(1) }).strict();
-const executionScopeApprovalCreateSchema = z.object({ workspaceId: uuid, goalVersionId: uuid, repositoryBindingId: uuid, planPayload: z.unknown(), allowedRelativePaths: z.array(z.string()).min(1).max(2_048) }).strict();
+const executionScopeApprovalCreateSchema = z.object({
+  workspaceId: uuid, goalVersionId: uuid, repositoryBindingId: uuid,
+  planPayload: z.unknown(), allowedRelativePaths: z.array(z.string()).min(1).max(2_048),
+  firstExecutionJobId: uuid.optional(),
+}).strict();
 const goalVersionTransitionSchema = z.object({ workspaceId: uuid, toStatus: z.enum(["DRAFT", "ACTIVE", "SUPERSEDED", "ARCHIVED"]), changeReason: z.string().trim().min(1), diffDigest: z.string().regex(/^[a-f0-9]{64}$/i), evidenceValidityImpact: z.string().trim().min(1), planInvalidationAssessment: z.string().trim().min(1) }).strict();
 const goalLifecyclePathSchema = z.object({ goalId: uuid }).strict();
 const goalLifecycleQuerySchema = z.object({ workspaceId: uuid }).strict();
@@ -2742,6 +2746,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         approvedByUserId: membership.userId,
         planPayload: body.planPayload,
         allowedRelativePaths: body.allowedRelativePaths,
+        firstExecutionJobId: body.firstExecutionJobId,
       });
       return reply.code(201).send(result);
     } catch (error) {

@@ -137,6 +137,7 @@ protocol DesktopExecutionAdmissionCloudAPI: Sendable {
 }
 
 extension CloudDeviceClient: DesktopExecutionAdmissionCloudAPI {}
+extension CloudDeviceClient: DesktopExecutionScopeApprovalCloudAPI {}
 
 /// Cloud projection read used only after Desktop has accepted the exact
 /// admission binding. OAuth remains inside DesktopIdentityLifecycleService.
@@ -1050,6 +1051,29 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                 pendingExecutionAdmission = nil
             }
             throw error
+        }
+    }
+
+    /// Uses the existing authenticated owner/admin action for this exact Job.
+    /// A scope approval never substitutes for the later device-signed admission.
+    func approveInitialExecutionScope(for job: EngineeringExecutionJobClaim) async throws {
+        guard let authority = activeAuthority, let credential = activeCredential,
+              credential.isReusable(), credential.organizationId == authority.organizationId,
+              let cloud = activeCloud as? any DesktopExecutionScopeApprovalCloudAPI,
+              job.successorRootIntentId == nil, job.intentId == authority.projectRef,
+              DesktopAutomaticExecutionDispatchPolicy.matches(job: job, authority: authority, intentId: job.intentId) else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+        let approval = try await cloud.approveInitialExecutionScope(
+            accessToken: credential.tokens.accessToken, workspaceId: authority.workspaceId, job: job,
+        )
+        guard activeAuthority == authority, approval.status == "ACTIVE",
+              UUID(uuidString: approval.id) != nil,
+              approval.scopeDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              approval.organizationId == authority.organizationId, approval.workspaceId == authority.workspaceId,
+              approval.goalId == job.goalId, approval.goalVersionId == job.goalVersionId,
+              approval.repositoryBindingId == job.repositoryBindingId, approval.allowedRelativePaths == job.requestedPaths else {
+            throw DesktopIdentityLifecycleError.responseBindingMismatch
         }
     }
 

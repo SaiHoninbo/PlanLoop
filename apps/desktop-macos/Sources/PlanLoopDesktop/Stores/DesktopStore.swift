@@ -147,6 +147,8 @@ final class DesktopStore: ObservableObject {
         }
     }
     @Published private(set) var isResolvingTrustedExecutionIntent = false
+    @Published private(set) var pendingInitialExecutionScope: EngineeringExecutionJobClaim?
+    @Published private(set) var isApprovingInitialExecutionScope = false
     @Published private(set) var isExecutingTrustedDirective = false
     @Published private(set) var selectedTrustedExecutionPaths: Set<String> = []
     @Published private(set) var trustedExecutionIntentStatus = "等待有效且已確認的 execution admission。"
@@ -1445,8 +1447,27 @@ final class DesktopStore: ObservableObject {
             executionAdmissionStatus = "M2-C identity validation mode blocks Writer Job/Lease admission."
             return
         }
-        guard !automaticExecutionDispatchInProgress else { return }
+        guard !automaticExecutionDispatchInProgress, !isApprovingInitialExecutionScope else { return }
         _ = await requestExecutionAdmission(claimedJob: nil, automatic: false)
+    }
+
+    func approveInitialExecutionScope(_ job: EngineeringExecutionJobClaim) async {
+        guard runtimeLaunchMode.allowsWriterPolling,
+              pendingInitialExecutionScope == job, automaticClaimedJob == job,
+              !isApprovingInitialExecutionScope, !isRequestingExecutionAdmission,
+              !automaticExecutionDispatchInProgress else { return }
+        isApprovingInitialExecutionScope = true
+        defer { isApprovingInitialExecutionScope = false }
+        do {
+            try await identityLifecycleService.approveInitialExecutionScope(for: job)
+            guard pendingInitialExecutionScope == job else { return }
+            pendingInitialExecutionScope = nil
+            executionAdmissionStatus = "Cloud 已確認此工作的執行範圍。正在重新驗證准入與租約。"
+            scheduleAutomaticExecutionJobPoll()
+        } catch {
+            guard pendingInitialExecutionScope == job else { return }
+            executionAdmissionStatus = "未能確認執行範圍核准。\(error.localizedDescription)"
+        }
     }
 
     private func requestExecutionAdmission(
@@ -1520,6 +1541,7 @@ final class DesktopStore: ObservableObject {
                 localObservation: before,
                 claimedJob: claimedJob,
             )
+            if pendingInitialExecutionScope == claimedJob { pendingInitialExecutionScope = nil }
             let readback = admissionReceipt.cloudReadback
             let after = try currentFreshExecutionAdmissionObservation()
             guard identityLifecycleService.currentAuthority == authority,
@@ -1573,7 +1595,16 @@ final class DesktopStore: ObservableObject {
             executionAdmissionStatus = "Cloud 已簽發本次 lease；等待 construction-only Companion 嚴格解析獨立 execution.admission.binding。"
             return true
         } catch {
-            if !automatic || !holdAutomaticExecutionForAmbiguousLease(error, authority: authority) {
+            if automatic, let job = suppliedJob,
+               job.successorRootIntentId == nil, job.intentId == configuration.projectRef,
+               identityLifecycleService.currentAuthority == authority, automaticClaimedJob == job,
+               let rejection = error as? CloudDeviceClientError,
+               rejection.statusCode == 409, rejection.cloudErrorCode == "EXECUTION_SCOPE_NOT_ACTIVE" {
+                if pendingInitialExecutionScope != job {
+                    executionAdmissionStatus = "等待 Owner 或管理員核准此工作所列的執行路徑。"
+                    pendingInitialExecutionScope = job
+                }
+            } else if !automatic || !holdAutomaticExecutionForAmbiguousLease(error, authority: authority) {
                 executionAdmissionStatus = "執行准入 fail closed；沒有把權限送給 Companion。"
             }
             return false
@@ -2792,7 +2823,7 @@ final class DesktopStore: ObservableObject {
     private func pollAutomaticExecutionJob() async {
         guard runtimeLaunchMode.allowsWriterPolling else { return }
         guard !automaticExecutionRetryHold.blocks(identityLifecycleService.currentAuthority) else { return }
-        guard !automaticExecutionDispatchInProgress else { return }
+        guard !automaticExecutionDispatchInProgress, !isApprovingInitialExecutionScope else { return }
         automaticExecutionDispatchInProgress = true
         defer { automaticExecutionDispatchInProgress = false }
 
@@ -3066,6 +3097,7 @@ final class DesktopStore: ObservableObject {
         automaticExecutionJobId = nil
         automaticExecutionRequestedPaths = nil
         automaticClaimedJob = nil
+        pendingInitialExecutionScope = nil
         executionAdmissionStatus = "Owner binding 或 Companion 已停止；執行准入已清除。"
         writerLeaseCustodyReadback = nil
         if clearPendingBinding { pendingCompanionOwnerBinding = nil }

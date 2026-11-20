@@ -698,6 +698,35 @@ struct CloudDeviceClientTests {
         #expect(bodyObject["sessionId"] as? String == "99999999-9999-4999-8999-999999999999")
         #expect(bodyObject["deviceId"] as? String == "77777777-7777-4777-8777-777777777777")
         #expect(String(decoding: body, as: UTF8.self).contains(accessToken) == false)
+
+        let claimed = try #require(job)
+        let workspaceId = "22222222-2222-4222-8222-222222222222"
+        TraceURLProtocol.reset(statusCode: 201, payload: try JSONSerialization.data(withJSONObject: [
+            "id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+            "organizationId": "11111111-1111-4111-8111-111111111111",
+            "workspaceId": workspaceId,
+            "goalId": claimed.goalId,
+            "goalVersionId": claimed.goalVersionId,
+            "repositoryBindingId": claimed.repositoryBindingId,
+            "scopeDigest": String(repeating: "a", count: 64),
+            "status": "ACTIVE",
+            "allowedRelativePaths": paths,
+        ]))
+        let approval = try await client.approveInitialExecutionScope(accessToken: accessToken, workspaceId: workspaceId, job: claimed)
+        #expect(approval.allowedRelativePaths == paths)
+        let approvalRequest = try #require(TraceURLProtocol.lastRequest)
+        #expect(approvalRequest.httpMethod == "POST")
+        #expect(approvalRequest.url?.path == "/v1/goals/\(claimed.goalId)/execution-scope-approvals")
+        #expect(approvalRequest.value(forHTTPHeaderField: "Authorization") == "Bearer \(accessToken)")
+        let approvalBody = try #require(TraceURLProtocol.lastRequestBody)
+        let approvalObject = try #require(JSONSerialization.jsonObject(with: approvalBody) as? [String: Any])
+        #expect(Set(approvalObject.keys) == Set([
+            "workspaceId", "goalVersionId", "repositoryBindingId", "firstExecutionJobId", "planPayload", "allowedRelativePaths",
+        ]))
+        #expect(approvalObject["firstExecutionJobId"] as? String == claimed.jobId)
+        #expect(approvalObject["repositoryBindingId"] as? String == claimed.repositoryBindingId)
+        #expect(approvalObject["allowedRelativePaths"] as? [String] == paths)
+        #expect((approvalObject["planPayload"] as? [String: String])?["intentRevisionId"] == claimed.intentRevisionId)
     }
 
     @Test

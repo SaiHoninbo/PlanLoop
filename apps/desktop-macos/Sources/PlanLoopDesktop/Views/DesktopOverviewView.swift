@@ -98,6 +98,28 @@ struct DesktopOverviewView: View {
                     .accessibilityIdentifier("planloop.overview.genesis")
                 }
 
+                if let job = store.pendingInitialExecutionScope {
+                    DesktopCard {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("審閱工作執行範圍").font(.headline)
+                            Text(job.intentId).font(.caption.monospaced()).textSelection(.enabled)
+                            Text("核准後，這筆工作可申請 Writer 租約，並在隔離工作樹處理以下路徑。")
+                                .font(.callout)
+                            ForEach(job.requestedPaths, id: \.self) { path in
+                                Text(path).font(.caption.monospaced()).textSelection(.enabled)
+                            }
+                            Text(store.executionAdmissionStatus).font(.caption).foregroundStyle(DesktopPalette.muted)
+                            Button(store.isApprovingInitialExecutionScope ? "核准中…" : "核准此工作範圍") {
+                                Task { await store.approveInitialExecutionScope(job) }
+                            }
+                            .disabled(store.isApprovingInitialExecutionScope || store.isRequestingExecutionAdmission)
+                            .accessibilityIdentifier("planloop.overview.execution-scope.approve")
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(18)
+                    }
+                }
+
                 DesktopCard {
                     VStack(alignment: .leading, spacing: 16) {
                         HStack(alignment: .top, spacing: 14) {

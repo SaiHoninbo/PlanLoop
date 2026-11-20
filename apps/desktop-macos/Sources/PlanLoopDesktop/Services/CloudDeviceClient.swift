@@ -1631,6 +1631,7 @@ private enum CloudRequestOperation {
     case materialAuthorizationRead
     case materialAuthorizationConsume
     case executionAdmission
+    case executionScopeApproval
     case goalGitCustodyObservation
     case goalGitCustodyReadback
     case goalGitCustodyPushAuthorityReadback
@@ -1670,6 +1671,7 @@ private enum CloudRequestOperation {
         case .materialAuthorizationRead: return "materialAuthorizationRead"
         case .materialAuthorizationConsume: return "materialAuthorizationConsume"
         case .executionAdmission: return "executionAdmission"
+        case .executionScopeApproval: return "executionScopeApproval"
         case .goalGitCustodyObservation: return "goalGitCustodyObservation"
         case .goalGitCustodyReadback: return "goalGitCustodyReadback"
         case .goalGitCustodyPushAuthorityReadback: return "goalGitCustodyPushAuthorityReadback"
@@ -1710,6 +1712,7 @@ private enum CloudRequestOperation {
         case .materialAuthorizationRead: return "/v1/control-capabilities/material-authorizations/:approvalRef"
         case .materialAuthorizationConsume: return "/v1/control-capabilities/material-authorizations/:approvalRef/consume"
         case .executionAdmission: return "/v1/execution-admissions"
+        case .executionScopeApproval: return "/v1/goals/:goalId/execution-scope-approvals"
         case .goalGitCustodyObservation: return "/v1/goals/:goalId/git-custody/observations"
         case .goalGitCustodyReadback: return "/v1/goals/:goalId/git-custody"
         case .goalGitCustodyPushAuthorityReadback: return "/v1/goals/:goalId/git-custody/push-authority"
@@ -2833,6 +2836,43 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
             expectedHead: currentHead,
             repositoryObservation: repositoryObservation,
         )
+    }
+
+    func approveInitialExecutionScope(
+        accessToken: String,
+        workspaceId: String,
+        job: EngineeringExecutionJobClaim,
+    ) async throws -> DesktopExecutionScopeApprovalReadback {
+        struct Body: Encodable {
+            let workspaceId: String
+            let goalVersionId: String
+            let repositoryBindingId: String
+            let firstExecutionJobId: String
+            let planPayload: [String: String]
+            let allowedRelativePaths: [String]
+        }
+        guard UUID(uuidString: job.goalId) != nil,
+              isBoundedOpaqueValue(accessToken, maximumUTF8Length: 4_096) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        var request = bearerRequest(path: "v1/goals/\(job.goalId)/execution-scope-approvals", accessToken: accessToken)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        request.httpBody = try JSONEncoder().encode(Body(
+            workspaceId: workspaceId,
+            goalVersionId: job.goalVersionId,
+            repositoryBindingId: job.repositoryBindingId,
+            firstExecutionJobId: job.jobId,
+            planPayload: [
+                "executionClass": "WRITER",
+                "intentId": job.intentId,
+                "intentRevisionId": job.intentRevisionId,
+                "jobId": job.jobId,
+            ],
+            allowedRelativePaths: job.requestedPaths,
+        ))
+        return try await execute(request, operation: .executionScopeApproval, redactingCredential: accessToken)
     }
 
     func submitExecutionAdmission(
