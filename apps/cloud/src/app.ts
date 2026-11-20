@@ -547,6 +547,7 @@ const repositoryDeclarationSchema = z.object({
   repositoryId: uuid.optional(),
   expectedRegistryRevision: z.number().int().positive().optional(),
   expectedLocationRevision: z.number().int().positive().optional(),
+  initialLocationOnly: z.literal(true).optional(),
   observedAt: z.string().datetime({ offset: true }).optional(),
 }).strict();
 const repositoryDiscoveryQuerySchema = z.object({ workspaceId: uuid, deviceId: uuid }).strict();

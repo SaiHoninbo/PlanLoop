@@ -3594,10 +3594,7 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
         expectedRegistryRevision: Int? = nil,
         expectedLocationRevision: Int? = nil,
     ) async throws -> DeviceRepositoryDeclarationResponse {
-        var request = bearerRequest(path: "v1/repositories/declarations", accessToken: accessToken)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONEncoder().encode(RepositoryDeclarationBody(
+        try await submitRepositoryDeclaration(accessToken: accessToken, input: RepositoryDeclarationBody(
             organizationId: organizationId,
             workspaceId: workspaceId,
             membershipId: membershipId,
@@ -3613,6 +3610,18 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
             expectedRegistryRevision: expectedRegistryRevision,
             expectedLocationRevision: expectedLocationRevision,
         ))
+    }
+
+    func attachInitialRepositoryLocation(accessToken: String, input: RepositoryDeclarationBody) async throws -> DeviceRepositoryDeclarationResponse {
+        guard input.initialLocationOnly == true else { throw CloudDeviceClientError.invalidResponse }
+        return try await submitRepositoryDeclaration(accessToken: accessToken, input: input)
+    }
+
+    private func submitRepositoryDeclaration(accessToken: String, input: RepositoryDeclarationBody) async throws -> DeviceRepositoryDeclarationResponse {
+        var request = bearerRequest(path: "v1/repositories/declarations", accessToken: accessToken)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(input)
         return try await execute(request, operation: .repositoryDeclaration)
     }
 
@@ -4704,7 +4713,7 @@ private struct DesktopLeaseBody: Encodable {
     let membershipId: String
 }
 
-private struct RepositoryDeclarationBody: Encodable {
+struct RepositoryDeclarationBody: Encodable {
     let organizationId: String
     let workspaceId: String
     let membershipId: String
@@ -4719,6 +4728,7 @@ private struct RepositoryDeclarationBody: Encodable {
     let repositoryId: String?
     let expectedRegistryRevision: Int?
     let expectedLocationRevision: Int?
+    var initialLocationOnly: Bool? = nil
 }
 
 struct RepositoryBindingBody: Encodable {

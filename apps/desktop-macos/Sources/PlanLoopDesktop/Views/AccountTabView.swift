@@ -6,6 +6,7 @@ struct AccountTabView: View {
     @ObservedObject var usageProjection: CodexUsageProjectionProvider
     @ObservedObject private var identityService: DesktopIdentityLifecycleService
     @ObservedObject private var tunnelService: CloudflareTunnelService
+    @State private var repositorySelectionError: String?
     let onOpenCloud: () -> Void
     let isIsolatedUIValidation: Bool
 
@@ -134,10 +135,20 @@ struct AccountTabView: View {
                         Label(identity.message, systemImage: "tray")
                             .accessibilityIdentifier("planloop.account.empty-workspace")
                         Spacer()
-                        Button("更新工作狀態") {
-                            identityService.refreshFirstWork(configuration: store.configuration)
+                        if identityService.canAttachInitialRepository {
+                            Button("繫結本機 Repo") {
+                                repositorySelectionError = nil
+                                do { try store.chooseInitialRepositoryLocation() }
+                                catch { repositorySelectionError = error.localizedDescription }
+                            }
+                            .disabled(isIsolatedUIValidation)
+                            .accessibilityIdentifier("planloop.account.attach-repo")
+                        } else {
+                            Button("更新工作狀態") {
+                                identityService.refreshFirstWork(configuration: store.configuration)
+                            }
+                            .disabled(identityService.isRegisteringFirstWorkDevice || identityService.isApprovingPendingEnrollment || isIsolatedUIValidation)
                         }
-                        .disabled(identityService.isRegisteringFirstWorkDevice || identityService.isApprovingPendingEnrollment || isIsolatedUIValidation)
                     }
                     .font(.callout)
                     .foregroundStyle(DesktopPalette.muted)
@@ -152,6 +163,11 @@ struct AccountTabView: View {
                         .foregroundStyle(DesktopPalette.muted)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("planloop.account.connection-error")
+                }
+                if let repositorySelectionError {
+                    Label(repositorySelectionError, systemImage: "exclamationmark.circle")
+                        .font(.callout)
+                        .foregroundStyle(DesktopPalette.muted)
                 }
             }
             .padding(20)

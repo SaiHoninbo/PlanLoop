@@ -2,6 +2,7 @@ import { afterAll, describe, expect, it } from "vitest";
 import { createHash, randomUUID } from "node:crypto";
 import { PrismaClient } from "@prisma/client";
 import { readAssignedRepositoryRegistry, upsertRepositoryRegistry } from "../src/repositoryRegistryPersistence.js";
+import { declareRepositoryForDevice, listDeclaredRepositories } from "../src/repoLocalAuthorityService.js";
 import { cleanupPrismaFixture, createPrismaFixture } from "./helpers/prismaFixtures.js";
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
@@ -10,6 +11,43 @@ const digest = (value: string) => createHash("sha256").update(value).digest("hex
 
 describe.skipIf(!databaseUrl)("V4 device-declaration-scoped registry readback", () => {
   afterAll(async () => { await prisma?.$disconnect(); prisma = null; });
+
+  it("serializes first-location registration and preserves the assigned repository aliases", async () => {
+    prisma = new PrismaClient({ datasources: { db: { url: databaseUrl! } } });
+    const fixture = await createPrismaFixture(prisma);
+    const deviceId = randomUUID();
+    const repositoryId = randomUUID();
+    const scope = { organizationId: fixture.organizationId, workspaceId: fixture.workspaceId };
+    const memberScope = { ...scope, membershipId: fixture.membershipId };
+    const remote = "https://example.com/initial-repository-registry";
+    try {
+      await prisma.device.create({ data: {
+        ...memberScope, id: deviceId, publicKeyPem: "initial-location-device",
+        publicKeyHash: digest(deviceId), status: "ACTIVE", desktopLeaseExpiresAt: new Date(Date.now() + 60_000),
+      } });
+      await prisma.logicalRepository.create({ data: {
+        ...scope, id: repositoryId, logicalKey: "initial-repository", displayName: "Initial Repository",
+        normalizedRemoteIdentity: remote, defaultBranch: null, status: "ACTIVE",
+      } });
+      await prisma.membershipRepositoryAssignment.create({ data: { ...memberScope, repositoryId } });
+      await prisma.repositoryAlias.createMany({ data: [
+        { ...scope, repositoryId, kind: "CANONICAL", alias: "initial-repository", normalizedAlias: "initial-repository" },
+        { ...scope, repositoryId, kind: "SYNONYM", alias: "project", normalizedAlias: "project" },
+      ] });
+      const input = {
+        ...memberScope, deviceId, repositoryId, actorUserId: fixture.userId, logicalKey: "initial-repository",
+        displayName: "Initial Repository", canonicalAlias: "initial-repository", canonicalRepoPathHash: digest("/verified-checkout"),
+        normalizedRemoteIdentity: remote, defaultBranch: "main", expectedRegistryRevision: 1, initialLocationOnly: true as const,
+      };
+      const results = await Promise.allSettled([declareRepositoryForDevice(prisma, input), declareRepositoryForDevice(prisma, input)]);
+      expect(results.map(result => result.status).sort()).toEqual(["fulfilled", "rejected"]);
+      expect(results.find(result => result.status === "rejected")).toMatchObject({ reason: { code: "REGISTRY_REVISION_MISMATCH" } });
+      await expect(listDeclaredRepositories(prisma, { ...memberScope, deviceId })).resolves.toMatchObject({
+        registryRevision: 2, repositories: [{ logicalRepositoryId: repositoryId, canonicalAlias: input.canonicalAlias,
+          synonyms: ["project"], defaultBranch: "main", canonicalRepoPathHash: input.canonicalRepoPathHash, locationRevision: 1 }],
+      });
+    } finally { await cleanupPrismaFixture(prisma, fixture); }
+  });
 
   it("ignores legacy assignment removal, requires a current lease, and rejects malformed projections", async () => {
     prisma = new PrismaClient({ datasources: { db: { url: databaseUrl! } } });

@@ -66,23 +66,51 @@ export interface DeclareRepositoryInput {
   repositoryId?: string;
   expectedRegistryRevision?: number;
   expectedLocationRevision?: number;
+  initialLocationOnly?: true;
   observedAt?: Date;
 }
 
 export async function declareRepositoryForDevice(prisma: PrismaClient, input: DeclareRepositoryInput): Promise<DeclaredRepositoryLocation> {
   const canonicalAlias = normalizeAlias(input.canonicalAlias);
-  const synonyms = (input.synonyms ?? []).map(normalizeAlias);
+  let synonyms = (input.synonyms ?? []).map(normalizeAlias);
   const aliases = [canonicalAlias, ...synonyms];
   if (new Set(aliases).size !== aliases.length) throw new CloudDomainError("REPOSITORY_ALIAS_CONFLICT", "repository aliases must be unique", 409);
   const remote = normalizeRemote(input.normalizedRemoteIdentity);
   const defaultBranch = normalizeBranch(input.defaultBranch);
   const pathHash = assertHash(input.canonicalRepoPathHash);
+  if (input.initialLocationOnly && (!input.repositoryId || input.expectedRegistryRevision === undefined ||
+      input.expectedLocationRevision !== undefined || synonyms.length !== 0)) {
+    throw new CloudDomainError("INITIAL_REPOSITORY_LOCATION_SCOPE_INVALID", "an existing repository and its registry revision are required for an initial location", 400);
+  }
   return prisma.$transaction(async tx => {
     const { workspace, device } = await lockScope(tx, input);
     if (input.expectedRegistryRevision !== undefined && input.expectedRegistryRevision !== workspace.registryRevision) throw new CloudDomainError("REGISTRY_REVISION_MISMATCH", "registry revision changed", 409);
     let repository = input.repositoryId ? await tx.logicalRepository.findUnique({ where: { id: input.repositoryId } }) : await tx.logicalRepository.findUnique({ where: { workspaceId_logicalKey: { workspaceId: input.workspaceId, logicalKey: input.logicalKey } } });
     if (repository && (repository.workspaceId !== input.workspaceId || repository.organizationId !== input.organizationId || repository.status !== "ACTIVE")) throw new CloudDomainError("REPOSITORY_BINDING_MISMATCH", "repository is outside the requested workspace", 403);
-    if (!repository) {
+    if (input.initialLocationOnly) {
+      if (!repository?.normalizedRemoteIdentity || normalizeRemote(repository.normalizedRemoteIdentity) !== remote ||
+          (repository.defaultBranch !== null && repository.defaultBranch !== defaultBranch)) {
+        throw new CloudDomainError("REPOSITORY_IDENTITY_MISMATCH", "the local checkout must match the assigned repository", 409);
+      }
+      const assignment = await tx.membershipRepositoryAssignment.findUnique({
+        where: { membershipId_repositoryId: { membershipId: input.membershipId, repositoryId: repository.id } },
+      });
+      if (!assignment || assignment.organizationId !== input.organizationId || assignment.workspaceId !== input.workspaceId) {
+        throw new CloudDomainError("REPOSITORY_ASSIGNMENT_REQUIRED", "an active assignment is required for an initial repository location", 403);
+      }
+      const storedAliases = await tx.repositoryAlias.findMany({
+        where: { workspaceId: input.workspaceId, repositoryId: repository.id },
+        orderBy: [{ kind: "asc" }, { normalizedAlias: "asc" }],
+      });
+      const canonical = storedAliases.filter(alias => alias.kind === "CANONICAL");
+      if (canonical.length !== 1 || canonical[0].normalizedAlias !== canonicalAlias || canonical[0].alias !== canonicalAlias) {
+        throw new CloudDomainError("REPOSITORY_IDENTITY_MISMATCH", "the canonical repository alias changed", 409);
+      }
+      synonyms = storedAliases.filter(alias => alias.kind === "SYNONYM").map(alias => alias.alias);
+      if (repository.normalizedRemoteIdentity !== remote || repository.defaultBranch === null) {
+        repository = await tx.logicalRepository.update({ where: { id: repository.id }, data: { normalizedRemoteIdentity: remote, defaultBranch } });
+      }
+    } else if (!repository) {
       repository = await tx.logicalRepository.create({ data: { id: randomUUID(), organizationId: input.organizationId, workspaceId: input.workspaceId, logicalKey: input.logicalKey, displayName: input.displayName, normalizedRemoteIdentity: remote, defaultBranch, status: "ACTIVE" } });
     } else if (
       (repository.normalizedRemoteIdentity && normalizeRemote(repository.normalizedRemoteIdentity) !== remote) ||
@@ -92,11 +120,13 @@ export async function declareRepositoryForDevice(prisma: PrismaClient, input: De
     } else if (repository.normalizedRemoteIdentity !== remote || !repository.defaultBranch) {
       repository = await tx.logicalRepository.update({ where: { id: repository.id }, data: { normalizedRemoteIdentity: remote, defaultBranch } });
     }
-    const existingAliases = await tx.repositoryAlias.findMany({ where: { workspaceId: input.workspaceId, normalizedAlias: { in: aliases } } });
-    if (existingAliases.some((row: any) => row.repositoryId !== repository!.id)) throw new CloudDomainError("REPOSITORY_ALIAS_CONFLICT", "repository alias is already in use", 409);
-    await tx.repositoryAlias.deleteMany({ where: { workspaceId: input.workspaceId, repositoryId: repository.id, normalizedAlias: { notIn: aliases } } });
-    await tx.repositoryAlias.upsert({ where: { workspaceId_normalizedAlias: { workspaceId: input.workspaceId, normalizedAlias: canonicalAlias } }, update: { alias: canonicalAlias, repositoryId: repository.id, organizationId: input.organizationId, kind: "CANONICAL" }, create: { id: randomUUID(), organizationId: input.organizationId, workspaceId: input.workspaceId, repositoryId: repository.id, kind: "CANONICAL", alias: canonicalAlias, normalizedAlias: canonicalAlias } });
-    for (const alias of synonyms) await tx.repositoryAlias.upsert({ where: { workspaceId_normalizedAlias: { workspaceId: input.workspaceId, normalizedAlias: alias } }, update: { alias, repositoryId: repository.id, organizationId: input.organizationId, kind: "SYNONYM" }, create: { id: randomUUID(), organizationId: input.organizationId, workspaceId: input.workspaceId, repositoryId: repository.id, kind: "SYNONYM", alias, normalizedAlias: alias } });
+    if (!input.initialLocationOnly) {
+      const existingAliases = await tx.repositoryAlias.findMany({ where: { workspaceId: input.workspaceId, normalizedAlias: { in: aliases } } });
+      if (existingAliases.some((row: any) => row.repositoryId !== repository!.id)) throw new CloudDomainError("REPOSITORY_ALIAS_CONFLICT", "repository alias is already in use", 409);
+      await tx.repositoryAlias.deleteMany({ where: { workspaceId: input.workspaceId, repositoryId: repository.id, normalizedAlias: { notIn: aliases } } });
+      await tx.repositoryAlias.upsert({ where: { workspaceId_normalizedAlias: { workspaceId: input.workspaceId, normalizedAlias: canonicalAlias } }, update: { alias: canonicalAlias, repositoryId: repository.id, organizationId: input.organizationId, kind: "CANONICAL" }, create: { id: randomUUID(), organizationId: input.organizationId, workspaceId: input.workspaceId, repositoryId: repository.id, kind: "CANONICAL", alias: canonicalAlias, normalizedAlias: canonicalAlias } });
+      for (const alias of synonyms) await tx.repositoryAlias.upsert({ where: { workspaceId_normalizedAlias: { workspaceId: input.workspaceId, normalizedAlias: alias } }, update: { alias, repositoryId: repository.id, organizationId: input.organizationId, kind: "SYNONYM" }, create: { id: randomUUID(), organizationId: input.organizationId, workspaceId: input.workspaceId, repositoryId: repository.id, kind: "SYNONYM", alias, normalizedAlias: alias } });
+    }
     const existingLocation = await tx.deviceRepositoryLocation.findUnique({ where: { deviceId_repositoryId: { deviceId: input.deviceId, repositoryId: repository.id } } });
     if (existingLocation && (existingLocation.organizationId !== input.organizationId || existingLocation.workspaceId !== input.workspaceId || existingLocation.membershipId !== input.membershipId)) {
       throw new CloudDomainError("REPOSITORY_BINDING_MISMATCH", "existing repository location is outside the requested membership scope", 403);
