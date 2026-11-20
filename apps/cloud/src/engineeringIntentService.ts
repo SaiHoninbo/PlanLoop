@@ -600,22 +600,27 @@ export async function linkEngineeringIntentGoalInTransaction(
   await assertLinkedGoalVersion(tx, head, revision, linkedGoal, contract, parsed, head.goalId === linkedGoal.id);
   const policy = contract.verificationPolicy;
   if (policy.source !== ENGINEERING_INTENT_KIND || policy.intentId !== head.id || policy.intentRevisionId !== revision.id) domain("INTENT_GOAL_PROVENANCE_INVALID", "GoalVersion provenance does not reference this Intent revision", 409);
-  // Re-linking the same Goal is a validated no-op.  This keeps the linkage
-  // operation idempotent instead of advancing head timestamps or emitting
-  // duplicate audit evidence for an already-authoritative relationship.
+  const requestedPaths = parsed.requestedPaths;
+  if (!requestedPaths?.length) domain("EXECUTION_JOB_REQUESTED_PATHS_REQUIRED", "an execution Job requires a bounded per-run requested path set", 409);
+  // Record the Goal linkage once. A retry can still create its Job after
+  // provider adoption has established the runnable binding.
   if (head.goalId !== linkedGoal.id) {
     await tx.engineeringIntent.update({ where: { id: head.id }, data: { goalId: linkedGoal.id, updatedAt: new Date() } });
     await appendAudit(tx, actorUserId, head.organizationId, head.id, "ENGINEERING_INTENT_GOAL_LINKED", { revision: head.currentRevision, revisionId: revision.id, goalId: linkedGoal.id });
   }
-  await createEngineeringExecutionJobForLinkedIntent(tx, {
-    organizationId: head.organizationId,
-    workspaceId: head.workspaceId,
-    actorMembershipId: input.actorMembershipId,
-    intentId: head.id,
-    intentRevisionId: revision.id,
-    goalId: linkedGoal.id,
-    requestedPaths: parsed.requestedPaths ?? [],
-  });
+  // The Job's repository binding is immutable. Provider adoption replaces
+  // the Genesis binding, so create the Job only after that transition.
+  if (linkedGoal.codexGoalId) {
+    await createEngineeringExecutionJobForLinkedIntent(tx, {
+      organizationId: head.organizationId,
+      workspaceId: head.workspaceId,
+      actorMembershipId: input.actorMembershipId,
+      intentId: head.id,
+      intentRevisionId: revision.id,
+      goalId: linkedGoal.id,
+      requestedPaths,
+    });
+  }
   return readbackInTransaction(tx, head.id, input);
 }
 

@@ -3,12 +3,15 @@ import type { PrismaClient } from "@prisma/client";
 import {
   canonicalProviderGoalBindingAttestationRequestBytes,
   digestProviderGoalReadback,
+  ENGINEERING_INTENT_KIND,
+  GOAL_CONTRACT_SCHEMA_VERSION_V2,
   PROVIDER_GOAL_BINDING_ATTESTATION_PROVENANCE,
   parseProviderGoalBindingAttestationRequest,
   parseProviderGoalBindingAttestationReadback,
   type ProviderGoalBindingAttestationRequest,
   type ProviderGoalBindingAttestationReadback,
 } from "@planloop/shared-contracts";
+import { linkEngineeringIntentGoalInTransaction } from "./engineeringIntentService.js";
 import { CloudDomainError } from "./errors.js";
 import { attestProviderGoalBindingInTransaction } from "./providerGoalBindingAttestationService.js";
 
@@ -950,6 +953,25 @@ async function adoptGenericOnTransaction(
   // authority invariant succeeds.
   const adoptedAuthorityBinding = successorBinding;
   const attestation = await attestProviderGoalBindingInTransaction(tx, actorUserId, providerAttestationRequest, now);
+  const policy = contractPayload?.verificationPolicy;
+  if (goalVersion.contractSchemaVersion === GOAL_CONTRACT_SCHEMA_VERSION_V2
+    && policy?.source === ENGINEERING_INTENT_KIND
+    && typeof policy.intentId === "string"
+    && policy.intentId === session.projectRef) {
+    const linkedIntent = await tx.engineeringIntent.findUnique({ where: { id: policy.intentId } });
+    if (linkedIntent?.goalId === goal.id) {
+      if (typeof policy.intentRevisionId !== "string") {
+        fail("INTENT_GOAL_PROVENANCE_INVALID", "the GoalVersion does not pin its linked Engineering Intent revision", 409);
+      }
+      await linkEngineeringIntentGoalInTransaction(tx, actorUserId, {
+        organizationId, workspaceId, actorMembershipId: membershipId, intentId: linkedIntent.id, goalId: goal.id,
+      }, { revisionId: policy.intentRevisionId });
+      const job = await tx.engineeringExecutionJob.findUnique({ where: { intentId: linkedIntent.id } });
+      if (!job || job.repositoryBindingId !== successorBinding.id || job.targetDeviceId !== deviceId) {
+        fail("EXECUTION_JOB_IDENTITY_CONFLICT", "the Engineering Intent Job does not match the adopted repository binding and device", 409);
+      }
+    }
+  }
   await tx.auditEvent.create({
     data: {
       organizationId,

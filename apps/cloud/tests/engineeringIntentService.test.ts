@@ -102,6 +102,7 @@ function store() {
 }
 
 function seedExecutionTarget(prisma: any, intentId: string, goalId: string, goalVersionId: string): void {
+  prisma.state.goals.get(goalId).codexGoalId = `provider-${goalId}`;
   const sessionId = randomUUID();
   const repositoryBindingId = randomUUID();
   const session = {

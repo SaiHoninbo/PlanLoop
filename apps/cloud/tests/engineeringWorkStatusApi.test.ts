@@ -430,7 +430,7 @@ describe("Engineering Work Status read-only API", () => {
       contractDigest: createHash("sha256").update(canonicalGoalVersionBytes(goalContract, GOAL_CONTRACT_SCHEMA_VERSION_V2)).digest("hex"),
       contractSchemaVersion: GOAL_CONTRACT_SCHEMA_VERSION_V2,
     };
-    persistenceStore.state.goals.set(goalId, { id: goalId, organizationId, workspaceId, status: "ACTIVE" });
+    persistenceStore.state.goals.set(goalId, { id: goalId, organizationId, workspaceId, status: "ACTIVE", codexGoalId: activeSession!.activeGoalRef });
     persistenceStore.state.goalVersions.set(goalVersionId, goalVersion);
     const repositoryBinding = {
       id: repositoryBindingId,

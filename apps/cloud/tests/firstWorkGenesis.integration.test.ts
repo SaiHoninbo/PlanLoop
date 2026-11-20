@@ -1,0 +1,208 @@
+import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
+import { describe, expect, it } from "vitest";
+import {
+  CANDIDATE_INTEGRITY_VERIFIER_V1,
+  PROVIDER_GOAL_BINDING_ATTESTATION_PATH,
+  canonicalProviderGoalBindingAttestationRequestBytes,
+  digestProviderGoalReadback,
+  engineeringIntentDigest,
+  engineeringIntentToGoalContractPayloadV2,
+  parseAuthoritativeGoalRepoBindingReadbackV2,
+  parseEngineeringIntent,
+  parseEngineeringIntentV2,
+  parseGoalContractPayloadV2,
+  projectGoalV2ExecutableVerification,
+} from "@planloop/shared-contracts";
+import { buildCloudApp } from "../src/app.js";
+import { canonicalGenesisDeviceProofBytes, type GenesisAdmissionRequest } from "../src/genesisService.js";
+import { InMemoryProviderCandidateStore } from "../src/providerBinding.js";
+import { PrismaControlPlaneStore } from "../src/stores/prismaControlPlaneStore.js";
+import { PrismaDesktopConcurrencyStore } from "../src/stores/prismaDesktopConcurrencyStore.js";
+import { PrismaDeviceStore } from "../src/stores/prismaDeviceStore.js";
+import { freshPrismaTestDatabase } from "./helpers/freshPrismaTestDatabase.js";
+import { createNativeApiTestRuntime, issueNativeApiTestBearer } from "./helpers/nativeApiAuthFixture.js";
+import { createPrismaFixture } from "./helpers/prismaFixtures.js";
+
+const databaseUrl = process.env.TEST_DATABASE_URL;
+const sha256 = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex");
+
+describe.skipIf(!databaseUrl)("first work through the Cloud API and PostgreSQL", () => {
+  it("binds the confirmed PM revision once and lets its Desktop claim the exact job", async () => {
+    const prisma = await freshPrismaTestDatabase(databaseUrl!);
+    const identity = await createPrismaFixture(prisma);
+    const { organizationId, workspaceId, userId, membershipId } = identity;
+    const scope = { organizationId, workspaceId, membershipId };
+    const deviceId = randomUUID();
+    const keys = generateKeyPairSync("ed25519");
+    const intentId = `local-first-work-${randomUUID()}`;
+    const intentScope = { organizationId, workspaceId };
+    const bearer = await issueNativeApiTestBearer(organizationId, userId, { membershipId });
+    const cloud = buildCloudApp({
+      providerStore: new InMemoryProviderCandidateStore([]),
+      deviceStore: new PrismaDeviceStore(prisma),
+      controlPlaneStore: new PrismaControlPlaneStore(prisma),
+      desktopConcurrencyStore: new PrismaDesktopConcurrencyStore(prisma),
+      repoLocalAuthorityPrisma: prisma,
+      goalBindingPrisma: prisma,
+      engineeringIntentPrisma: prisma,
+      cloudAdministrationPrisma: prisma,
+      nativeHumanAuth: createNativeApiTestRuntime(organizationId, { userId, membershipId }),
+      resolveMembership: async (identity, candidateWorkspaceId) => ({
+        membershipActive: identity.organizationId === organizationId && candidateWorkspaceId === workspaceId,
+        membershipId,
+        userId,
+        role: "workspace_owner",
+      }),
+    });
+    const headers = { authorization: `Bearer ${bearer}` };
+    const post = async <T>(url: string, payload: object, status = 201, method: "POST" | "PUT" = "POST"): Promise<T> => {
+      const response = await cloud.inject({ method, url, headers, payload });
+      expect(response.statusCode, `${method} ${url}: ${response.body}`).toBe(status);
+      return response.json<T>();
+    };
+    const bootstrap = async () => {
+      const response = await cloud.inject({ method: "GET", url: `/v1/pm/bootstrap?intentId=${intentId}&workspaceId=${workspaceId}`, headers });
+      expect(response.statusCode, response.body).toBe(200);
+      return response.json();
+    };
+
+    try {
+      await prisma.device.create({ data: {
+        ...scope,
+        id: deviceId,
+        publicKeyPem: keys.publicKey.export({ type: "spki", format: "pem" }).toString(),
+        publicKeyHash: sha256(deviceId),
+        status: "ACTIVE",
+      } });
+      const requestedPaths = ["components/planloop-mcp/src/pm/engineeringIntentMcp.ts"];
+      const draft = parseEngineeringIntent({
+        kind: "planloop.engineering-intent", version: 1, intentId, state: "INTENT_DRAFT",
+        originalHumanIntentReference: `fixture-${intentId}`, problem: "Connect the first authored work to its approved Goal.",
+        desiredOutcome: "A single Desktop receives one job for the approved revision.",
+        currentReality: "The local integration workspace starts with no Goals.",
+        targetCapability: "Desktop first work", engineeringDelta: "Exercise the scoped handoff.",
+        nonGoals: [], assumptions: [], unresolvedMaterialDecisions: [], engineeringQuestions: [],
+        acceptance: [], revisionIdentity: { revisionId: `${intentId}-1`, revisionNumber: 1, reason: "HUMAN_REQUIREMENT_CHANGED" },
+      });
+      await post("/v1/engineering-intents", { ...intentScope, payload: draft, payloadDigest: engineeringIntentDigest(draft) });
+      expect(await bootstrap()).toMatchObject({ intent: { id: intentId, revision: 1, state: "INTENT_DRAFT" }, goal: { id: null }, authority: { executionAuthorized: false } });
+      const ready = parseEngineeringIntentV2({
+        ...draft, version: 2, state: "INTENT_READY", requestedPaths,
+        semanticRequirements: [{
+          semanticId: "exact-work", statement: "Preserve the same workspace and target device.",
+          semanticClass: "INVARIANT", closureBlocking: false,
+        }],
+        candidateIntegrityCriterionId: "candidate",
+        acceptance: [{
+          criterionId: "candidate", description: "Verify the pinned candidate content.",
+          required: true, verification: {
+            ...CANDIDATE_INTEGRITY_VERIFIER_V1, typedParameters: { timeoutMs: 60_000 },
+            expectedResult: { status: "PASS" }, freeFormCommand: false,
+          },
+        }],
+        revisionIdentity: { revisionId: `${intentId}-2`, revisionNumber: 2, reason: "VERIFICATION_GAP" },
+      });
+      await post(`/v1/engineering-intents/${intentId}/revisions`, {
+        ...intentScope, expectedCurrentRevision: 1, payload: ready, payloadDigest: engineeringIntentDigest(ready),
+      });
+      expect(await bootstrap()).toMatchObject({ intent: { revision: 2, state: "INTENT_READY" }, goal: { id: null } });
+      await post(`/v1/devices/${deviceId}/desktop-lease`, scope);
+      const remote = "https://example.test/first-work";
+      const pathHash = sha256("local integration checkout");
+      const declared = await post<{ logicalRepositoryId: string; locationRevision: number; registryRevision: number; deviceRepositoryLocationId: string; deviceRepositoryObservedAt: string }>(
+        "/v1/repositories/declarations", {
+          ...scope, deviceId, logicalKey: "first-work", canonicalAlias: "first-work", displayName: "First work",
+          normalizedRemoteIdentity: remote, defaultBranch: "main", canonicalRepoPathHash: pathHash,
+        },
+      );
+      const repositoryId = declared.logicalRepositoryId;
+      await post(`/v1/admin/workspaces/${workspaceId}/members/${membershipId}/repositories/${repositoryId}`, { assigned: true }, 200, "PUT");
+      const session = await post<{ sessionId: string; authorityRevision: number }>("/v1/control-sessions", { workspaceId, deviceId, projectRef: intentId });
+      const binding = await post<{ authorityRevision: number }>("/v1/repositories/bind", {
+        ...scope, deviceId, sessionId: session.sessionId, repositoryId, expectedAuthorityRevision: session.authorityRevision,
+        expectedLocationRevision: declared.locationRevision, expectedRegistryRevision: declared.registryRevision,
+      });
+      const requestFor = (intent: typeof ready): GenesisAdmissionRequest => {
+        const unsigned: GenesisAdmissionRequest = {
+          ...scope, repositoryId, sessionId: session.sessionId, deviceId, operationId: randomUUID(),
+          goalRef: intentId, goalContractSchemaVersion: 2, goalContractPayload: engineeringIntentToGoalContractPayloadV2(intent),
+          linkReadyIntent: true, expectedAuthorityRevision: binding.authorityRevision,
+          canonicalRemoteIdentity: remote, branch: "main", inheritedHead: "a".repeat(40), inheritedStatusDigest: sha256("status"),
+          deviceRepositoryLocationId: declared.deviceRepositoryLocationId, deviceRepositoryLocationRevision: declared.locationRevision,
+          deviceRepositoryPathDigest: pathHash, deviceRepositoryObservedAt: declared.deviceRepositoryObservedAt,
+          proofRequestId: randomUUID(), proofNonce: randomUUID(), proofIssuedAt: new Date().toISOString(), deviceProofDigest: sha256("placeholder"),
+        };
+        const proof = canonicalGenesisDeviceProofBytes(unsigned);
+        return { ...unsigned, deviceProofDigest: sha256(proof), deviceKeySignature: sign(null, Buffer.from(proof), keys.privateKey).toString("base64url") };
+      };
+      const stale = { ...ready, revisionIdentity: { ...ready.revisionIdentity, revisionId: `${intentId}-stale` } };
+      await expect(post("/v1/genesis", requestFor(stale), 409)).resolves.toEqual({ error: "INTENT_REVISION_CONFLICT" });
+      await expect(prisma.goal.count({ where: { workspaceId } })).resolves.toBe(0);
+      await expect(prisma.engineeringExecutionJob.count({ where: { intentId } })).resolves.toBe(0);
+      await expect(prisma.controlSession.findUniqueOrThrow({ where: { id: session.sessionId } })).resolves.toMatchObject({
+        authorityRevision: binding.authorityRevision, currentGoalRepoBindingId: null, activeGoalRef: null,
+      });
+      const signed = requestFor(ready);
+      const admitted = await post<{ genesisId: string; goalId: string; goalVersionId: string; goalRepoBindingId: string; authorityRevision: number }>("/v1/genesis", signed);
+      await expect(post("/v1/genesis", signed, 200)).resolves.toMatchObject({
+        created: false,
+        genesisId: admitted.genesisId,
+        goalId: admitted.goalId,
+        goalVersionId: admitted.goalVersionId,
+        goalRepoBindingId: admitted.goalRepoBindingId,
+      });
+      expect(await bootstrap()).toMatchObject({ intent: { revision: 2, state: "INTENT_READY" }, goal: { id: admitted.goalId }, authority: { executionAuthorized: false } });
+      await expect(prisma.engineeringExecutionJob.count({ where: { intentId } })).resolves.toBe(0);
+      await expect(post("/v1/engineering-execution-jobs/claim", { workspaceId, sessionId: session.sessionId, deviceId }, 200)).resolves.toEqual({ job: null });
+      const capabilityPath = `/v1/control-sessions/${session.sessionId}/capabilities`;
+      await expect(post(capabilityPath, { ttlSeconds: 120 }, 409)).resolves.toEqual({ error: "FRESH_PROVIDER_ACTIVE_READBACK_REQUIRED" });
+      const stored = await prisma.goalVersion.findUniqueOrThrow({ where: { id: admitted.goalVersionId } });
+      const inspection = await prisma.goalRepoBinding.findUniqueOrThrow({ where: { id: admitted.goalRepoBindingId } });
+      while (Date.now() <= inspection.boundAt.getTime() + 5) await new Promise(resolve => setTimeout(resolve, 5));
+      const observedAt = new Date().toISOString();
+      const observed = {
+        providerGoalId: `local-provider-${randomUUID()}`, providerThreadId: `local-thread-${randomUUID()}`,
+        objective: parseGoalContractPayloadV2(stored.contractPayload).objective, observedState: "ACTIVE" as const, observedAt,
+      };
+      const proof = {
+        attestationRequestVersion: 1 as const, workspaceId, sessionId: session.sessionId, deviceId, requestId: randomUUID(),
+        issuedAt: new Date().toISOString(), nonce: randomUUID(), httpMethod: "POST" as const, requestPath: PROVIDER_GOAL_BINDING_ATTESTATION_PATH,
+        providerReadback: { ...observed, providerEvidenceDigest: digestProviderGoalReadback(observed) },
+      };
+      const adoptionRequest = {
+        ...scope, goalId: admitted.goalId, goalVersionId: admitted.goalVersionId, goalVersion: stored.version,
+        goalRepoBindingId: admitted.goalRepoBindingId, providerGoalId: observed.providerGoalId, providerThreadId: observed.providerThreadId,
+        sessionId: session.sessionId, deviceId, repositoryId, expectedAuthorityRevision: admitted.authorityRevision,
+        canonicalRemoteIdentity: remote, branch: signed.branch, inheritedHead: signed.inheritedHead, inheritedStatusDigest: signed.inheritedStatusDigest,
+        goalContractDigest: stored.contractDigest, providerAttestationRequest: {
+          ...proof, deviceKeySignature: sign(null, Buffer.from(canonicalProviderGoalBindingAttestationRequestBytes(proof)), keys.privateKey).toString("base64url"),
+        },
+      };
+      const adopted = await post<{ goalRepoBindingId: string }>("/v1/provider-goals/adoption", adoptionRequest);
+      expect(adopted.goalRepoBindingId).not.toBe(admitted.goalRepoBindingId);
+      await expect(post("/v1/provider-goals/adoption", adoptionRequest)).resolves.toMatchObject({ goalRepoBindingId: adopted.goalRepoBindingId });
+      await expect(prisma.engineeringExecutionJob.count({ where: { intentId, repositoryBindingId: adopted.goalRepoBindingId } })).resolves.toBe(1);
+      const capability = await post<{ token: string }>(capabilityPath, { ttlSeconds: 120 });
+      const bindingPath = `/v1/control-capabilities/goal-repo-bindings/current/${session.sessionId}`;
+      const readBinding = (query: string) => cloud.inject({ method: "GET", url: bindingPath + query, headers: { authorization: `Bearer ${capability.token}` } });
+      const liveBinding = await readBinding("?readbackVersion=2");
+      expect(liveBinding.statusCode, liveBinding.body).toBe(200);
+      expect(parseAuthoritativeGoalRepoBindingReadbackV2(liveBinding.json())).toMatchObject({
+        goal: { goalId: admitted.goalId, codexGoalId: observed.providerGoalId },
+        binding: { bindingId: adopted.goalRepoBindingId, legacyActiveGoalRef: observed.providerGoalId, repositoryId },
+      });
+      expect((await readBinding(`?readbackVersion=2&codexGoalId=${intentId}`)).statusCode).toBe(409);
+      expect(projectGoalV2ExecutableVerification(parseGoalContractPayloadV2(stored.contractPayload))?.proofObligationBindings)
+        .toEqual([{ obligationId: "candidate:proof", claimId: "candidate", semanticScope: "CANDIDATE_INTEGRITY_V1" }]);
+      const claim = await post<{ job: { jobId: string } }>("/v1/engineering-execution-jobs/claim", { workspaceId, sessionId: session.sessionId, deviceId }, 200);
+      expect(claim.job).toMatchObject({
+        intentId, intentRevisionId: ready.revisionIdentity.revisionId, goalId: admitted.goalId,
+        goalVersionId: admitted.goalVersionId, repositoryBindingId: adopted.goalRepoBindingId, deviceId, requestedPaths, status: "CLAIMED",
+      });
+      await expect(prisma.engineeringExecutionJob.count({ where: { intentId } })).resolves.toBe(1);
+    } finally {
+      await cloud.close();
+      await prisma.$disconnect();
+    }
+  }, 30_000);
+});

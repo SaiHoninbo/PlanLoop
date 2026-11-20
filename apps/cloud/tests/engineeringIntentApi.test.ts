@@ -412,7 +412,7 @@ describe("Engineering Intent Cloud API", () => {
     const actorBindingId = "12121212-1212-4212-8212-121212121212";
     const otherBindingId = "13131313-1313-4313-8313-131313131313";
     const repositoryId = "14141414-1414-4414-8414-141414141414";
-    persistenceStore.state.goals.set(goalId, { id: goalId, organizationId, workspaceId });
+    persistenceStore.state.goals.set(goalId, { id: goalId, organizationId, workspaceId, codexGoalId: "actor-provider-goal" });
     const contract = engineeringIntentToGoalContractPayloadV2(readyIntent as any);
     persistenceStore.state.goalVersions.set(goalVersionId, {
       id: goalVersionId,

@@ -152,7 +152,7 @@ describe("Genesis request contract", () => {
     expect(result.authorityRevision).toBe(2);
   });
 
-  it("links the current confirmed Intent and queues its single Job atomically", async () => {
+  it("links the current confirmed Intent without issuing a Job on the pre-adoption binding", async () => {
     const { input, actorUserId, devicePublicKeyPem, devicePrivateKey } = zeroToOneRequest();
     const intent = parseEngineeringIntent({
       kind: "planloop.engineering-intent", version: 1, intentId: "existing-work", state: "INTENT_READY",
@@ -175,13 +175,10 @@ describe("Genesis request contract", () => {
     expect(stale.state.guards).toHaveLength(0);
 
     const prisma = zeroToOnePrisma(actorUserId, linked, devicePublicKeyPem, intent);
-    const result = await admitGenesis(prisma, actorUserId, linked);
-    expect(prisma.state.jobs).toEqual([expect.objectContaining({
-      intentId: intent.intentId, intentRevisionId: intent.revisionIdentity.revisionId, goalId: result.goalId,
-      goalVersionId: result.goalVersionId, repositoryBindingId: result.goalRepoBindingId, targetDeviceId: input.deviceId, status: "PENDING",
-    })]);
+    await expect(admitGenesis(prisma, actorUserId, linked)).resolves.toMatchObject({ created: true });
+    expect(prisma.state.jobs).toHaveLength(0);
     expect((await admitGenesis(prisma, actorUserId, linked)).created).toBe(false);
-    expect(prisma.state.jobs).toHaveLength(1);
+    expect(prisma.state.jobs).toHaveLength(0);
   });
 
   it("returns an exact replay and rejects a conflicting replay/duplicate active Genesis", async () => {
