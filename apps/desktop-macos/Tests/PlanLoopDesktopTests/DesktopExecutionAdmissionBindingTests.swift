@@ -203,6 +203,21 @@ struct DesktopExecutionAdmissionBindingTests {
             successorRootIntentId: nil,
         )
 
+        let receipt = try Self.admissionReadback(
+            now: now, leaseRepositoryBindingId: job.repositoryBindingId, leaseOwnerId: job.deviceId,
+            engineeringExecutionJobId: job.jobId,
+        )
+        let firstOwner = try #require(DesktopCompanionOwnerBinding(authority: authority, admitted: receipt, job: job, now: now))
+        #expect(firstOwner.writerLeaseId == receipt.writerLease.leaseId)
+        #expect(firstOwner.writerEpoch == receipt.writerLease.epoch)
+        #expect(firstOwner.writerFencingToken == receipt.writerLease.fencingToken)
+        #expect(DesktopExecutionAdmissionBinding(ownerBinding: firstOwner, readback: receipt, now: now) != nil)
+        let wrongReceipt = try Self.admissionReadback(
+            now: now, leaseRepositoryBindingId: job.repositoryBindingId, leaseOwnerId: "other-device",
+            engineeringExecutionJobId: job.jobId,
+        )
+        #expect(DesktopCompanionOwnerBinding(authority: authority, admitted: wrongReceipt, job: job, now: now) == nil)
+
         #expect(DesktopAutomaticExecutionDispatchPolicy.matches(
             job: job,
             ownerBinding: owner,

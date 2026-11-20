@@ -177,6 +177,7 @@ final class DesktopStore: ObservableObject {
     private var pendingCompanionExecutionAdmission: DesktopExecutionAdmissionBinding?
     private var automaticExecutionDispatchInProgress = false
     private var automaticExecutionJobId: String?
+    private var automaticClaimedJob: EngineeringExecutionJobClaim?
     private var automaticExecutionRequestedPaths: [String]?
     private var automaticExecutionRetryHold = DesktopAutomaticExecutionRetryHold()
     private var automaticallyDispatchedExecutionJobIds = Set<String>()
@@ -947,6 +948,7 @@ final class DesktopStore: ObservableObject {
                             observeGoal: { try await runtime.observeCodexGoal($0) },
                         )
                         self.notice = "Codex Goal 已取得 Cloud 授權，工作已加入工程佇列。"
+                        self.refreshEngineeringWorkStatus()
                         self.scheduleAutomaticExecutionJobPoll()
                     } else {
                         let response = try await lifecycle.admitInitialGenesis(intent: pending.intent, repositoryRoot: freshRoot)
@@ -1460,9 +1462,10 @@ final class DesktopStore: ObservableObject {
             executionAdmissionStatus = "已重送同一份 Cloud lease，等待 Companion 確認；沒有建立新執行 Run。"
             return true
         }
+        let existingOwner = activeCompanionOwnerBinding
         guard !isRequestingExecutionAdmission,
-              let ownerBinding = activeCompanionOwnerBinding,
-              ownerBinding.expiresAt > Date(),
+              let authority = identityLifecycleService.currentAuthority,
+              existingOwner.map({ $0.expiresAt > Date() }) ?? (automatic && suppliedJob != nil),
               runtimeService.isCompanionRunning,
               acceptedExecutionAdmission == nil else {
             executionAdmissionStatus = "需要有效的 Cloud owner binding 與執行中的 Companion；未送出准入請求。"
@@ -1484,10 +1487,8 @@ final class DesktopStore: ObservableObject {
                 guard let claimedJob,
                       claimedJob.jobId == automaticExecutionJobId,
                       claimedJob.requestedPaths == automaticExecutionRequestedPaths,
-                      let authority = identityLifecycleService.currentAuthority,
                       DesktopAutomaticExecutionDispatchPolicy.matches(
                         job: claimedJob,
-                        ownerBinding: ownerBinding,
                         authority: authority,
                         intentId: configuration.projectRef,
                       ) else {
@@ -1497,13 +1498,13 @@ final class DesktopStore: ObservableObject {
             }
             let before = try currentFreshExecutionAdmissionObservation()
             let admissionReceipt = try await identityLifecycleService.admitCurrentExecution(
-                for: ownerBinding,
+                for: existingOwner,
                 localObservation: before,
                 claimedJob: claimedJob,
             )
             let readback = admissionReceipt.cloudReadback
             let after = try currentFreshExecutionAdmissionObservation()
-            guard activeCompanionOwnerBinding == ownerBinding,
+            guard identityLifecycleService.currentAuthority == authority,
                   runtimeService.isCompanionRunning,
                   claimedJob == nil || readback.engineeringExecutionJobId == claimedJob?.jobId,
                   before.root.path == after.root.path,
@@ -1515,7 +1516,19 @@ final class DesktopStore: ObservableObject {
                   let afterHead = after.currentHead,
                   beforeHead.caseInsensitiveCompare(afterHead) == .orderedSame,
                   before.currentStatusDigest == after.currentStatusDigest,
-                  readback.writerLease.expectedHead.caseInsensitiveCompare(afterHead) == .orderedSame,
+                  readback.writerLease.expectedHead.caseInsensitiveCompare(afterHead) == .orderedSame else {
+                executionAdmissionStatus = "准入結果回來時 Repo、Cloud authority 或 Companion 已改變；權限沒有送入子程序。"
+                return false
+            }
+            let ownerBinding = existingOwner ?? activeCompanionOwnerBinding ?? claimedJob.flatMap {
+                DesktopCompanionOwnerBinding(authority: authority, admitted: readback, job: $0)
+            }
+            guard let ownerBinding,
+                  existingOwner != nil || (
+                    ownerBinding.writerLeaseId == readback.writerLease.leaseId &&
+                    ownerBinding.writerEpoch == readback.writerLease.epoch &&
+                    ownerBinding.writerFencingToken == readback.writerLease.fencingToken
+                  ),
                   let binding = DesktopExecutionAdmissionBinding(
                     ownerBinding: ownerBinding,
                     readback: readback,
@@ -1526,6 +1539,9 @@ final class DesktopStore: ObservableObject {
                 return false
             }
 
+            if existingOwner == nil && activeCompanionOwnerBinding == nil {
+                recordCompanionOwnerBindingDelivery(ownerBinding, succeeded: runtimeService.bindCompanionOwner(ownerBinding))
+            }
             guard activeCompanionOwnerBinding == ownerBinding,
                   !automatic || binding.engineeringExecutionJobId == claimedJob?.jobId else {
                 executionAdmissionStatus = "Cloud admission 未沿用同一個 Execution Job identity；fail closed。"
@@ -1533,14 +1549,13 @@ final class DesktopStore: ObservableObject {
             }
             pendingCompanionExecutionAdmission = binding
             guard runtimeService.bindCompanionExecutionAdmission(binding) else {
-                pendingCompanionExecutionAdmission = nil
-                executionAdmissionStatus = "Companion 無法接收本次 Cloud lease；未確認執行准入交接。"
+                executionAdmissionStatus = "Companion 尚未確認收到 Cloud lease，會重送同一份准入。"
                 return false
             }
             executionAdmissionStatus = "Cloud 已簽發本次 lease；等待 construction-only Companion 嚴格解析獨立 execution.admission.binding。"
             return true
         } catch {
-            if !automatic || !holdAutomaticExecutionForAmbiguousLease(error, ownerBinding: ownerBinding) {
+            if !automatic || !holdAutomaticExecutionForAmbiguousLease(error, authority: authority) {
                 executionAdmissionStatus = "執行准入 fail closed；沒有把權限送給 Companion。"
             }
             return false
@@ -2795,9 +2810,8 @@ final class DesktopStore: ObservableObject {
             return
         }
 
-        guard let ownerBinding = activeCompanionOwnerBinding,
-              ownerBinding.expiresAt > Date(),
-              runtimeService.isCompanionRunning,
+        let ownerBinding = activeCompanionOwnerBinding
+        guard runtimeService.isCompanionRunning,
               !isRequestingExecutionAdmission,
               !isResolvingTrustedExecutionIntent,
               !isExecutingTrustedDirective,
@@ -2807,27 +2821,36 @@ final class DesktopStore: ObservableObject {
               !(writerLeaseCustodyReadback?.resolutionStatus == .active
                     && writerLeaseCustodyReadback?.writerAuthority == .active),
               let authority = identityLifecycleService.currentAuthority,
-              DesktopAutomaticExecutionDispatchPolicy.matchesAuthority(
-                authority,
-                ownerBinding: ownerBinding,
-                intentId: configuration.projectRef,
-              ) else { return }
+              authority.repositoryId != nil, authority.goalId != nil, authority.goalVersionId != nil, authority.goalRepoBindingId != nil,
+              authority.projectRef == configuration.projectRef else { return }
+        if let ownerBinding {
+            guard ownerBinding.expiresAt > Date(),
+                  DesktopAutomaticExecutionDispatchPolicy.matchesAuthority(authority, ownerBinding: ownerBinding, intentId: configuration.projectRef) else { return }
+        }
 
         do {
-            guard let job = try await identityLifecycleService.claimPendingEngineeringExecutionJob(),
+            let claimed: EngineeringExecutionJobClaim?
+            if let retained = automaticClaimedJob {
+                claimed = retained
+            } else {
+                claimed = try await identityLifecycleService.claimPendingEngineeringExecutionJob()
+            }
+            guard let job = claimed,
                   DesktopAutomaticExecutionDispatchPolicy.matches(
                     job: job,
-                    ownerBinding: ownerBinding,
                     authority: authority,
                     intentId: configuration.projectRef,
                   ),
                   !automaticallyDispatchedExecutionJobIds.contains(job.jobId),
+                  identityLifecycleService.currentAuthority == authority,
                   activeCompanionOwnerBinding == ownerBinding,
                   runtimeService.isCompanionRunning else { return }
 
+            automaticClaimedJob = job
             automaticExecutionJobId = job.jobId
             automaticExecutionRequestedPaths = job.requestedPaths
             let admissionWasSent = await requestExecutionAdmission(claimedJob: job, automatic: true)
+            if admissionWasSent { automaticClaimedJob = nil }
             if !admissionWasSent, pendingCompanionExecutionAdmission == nil {
                 automaticExecutionJobId = nil
                 automaticExecutionRequestedPaths = nil
@@ -2835,19 +2858,15 @@ final class DesktopStore: ObservableObject {
         } catch {
             automaticExecutionJobId = nil
             automaticExecutionRequestedPaths = nil
-            _ = holdAutomaticExecutionForAmbiguousLease(error, ownerBinding: ownerBinding)
+            _ = holdAutomaticExecutionForAmbiguousLease(error, authority: authority)
         }
     }
 
     private func holdAutomaticExecutionForAmbiguousLease(
         _ error: Error,
-        ownerBinding: DesktopCompanionOwnerBinding,
+        authority: DesktopIdentityAuthority,
     ) -> Bool {
-        guard let authority = identityLifecycleService.currentAuthority,
-              authority.organizationId == ownerBinding.organizationId,
-              authority.workspaceId == ownerBinding.workspaceId,
-              authority.deviceId == ownerBinding.deviceId,
-              authority.sessionId == ownerBinding.sessionId,
+        guard identityLifecycleService.currentAuthority == authority,
               automaticExecutionRetryHold.record(error, for: authority) else { return false }
         executionAdmissionStatus = "Cloud WriterLease 歷史事件順序不明；此工作階段已停止自動領取與准入，需先查明資料。"
         return true
@@ -2877,6 +2896,8 @@ final class DesktopStore: ObservableObject {
         guard let expiry = Self.parseExecutionAdmissionExpiry(expiryText),
               expiry > Date() else { return }
         pendingCompanionExecutionAdmission = nil
+        identityLifecycleService.confirmExecutionAdmissionDelivery(requestId: binding.requestId)
+        automaticClaimedJob = nil
         acceptedExecutionAdmission = binding
         scheduleExecutionAdmissionExpiry(for: binding, at: expiry)
         executionAdmissionStatus = "Bundled Companion 已嚴格解析並保留本次 Cloud lease；child 仍是 construction-only，Codex／directive 尚未啟動。"
@@ -3026,6 +3047,7 @@ final class DesktopStore: ObservableObject {
         acceptedExecutionAdmission = nil
         automaticExecutionJobId = nil
         automaticExecutionRequestedPaths = nil
+        automaticClaimedJob = nil
         executionAdmissionStatus = "Owner binding 或 Companion 已停止；執行准入已清除。"
         writerLeaseCustodyReadback = nil
         if clearPendingBinding { pendingCompanionOwnerBinding = nil }

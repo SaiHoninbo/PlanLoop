@@ -2698,8 +2698,8 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(cloud.managedTransportBootstrapRequestCount == 1)
     }
 
-    @Test
-    func successorAdmissionUsesChildIntentAfterCheckingRootReadback() async throws {
+    @Test(arguments: [true, false])
+    func successorAdmissionUsesChildIntentAfterCheckingRootReadback(hasOwner: Bool) async throws {
         let cloud = MockLifecycleCloudWithExecutionJobs()
         let (service, rootURL) = try await startGenesisAuthorizedLifecycle(cloud: cloud, includeFilesystemIdentity: true)
         defer {
@@ -2741,9 +2741,16 @@ struct DesktopIdentityLifecycleServiceTests {
         ))
         #expect(binding.root.filesystemDeviceId != nil)
         #expect(binding.root.filesystemInode != nil)
+        let existingOwner = hasOwner ? owner : nil
+        if !hasOwner {
+            await #expect(throws: DesktopIdentityLifecycleError.self) {
+                _ = try await service.admitCurrentExecution(for: nil, localObservation: observation)
+            }
+            #expect(cloud.preparedAdmissionIntentIds.isEmpty)
+        }
 
         await #expect(throws: MockAdmissionError.self) {
-            _ = try await service.admitCurrentExecution(for: owner, localObservation: observation, claimedJob: job)
+            _ = try await service.admitCurrentExecution(for: existingOwner, localObservation: observation, claimedJob: job)
         }
         #expect(cloud.lastEngineeringWorkStatusBranch == "main")
         #expect(cloud.preparedAdmissionIntentIds == ["successor-intent"])
@@ -2751,7 +2758,7 @@ struct DesktopIdentityLifecycleServiceTests {
         cloud.allowAdmissionPrepare = true
         for _ in 0..<2 {
             await #expect(throws: URLError.self) {
-                _ = try await service.admitCurrentExecution(for: owner, localObservation: observation, claimedJob: job)
+                _ = try await service.admitCurrentExecution(for: existingOwner, localObservation: observation, claimedJob: job)
             }
         }
         #expect(cloud.preparedAdmissionIntentIds == ["successor-intent", "successor-intent"])
@@ -2774,11 +2781,11 @@ struct DesktopIdentityLifecycleServiceTests {
             successorRootIntentId: authority.projectRef,
         )
         await #expect(throws: DesktopIdentityLifecycleError.self) {
-            _ = try await service.admitCurrentExecution(for: owner, localObservation: observation, claimedJob: differentJob)
+            _ = try await service.admitCurrentExecution(for: existingOwner, localObservation: observation, claimedJob: differentJob)
         }
         #expect(cloud.submittedAdmissionBodies.count == 2)
         await #expect(throws: URLError.self) {
-            _ = try await service.admitCurrentExecution(for: owner, localObservation: observation, claimedJob: job)
+            _ = try await service.admitCurrentExecution(for: existingOwner, localObservation: observation, claimedJob: job)
         }
         #expect(cloud.preparedAdmissionIntentIds == ["successor-intent", "successor-intent"])
         #expect(cloud.submittedAdmissionBodies == Array(repeating: Data("successor-intent".utf8), count: 3))

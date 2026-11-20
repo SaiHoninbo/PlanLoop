@@ -853,22 +853,10 @@ final class DesktopIdentityLifecycleService: ObservableObject {
     /// current Goal/Repo observation; its `executionAuthority` field is never
     /// treated as admission authority.
     func admitCurrentExecution(
-        for ownerBinding: DesktopCompanionOwnerBinding,
+        for ownerBinding: DesktopCompanionOwnerBinding?,
         localObservation: EngineeringRepositoryObservation,
         claimedJob: EngineeringExecutionJobClaim? = nil,
     ) async throws -> DesktopExecutionAdmissionReceipt {
-        func ownerMatches(_ authority: DesktopIdentityAuthority) -> Bool {
-            authority.deviceId == ownerBinding.deviceId
-                && authority.sessionId == ownerBinding.sessionId
-                && authority.organizationId == ownerBinding.organizationId
-                && authority.workspaceId == ownerBinding.workspaceId
-                && authority.authorityRevision == ownerBinding.authorityRevision
-                && (authority.repositoryId == nil || authority.repositoryId == ownerBinding.repositoryId)
-                && (authority.goalId == nil || authority.goalId == ownerBinding.goalId)
-                && (authority.goalVersionId == nil || authority.goalVersionId == ownerBinding.goalVersionId)
-                && (authority.goalRepoBindingId == nil || authority.goalRepoBindingId == ownerBinding.goalRepoBindingId)
-        }
-
         guard localObservation.status == .fresh,
               let currentBranch = localObservation.currentBranch,
               let currentHead = localObservation.currentHead,
@@ -876,34 +864,50 @@ final class DesktopIdentityLifecycleService: ObservableObject {
               currentHead.range(of: "^(?:[a-f0-9]{40}|[a-f0-9]{64})$", options: .regularExpression) != nil,
               currentStatusDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
               let authority = activeAuthority,
-              ownerMatches(authority),
               authority.deviceStatus == "ACTIVE",
               authority.sessionStatus == "ACTIVE",
               let credential = activeCredential,
               credential.isReusable(),
               let configuration = activeLifecycleConfiguration,
-              configuration.workspaceId == ownerBinding.workspaceId,
+              configuration.workspaceId == authority.workspaceId,
+              let goalId = authority.goalId ?? ownerBinding?.goalId,
+              let goalVersionId = authority.goalVersionId ?? ownerBinding?.goalVersionId,
+              let repositoryId = authority.repositoryId ?? ownerBinding?.repositoryId,
+              let goalRepoBindingId = authority.goalRepoBindingId ?? ownerBinding?.goalRepoBindingId,
               let cloud = activeCloud as? any DesktopExecutionAdmissionCloudAPI else {
             throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
         }
 
+        if let ownerBinding {
+            guard ownerBinding.deviceId == authority.deviceId,
+                  ownerBinding.sessionId == authority.sessionId,
+                  ownerBinding.organizationId == authority.organizationId,
+                  ownerBinding.workspaceId == authority.workspaceId,
+                  ownerBinding.authorityRevision == authority.authorityRevision,
+                  ownerBinding.repositoryId == repositoryId,
+                  ownerBinding.goalId == goalId,
+                  ownerBinding.goalVersionId == goalVersionId,
+                  ownerBinding.goalRepoBindingId == goalRepoBindingId else {
+                throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+            }
+        } else if claimedJob == nil {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
         if let claimedJob {
-            guard DesktopAutomaticExecutionDispatchPolicy.matches(
-                job: claimedJob,
-                ownerBinding: ownerBinding,
-                authority: authority,
-                intentId: configuration.projectRef,
-            ) else {
+            guard DesktopAutomaticExecutionDispatchPolicy.matches(job: claimedJob, authority: authority, intentId: configuration.projectRef) else {
                 throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
             }
         }
+        let bindingId = ownerBinding?.bindingId ?? DesktopCompanionOwnerBinding.identifier(
+            sessionId: authority.sessionId, authorityRevision: authority.authorityRevision,
+        )
         let admissionIntentId = claimedJob?.intentId ?? configuration.projectRef
 
         // Resolve an ambiguous previous HTTP outcome with the exact original
         // request before creating a new requestId/nonce pair. Never regenerate
         // the Cloud idempotency identity during reconciliation.
         if let pending = pendingExecutionAdmission {
-            guard pending.ownerBindingId == ownerBinding.bindingId else {
+            guard pending.ownerBindingId == bindingId else {
                 pendingExecutionAdmission = nil
                 throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
             }
@@ -920,9 +924,11 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                 )
                 guard activeAuthority == authority,
                       activeCredential?.tokens.accessToken == credential.tokens.accessToken,
-                      activeLifecycleConfiguration?.workspaceId == ownerBinding.workspaceId,
+                      activeLifecycleConfiguration?.workspaceId == authority.workspaceId,
                       result.requestId == pending.preparedRequest.requestId,
-                      result.writerLease.repositoryBindingId == ownerBinding.goalRepoBindingId,
+                      (claimedJob == nil || result.engineeringExecutionJobId == claimedJob?.jobId),
+                      result.writerLease.ownerId == authority.deviceId,
+                      result.writerLease.repositoryBindingId == goalRepoBindingId,
                       result.writerLease.expectedHead == pending.preparedRequest.expectedHead,
                       result.writerLease.expectedHead == currentHead,
                       let leaseExpiry = Self.parseExecutionAdmissionTimestamp(result.writerLease.expiresAt),
@@ -930,7 +936,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                     pendingExecutionAdmission = nil
                     throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
                 }
-                pendingExecutionAdmission = nil
+                if ownerBinding != nil { pendingExecutionAdmission = nil }
                 return DesktopExecutionAdmissionReceipt(
                     cloudReadback: result,
                     repositoryObservation: pending.preparedRequest.repositoryObservation,
@@ -951,19 +957,19 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         )
         guard activeAuthority == authority,
               activeCredential?.tokens.accessToken == credential.tokens.accessToken,
-              activeLifecycleConfiguration?.workspaceId == ownerBinding.workspaceId,
+              activeLifecycleConfiguration?.workspaceId == authority.workspaceId,
               workStatus.freshness == "FRESH",
               workStatus.localObservationAttestation.status == "ATTESTED",
-              workStatus.identity.organizationId == ownerBinding.organizationId,
-              workStatus.identity.workspaceId == ownerBinding.workspaceId,
-              workStatus.identity.sessionId == ownerBinding.sessionId,
-              workStatus.identity.deviceId == ownerBinding.deviceId,
-              workStatus.identity.authorityRevision == ownerBinding.authorityRevision,
-              workStatus.goal.goalId == ownerBinding.goalId,
-              workStatus.goal.goalVersionId == ownerBinding.goalVersionId,
+              workStatus.identity.organizationId == authority.organizationId,
+              workStatus.identity.workspaceId == authority.workspaceId,
+              workStatus.identity.sessionId == authority.sessionId,
+              workStatus.identity.deviceId == authority.deviceId,
+              workStatus.identity.authorityRevision == authority.authorityRevision,
+              workStatus.goal.goalId == goalId,
+              workStatus.goal.goalVersionId == goalVersionId,
               workStatus.goal.intentId == configuration.projectRef,
-              workStatus.repository.repositoryId == ownerBinding.repositoryId,
-              workStatus.repository.repositoryBindingId == ownerBinding.goalRepoBindingId,
+              workStatus.repository.repositoryId == repositoryId,
+              workStatus.repository.repositoryBindingId == goalRepoBindingId,
               workStatus.repository.currentBranch == currentBranch,
               workStatus.repository.currentHead?.lowercased() == currentHead.lowercased(),
               workStatus.repository.currentStatusDigest == currentStatusDigest,
@@ -977,22 +983,21 @@ final class DesktopIdentityLifecycleService: ObservableObject {
 
         let prepared = try await cloud.prepareExecutionAdmission(
             organizationId: authority.organizationId,
-            workspaceId: ownerBinding.workspaceId,
-            sessionId: ownerBinding.sessionId,
+            workspaceId: authority.workspaceId,
+            sessionId: authority.sessionId,
             intentId: admissionIntentId,
-            deviceId: ownerBinding.deviceId,
+            deviceId: authority.deviceId,
             currentBranch: currentBranch,
             currentHead: currentHead,
             currentStatusDigest: currentStatusDigest,
             v2Context: v2Context,
         )
         guard activeAuthority == authority,
-              activeCredential?.tokens.accessToken == credential.tokens.accessToken,
-              ownerMatches(activeAuthority ?? authority) else {
+              activeCredential?.tokens.accessToken == credential.tokens.accessToken else {
             throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
         }
         pendingExecutionAdmission = PendingExecutionAdmission(
-            ownerBindingId: ownerBinding.bindingId,
+            ownerBindingId: bindingId,
             intentId: admissionIntentId,
             jobId: claimedJob?.jobId,
             preparedRequest: prepared,
@@ -1004,16 +1009,18 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             )
             guard activeAuthority == authority,
                   activeCredential?.tokens.accessToken == credential.tokens.accessToken,
-                  activeLifecycleConfiguration?.workspaceId == ownerBinding.workspaceId,
+                  activeLifecycleConfiguration?.workspaceId == authority.workspaceId,
                   result.requestId == prepared.requestId,
-                  result.writerLease.repositoryBindingId == ownerBinding.goalRepoBindingId,
+                  (claimedJob == nil || result.engineeringExecutionJobId == claimedJob?.jobId),
+                  result.writerLease.ownerId == authority.deviceId,
+                  result.writerLease.repositoryBindingId == goalRepoBindingId,
                   result.writerLease.expectedHead == currentHead,
                   let leaseExpiry = Self.parseExecutionAdmissionTimestamp(result.writerLease.expiresAt),
                   leaseExpiry > Date() else {
                 pendingExecutionAdmission = nil
                 throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
             }
-            pendingExecutionAdmission = nil
+            if ownerBinding != nil { pendingExecutionAdmission = nil }
             return DesktopExecutionAdmissionReceipt(
                 cloudReadback: result,
                 repositoryObservation: prepared.repositoryObservation,
@@ -1023,6 +1030,12 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                 pendingExecutionAdmission = nil
             }
             throw error
+        }
+    }
+
+    func confirmExecutionAdmissionDelivery(requestId: String) {
+        if pendingExecutionAdmission?.preparedRequest.requestId == requestId {
+            pendingExecutionAdmission = nil
         }
     }
 
