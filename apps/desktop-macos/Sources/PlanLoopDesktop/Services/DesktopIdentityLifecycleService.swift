@@ -10,6 +10,7 @@ struct DesktopIdentityLifecycleTraceEvent: Equatable, Sendable {
 enum DesktopRepositoryAuthorityOperation: Sendable {
     case establishExistingAuthority
     case declareOrRebindConfiguredRepositories
+    case attachInitialRepository
 }
 
 protocol DesktopIdentityCloudAPI: Sendable {
@@ -170,6 +171,10 @@ protocol DesktopRepoDiscoveryCloudAPI: Sendable {
     func discoverDeclaredRepositories(accessToken: String, workspaceId: String, deviceId: String) async throws -> DeviceRepositoryDiscoveryResponse
 }
 
+protocol DesktopInitialRepositoryLocationCloudAPI: Sendable {
+    func attachInitialRepositoryLocation(accessToken: String, input: RepositoryDeclarationBody) async throws -> DeviceRepositoryDeclarationResponse
+}
+
 /// Explicit Cloud mutation capability for rebinding a repository location.
 /// It stays separate from readonly discovery so ordinary login can never gain
 /// declaration authority merely by implementing the baseline Cloud API.
@@ -232,6 +237,7 @@ extension CloudDeviceClient: DesktopGenesisAdmissionCloudAPI {}
 extension CloudDeviceClient: DesktopRepositoryBindingCloudAPI {}
 extension CloudDeviceClient: DesktopLeaseCloudAPI {}
 extension CloudDeviceClient: DesktopRepoDiscoveryCloudAPI {}
+extension CloudDeviceClient: DesktopInitialRepositoryLocationCloudAPI {}
 extension CloudDeviceClient: DesktopRepositoryDeclarationCloudAPI {}
 extension CloudDeviceClient: DesktopAuthoritativeEngineeringWorkStatusCloudAPI {}
 extension CloudDeviceClient: DesktopRawAuthoritativeEngineeringWorkStatusCloudAPI {}
@@ -241,6 +247,13 @@ extension DeviceIdentityStore: AsyncDesktopDeviceIdentity {}
 extension OAuthTokenStore: DesktopBoundOAuthCredentialPersistence {}
 extension OAuthTokenStore: AsyncDesktopBoundOAuthCredentialPersistence {}
 
+private struct DesktopFirstRepositoryContext: Equatable, Sendable {
+    let workspace: FreshSessionWorkContextDiscoveryWorkspaceCandidate
+    let repository: FreshSessionWorkContextDiscoveryRepositoryCandidate
+    let intentId: String
+    let intentRevision: Int
+}
+
 struct DesktopIdentityLifecycleConfiguration {
     let configuration: DesktopConfiguration
     let cloudBaseURL: URL
@@ -249,6 +262,7 @@ struct DesktopIdentityLifecycleConfiguration {
     let workspaceId: String
     let membershipId: String
     let projectRef: String
+    fileprivate var firstRepository: DesktopFirstRepositoryContext?
 
     init(configuration: DesktopConfiguration) throws {
         guard let cloudBaseURL = URL(string: configuration.cloudBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)),
@@ -525,6 +539,11 @@ final class DesktopIdentityLifecycleService: ObservableObject {
     @Published private(set) var isRegisteringFirstWorkDevice = false
 
     var hasPendingEnrollmentApproval: Bool { pendingEnrollmentContext != nil }
+    var canAttachInitialRepository: Bool {
+        runtimeLaunchMode.allowsRepositoryRebind && firstWorkSession?.firstRepository != nil &&
+            firstWorkSession?.registeredDeviceId.isEmpty == false &&
+            firstWorkSession?.credential.isReusable(clockSkew: 0) == true
+    }
 
     var onAuthorityChanged: ((DesktopIdentityAuthority?) -> Void)?
     /// Notifies the Desktop product owner when a validated memory-only grant
@@ -565,6 +584,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         let workspace: FreshSessionWorkContextDiscoveryWorkspaceCandidate
         let credential: StoredOAuthCredential
         var registeredDeviceId = ""
+        var firstRepository: DesktopFirstRepositoryContext?
     }
     // An authenticated workspace can exist before device or execution authority.
     private var firstWorkSession: FirstWorkSession?
@@ -2312,6 +2332,11 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         start(configuration: configuration, repositoryOperation: .establishExistingAuthority, resuming: firstWorkSession)
     }
 
+    func attachInitialRepository(configuration: DesktopConfiguration) {
+        guard canAttachInitialRepository, let firstWorkSession else { return }
+        start(configuration: configuration, repositoryOperation: .attachInitialRepository, resuming: firstWorkSession)
+    }
+
     private func start(
         configuration: DesktopConfiguration,
         repositoryOperation: DesktopRepositoryAuthorityOperation,
@@ -2925,7 +2950,21 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         resolved.workspaceId = workspaceId
         resolved.membershipId = normalizedMembershipId
         resolved.projectRef = selectedIntentId
-        return .configured(try DesktopIdentityLifecycleConfiguration(configuration: resolved))
+        var configuration = try DesktopIdentityLifecycleConfiguration(configuration: resolved)
+        if intent.state == "INTENT_READY", !intent.goalLinked,
+           readback.conflicts.isEmpty,
+           readback.repositoryResolution == "AUTO_BOUND_SINGLE_REPOSITORY",
+           readback.repositoryScopeCompleteness == "COMPLETE",
+           readback.repositoryCandidates.count == 1,
+           let repository = readback.repositoryCandidates.first,
+           readback.selectedRepositoryId == repository.repositoryId, readback.repositoryId == repository.repositoryId,
+           UUID(uuidString: repository.repositoryId) != nil,
+           repository.status == "ACTIVE", repository.canonicalAlias == "planloop" {
+            configuration.firstRepository = DesktopFirstRepositoryContext(
+                workspace: workspace, repository: repository, intentId: selectedIntentId, intentRevision: intent.revision,
+            )
+        }
+        return .configured(configuration)
     }
 
     private func waitForFirstWork(_ session: FirstWorkSession) {
@@ -2933,7 +2972,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         snapshot = DesktopIdentityLifecycleSnapshot(
             state: .awaitingFirstWork,
             deviceId: session.registeredDeviceId,
-            message: "工作區尚無工作",
+            message: session.firstRepository == nil ? "工作區尚無工作" : "工作已就緒。請繫結此 Mac 的本機 Repo。",
         )
         trace("freshSessionWorkContext.awaitingFirstWork")
         let timeToExpiry = session.credential.expiresAt.timeIntervalSinceNow
@@ -3050,6 +3089,9 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             try Task.checkCancellation()
             switch workContext {
             case .emptyWorkspace(let workspace):
+                if case .attachInitialRepository = repositoryOperation {
+                    throw DesktopIdentityLifecycleError.freshSessionWorkContextSelectionRequired
+                }
                 guard let credential = try? makeStoredCredential(
                     tokens: tokens,
                     provider: provider,
@@ -3066,6 +3108,11 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                 ))
                 return
             case .configured(let resolved):
+                if case .attachInitialRepository = repositoryOperation {
+                    guard let expected = resuming?.firstRepository, resolved.firstRepository == expected else {
+                        throw DesktopIdentityLifecycleError.freshSessionWorkContextSelectionRequired
+                    }
+                }
                 configuration = resolved
             }
             guard let credential = try? makeStoredCredential(
@@ -3368,7 +3415,9 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                     provider: provider,
                     repositoryOperation: repositoryOperation,
                 )
-                activeCredential = await readBoundCredential()
+                if activeAuthority != nil {
+                    activeCredential = await readBoundCredential()
+                }
             }
         } catch {
             guard pendingEnrollmentContext?.id == context.id else { return }
@@ -3452,7 +3501,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
 
         let declarationCloud: (any DesktopRepositoryDeclarationCloudAPI)?
         switch operation {
-        case .establishExistingAuthority:
+        case .establishExistingAuthority, .attachInitialRepository:
             declarationCloud = nil
         case .declareOrRebindConfiguredRepositories:
             guard let mutationCloud = cloud as? any DesktopRepositoryDeclarationCloudAPI else {
@@ -3487,6 +3536,23 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             deviceId: deviceId,
             membershipId: configuration.membershipId,
         )
+
+        if case .attachInitialRepository = operation {
+            guard let context = configuration.firstRepository,
+                  let root = roots.first(where: { $0.alias == context.repository.canonicalAlias }) else {
+                throw DesktopIdentityLifecycleError.localRepositoryDeclarationRebindRequired
+            }
+            if !discovery.projection.repositories.contains(where: { $0.logicalRepositoryId == context.repository.repositoryId }) {
+                discovery = try await attachInitialRepositoryLocation(
+                    cloud: cloud, repoCloud: repoCloud, accessToken: accessToken, deviceId: deviceId,
+                    configuration: configuration, root: root, candidate: context.repository,
+                    registryRevision: discovery.projection.registryRevision,
+                )
+            }
+            guard discovery.projection.repositories.contains(where: {
+                $0.logicalRepositoryId == context.repository.repositoryId && $0.canonicalAlias == root.alias
+            }) else { throw DesktopIdentityLifecycleError.repositoryDeclarationReadbackMismatch }
+        }
 
         // Complete every local/Cloud identity check before issuing the one
         // permitted location mutation. This prevents a bad secondary root
@@ -3665,7 +3731,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         }
         let operationDetail: String
         switch operation {
-        case .establishExistingAuthority:
+        case .establishExistingAuthority, .attachInitialRepository:
             operationDetail = "existing-authority"
         case .declareOrRebindConfiguredRepositories:
             operationDetail = planLoopRebind == nil ? "explicit-rebind-noop" : "explicit-rebind-readback-validated"
@@ -3675,6 +3741,57 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             detail: "repositoryCount=\(bindings.count); operation=\(operationDetail)",
         )
         return bindings
+    }
+
+    private func attachInitialRepositoryLocation(
+        cloud: any DesktopIdentityCloudAPI,
+        repoCloud: any DesktopRepoDiscoveryCloudAPI,
+        accessToken: String,
+        deviceId: String,
+        configuration: DesktopIdentityLifecycleConfiguration,
+        root: RepoRoot,
+        candidate: FreshSessionWorkContextDiscoveryRepositoryCandidate,
+        registryRevision: Int,
+    ) async throws -> DeviceRepositoryDiscoveryResponse {
+        guard let lease = activeDesktopLease, lease.deviceId == deviceId, lease.accessToken == accessToken,
+              lease.organizationId == configuration.organizationId, lease.workspaceId == configuration.workspaceId,
+              lease.membershipId == configuration.membershipId,
+              let locationCloud = cloud as? any DesktopInitialRepositoryLocationCloudAPI,
+              let remote = root.normalizedRemoteIdentity, let branch = root.defaultBranch else {
+            throw DesktopIdentityLifecycleError.repositoryDeclarationUnavailable
+        }
+        let pathHash = Self.repositoryPathDigest(path: root.path)
+        try Task.checkCancellation()
+        let declaration = try await locationCloud.attachInitialRepositoryLocation(accessToken: accessToken, input: RepositoryDeclarationBody(
+            organizationId: configuration.organizationId, workspaceId: configuration.workspaceId,
+            membershipId: configuration.membershipId, deviceId: deviceId, logicalKey: candidate.canonicalAlias,
+            displayName: candidate.displayName, canonicalAlias: candidate.canonicalAlias, synonyms: [],
+            normalizedRemoteIdentity: remote, defaultBranch: branch, canonicalRepoPathHash: pathHash,
+            repositoryId: candidate.repositoryId, expectedRegistryRevision: registryRevision,
+            expectedLocationRevision: nil, initialLocationOnly: true,
+        ))
+        try Task.checkCancellation()
+        guard declaration.workspaceId == configuration.workspaceId, declaration.membershipId == configuration.membershipId,
+              declaration.deviceId == deviceId, declaration.logicalRepositoryId == candidate.repositoryId,
+              declaration.canonicalAlias == candidate.canonicalAlias, declaration.normalizedRemoteIdentity == remote,
+              declaration.defaultBranch == branch, declaration.canonicalRepoPathHash == pathHash,
+              declaration.locationRevision == 1, declaration.registryRevision == registryRevision + 1 else {
+            throw DesktopIdentityLifecycleError.repositoryDeclarationReadbackMismatch
+        }
+        let readback = try DesktopRepositoryDiscoveryValidator.validate(
+            try await repoCloud.discoverDeclaredRepositories(accessToken: accessToken, workspaceId: configuration.workspaceId, deviceId: deviceId),
+            workspaceId: configuration.workspaceId, deviceId: deviceId, membershipId: configuration.membershipId,
+        )
+        guard readback.projection.registryRevision == declaration.registryRevision,
+              readback.projection.repositories.contains(where: {
+                  $0.logicalRepositoryId == declaration.logicalRepositoryId && $0.canonicalAlias == declaration.canonicalAlias &&
+                      $0.normalizedRemoteIdentity == remote && $0.defaultBranch == branch &&
+                      $0.location.canonicalRepoPathHash == pathHash && $0.location.workspaceId == declaration.workspaceId &&
+                      $0.location.deviceId == declaration.deviceId && $0.location.locationRevision == declaration.locationRevision &&
+                      $0.location.deviceRepositoryLocationId == declaration.deviceRepositoryLocationId &&
+                      $0.location.deviceRepositoryObservedAt == declaration.deviceRepositoryObservedAt
+              }) else { throw DesktopIdentityLifecycleError.repositoryDeclarationReadbackMismatch }
+        return readback
     }
 
     private func establishActiveAuthorityWithStageTrace(
@@ -3688,6 +3805,12 @@ final class DesktopIdentityLifecycleService: ObservableObject {
     ) async throws {
         trace("controlAuthority.establish.started")
         do {
+            if configuration.firstRepository != nil,
+               !configuration.configuration.roots.contains(where: {
+                   $0.alias == "planloop" && $0.normalizedRemoteIdentity?.isEmpty == false && $0.defaultBranch?.isEmpty == false
+               }) {
+                throw DesktopIdentityLifecycleError.localRepositoryDeclarationRebindRequired
+            }
             try await establishActiveAuthority(
                 cloud: cloud,
                 accessToken: accessToken,
@@ -3698,6 +3821,20 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                 repositoryOperation: repositoryOperation,
             )
             trace("controlAuthority.establish.accepted")
+        } catch DesktopIdentityLifecycleError.localRepositoryDeclarationRebindRequired {
+            guard let firstRepository = configuration.firstRepository,
+                  let credential = activeCredential, credential.isReusable(clockSkew: 0) else {
+                throw DesktopIdentityLifecycleError.localRepositoryDeclarationRebindRequired
+            }
+            try Task.checkCancellation()
+            releaseDesktopLeaseIfHeld()
+            activeCloud = nil
+            activeCredential = nil
+            activeLifecycleConfiguration = nil
+            waitForFirstWork(FirstWorkSession(
+                cloudBaseURL: configuration.cloudBaseURL, workspace: firstRepository.workspace, credential: credential,
+                registeredDeviceId: deviceId, firstRepository: firstRepository,
+            ))
         } catch {
             if let cloudError = error as? CloudDeviceClientError, cloudError.statusCode != nil {
                 trace("controlAuthority.establish.rejected")

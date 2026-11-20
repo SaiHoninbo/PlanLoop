@@ -15,7 +15,7 @@ const base = {
   canonicalRepoPathHash: "a".repeat(64),
 };
 
-function declarationFixture(repositoryOverrides: Record<string, unknown> = {}) {
+function declarationFixture(repositoryOverrides: Record<string, unknown> = {}, assigned = true) {
   const repository: Record<string, any> = {
     id: "00000000-0000-4000-8000-000000000007",
     organizationId: base.organizationId,
@@ -29,6 +29,7 @@ function declarationFixture(repositoryOverrides: Record<string, unknown> = {}) {
   };
   const repositoryUpdates: unknown[] = [];
   const locations: Record<string, unknown>[] = [];
+  let aliasMutationCount = 0;
   const aliases: Record<string, unknown>[] = [{
     id: "00000000-0000-4000-8000-000000000008",
     workspaceId: base.workspaceId,
@@ -47,6 +48,9 @@ function declarationFixture(repositoryOverrides: Record<string, unknown> = {}) {
       update: async () => ({ registryRevision: 5 }),
     },
     membership: { findUnique: async () => ({ id: base.membershipId, workspaceId: base.workspaceId, status: "ACTIVE" }) },
+    membershipRepositoryAssignment: {
+      findUnique: async () => assigned ? { organizationId: base.organizationId, workspaceId: base.workspaceId } : null,
+    },
     device: { findUnique: async () => ({ id: base.deviceId, organizationId: base.organizationId, workspaceId: base.workspaceId, membershipId: base.membershipId, status: "ACTIVE", desktopLeaseExpiresAt: now }) },
     logicalRepository: {
       findUnique: async () => repository,
@@ -58,11 +62,14 @@ function declarationFixture(repositoryOverrides: Record<string, unknown> = {}) {
     },
     repositoryAlias: {
       findMany: async () => aliases,
-      deleteMany: async () => ({ count: 0 }),
-      upsert: async ({ create, update }: { create: Record<string, unknown>; update: Record<string, unknown> }) => ({ ...create, ...update }),
+      deleteMany: async () => { aliasMutationCount++; return { count: 0 }; },
+      upsert: async ({ create, update }: { create: Record<string, unknown>; update: Record<string, unknown> }) => {
+        aliasMutationCount++;
+        return { ...create, ...update };
+      },
     },
     deviceRepositoryLocation: {
-      findUnique: async () => null,
+      findUnique: async () => locations[0] ?? null,
       upsert: async ({ create }: { create: Record<string, unknown> }) => {
         const location = { ...create, id: "00000000-0000-4000-8000-000000000009", locationRevision: 1, observedAt: new Date("2026-10-02T00:00:00.000Z") };
         locations.push(location);
@@ -73,10 +80,32 @@ function declarationFixture(repositoryOverrides: Record<string, unknown> = {}) {
     auditEvent: { create: async () => ({ id: "00000000-0000-4000-8000-000000000010" }) },
   };
   const prisma = { $transaction: async (callback: (transaction: typeof tx) => Promise<unknown>) => callback(tx) };
-  return { prisma: prisma as never, repository, repositoryUpdates, locations };
+  return { prisma: prisma as never, repository, repositoryUpdates, locations, aliases, get aliasMutationCount() { return aliasMutationCount; } };
 }
 
 describe("repo-local authority service", () => {
+  it("attaches the first device location for an assigned repository and preserves aliases", async () => {
+    const fixture = declarationFixture();
+    fixture.aliases.push({ ...fixture.aliases[0], kind: "SYNONYM", alias: "project", normalizedAlias: "project" });
+    const input = { ...base, repositoryId: fixture.repository.id, expectedRegistryRevision: 4, initialLocationOnly: true as const };
+    await expect(declareRepositoryForDevice(fixture.prisma, input)).resolves.toMatchObject({
+      logicalRepositoryId: fixture.repository.id, synonyms: ["project"], defaultBranch: "main", locationRevision: 1, registryRevision: 5,
+    });
+    await expect(declareRepositoryForDevice(fixture.prisma, input)).rejects.toMatchObject({ code: "STALE_LOCATION_REVISION" });
+    expect(fixture.aliasMutationCount).toBe(0);
+    expect(fixture.locations).toHaveLength(1);
+  });
+
+  it("rejects an initial location unless the assigned repository identity and registry revision match", async () => {
+    const fixture = declarationFixture({}, false);
+    const input = { ...base, repositoryId: fixture.repository.id, expectedRegistryRevision: 4, initialLocationOnly: true as const };
+    await expect(declareRepositoryForDevice(fixture.prisma, input)).rejects.toMatchObject({ code: "REPOSITORY_ASSIGNMENT_REQUIRED" });
+    await expect(declareRepositoryForDevice(fixture.prisma, { ...input, expectedRegistryRevision: 3 })).rejects.toMatchObject({ code: "REGISTRY_REVISION_MISMATCH" });
+    await expect(declareRepositoryForDevice(fixture.prisma, { ...input, normalizedRemoteIdentity: "https://github.com/example/unrelated" })).rejects.toMatchObject({ code: "REPOSITORY_IDENTITY_MISMATCH" });
+    expect(fixture.locations).toHaveLength(0);
+    expect(fixture.aliasMutationCount).toBe(0);
+  });
+
   it("rejects invalid local identity before opening a transaction", async () => {
     const prisma = { $transaction: async () => { throw new Error("transaction should not be opened"); } } as never;
     await expect(declareRepositoryForDevice(prisma, { ...base, canonicalAlias: "../escape" })).rejects.toMatchObject({ code: "INVALID_REPOSITORY_ALIAS" });

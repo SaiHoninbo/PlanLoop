@@ -807,6 +807,24 @@ final class DesktopStore: ObservableObject {
         refreshProductReadiness()
     }
 
+    func chooseInitialRepositoryLocation() throws {
+        guard identityLifecycleService.canAttachInitialRepository else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.message = "選擇此工作的本機 PlanLoop 儲存庫。Cloud 將核對遠端身分，並登記此 Mac 的位置。"
+        panel.prompt = "繫結本機 Repo"
+        guard panel.runModal() == .OK, let url = panel.url,
+              identityLifecycleService.canAttachInitialRepository else { return }
+        let otherRoots = configuration.roots.filter { $0.alias != "planloop" }
+        let root = try Self.materializeConfirmedRepositoryRoot(alias: "planloop", path: url.path, existingRoots: otherRoots)
+        var selectedConfiguration = configuration
+        selectedConfiguration.roots = [root] + otherRoots
+        identityLifecycleService.attachInitialRepository(configuration: selectedConfiguration)
+        refreshProductReadiness()
+    }
+
     /// Starts the Google account link for the canonical PlanLoop workspace.
     /// The OAuth browser and token exchange stay inside Desktop; MCP only
     /// observes the token-free binding readback emitted by the service.
@@ -3534,6 +3552,16 @@ final class DesktopStore: ObservableObject {
         authorityBrokerService.stop()
         if let authority {
             var updatedConfiguration = configuration
+            if let root = authority.repositoryBindings.first(where: { $0.root.alias == "planloop" })?.root {
+                if let index = updatedConfiguration.roots.firstIndex(where: { $0.alias == root.alias }) {
+                    let previousID = updatedConfiguration.roots[index].id
+                    updatedConfiguration.roots[index] = root
+                    if selectedRootID == previousID { selectedRootID = root.id }
+                } else {
+                    updatedConfiguration.roots.append(root)
+                    if selectedRootID == nil { selectedRootID = root.id }
+                }
+            }
             updatedConfiguration.organizationId = authority.organizationId
             updatedConfiguration.workspaceId = authority.workspaceId
             updatedConfiguration.membershipId = authority.membershipId

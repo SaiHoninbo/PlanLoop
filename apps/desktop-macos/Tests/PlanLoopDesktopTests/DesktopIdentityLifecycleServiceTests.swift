@@ -1872,6 +1872,49 @@ struct DesktopIdentityLifecycleServiceTests {
     }
 
     @Test
+    func readyWorkWithLegacyRepositoryKeepsLoginAndRequiresAnExplicitFirstLocation() async throws {
+        let repositoryId = "00000000-0000-4000-8000-000000000010"
+        let cloud = MockLifecycleCloud()
+        cloud.freshSessionReadback = try Self.bootstrapFreshSessionReadback(repositoryId: repositoryId)
+        cloud.challengeError = CloudDeviceClientError.rejectedWithCode(409, "ACTIVE_DEVICE_REENROLLMENT_FORBIDDEN")
+        let oauth = MockLifecycleOAuth()
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: BoundMemoryOAuthTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in oauth },
+        )
+        var configuration = DesktopConfiguration.cleanInstallBootstrap()
+        configuration.roots = [RepoRoot(alias: "planloop", path: "/private/tmp/legacy-root")]
+
+        service.start(configuration: configuration)
+        try await waitUntil { service.canAttachInitialRepository && cloud.leaseReleaseCount == 1 }
+
+        #expect(service.snapshot.isAccountSignedIn)
+        #expect(service.snapshot.deviceId == FixedLifecycleIdentity.device)
+        #expect(service.currentAuthority == nil)
+        #expect(cloud.createdSessionCount == 0)
+        #expect(cloud.declarationCalls.isEmpty)
+
+        configuration.roots = [RepoRoot(
+            alias: "planloop", path: "/private/tmp/selected-root",
+            normalizedRemoteIdentity: "https://github.com/example/planloop", defaultBranch: "main",
+        )]
+        service.attachInitialRepository(configuration: configuration)
+        try await waitUntil { service.snapshot.state == .active }
+
+        #expect(oauth.authorizeCount == 1)
+        #expect(cloud.initialRepositoryLocationCount == 1)
+        #expect(cloud.declarationCalls.first?.repositoryId == repositoryId)
+        #expect(cloud.declarationCalls.first?.expectedLocationRevision == nil)
+        #expect(cloud.declarationCallCountAtSessionCreation == 1)
+        #expect(cloud.discoveryCount == 2)
+        #expect(service.currentAuthority?.repositoryBindings.first?.root.path == "/private/tmp/selected-root")
+        #expect(cloud.genesisCallCount == 0)
+        service.stop()
+    }
+
+    @Test
     func firstWorkRejectsMismatchedEnrollmentApprovalWhileKeepingAccountSignedIn() async throws {
         let cloud = MockLifecycleCloud()
         cloud.freshSessionReadback = try Self.bootstrapFreshSessionReadback(hasIntent: false)
@@ -4116,6 +4159,7 @@ struct DesktopIdentityLifecycleServiceTests {
         workspaceCount: Int = 1,
         workspaceId: String = "00000000-0000-0000-0000-000000000002",
         hasIntent: Bool = true,
+        repositoryId: String? = nil,
     ) throws -> FreshSessionWorkContextDiscoveryCloudReadback {
         let workspaceCandidates: [[String: Any]] = (0..<workspaceCount).map { index in
             [
@@ -4138,11 +4182,14 @@ struct DesktopIdentityLifecycleServiceTests {
             "workspaceCandidates": workspaceCandidates,
             "selectedWorkspaceId": workspaceCount == 1 ? workspaceId : NSNull(),
             "workspaceScopeCompleteness": "COMPLETE",
-            "repositoryResolution": "FIRST_USE_ZERO_REPOSITORY",
-            "repositoryCandidates": [],
-            "selectedRepositoryId": NSNull(),
+            "repositoryResolution": repositoryId == nil ? "FIRST_USE_ZERO_REPOSITORY" : "AUTO_BOUND_SINGLE_REPOSITORY",
+            "repositoryCandidates": repositoryId.map { [[
+                "organizationId": "00000000-0000-0000-0000-000000000001", "workspaceId": workspaceId,
+                "repositoryId": $0, "canonicalAlias": "planloop", "displayName": "PlanLoop", "status": "ACTIVE",
+            ]] } ?? [],
+            "selectedRepositoryId": (repositoryId as Any?) ?? NSNull(),
             "repositoryScopeCompleteness": "COMPLETE",
-            "repositoryId": NSNull(),
+            "repositoryId": (repositoryId as Any?) ?? NSNull(),
             "intentResolution": hasIntent ? "AUTO_BOUND_SINGLE_INTENT" : "FIRST_USE_ZERO_INTENT",
             "candidates": hasIntent ? [[
                 "intentId": "intent-1",
@@ -4957,7 +5004,7 @@ private final class UnusedOwnerCapabilityAuthorityFetcher: AuthoritySnapshotFetc
     }
 }
 
-private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI, DesktopRepoDiscoveryCloudAPI, DesktopRepositoryDeclarationCloudAPI, DesktopRepositoryBindingCloudAPI, DesktopGenesisAdmissionCloudAPI, DesktopFreshSessionWorkContextDiscoveryCloudAPI, DesktopReadonlyCapabilityIssuanceCloudAPI, DesktopMaterialAuthorizationCloudAPI, DesktopAuthoritativeEngineeringWorkStatusCloudAPI, DesktopWriterLeaseAuthorityCloudAPI, CloudDeviceClientTraceConfigurable, @unchecked Sendable {
+private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI, DesktopRepoDiscoveryCloudAPI, DesktopRepositoryDeclarationCloudAPI, DesktopInitialRepositoryLocationCloudAPI, DesktopRepositoryBindingCloudAPI, DesktopGenesisAdmissionCloudAPI, DesktopFreshSessionWorkContextDiscoveryCloudAPI, DesktopReadonlyCapabilityIssuanceCloudAPI, DesktopMaterialAuthorizationCloudAPI, DesktopAuthoritativeEngineeringWorkStatusCloudAPI, DesktopWriterLeaseAuthorityCloudAPI, CloudDeviceClientTraceConfigurable, @unchecked Sendable {
     struct DeclarationCall: Equatable {
         let repositoryId: String?
         let canonicalAlias: String
@@ -5018,6 +5065,7 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
     var discoveryCount = 0
     var bindingCount = 0
     var declarationCalls: [DeclarationCall] = []
+    var initialRepositoryLocationCount = 0
     var declarationError: Error?
     var repositoryDiscoveryFailureCallNumbers: Set<Int> = []
     var repositoryRegistryRevision = 1
@@ -5380,6 +5428,19 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
             canonicalRepoPathHash: canonicalRepoPathHash,
             locationRevision: locationRevision,
             registryRevision: repositoryRegistryRevision,
+        )
+    }
+
+    func attachInitialRepositoryLocation(accessToken: String, input: RepositoryDeclarationBody) async throws -> DeviceRepositoryDeclarationResponse {
+        guard input.initialLocationOnly == true else { throw CloudDeviceClientError.invalidResponse }
+        initialRepositoryLocationCount += 1
+        return try await declareRepository(
+            accessToken: accessToken, organizationId: input.organizationId, workspaceId: input.workspaceId,
+            membershipId: input.membershipId, deviceId: input.deviceId, logicalKey: input.logicalKey,
+            displayName: input.displayName, canonicalAlias: input.canonicalAlias, synonyms: input.synonyms,
+            normalizedRemoteIdentity: input.normalizedRemoteIdentity, defaultBranch: input.defaultBranch,
+            canonicalRepoPathHash: input.canonicalRepoPathHash, repositoryId: input.repositoryId,
+            expectedRegistryRevision: input.expectedRegistryRevision, expectedLocationRevision: input.expectedLocationRevision,
         )
     }
 
