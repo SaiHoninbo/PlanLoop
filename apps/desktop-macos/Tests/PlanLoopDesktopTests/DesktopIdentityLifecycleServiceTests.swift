@@ -4084,7 +4084,7 @@ struct DesktopIdentityLifecycleServiceTests {
             issuedAt: "2026-09-05T00:00:00.000Z",
             expiresAt: "2099-09-05T00:00:00.000Z",
             goalRef: "goal/genesis-1",
-            goalContractPayload: GoalContractPayload(
+            goalContractPayload: .legacy(GoalContractPayload(
                 objective: "Create the first Goal",
                 acceptanceCriteria: [GoalAcceptanceCriterion(
                     criterionId: "criterion-1",
@@ -4102,7 +4102,7 @@ struct DesktopIdentityLifecycleServiceTests {
                 nonGoals: ["provider-adoption"],
                 stopConditions: ["authority-mismatch"],
                 verificationPolicy: ["mode": .string("strict")],
-            ),
+            )),
             contractSchemaVersion: 1,
             repositoryClaim: GenesisAdmissionRepositoryClaim(
                 repositoryAlias: repositoryAlias,

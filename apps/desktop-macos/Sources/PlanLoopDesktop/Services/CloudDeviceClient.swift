@@ -3873,16 +3873,10 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
             input.branch.count <= 255 && input.inheritedHead.count <= 256 &&
             input.expectedAuthorityRevision > 0 &&
             input.deviceRepositoryLocationRevision > 0 &&
-            input.goalContractSchemaVersion > 0 &&
-            input.goalContractPayload.acceptanceCriteria.allSatisfy {
-                !$0.criterionId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-                !$0.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-                !$0.verification.verifierId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-                !$0.verification.verifierVersion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-                !$0.verification.verifierPolicyVersion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-                !$0.verification.freeFormCommand
-            } &&
-            !input.goalContractPayload.objective.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            input.goalContractSchemaVersion == input.goalContractPayload.schemaVersion &&
+            input.goalContractPayload.isValidForSubmission &&
+            (input.linkReadyIntent == nil || (input.linkReadyIntent == true &&
+                input.goalContractPayload.engineeringIntentRef == input.goalRef)) &&
             input.proofNonce.range(of: "^[A-Za-z0-9_-]{8,256}$", options: .regularExpression) != nil &&
             timestamp
     }

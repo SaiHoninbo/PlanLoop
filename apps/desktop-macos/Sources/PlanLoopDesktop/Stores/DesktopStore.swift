@@ -132,6 +132,7 @@ final class DesktopStore: ObservableObject {
     private var candidateVerifierTask: Task<Void, Never>?
     private var pendingCandidateVerifierContexts = CandidateVerifierPendingContextsV1()
     @Published private(set) var pendingGenesisAdmission: PendingGenesisAdmission? = nil
+    @Published private(set) var isConfirmingGenesisAdmission = false
     @Published private(set) var pendingMaterialOperation: PendingMaterialOperationEvent? = nil
     @Published private(set) var materialApprovalState: MaterialApprovalUIState = .idle
     @Published private(set) var materialAuthorizationReadback: MaterialAuthorizationReadback? = nil
@@ -860,6 +861,7 @@ final class DesktopStore: ObservableObject {
     /// this method additionally compares claims with the configured local Repo.
     /// It never calls Cloud or creates a Goal.
     func receiveGenesisDeepLink(_ url: URL) {
+        guard !isConfirmingGenesisAdmission else { return }
         do {
             let pending = try genesisDeepLinkReceiver.receive(url)
             guard let root = configuration.roots.first(where: {
@@ -886,15 +888,16 @@ final class DesktopStore: ObservableObject {
     }
 
     func cancelPendingGenesisAdmission() {
+        guard !isConfirmingGenesisAdmission else { return }
         pendingGenesisAdmission = nil
         notice = "已取消 Genesis handoff；未呼叫 Cloud。"
         refreshProductReadiness()
     }
 
     /// Re-materializes local Git evidence and delegates the only mutating
-    /// operation to the lifecycle-owned credential boundary. The button in
-    /// the confirmation sheet is the sole caller of this method.
+    /// operation to the lifecycle-owned credential boundary.
     func confirmPendingGenesisAdmission() {
+        guard !isConfirmingGenesisAdmission else { return }
         guard let pending = pendingGenesisAdmission else {
             notice = "沒有待確認的 Genesis intent。"
             return
@@ -931,20 +934,21 @@ final class DesktopStore: ObservableObject {
             }
             notice = "Repo evidence 已重新確認；等待 Cloud authority 與可重用 credential，未接受任何 intent 權威欄位。"
             let lifecycle = identityLifecycleService
+            isConfirmingGenesisAdmission = true
             Task { [weak self] in
+                guard let self else { return }
+                defer { self.isConfirmingGenesisAdmission = false }
                 do {
                     let response = try await lifecycle.admitInitialGenesis(
                         intent: pending.intent,
                         repositoryRoot: freshRoot,
                     )
-                    guard let self else { return }
                     self.pendingGenesisAdmission = nil
                     self.notice = response.created
                         ? "Genesis 已由使用者確認並建立 ACTIVE Goal。"
                         : "Genesis intent 已安全重播；Cloud 回傳既有 ACTIVE Goal。"
                     self.refreshProductReadiness()
                 } catch {
-                    guard let self else { return }
                     // Keep the pending intent visible so a failed or stale
                     // authority cannot be mistaken for successful admission.
                     self.notice = "Genesis admission 已 fail closed：\(error.localizedDescription)"

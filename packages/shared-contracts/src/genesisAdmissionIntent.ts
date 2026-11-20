@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { canonicalJson, parseGoalContractPayload, type GoalContractPayload } from "./goalBinding.js";
+import { canonicalJson, parseGoalContractPayloadByVersion, type VersionedGoalContractPayload } from "./goalBinding.js";
 
 /**
  * Non-authoritative handoff data from a PM surface to the Desktop app.  This
@@ -42,7 +42,7 @@ export interface GenesisAdmissionIntent {
   issuedAt: string;
   expiresAt: string;
   goalRef: string;
-  goalContractPayload: GoalContractPayload;
+  goalContractPayload: VersionedGoalContractPayload;
   contractSchemaVersion: number;
   repositoryClaim: GenesisAdmissionRepositoryClaim;
 }
@@ -78,10 +78,6 @@ function timestamp(value: unknown, name: string): string {
   return new Date(result).toISOString();
 }
 
-function validateContractShape(value: unknown): GoalContractPayload {
-  return parseGoalContractPayload(value);
-}
-
 export function parseGenesisAdmissionIntent(
   input: unknown,
   options: { now?: Date | number; allowExpired?: boolean } = {},
@@ -115,7 +111,7 @@ export function parseGenesisAdmissionIntent(
     inheritedStatusDigest: text(claim.inheritedStatusDigest, "repositoryClaim.inheritedStatusDigest", 64).toLowerCase(),
   };
   if (!alias.test(repositoryClaim.repositoryAlias) || !sha256.test(repositoryClaim.inheritedStatusDigest)) throw new Error("repository claim is invalid");
-  const goalContractPayload = validateContractShape(root.goalContractPayload);
+  const goalContractPayload = parseGoalContractPayloadByVersion(root.goalContractPayload, root.contractSchemaVersion as number);
 
   const result: GenesisAdmissionIntent = {
     version: GENESIS_ADMISSION_INTENT_VERSION,

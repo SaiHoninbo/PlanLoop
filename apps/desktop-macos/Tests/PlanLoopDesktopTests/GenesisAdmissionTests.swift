@@ -235,7 +235,7 @@ struct GenesisAdmissionTests {
             deviceRepositoryPathDigest: String(repeating: "2", count: 64),
             deviceRepositoryObservedAt: "2026-09-05T00:00:00.000Z",
             goalRef: "goal/genesis-1",
-            goalContractPayload: goalContractPayload ?? GoalContractPayload(
+            goalContractPayload: .legacy(goalContractPayload ?? GoalContractPayload(
                 objective: "Create the first Goal",
                 acceptanceCriteria: [
                     GoalAcceptanceCriterion(
@@ -255,7 +255,7 @@ struct GenesisAdmissionTests {
                 nonGoals: ["provider-adoption"],
                 stopConditions: ["authority-mismatch"],
                 verificationPolicy: ["mode": .string("strict")],
-            ),
+            )),
             goalContractSchemaVersion: 1,
             operationId: "88888888-8888-4888-8888-888888888888",
             proofRequestId: "99999999-9999-4999-8999-999999999999",

@@ -2445,6 +2445,11 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             throw DesktopIdentityLifecycleError.responseBindingMismatch
         }
 
+        let intentRef = intent.goalContractPayload.engineeringIntentRef
+        if let intentRef, intentRef != configuration.projectRef || intentRef != intent.goalRef {
+            throw DesktopIdentityLifecycleError.responseBindingMismatch
+        }
+
         var authority = initialAuthority
         if let boundRepositoryId = authority.repositoryId {
             // A session bound to a different repository is never silently
@@ -2506,6 +2511,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             goalRef: intent.goalRef,
             goalContractPayload: intent.goalContractPayload,
             goalContractSchemaVersion: intent.contractSchemaVersion,
+            linkReadyIntent: intentRef == nil ? nil : true,
             operationId: intent.idempotencyKey,
         )
         let response = try await genesisCloud.admitInitialGenesis(

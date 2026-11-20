@@ -69,6 +69,35 @@ struct DesktopOverviewView: View {
             VStack(alignment: .leading, spacing: 16) {
                 DesktopPageHeading(title: "概覽", english: "Overview", subtitle: "PlanLoop 狀態與資源一覽")
 
+                if let pending = store.pendingGenesisAdmission {
+                    DesktopCard {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("確認建立工程目標").font(.headline)
+                            Text(pending.intent.goalContractPayload.objective)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Text("\(pending.intent.repositoryClaim.repositoryAlias) · \(pending.intent.repositoryClaim.branch)")
+                                .font(.caption).foregroundStyle(DesktopPalette.muted)
+                            Text(pending.intent.goalRef).font(.caption.monospaced())
+                                .textSelection(.enabled)
+                            if pending.intent.goalContractPayload.engineeringIntentRef != nil {
+                                Text("確認後會將這筆已備妥的工作繫結至目標並加入工程佇列。")
+                                    .font(.caption).foregroundStyle(DesktopPalette.muted)
+                            }
+                            HStack {
+                                Button("取消") { store.cancelPendingGenesisAdmission() }
+                                Button(store.isConfirmingGenesisAdmission ? "正在建立…" : "確認建立目標") {
+                                    store.confirmPendingGenesisAdmission()
+                                }
+                                .accessibilityIdentifier("planloop.overview.genesis.confirm")
+                            }
+                            .disabled(store.isConfirmingGenesisAdmission)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(18)
+                    }
+                    .accessibilityIdentifier("planloop.overview.genesis")
+                }
+
                 DesktopCard {
                     VStack(alignment: .leading, spacing: 16) {
                         HStack(alignment: .top, spacing: 14) {
