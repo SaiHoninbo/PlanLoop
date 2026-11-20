@@ -17,6 +17,8 @@ const inputSchema = z.object({
   comparison_ref: z.string().trim().min(1).max(256),
 }).strict();
 
+export { inputSchema as repoGitSnapshotInputSchema };
+
 const sectionSchema = z.object({
   state: z.enum(["COMPLETE_EMPTY", "COMPLETE_WITH_RECORDS", "INCOMPLETE", "INVALID"]),
   paths: z.array(z.string()),

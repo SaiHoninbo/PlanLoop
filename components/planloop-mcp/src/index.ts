@@ -8,7 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
-import { evaluateCapabilityPolicyV2, requiredCapabilitiesForOperation, type ControlAuthoritySnapshot, type FormalRuntimeObservation } from "@planloop/shared-contracts";
+import { evaluateCapabilityPolicyV2, isManagedRepositoryTool, MANAGED_REPOSITORY_CAPABILITY_HEADER, requiredCapabilitiesForOperation, type ControlAuthoritySnapshot, type FormalRuntimeObservation } from "@planloop/shared-contracts";
 import { LEGACY_LOCAL_PORT, MANAGED_RUNTIME_PORT, parseConfig, type AppConfig } from "./config.js";
 import {
   buildSafeDeviceRepoMappingsOverview,
@@ -1001,7 +1001,24 @@ export function createReadonlyApp(
     });
 
     try {
-      if (config.pluginMcpOAuth) {
+      const relayCapability = req.headers[MANAGED_REPOSITORY_CAPABILITY_HEADER];
+      if (relayCapability !== undefined) {
+        if (config.port !== MANAGED_RUNTIME_PORT || !config.pluginMcpOAuth || !config.endpointIdentity
+            || !controlPlaneClient?.introspectManagedEndpointCapability
+            || req.headers.authorization !== undefined || req.headers[REPOSITORY_ALIAS_HEADER] !== undefined
+            || !isManagedRepositoryTool(toolCallTrace.toolName)) {
+          throw new ControlledAuthorityError("MANAGED_REPOSITORY_CALL_REQUIRED", "Only an authorized managed repository call is accepted.", 403);
+        }
+        const capability = typeof relayCapability === "string" ? parseCapabilityBearer({ authorization: `Bearer ${relayCapability}` })
+          : parseCapabilityBearer({});
+        const alias = resolveTransportRepositoryAlias(req.body, undefined);
+        const { snapshot, capabilityPolicyV2 } = await controlPlaneClient.introspectManagedEndpointCapability(capability, config.endpointIdentity, traceContext);
+        if (!alias || alias !== snapshot.canonicalAlias) {
+          throw new ControlledAuthorityError("REPOSITORY_ALIAS_MISMATCH", "The request must name the repository authorized by Cloud.", 403);
+        }
+        const context = await createControlledPolicyContext({ ...config, capabilityPolicyV2 }, snapshot, policyContext.searchEngine);
+        requestPolicyContext = { ...context, capabilityToken: capability };
+      } else if (config.pluginMcpOAuth) {
         if (!controlPlaneClient) {
           throw new ControlledAuthorityError("CONTROL_PLANE_UNAVAILABLE", "Control authority is unavailable.", 503);
         }

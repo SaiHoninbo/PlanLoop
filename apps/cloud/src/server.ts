@@ -81,6 +81,7 @@ export interface ProductionServerOptions {
 export interface ManagedTransportProductionWiring {
   provider: ManagedTransportBootstrapProvider;
   replayStore: ManagedTransportBootstrapReplayStore;
+  bindingStore: PrismaCloudflareManagedTransportBindingStore;
   onDeviceRevokedTransport: (input: DeviceRevokedTransportInput) => Promise<void>;
 }
 
@@ -169,6 +170,7 @@ export function createManagedTransportProductionWiring(
   return {
     provider,
     replayStore,
+    bindingStore,
     onDeviceRevokedTransport: (input) => provider.onDeviceRevoked(input),
   };
 }
@@ -279,6 +281,16 @@ export async function createProductionServer(
   const managedTransportBootstrap: ManagedTransportBootstrapRuntime | undefined = config.managedTransportBootstrap && managedTransportProvider && (config.nodeEnv !== "production" || managedTransportReplayStore)
     ? createManagedTransportBootstrapRuntime(config.managedTransportBootstrap, managedTransportProvider, managedTransportReplayStore)
     : undefined;
+  const repositoryRelayClientId = env.PLANLOOP_MANAGED_REPOSITORY_ACCESS_CLIENT_ID?.trim();
+  const repositoryRelayClientSecret = env.PLANLOOP_MANAGED_REPOSITORY_ACCESS_CLIENT_SECRET?.trim();
+  const managedRepositoryTransport = productionWiring && config.nativeHumanAuth?.workspaceMcpOAuthResource
+      && config.managedTransportBootstrap && repositoryRelayClientId && repositoryRelayClientSecret
+    ? {
+      bindings: productionWiring.bindingStore,
+      managedBaseDomain: config.managedTransportBootstrap.cloudflare.managedBaseDomain,
+      access: { clientId: repositoryRelayClientId, clientSecret: repositoryRelayClientSecret },
+    }
+    : undefined;
   const logMembershipResolutionRejected = (diagnostic: MembershipResolutionDiagnostic): void => {
     console.info(
       [
@@ -317,6 +329,7 @@ export async function createProductionServer(
     nativeHumanAuth,
     bootstrapOauth,
     managedTransportBootstrap,
+    managedRepositoryTransport,
     onDeviceRevokedTransport,
     resolveMembership: (identity, workspaceId) => membershipStore.resolveMembership(identity, workspaceId),
     resolveFreshSessionWorkspaces: freshSessionDiscovery?.resolveFreshSessionWorkspaces,

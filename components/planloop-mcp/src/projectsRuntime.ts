@@ -6,6 +6,8 @@ import type { Server as HttpServer } from "node:http";
 import { EngineeringIntentCloudClient, EngineeringIntentCloudError } from "./pm/engineeringIntentCloudClient.js";
 import { mountEngineeringIntentRoutes } from "./pm/engineeringIntentHttp.js";
 import { registerEngineeringIntentTools, type EngineeringIntentMcpContext } from "./pm/engineeringIntentMcp.js";
+import { registerManagedRepositoryTools } from "./tools/managedRepositoryMcp.js";
+import { MANAGED_REPOSITORY_TOOLS } from "@planloop/shared-contracts";
 import { PM_INTENT_OAUTH_SCOPE, WORKSPACE_MCP_OAUTH_SCOPE, resolveEngineeringIntentMcpOAuth, type EngineeringIntentMcpOAuthConfig } from "./pm/engineeringIntentOAuth.js";
 import {
   createModernProtocolHandler,
@@ -283,7 +285,7 @@ export function createProjectsApp(config: ProjectsRuntimeConfig, dependencies: P
       status: "ok",
       service: config.profile === "cloud_native" ? "planloop-cloud-native-mcp" : "planloop-projects",
       endpoint: PROJECTS_RUNTIME_MCP_PATH,
-      toolCount: workspaceMcp ? 8 : 5,
+      toolCount: workspaceMcp ? 8 + MANAGED_REPOSITORY_TOOLS.length : 5,
       ...(config.profile === "cloud_native" ? { profile: "cloud_native" } : {}),
     });
   });
@@ -319,6 +321,11 @@ export function createProjectsApp(config: ProjectsRuntimeConfig, dependencies: P
         await cloudClient.validateHumanIdentity(bearer);
       }
       const context = { cloudClient, bearer, resourceMetadataUri, oauthScopes: scopes };
+      const registerWorkspaceTools = (server: McpServer) => {
+        if (!pmContext || !pmClient) return;
+        registerEngineeringIntentTools(server, pmContext);
+        registerManagedRepositoryTools(server, pmClient, bearer);
+      };
       if (config.profile === "cloud_native") {
         const version = validateProtocolVersionHeader(req.headers["mcp-protocol-version"]);
         if (!version.valid) {
@@ -335,7 +342,7 @@ export function createProjectsApp(config: ProjectsRuntimeConfig, dependencies: P
         if (await isModernProtocolRequest(req, req.body)) {
           const handler = createModernProtocolHandler(context, (requestContext) => {
             const server = buildModernProjectsMcpServer(requestContext);
-            if (pmContext) registerEngineeringIntentTools(server as unknown as McpServer, pmContext);
+            registerWorkspaceTools(server as unknown as McpServer);
             return server;
           });
           await handleProjectsMcpRequest(req, res, () => handler.handle(req, res, req.body), scopes);
@@ -344,7 +351,7 @@ export function createProjectsApp(config: ProjectsRuntimeConfig, dependencies: P
       }
 
       const server = buildProjectsMcpServer(context);
-      if (pmContext) registerEngineeringIntentTools(server, pmContext);
+      registerWorkspaceTools(server);
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
       res.on("close", () => { void transport.close(); void server.close(); });
       await server.connect(transport);

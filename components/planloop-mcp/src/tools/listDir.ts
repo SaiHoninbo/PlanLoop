@@ -25,7 +25,7 @@ import {
 } from "../repositorySourceAuthority.js";
 import { canonicalPathDigest } from "../projectDiscovery.js";
 
-const listDirInputSchema = z.object({
+export const listDirInputSchema = z.object({
   repository_alias: z.string().optional(),
   relative_path: z.string().default(""),
   source_scope: sourceScopeSchema.optional(),

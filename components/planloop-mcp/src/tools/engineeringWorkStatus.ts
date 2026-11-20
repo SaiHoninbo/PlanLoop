@@ -9,6 +9,7 @@ import { parseEngineeringWorkStatusReadback } from "../engineeringWorkStatusCont
 import type { FreshSessionWorkContextReadback } from "@planloop/shared-contracts";
 
 const inputSchema = z.object({ repository_alias: z.string().trim().min(1).max(64), intent_id: z.string().trim().min(1).max(128).optional() }).strict();
+export { inputSchema as engineeringWorkStatusInputSchema };
 const outputSchema = z.object({
   tool: z.literal("planloop_engineering_work_status_get"),
   authority: z.literal("CLOUD_AUTHORITATIVE"),

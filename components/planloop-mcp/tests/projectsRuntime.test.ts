@@ -10,6 +10,7 @@ import { ProjectsCloudError } from "../src/projects/projectsCloudClient.js";
 import { PROJECTS_TOOL_NAMES, PROJECTS_TOOL_SECURITY_SCHEMES } from "../src/projects/projectsMcp.js";
 import { EngineeringIntentCloudClient } from "../src/pm/engineeringIntentCloudClient.js";
 import { PM_INTENT_OAUTH_SCOPE, WORKSPACE_MCP_OAUTH_SCOPE } from "../src/pm/engineeringIntentOAuth.js";
+import { MANAGED_REPOSITORY_TOOLS } from "@planloop/shared-contracts";
 
 const fakeClient = {
   validateHumanIdentity: async () => undefined,
@@ -86,6 +87,14 @@ test("the existing Cloud-native runtime presents PM and Projects at one workspac
     fetchImpl: async (url, init) => {
       const request = new URL(String(url));
       assert.equal(request.origin, issuer);
+      if (request.pathname === "/v1/workspace-mcp/repository-tool") {
+        assert.equal(init?.method, "POST");
+        assert.equal(new Headers(init.headers).get("authorization"), "Bearer workspace-test");
+        assert.deepEqual(JSON.parse(String(init.body)), {
+          workspaceId, repositoryAlias: "planloop", tool: "read_file", arguments: { relative_path: "README.md" },
+        });
+        return Response.json({ content: [{ type: "text", text: "bound repository text" }] });
+      }
       assert.equal(request.pathname, "/v1/pm/bootstrap");
       const expected = request.searchParams.has("workspaceMcp") ? "Bearer workspace-test" : "Bearer pm-test";
       if (new Headers(init?.headers).get("authorization") !== expected) return Response.json({}, { status: 401 });
@@ -129,9 +138,10 @@ test("the existing Cloud-native runtime presents PM and Projects at one workspac
     const list = await modern("/mcp", "Bearer workspace-test", "tools/list");
     assert.equal(list.status, 200, await list.clone().text());
     const tools = (await list.json()).result.tools as Array<{ name: string; securitySchemes: unknown }>;
-    assert.equal(tools.length, 8);
+    assert.equal(tools.length, 8 + MANAGED_REPOSITORY_TOOLS.length);
     assert.deepEqual(tools.map(tool => tool.name).sort(), [
       ...PROJECTS_TOOL_NAMES, "planloop_pm_context_get", "planloop_engineering_intent_create", "planloop_engineering_intent_revision_append",
+      ...MANAGED_REPOSITORY_TOOLS,
     ].sort());
     for (const tool of tools) {
       assert.deepEqual(tool.securitySchemes, [{ type: "oauth2", scopes: [WORKSPACE_MCP_OAUTH_SCOPE] }]);
@@ -144,6 +154,9 @@ test("the existing Cloud-native runtime presents PM and Projects at one workspac
     const project = await call("projects_list", { workspaceId });
     assert.equal(project.status, 200);
     assert.deepEqual((await project.json()).result.structuredContent, { projects: [] });
+    const read = await call("read_file", { workspace_id: workspaceId, repository_alias: "planloop", relative_path: "README.md" });
+    assert.equal(read.status, 200);
+    assert.deepEqual((await read.json()).result.content, [{ type: "text", text: "bound repository text" }]);
 
     const pm = await modern("/pm/mcp", "Bearer pm-test", "tools/list");
     assert.equal(pm.status, 200);

@@ -77,6 +77,8 @@ import { MAX_REQUESTED_PATHS, projectTrustedExecutionIntent } from "./trustedExe
 import { resolveFreshSessionWorkContextDiscovery, type FreshSessionRepositoryResolution, type FreshSessionWorkspaceResolution } from "./freshSessionWorkContextDiscoveryService.js";
 import { consumeMaterialAuthorization, readMaterialAuthorization } from "./materialAuthorizationService.js";
 import { issueManagedTransportBootstrap, type ManagedTransportBootstrapRuntime } from "./managedTransportBootstrapService.js";
+import { callManagedRepositoryTool, type ManagedRepositoryTransport } from "./managedRepositoryTools.js";
+import { MANAGED_REPOSITORY_TOOLS } from "@planloop/shared-contracts";
 import { assertNativePluginIdentity } from "./pluginHumanBearerExchangeService.js";
 import {
   changeNativeHumanPassword,
@@ -765,6 +767,7 @@ export interface CloudAppDependencies {
   /** Server-owned provider verifier. Absence fails closed; no provider credentials are accepted by this API. */
   externalDurableEscrowProviderVerifier?: ExternalDurableEscrowProviderVerifier;
   managedTransportBootstrap?: ManagedTransportBootstrapRuntime;
+  managedRepositoryTransport?: ManagedRepositoryTransport;
   /** PlanLoop-owned native human auth seam; durable store and delivery remain deployment-owned. */
   nativeHumanAuth?: NativeHumanAuthRuntime;
   /** Generic post-commit hook for retiring an endpoint-bound transport. */
@@ -2247,9 +2250,31 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
   });
 
   app.post("/v1/control-capabilities/introspect", async (request, reply) => {
+    reply.header("cache-control", "no-store");
     try {
       if (!dependencies.controlPlaneStore) throw new CloudDomainError("RUNTIME_NOT_READY", "control-plane persistence is not configured", 503);
       const snapshot = await introspectReadonlyCapability(capabilityBearer(request), dependencies.controlPlaneStore);
+      if (request.body && typeof request.body === "object" && "managedEndpointIdentity" in request.body) {
+        const extension = z.object({ managedEndpointIdentity: z.string().regex(/^[A-Za-z0-9_-]{16,256}$/u) }).strict().parse(request.body);
+        const endpointReader = dependencies.deviceStore.findEndpointRegistrationsByIdentity;
+        const store = dependencies.controlPlaneStore;
+        if (!endpointReader || !store.readCapabilityPolicyV2ForSession) {
+          throw new CloudDomainError("RUNTIME_NOT_READY", "managed endpoint authority is unavailable", 503);
+        }
+        const endpoints = await endpointReader.call(dependencies.deviceStore, extension.managedEndpointIdentity);
+        if (endpoints.length !== 1 || endpoints[0].status !== "ACTIVE" || endpoints[0].deviceId !== snapshot.deviceId) {
+          throw new CloudDomainError("CAPABILITY_STALE", "the capability belongs to a different or inactive endpoint", 401);
+        }
+        const policy = parseControlAuthoritySnapshotV2(await store.readCapabilityPolicyV2ForSession(snapshot.sessionId, Date.now()));
+        if (policy.sessionId !== snapshot.sessionId || policy.workspaceId !== snapshot.workspaceId
+            || policy.deviceId !== snapshot.deviceId || policy.repositoryId !== snapshot.repositoryId
+            || policy.activeGoalRef !== snapshot.activeGoalRef || policy.authorityRevision !== snapshot.authorityRevision
+            || policy.canonicalAlias !== snapshot.canonicalAlias || policy.canonicalRepoPathHash !== snapshot.canonicalRepoPathHash
+            || policy.locationRevision !== snapshot.locationRevision || policy.registryRevision !== snapshot.registryRevision) {
+          throw new CloudDomainError("CAPABILITY_STALE", "the capability policy changed during introspection", 401);
+        }
+        return reply.send({ snapshot, capabilityPolicyV2: policy });
+      }
       return reply.send({ ...snapshot, scope: [...snapshot.scope] });
     } catch (error) {
       const domain = asCloudError(error, "CAPABILITY_INTROSPECTION_REJECTED", 401);
@@ -2663,6 +2688,36 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.send(projectPmBootstrap(await readEngineeringIntent(dependencies.engineeringIntentPrisma, query.intentId, identity.organizationId, query.workspaceId)));
     } catch (error) {
       const domain = asCloudError(error, "PM_BOOTSTRAP_READ_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post("/v1/workspace-mcp/repository-tool", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      const runtime = dependencies.nativeHumanAuth;
+      if (!runtime?.config.workspaceMcpOAuthResource) throw new CloudDomainError("WORKSPACE_MCP_UNAVAILABLE", "workspace MCP is not configured", 404);
+      const body = z.object({
+        workspaceId: uuid,
+        repositoryAlias: z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/u),
+        tool: z.enum(MANAGED_REPOSITORY_TOOLS),
+        arguments: z.record(z.string(), z.unknown()),
+      }).strict().parse(request.body);
+      const identity = await validateNativePmBearer(bearer(request), runtime, WORKSPACE_MCP_OAUTH_SCOPE);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (!membership.membershipActive || !membership.membershipId || !membership.userId) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active workspace membership is required", 403);
+      }
+      if (!dependencies.repoLocalAuthorityPrisma || !dependencies.controlPlaneStore || !dependencies.managedRepositoryTransport) {
+        throw new CloudDomainError("MANAGED_REPOSITORY_TRANSPORT_UNAVAILABLE", "managed repository transport is unavailable", 503);
+      }
+      return reply.send(await callManagedRepositoryTool(
+        dependencies.repoLocalAuthorityPrisma, dependencies.controlPlaneStore, dependencies.managedRepositoryTransport,
+        { organizationId: identity.organizationId, workspaceId: body.workspaceId, membershipId: membership.membershipId },
+        body,
+      ));
+    } catch (error) {
+      const domain = asCloudError(error, "MANAGED_REPOSITORY_TOOL_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });
