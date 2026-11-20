@@ -102,15 +102,28 @@ export function createNativeHumanAuthProductionWiring(
         async isRevoked(tokenId: string): Promise<boolean> {
           return (await prisma.auditEvent.findUnique({ where: { id: tokenId }, select: { id: true } })) !== null;
         },
-        async revoke({ tokenId, organizationId, userId }: { tokenId: string; organizationId: string; userId: string }): Promise<void> {
+        async revoke({ tokenId, organizationId, userId, kind }) {
           await prisma.auditEvent.upsert({
             where: { id: tokenId },
             create: {
               id: tokenId, organizationId, actorUserId: userId,
-              action: "NATIVE_PM_OAUTH_REVOKED", resourceType: "OAUTH_ACCESS_TOKEN", resourceId: tokenId, metadata: {},
+              action: "NATIVE_PM_OAUTH_REVOKED",
+              resourceType: kind === "grant" ? "OAUTH_REFRESH_GRANT" : "OAUTH_ACCESS_TOKEN",
+              resourceId: tokenId, metadata: {},
             },
             update: {},
           });
+        },
+        async consumeRefresh({ tokenId, grantId, organizationId, userId }) {
+          const result = await prisma.auditEvent.createMany({
+            data: {
+              id: tokenId, organizationId, actorUserId: userId,
+              action: "NATIVE_PM_OAUTH_REFRESH_CONSUMED", resourceType: "OAUTH_REFRESH_GRANT",
+              resourceId: grantId, metadata: {},
+            },
+            skipDuplicates: true,
+          });
+          return result.count === 1;
         },
       },
     } : {}),

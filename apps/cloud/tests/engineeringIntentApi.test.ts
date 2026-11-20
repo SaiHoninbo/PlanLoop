@@ -8,7 +8,10 @@ import { InMemoryDeviceStore } from "../src/deviceService.js";
 import { InMemoryProviderCandidateStore, type ProviderCandidate } from "../src/providerBinding.js";
 import { createEngineeringIntent } from "../src/engineeringIntentService.js";
 import { createOrReplacePlanLoopPasswordCredential, InMemoryPasswordCredentialLifecycleStore } from "../src/passwordAuthService.js";
-import { CHATGPT_PM_CLIENT_ID, CHATGPT_PM_REDIRECT_URI, NATIVE_PM_OAUTH_SCOPE } from "../src/nativePmOAuth.js";
+import {
+  CHATGPT_PM_CLIENT_ID, CHATGPT_PM_REDIRECT_URI, NATIVE_PM_OAUTH_SCOPE, NATIVE_PM_OFFLINE_SCOPE,
+  NATIVE_PM_REFRESH_TTL_SECONDS, NATIVE_PM_RENEWABLE_SCOPE,
+} from "../src/nativePmOAuth.js";
 
 const organizationId = "11111111-1111-4111-8111-111111111111";
 const workspaceId = "22222222-2222-4222-8222-222222222222";
@@ -109,9 +112,15 @@ describe("Engineering Intent Cloud API", () => {
     native.passwordAuth = passwordRuntime;
     await createOrReplacePlanLoopPasswordCredential(passwordRuntime, { userId: actorUserId, password });
     const revoked = new Set<string>();
+    const consumed = new Set<string>();
     native.pmTokenRevocations = {
       isRevoked: async tokenId => revoked.has(tokenId),
       revoke: async ({ tokenId }) => { revoked.add(tokenId); },
+      consumeRefresh: async ({ tokenId }) => {
+        if (consumed.has(tokenId)) return false;
+        consumed.add(tokenId);
+        return true;
+      },
     };
     let metadataReads = 0;
     native.pmClientMetadataFetch = async (url, options) => {
@@ -162,7 +171,8 @@ describe("Engineering Intent Cloud API", () => {
       expect(discovery.json()).toMatchObject({
         issuer: NATIVE_API_TEST_ISSUER, authorization_response_iss_parameter_supported: true,
         client_id_metadata_document_supported: true, token_endpoint_auth_methods_supported: ["none"],
-        scopes_supported: [NATIVE_PM_OAUTH_SCOPE], code_challenge_methods_supported: ["S256"],
+        scopes_supported: [NATIVE_PM_OAUTH_SCOPE, NATIVE_PM_OFFLINE_SCOPE], code_challenge_methods_supported: ["S256"],
+        grant_types_supported: ["authorization_code", "refresh_token"],
       });
       expect(discovery.json()).not.toHaveProperty("registration_endpoint");
       const unsafeClient = await getAuthorization({ client_id: "https://unregistered.example.test/client.json" });
@@ -249,6 +259,62 @@ describe("Engineering Intent Cloud API", () => {
       expect((await form("/v1/auth/pm/revoke", revocation)).statusCode).toBe(200);
       expect(revoked.size).toBe(1);
       expect((await app.inject({ method: "GET", url: "/v1/pm/bootstrap", headers })).statusCode).toBe(401);
+
+      const authorizeRenewal = async () => {
+        const started = await getAuthorization({ scope: NATIVE_PM_RENEWABLE_SCOPE });
+        const location = new URL(started.headers.location!);
+        expect((await app.inject(location.pathname + location.search)).body).toContain("up to seven days");
+        const signedIn = await form("/v1/auth/human/password", {
+          email, password, transaction_id: location.searchParams.get("transaction_id")!,
+          state: authorizationQuery.state, pm_consent: "approve",
+        });
+        const code = new URL(signedIn.headers.location!).searchParams.get("code")!;
+        const response = await form("/v1/auth/pm/token", { ...exchange, code });
+        expect(response.statusCode).toBe(200);
+        expect(response.headers["cache-control"]).toBe("no-store");
+        expect(response.json()).toMatchObject({ scope: NATIVE_PM_RENEWABLE_SCOPE, refresh_token: expect.any(String) });
+        return response.json() as { access_token: string; refresh_token: string };
+      };
+      const renew = (value: string, parameters: Record<string, string> = {}) => form("/v1/auth/pm/token", {
+        grant_type: "refresh_token", client_id: CHATGPT_PM_CLIENT_ID, refresh_token: value, ...parameters,
+      });
+      const readWith = (value: string, url = "/v1/pm/bootstrap") => app.inject({
+        method: "GET", url, headers: { authorization: "Bearer " + value },
+      });
+      const firstGrant = await authorizeRenewal();
+      expect((await readWith(firstGrant.refresh_token)).statusCode).toBe(401);
+      clock.now += 601_000;
+      expect((await readWith(firstGrant.access_token)).statusCode).toBe(401);
+      expect((await renew(firstGrant.refresh_token, { resource: resource.replace("/pm/mcp", "/mcp") })).json()).toEqual({ error: "invalid_target" });
+      expect((await renew(firstGrant.refresh_token, { scope: "planloop.pm execution" })).json()).toEqual({ error: "invalid_request" });
+      const rotation = await renew(firstGrant.refresh_token, { resource, scope: NATIVE_PM_OAUTH_SCOPE });
+      expect(rotation.statusCode).toBe(200);
+      const rotated = rotation.json();
+      expect(rotated.refresh_token).not.toBe(firstGrant.refresh_token);
+      expect((await readWith(rotated.access_token)).statusCode).toBe(200);
+      expect((await readWith(rotated.access_token, "/v1/account")).statusCode).toBe(401);
+      expect((await renew(firstGrant.refresh_token)).json()).toEqual({ error: "invalid_grant" });
+      expect((await renew(rotated.refresh_token)).json()).toEqual({ error: "invalid_grant" });
+      expect((await readWith(rotated.access_token)).statusCode).toBe(401);
+
+      const disconnected = await authorizeRenewal();
+      expect((await form("/v1/auth/pm/revoke", {
+        client_id: CHATGPT_PM_CLIENT_ID, token: disconnected.refresh_token, token_type_hint: "refresh_token",
+      })).statusCode).toBe(200);
+      expect((await renew(disconnected.refresh_token)).json()).toEqual({ error: "invalid_grant" });
+      expect((await readWith(disconnected.access_token)).statusCode).toBe(401);
+
+      const fixedLifetime = await authorizeRenewal();
+      clock.now += (NATIVE_PM_REFRESH_TTL_SECONDS - 60) * 1_000;
+      const finalRotation = await renew(fixedLifetime.refresh_token);
+      expect(finalRotation.statusCode).toBe(200);
+      expect(finalRotation.json().expires_in).toBe(60);
+      clock.now += 61_000;
+      expect((await renew(finalRotation.json().refresh_token)).json()).toEqual({ error: "invalid_grant" });
+
+      const beforePasswordChange = await authorizeRenewal();
+      await createOrReplacePlanLoopPasswordCredential(passwordRuntime, { userId: actorUserId, password: password + "-changed" });
+      expect((await renew(beforePasswordChange.refresh_token)).json()).toEqual({ error: "invalid_grant" });
     } finally {
       await app.close();
     }

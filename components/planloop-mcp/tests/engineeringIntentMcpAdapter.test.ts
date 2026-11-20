@@ -261,7 +261,7 @@ test("cloud-native PM authenticates before MCP, discovers an empty workspace, an
         name: string;
         securitySchemes: unknown;
         inputSchema: { properties: Record<string, unknown>; required?: string[] };
-        outputSchema?: { properties: Record<string, unknown> };
+        outputSchema?: { type: string; properties: Record<string, unknown> };
       }>;
     }).tools;
     assert.deepEqual(pmTools.map(tool => tool.name), ENGINEERING_INTENT_TOOL_NAMES);
@@ -270,7 +270,10 @@ test("cloud-native PM authenticates before MCP, discovers an empty workspace, an
     const workspaceTool = pmTools.find(tool => tool.name === "planloop_pm_context_get")!;
     assert.deepEqual(Object.keys(workspaceTool.inputSchema.properties).sort(), ["intentId", "workspaceId"]);
     assert.ok(!workspaceTool.inputSchema.required || workspaceTool.inputSchema.required.length === 0);
-    assert.deepEqual(Object.keys(workspaceTool.outputSchema.properties).sort(), ["authority", "executionAuthorized", "source", "workspaces"]);
+    assert.equal(workspaceTool.outputSchema.type, "object");
+    for (const key of ["authority", "executionAuthorized", "source", "workspaces", "intent", "nextAction"]) {
+      assert.ok(key in workspaceTool.outputSchema.properties);
+    }
 
     const contextCall = { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "planloop_pm_context_get", arguments: {} } };
     const context = await post(baseUrl, PM_INTENT_MCP_PATH, contextCall);
@@ -295,6 +298,14 @@ test("cloud-native PM authenticates before MCP, discovers an empty workspace, an
     assert.equal(saved.intent.id, intent.intentId);
     assert.equal(saved.authority.executionAuthorized, false);
     assert.deepEqual(calls.slice(-3), ["GET /v1/pm/bootstrap", "POST /v1/engineering-intents", "GET /v1/pm/bootstrap"]);
+
+    const readBack = await post(baseUrl, PM_INTENT_MCP_PATH, {
+      ...contextCall, id: 5, params: { ...contextCall.params, arguments: { intentId: intent.intentId, workspaceId } },
+    });
+    assert.equal(readBack.status, 200);
+    const readResult = parseEvents(readBack.body)[0]?.result as { structuredContent: unknown; content: Array<{ text: string }> };
+    assert.deepEqual(readResult.structuredContent, bootstrap);
+    assert.deepEqual(JSON.parse(readResult.content[0]!.text), bootstrap);
 
     const wrongAudience = await post(baseUrl, "/mcp", list);
     assert.equal(wrongAudience.status, 401);
