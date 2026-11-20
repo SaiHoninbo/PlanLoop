@@ -1,4 +1,9 @@
 import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   CANDIDATE_INTEGRITY_VERIFIER_V1,
@@ -12,6 +17,7 @@ import {
   parseEngineeringIntentV2,
   parseGoalContractPayloadV2,
   projectGoalV2ExecutableVerification,
+  type ProviderGoalReadback,
 } from "@planloop/shared-contracts";
 import { buildCloudApp } from "../src/app.js";
 import { canonicalGenesisDeviceProofBytes, type GenesisAdmissionRequest } from "../src/genesisService.js";
@@ -24,10 +30,48 @@ import { createNativeApiTestRuntime, issueNativeApiTestBearer } from "./helpers/
 import { createPrismaFixture } from "./helpers/prismaFixtures.js";
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
+const bundledRuntime = process.env.TEST_M2C_BUNDLED_CODEX_RUNTIME;
 const sha256 = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex");
 
+async function observeBundledCodexGoal(runtime: string, objective: string): Promise<ProviderGoalReadback> {
+  const scratch = await mkdtemp(join(await realpath(tmpdir()), "planloop-pg-provider-"));
+  const managedHome = join(scratch, "codex-home");
+  const workspaces = join(scratch, "workspaces");
+  try {
+    await Promise.all([mkdir(managedHome, { mode: 0o700 }), mkdir(workspaces, { mode: 0o700 })]);
+    const entrypoint = fileURLToPath(new URL("../../../runtimes/codex-companion/dist/src/companionProcess.js", import.meta.url));
+    function command(mode: string, input: object) {
+      return spawnSync(join(runtime, "node"), [entrypoint, mode], {
+        cwd: scratch,
+        env: {
+          PATH: "/usr/bin:/bin", LANG: "en_US.UTF-8", CODEX_HOME: managedHome,
+          PLANLOOP_ISOLATED_WORKSPACE_ROOT: workspaces, PLANLOOP_RUNTIME_DIRECTORY: runtime,
+        },
+        input: JSON.stringify(input), encoding: "utf8", timeout: 20_000, maxBuffer: 65_536,
+      });
+    }
+    const preparedResult = command("--prepare-provider-goal", { objective });
+    expect(preparedResult.status, preparedResult.stderr).toBe(0);
+    const prepared = JSON.parse(preparedResult.stdout) as Pick<ProviderGoalReadback, "providerGoalId" | "providerThreadId" | "objective">;
+    expect(prepared.providerGoalId).not.toBe(prepared.providerThreadId);
+    const mismatched = command("--observe-provider-goal", { ...prepared, providerGoalId: randomUUID() });
+    expect(mismatched.status).toBe(1);
+    expect(mismatched.stderr.trim()).toBe("CODEX_GOAL_IDENTITY_MISMATCH");
+    const adopted = command("--observe-provider-goal", prepared);
+    expect(adopted.status, adopted.stderr).toBe(0);
+    const readback = JSON.parse(adopted.stdout) as ProviderGoalReadback;
+    expect(readback).toMatchObject({ ...prepared, observedState: "ACTIVE" });
+    const replay = command("--observe-provider-goal", prepared);
+    expect(replay.status, replay.stderr).toBe(0);
+    expect(JSON.parse(replay.stdout)).toMatchObject({ ...prepared, observedState: "ACTIVE" });
+    return readback;
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+}
+
 describe.skipIf(!databaseUrl)("first work through the Cloud API and PostgreSQL", () => {
-  it("binds the confirmed PM revision once and lets its Desktop claim the exact job", async () => {
+  it(`binds the confirmed PM revision once and lets its Desktop claim the exact job${bundledRuntime ? " using bundled Codex" : ""}`, async () => {
     const prisma = await freshPrismaTestDatabase(databaseUrl!);
     const identity = await createPrismaFixture(prisma);
     const { organizationId, workspaceId, userId, membershipId } = identity;
@@ -159,15 +203,19 @@ describe.skipIf(!databaseUrl)("first work through the Cloud API and PostgreSQL",
       const stored = await prisma.goalVersion.findUniqueOrThrow({ where: { id: admitted.goalVersionId } });
       const inspection = await prisma.goalRepoBinding.findUniqueOrThrow({ where: { id: admitted.goalRepoBindingId } });
       while (Date.now() <= inspection.boundAt.getTime() + 5) await new Promise(resolve => setTimeout(resolve, 5));
-      const observedAt = new Date().toISOString();
-      const observed = {
-        providerGoalId: `local-provider-${randomUUID()}`, providerThreadId: `local-thread-${randomUUID()}`,
-        objective: parseGoalContractPayloadV2(stored.contractPayload).objective, observedState: "ACTIVE" as const, observedAt,
-      };
+      const objective = parseGoalContractPayloadV2(stored.contractPayload).objective;
+      const observed = bundledRuntime
+        ? await observeBundledCodexGoal(bundledRuntime, objective)
+        : {
+          providerGoalId: `local-provider-${randomUUID()}`, providerThreadId: `local-thread-${randomUUID()}`,
+          objective, observedState: "ACTIVE" as const, observedAt: new Date().toISOString(),
+        };
+      const evidenceDigest = digestProviderGoalReadback(observed);
+      if ("providerEvidenceDigest" in observed) expect(observed.providerEvidenceDigest).toBe(evidenceDigest);
       const proof = {
         attestationRequestVersion: 1 as const, workspaceId, sessionId: session.sessionId, deviceId, requestId: randomUUID(),
         issuedAt: new Date().toISOString(), nonce: randomUUID(), httpMethod: "POST" as const, requestPath: PROVIDER_GOAL_BINDING_ATTESTATION_PATH,
-        providerReadback: { ...observed, providerEvidenceDigest: digestProviderGoalReadback(observed) },
+        providerReadback: { ...observed, providerEvidenceDigest: evidenceDigest },
       };
       const adoptionRequest = {
         ...scope, goalId: admitted.goalId, goalVersionId: admitted.goalVersionId, goalVersion: stored.version,
