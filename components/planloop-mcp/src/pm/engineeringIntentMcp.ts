@@ -1,4 +1,5 @@
 import * as z from "zod";
+import { McpServer as ModernMcpServer } from "@modelcontextprotocol/server";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import {
@@ -11,6 +12,7 @@ import {
 import { buildPmIntentWwwAuthenticate } from "./engineeringIntentOAuth.js";
 
 export const PM_INTENT_MCP_PATH = "/pm/mcp";
+const serverInfo = { name: "planloop-engineering-intent", version: "1.0.0" };
 export const ENGINEERING_INTENT_TOOL_NAMES = [
   "planloop_pm_context_get",
   "planloop_engineering_intent_create",
@@ -223,8 +225,15 @@ export function registerEngineeringIntentTools(server: McpServer, context: Engin
 }
 
 export function buildEngineeringIntentMcpServer(context: EngineeringIntentMcpContext): McpServer {
-  const server = new McpServer({ name: "planloop-engineering-intent", version: "1.0.0" }, { capabilities: { logging: {} } });
+  const server = new McpServer(serverInfo, { capabilities: { logging: {} } });
   registerEngineeringIntentTools(server, context);
+  return server;
+}
+
+export function buildModernEngineeringIntentMcpServer(context: EngineeringIntentMcpContext): ModernMcpServer {
+  const server = new ModernMcpServer(serverInfo, { capabilities: { logging: {} } });
+  // Both SDKs accept the same Zod tool registrations and enforce the same handlers.
+  registerEngineeringIntentTools(server as unknown as McpServer, context);
   return server;
 }
 

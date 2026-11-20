@@ -93,6 +93,29 @@ async function post(baseUrl: string, pathName: string, payload: Record<string, u
   return { status: response.status, body: await response.text() };
 }
 
+async function postModernPm(baseUrl: string, method: string, params: Record<string, unknown> = {}, authorization?: string): Promise<Response> {
+  const version = "2026-07-28";
+  const headers = new Headers({
+    accept: "application/json",
+    "content-type": "application/json",
+    "mcp-protocol-version": version,
+    "mcp-method": method,
+  });
+  if (authorization) headers.set("authorization", authorization);
+  if (typeof params.name === "string") headers.set("mcp-name", params.name);
+  return fetch(`${baseUrl}${PM_INTENT_MCP_PATH}`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      jsonrpc: "2.0", id: 1, method,
+      params: { ...params, _meta: {
+        "io.modelcontextprotocol/protocolVersion": version,
+        "io.modelcontextprotocol/clientCapabilities": {},
+      } },
+    }),
+  });
+}
+
 const fakeClient = {
   readBootstrap: async (_bearer: string, requestedIntentId: string, requestedWorkspaceId: string) => {
     assert.equal(requestedIntentId, intent.intentId);
@@ -243,6 +266,11 @@ test("cloud-native PM authenticates before MCP, discovers an empty workspace, an
     assert.deepEqual(await missing.json(), { error: "AUTH_REQUIRED" });
     assert.equal(calls.length, 0);
 
+    const modernMissing = await postModernPm(baseUrl, "server/discover");
+    assert.equal(modernMissing.status, 401);
+    assert.match(modernMissing.headers.get("www-authenticate") ?? "", /resource_metadata=/);
+    assert.equal(calls.length, 0);
+
     permission = false;
     const rejected = await post(baseUrl, PM_INTENT_MCP_PATH, {
       jsonrpc: "2.0", id: 2, method: "initialize", params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "1" } },
@@ -253,6 +281,13 @@ test("cloud-native PM authenticates before MCP, discovers an empty workspace, an
     executionAuthorized = true;
     assert.equal((await post(baseUrl, PM_INTENT_MCP_PATH, list)).status, 502);
     executionAuthorized = false;
+
+    const legacyInit = await post(baseUrl, PM_INTENT_MCP_PATH, {
+      jsonrpc: "2.0", id: 20, method: "initialize",
+      params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "1" } },
+    });
+    assert.equal(legacyInit.status, 200);
+    assert.equal((parseEvents(legacyInit.body)[0]?.result as { protocolVersion?: string }).protocolVersion, "2025-11-25");
 
     const listed = await post(baseUrl, PM_INTENT_MCP_PATH, list);
     assert.equal(listed.status, 200);
@@ -275,6 +310,21 @@ test("cloud-native PM authenticates before MCP, discovers an empty workspace, an
       assert.ok(key in workspaceTool.outputSchema.properties);
     }
 
+    const modernDiscover = await postModernPm(baseUrl, "server/discover", {}, bearer);
+    assert.equal(modernDiscover.status, 200, await modernDiscover.clone().text());
+    assert.deepEqual((await modernDiscover.json()).result.supportedVersions, ["2026-07-28"]);
+    const modernList = await postModernPm(baseUrl, "tools/list", {}, bearer);
+    assert.equal(modernList.status, 200);
+    const modernTools = (await modernList.json()).result.tools;
+    assert.deepEqual(modernTools.map((tool: { name: string }) => tool.name), ENGINEERING_INTENT_TOOL_NAMES);
+    for (let index = 0; index < pmTools.length; index += 1) {
+      assert.deepEqual(modernTools[index].securitySchemes, pmTools[index]!.securitySchemes);
+      assert.deepEqual(modernTools[index]._meta.securitySchemes, pmTools[index]!.securitySchemes);
+      assert.equal(modernTools[index].annotations.readOnlyHint, index === 0);
+      assert.equal(modernTools[index].inputSchema.type, "object");
+      assert.equal(modernTools[index].outputSchema.type, "object");
+    }
+
     const contextCall = { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "planloop_pm_context_get", arguments: {} } };
     const context = await post(baseUrl, PM_INTENT_MCP_PATH, contextCall);
     assert.equal(context.status, 200);
@@ -287,12 +337,12 @@ test("cloud-native PM authenticates before MCP, discovers an empty workspace, an
     assert.equal(partial.status, 200);
     assert.equal((parseEvents(partial.body)[0]?.result as { isError: boolean }).isError, true);
 
-    const first = await post(baseUrl, PM_INTENT_MCP_PATH, {
-      jsonrpc: "2.0", id: 4, method: "tools/call",
-      params: { name: "planloop_engineering_intent_create", arguments: { organizationId, workspaceId, payload: intent, payloadDigest: engineeringIntentDigest(intent) } },
-    });
+    const first = await postModernPm(baseUrl, "tools/call", {
+      name: "planloop_engineering_intent_create",
+      arguments: { organizationId, workspaceId, payload: intent, payloadDigest: engineeringIntentDigest(intent) },
+    }, bearer);
     assert.equal(first.status, 200);
-    const createResult = (parseEvents(first.body)[0]?.result as { structuredContent: { pm_context: typeof bootstrap }; content: Array<{ text: string }> });
+    const createResult = (await first.json()).result as { structuredContent: { pm_context: typeof bootstrap }; content: Array<{ text: string }> };
     const saved = createResult.structuredContent.pm_context;
     assert.deepEqual(JSON.parse(createResult.content[0]!.text), createResult.structuredContent);
     assert.equal(saved.intent.id, intent.intentId);
