@@ -1451,7 +1451,7 @@ final class DesktopStore: ObservableObject {
         _ = await requestExecutionAdmission(claimedJob: nil, automatic: false)
     }
 
-    func approveInitialExecutionScope(_ job: EngineeringExecutionJobClaim) async {
+    func approveInitialExecutionScope(_ job: EngineeringExecutionJobClaim, action: String) async {
         guard runtimeLaunchMode.allowsWriterPolling,
               pendingInitialExecutionScope == job, automaticClaimedJob == job,
               !isApprovingInitialExecutionScope, !isRequestingExecutionAdmission,
@@ -1459,7 +1459,7 @@ final class DesktopStore: ObservableObject {
         isApprovingInitialExecutionScope = true
         defer { isApprovingInitialExecutionScope = false }
         do {
-            try await identityLifecycleService.approveInitialExecutionScope(for: job)
+            try await identityLifecycleService.approveInitialExecutionScope(for: job, action: action)
             guard pendingInitialExecutionScope == job else { return }
             pendingInitialExecutionScope = nil
             executionAdmissionStatus = "Cloud 已確認此工作的執行範圍。正在重新驗證准入與租約。"

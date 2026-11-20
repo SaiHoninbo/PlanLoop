@@ -1056,7 +1056,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
 
     /// Uses the existing authenticated owner/admin action for this exact Job.
     /// A scope approval never substitutes for the later device-signed admission.
-    func approveInitialExecutionScope(for job: EngineeringExecutionJobClaim) async throws {
+    func approveInitialExecutionScope(for job: EngineeringExecutionJobClaim, action: String) async throws {
         guard let authority = activeAuthority, let credential = activeCredential,
               credential.isReusable(), credential.organizationId == authority.organizationId,
               let cloud = activeCloud as? any DesktopExecutionScopeApprovalCloudAPI,
@@ -1065,7 +1065,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
         }
         let approval = try await cloud.approveInitialExecutionScope(
-            accessToken: credential.tokens.accessToken, workspaceId: authority.workspaceId, job: job,
+            accessToken: credential.tokens.accessToken, workspaceId: authority.workspaceId, job: job, action: action,
         )
         guard activeAuthority == authority, approval.status == "ACTIVE",
               UUID(uuidString: approval.id) != nil,

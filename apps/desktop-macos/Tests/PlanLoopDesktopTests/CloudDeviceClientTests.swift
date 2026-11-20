@@ -712,7 +712,10 @@ struct CloudDeviceClientTests {
             "status": "ACTIVE",
             "allowedRelativePaths": paths,
         ]))
-        let approval = try await client.approveInitialExecutionScope(accessToken: accessToken, workspaceId: workspaceId, job: claimed)
+        let approvedAction = "Repair the login flow within the reviewed files"
+        let approval = try await client.approveInitialExecutionScope(
+            accessToken: accessToken, workspaceId: workspaceId, job: claimed, action: approvedAction,
+        )
         #expect(approval.allowedRelativePaths == paths)
         let approvalRequest = try #require(TraceURLProtocol.lastRequest)
         #expect(approvalRequest.httpMethod == "POST")
@@ -726,7 +729,11 @@ struct CloudDeviceClientTests {
         #expect(approvalObject["firstExecutionJobId"] as? String == claimed.jobId)
         #expect(approvalObject["repositoryBindingId"] as? String == claimed.repositoryBindingId)
         #expect(approvalObject["allowedRelativePaths"] as? [String] == paths)
-        #expect((approvalObject["planPayload"] as? [String: String])?["intentRevisionId"] == claimed.intentRevisionId)
+        let approvedPlan = try #require(approvalObject["planPayload"] as? [String: Any])
+        #expect(Set(approvedPlan.keys) == Set(["schema", "version", "operationClass", "action"]))
+        #expect(approvedPlan["version"] as? Int == 2)
+        #expect(approvedPlan["operationClass"] as? String == "SOURCE_MUTATION")
+        #expect(approvedPlan["action"] as? String == approvedAction)
     }
 
     @Test

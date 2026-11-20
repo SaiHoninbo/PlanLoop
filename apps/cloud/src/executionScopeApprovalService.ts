@@ -2,12 +2,14 @@ import { createHash, randomUUID } from "node:crypto";
 import { Prisma, type ExecutionScopeApprovalVersion, type PrismaClient } from "@prisma/client";
 import { CloudDomainError } from "./errors.js";
 import {
+  admitExecutionRequest,
   goalContinuationSuccessorAuthorizationDigestV1,
   engineeringIntentDigest,
   parseEngineeringIntentByVersion,
   readGoalContinuationSuccessorAuthorizationFromGoalContractV1,
   readGoalContinuationSuccessorAuthorizationV1,
 } from "@planloop/shared-contracts";
+import { parseExecutionPlanV2 } from "./executionPlanV2.js";
 
 const AUTHORITY_ROLES = new Set(["workspace_owner", "workspace_admin"]);
 const MAX_PATHS = 2_048;
@@ -263,6 +265,13 @@ export async function freezeExecutionScope(
           || engineeringIntentDigest(payload) !== job.intentRevision.payloadDigest
           || JSON.stringify(canonicalizeApprovedRelativePaths(payload.requestedPaths ?? [])) !== JSON.stringify(allowedRelativePaths)) {
         invalid("EXECUTION_SCOPE_JOB_PATHS_MISMATCH", "approved paths must match the immutable Job revision", 409);
+      }
+      const plan = parseExecutionPlanV2(normalizedPlan.payload);
+      if (plan.operationClass !== "SOURCE_MUTATION" || plan.successorExecutionV1 !== undefined || admitExecutionRequest({
+        goal: input.goalId, action: plan.action, scope: allowedRelativePaths, source: "USER",
+        authority: { kind: "USER_DELEGATION", verified: true, authorityRef: input.approvedByUserId },
+      }).executionRequest !== "YES") {
+        invalid("EXECUTION_PLAN_ACTION_NOT_RECOGNIZED", "the first job needs a bounded, owner-approved action", 409);
       }
       if (latest) {
         if (latest.status === "ACTIVE" && latest.planDigest === planDigest

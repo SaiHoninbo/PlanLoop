@@ -6,6 +6,7 @@ struct DesktopOverviewView: View {
     @ObservedObject var usageProjection: CodexUsageProjectionProvider
     @ObservedObject var quotaSource: DesktopCodexQuotaBridgeClient
     @ObservedObject var hudController: PlanLoopFloatingHUDController
+    @State private var requestedWriterAction = ""
 
     private var usage: DesktopUsagePresentation {
         DesktopUsagePresentation(snapshot: usageProjection.snapshot.accountQuotaSnapshot)
@@ -108,16 +109,23 @@ struct DesktopOverviewView: View {
                             ForEach(job.requestedPaths, id: \.self) { path in
                                 Text(path).font(.caption.monospaced()).textSelection(.enabled)
                             }
+                            TextField("輸入要執行的具體修改", text: $requestedWriterAction)
+                                .textFieldStyle(.roundedBorder)
+                                .accessibilityIdentifier("planloop.overview.execution-scope.action")
                             Text(store.executionAdmissionStatus).font(.caption).foregroundStyle(DesktopPalette.muted)
                             Button(store.isApprovingInitialExecutionScope ? "核准中…" : "核准此工作範圍") {
-                                Task { await store.approveInitialExecutionScope(job) }
+                                let action = requestedWriterAction.trimmingCharacters(in: .whitespacesAndNewlines)
+                                Task { await store.approveInitialExecutionScope(job, action: action) }
                             }
-                            .disabled(store.isApprovingInitialExecutionScope || store.isRequestingExecutionAdmission)
+                            .disabled(store.isApprovingInitialExecutionScope || store.isRequestingExecutionAdmission
+                                || requestedWriterAction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                             .accessibilityIdentifier("planloop.overview.execution-scope.approve")
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(18)
                     }
+                    .onChange(of: job.jobId) { _, _ in requestedWriterAction = "" }
+                    .onDisappear { requestedWriterAction = "" }
                 }
 
                 DesktopCard {

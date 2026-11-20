@@ -2842,16 +2842,24 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
         accessToken: String,
         workspaceId: String,
         job: EngineeringExecutionJobClaim,
+        action: String,
     ) async throws -> DesktopExecutionScopeApprovalReadback {
+        struct Plan: Encodable {
+            let schema = "planloop.execution-plan"
+            let version = 2
+            let operationClass = "SOURCE_MUTATION"
+            let action: String
+        }
         struct Body: Encodable {
             let workspaceId: String
             let goalVersionId: String
             let repositoryBindingId: String
             let firstExecutionJobId: String
-            let planPayload: [String: String]
+            let planPayload: Plan
             let allowedRelativePaths: [String]
         }
         guard UUID(uuidString: job.goalId) != nil,
+              !action.isEmpty, action.utf16.count <= 512, action.rangeOfCharacter(from: .controlCharacters) == nil,
               isBoundedOpaqueValue(accessToken, maximumUTF8Length: 4_096) else {
             throw CloudDeviceClientError.invalidResponse
         }
@@ -2864,12 +2872,7 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
             goalVersionId: job.goalVersionId,
             repositoryBindingId: job.repositoryBindingId,
             firstExecutionJobId: job.jobId,
-            planPayload: [
-                "executionClass": "WRITER",
-                "intentId": job.intentId,
-                "intentRevisionId": job.intentRevisionId,
-                "jobId": job.jobId,
-            ],
+            planPayload: Plan(action: action),
             allowedRelativePaths: job.requestedPaths,
         ))
         return try await execute(request, operation: .executionScopeApproval, redactingCredential: accessToken)

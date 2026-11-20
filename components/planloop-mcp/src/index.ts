@@ -1006,6 +1006,7 @@ export function createReadonlyApp(
         if (config.port !== MANAGED_RUNTIME_PORT || !config.pluginMcpOAuth || !config.endpointIdentity
             || !controlPlaneClient?.introspectManagedEndpointCapability
             || req.headers.authorization !== undefined || req.headers[REPOSITORY_ALIAS_HEADER] !== undefined
+            || req.body?.params?.arguments?.source_scope !== undefined
             || !isManagedRepositoryTool(toolCallTrace.toolName)) {
           throw new ControlledAuthorityError("MANAGED_REPOSITORY_CALL_REQUIRED", "Only an authorized managed repository call is accepted.", 403);
         }

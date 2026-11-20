@@ -3321,8 +3321,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         throw new CloudDomainError("EXECUTION_ADMISSION_ACTOR_MISMATCH", "the authenticated user does not own this execution admission", 403);
       }
       const controlPlaneStore = dependencies.controlPlaneStore;
-      const policyReader = controlPlaneStore?.readCapabilityPolicyV2ForSession;
-      if (!policyReader) {
+      if (!controlPlaneStore?.readCapabilityPolicyV2ForSession) {
         throw new CloudDomainError("RUNTIME_NOT_READY", "fresh execution capability policy readback is unavailable", 503);
       }
       const session = await controlPlaneStore.getSession(sessionId);
@@ -3335,7 +3334,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         || !session.repositoryId) {
         throw new CloudDomainError("EXECUTION_ADMISSION_SESSION_MISMATCH", "the receipt session is no longer the active owner of this repository binding", 409);
       }
-      const capabilityPolicyV2 = parseControlAuthoritySnapshotV2(await policyReader(sessionId, Date.now()));
+      const capabilityPolicyV2 = parseControlAuthoritySnapshotV2(await controlPlaneStore.readCapabilityPolicyV2ForSession(sessionId, Date.now()));
       const now = Date.now();
       const projection = await projectTrustedExecutionIntent({
         prisma: dependencies.goalBindingPrisma,

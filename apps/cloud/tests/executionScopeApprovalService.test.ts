@@ -104,6 +104,10 @@ const validInput = {
 const jobId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const intentId = "first-work";
 const intentRevisionId = "first-work-revision";
+const firstJobPlan = {
+  schema: "planloop.execution-plan", version: 2, operationClass: "SOURCE_MUTATION",
+  action: "Repair the login flow within the reviewed file",
+};
 function prepareFirstJob(state: any) {
   const payload = parseEngineeringIntent({
     kind: "planloop.engineering-intent", version: 1, intentId, state: "INTENT_READY",
@@ -164,13 +168,15 @@ describe("ExecutionScopeApprovalVersion canonical contract", () => {
 describe("freezeExecutionScope", () => {
   it("allows only the claimed Job's immutable paths and reuses an identical first approval", async () => {
     const persistence = makePersistence(prepareFirstJob);
-    const approval = { ...validInput, firstExecutionJobId: jobId, allowedRelativePaths: ["src/login.ts"] };
+    const approval = { ...validInput, firstExecutionJobId: jobId, allowedRelativePaths: ["src/login.ts"], planPayload: firstJobPlan };
     await expect(freezeExecutionScope(persistence.prisma, { ...approval, allowedRelativePaths: ["src/other.ts"] }))
       .rejects.toMatchObject({ code: "EXECUTION_SCOPE_JOB_PATHS_MISMATCH" });
+    await expect(freezeExecutionScope(persistence.prisma, { ...approval, planPayload: { executionClass: "WRITER" } }))
+      .rejects.toMatchObject({ code: "EXECUTION_PLAN_V2_INVALID" });
     expect(persistence.state.scopes).toHaveLength(0);
     const first = await freezeExecutionScope(persistence.prisma, approval);
     await expect(freezeExecutionScope(persistence.prisma, approval)).resolves.toEqual(first);
-    await expect(freezeExecutionScope(persistence.prisma, { ...approval, planPayload: { objective: "different" } }))
+    await expect(freezeExecutionScope(persistence.prisma, { ...approval, planPayload: { ...firstJobPlan, action: "Update the login checks" } }))
       .rejects.toMatchObject({ code: "EXECUTION_SCOPE_ALREADY_REVIEWED" });
     expect(persistence.state.scopes).toHaveLength(1);
     expect(persistence.state.scopes[0].status).toBe("ACTIVE");
@@ -327,7 +333,7 @@ describe("execution scope approval product route", () => {
       method: "POST",
       url,
       headers: { authorization },
-      payload: { workspaceId, goalVersionId, repositoryBindingId, firstExecutionJobId: jobId, planPayload: validInput.planPayload, allowedRelativePaths: ["src/login.ts"] },
+      payload: { workspaceId, goalVersionId, repositoryBindingId, firstExecutionJobId: jobId, planPayload: firstJobPlan, allowedRelativePaths: ["src/login.ts"] },
     });
     expect(response.statusCode).toBe(201);
     expect(response.headers["cache-control"]).toBe("no-store");
