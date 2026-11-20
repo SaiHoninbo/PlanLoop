@@ -125,12 +125,23 @@ describe("cloud runtime configuration", () => {
         expect(create.action).toBe("NATIVE_PM_OAUTH_REVOKED");
         records.add(create.id);
       },
+      createMany: async ({ data, skipDuplicates }: { data: { id: string; action: string }; skipDuplicates: boolean }) => {
+        expect(data.action).toBe("NATIVE_PM_OAUTH_REFRESH_CONSUMED");
+        expect(skipDuplicates).toBe(true);
+        if (records.has(data.id)) return { count: 0 };
+        records.add(data.id);
+        return { count: 1 };
+      },
     } } as never;
     const runtime = createNativeHumanAuthProductionWiring(config.nativeHumanAuth!, config.nativeHumanAuthDelivery, env, db, config.passwordAuth);
     const tokenId = "00000000-0000-4000-8000-000000000002";
     expect(await runtime.pmTokenRevocations?.isRevoked(tokenId)).toBe(false);
     await runtime.pmTokenRevocations?.revoke({ tokenId, organizationId: config.nativeHumanAuth!.organizationId, userId: tokenId });
     expect(await runtime.pmTokenRevocations?.isRevoked(tokenId)).toBe(true);
+    const receipt = { tokenId: "00000000-0000-4000-8000-000000000003", grantId: tokenId,
+      organizationId: config.nativeHumanAuth!.organizationId, userId: tokenId };
+    expect(await runtime.pmTokenRevocations?.consumeRefresh(receipt)).toBe(true);
+    expect(await runtime.pmTokenRevocations?.consumeRefresh(receipt)).toBe(false);
   });
 
   it("enables the native account route in a production server configured for password only", async () => {

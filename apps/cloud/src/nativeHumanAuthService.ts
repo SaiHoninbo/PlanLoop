@@ -17,6 +17,10 @@ import {
   CHATGPT_PM_REDIRECT_URI,
   NATIVE_PM_CONSENT_PATH,
   NATIVE_PM_OAUTH_SCOPE,
+  NATIVE_PM_REFRESH_TTL_SECONDS,
+  NATIVE_PM_RENEWABLE_SCOPE,
+  isNativePmScope,
+  requestsPmOfflineAccess,
   verifyChatGptPmClientMetadata,
 } from "./nativePmOAuth.js";
 
@@ -45,6 +49,7 @@ export const PLANLOOP_NATIVE_HUMAN_AUTH_VERIFICATION_PATH = "/v1/auth/human/veri
 
 const NATIVE_AUTHORIZATION_TRANSACTION_KIND = "planloop-native-human-authorization-transaction" as const;
 const NATIVE_PM_BEARER_KIND = "planloop-native-pm-bearer";
+const NATIVE_PM_REFRESH_KIND = "planloop-native-pm-refresh";
 const NATIVE_IDENTITY_AUTHORITY = "PLANLOOP_NATIVE" as const;
 const EMAIL_MAX_BYTES = 320;
 const STATE_MAX_BYTES = 2_048;
@@ -207,9 +212,13 @@ export interface NativeHumanAuthRuntime {
   pmClientMetadataFetch?: typeof fetch;
 }
 
+type NativePmTokenReceipt = { tokenId: string; organizationId: string; userId: string };
+
 export interface NativePmTokenRevocations {
   isRevoked(tokenId: string): Promise<boolean>;
-  revoke(input: { tokenId: string; organizationId: string; userId: string }): Promise<void>;
+  revoke(input: NativePmTokenReceipt & { kind?: "grant" }): Promise<void>;
+  /** Returns false when the receipt for this refresh token already exists. */
+  consumeRefresh(input: NativePmTokenReceipt & { grantId: string }): Promise<boolean>;
 }
 
 /** Public Desktop contract for the same Native runtime that owns authorize/token. */
@@ -307,8 +316,8 @@ export interface NativeHumanTokenResponse {
   access_token: string;
   token_type: typeof PLANLOOP_NATIVE_HUMAN_AUTH_TOKEN_TYPE;
   expires_in: number;
-  scope?: typeof NATIVE_PM_OAUTH_SCOPE;
-  refresh_token?: never;
+  scope?: typeof NATIVE_PM_OAUTH_SCOPE | typeof NATIVE_PM_RENEWABLE_SCOPE;
+  refresh_token?: string;
   id_token?: never;
 }
 
@@ -320,6 +329,7 @@ interface NativeHumanAuthorizationTransactionClaims extends JWTPayload {
   redirect_uri: string;
   code_challenge: string;
   pm_resource?: string;
+  pm_offline_access?: true;
 }
 interface NativeHumanAuthorizationCodeClaims extends JWTPayload {
   typ: typeof PLANLOOP_NATIVE_HUMAN_AUTH_TRANSACTION_KIND;
@@ -332,6 +342,7 @@ interface NativeHumanAuthorizationCodeClaims extends JWTPayload {
   redirect_uri: string;
   code_challenge: string;
   pm_resource?: string;
+  pm_password_changed_at?: number | null;
 }
 interface NativeHumanBearerClaims extends JWTPayload {
   typ: typeof PLANLOOP_NATIVE_HUMAN_AUTH_TOKEN_KIND | typeof NATIVE_PM_BEARER_KIND;
@@ -343,7 +354,23 @@ interface NativeHumanBearerClaims extends JWTPayload {
   pl_user: string;
   pl_membership: string;
   scope?: typeof NATIVE_PM_OAUTH_SCOPE;
+  pm_grant_id?: string;
 }
+
+interface NativePmRefreshClaims extends JWTPayload {
+  typ: typeof NATIVE_PM_REFRESH_KIND;
+  client_id: typeof CHATGPT_PM_CLIENT_ID;
+  pl_org: string;
+  pl_user: string;
+  pl_membership: string;
+  scope: typeof NATIVE_PM_RENEWABLE_SCOPE;
+  grant_id: string;
+  password_changed_at: number | null;
+  jti: string;
+  exp: number;
+}
+
+type NativePmRenewal = { id: string; expiresAt: number; passwordChangedAt: number | null };
 
 function nowMs(runtime: NativeHumanAuthRuntime): number {
   return runtime.now?.() ?? Date.now();
@@ -437,7 +464,7 @@ function assertAuthorizationRequest(request: NativeHumanAuthorizationRequest, ru
   assertSafeText(request.codeChallenge, "code_challenge", 128);
   const scopeAccepted = request.resource === undefined
     ? request.scope.split(/\s+/u).includes("openid")
-    : request.scope === NATIVE_PM_OAUTH_SCOPE;
+    : isNativePmScope(request.scope);
   if (!/^[A-Za-z0-9_-]{43,128}$/u.test(request.codeChallenge) || !scopeAccepted) throw new CloudDomainError("HUMAN_AUTH_REQUEST_INVALID", "the native OAuth contract is invalid", 400);
 }
 function assertTokenRequest(request: NativeHumanTokenRequest, runtime: NativeHumanAuthRuntime): void {
@@ -505,6 +532,7 @@ async function createAuthorizationTransaction(runtime: NativeHumanAuthRuntime, r
     redirect_uri: request.redirectUri,
     code_challenge: request.codeChallenge,
     ...(request.resource === undefined ? {} : { pm_resource: request.resource }),
+    ...(request.resource !== undefined && requestsPmOfflineAccess(request.scope) ? { pm_offline_access: true } : {}),
   } satisfies NativeHumanAuthorizationTransactionClaims)
     .setProtectedHeader({ alg: "dir", enc: "A256GCM", typ: "JWT" })
     .setIssuer(runtime.config.issuer).setAudience(runtime.config.audience).setSubject(randomUUID()).setJti(randomUUID())
@@ -555,12 +583,13 @@ export async function startNativeHumanAuthorization(runtime: NativeHumanAuthRunt
   return { authorizationUrl: verificationUrl(runtime, transactionId, request.state, request.resource !== undefined), state: request.state, transactionId, expiresAt: new Date(expiresAt).toISOString() };
 }
 
-export async function assertNativePmConsentTransaction(runtime: NativeHumanAuthRuntime, transactionId: string, state: string): Promise<void> {
+export async function assertNativePmConsentTransaction(runtime: NativeHumanAuthRuntime, transactionId: string, state: string): Promise<boolean> {
   assertEnabled(runtime);
   assertConfigured(runtime);
   const transaction = await decodeAuthorizationTransaction(runtime, assertSafeText(transactionId, "transaction_id", TRANSACTION_MAX_BYTES));
   assertTransactionState(runtime, transaction, assertSafeText(state, "state", STATE_MAX_BYTES));
   if (transaction.pm_resource === undefined) throw new CloudDomainError("HUMAN_AUTH_TRANSACTION_INVALID", "a PM OAuth transaction is required", 401);
+  return transaction.pm_offline_access === true;
 }
 
 export async function requestNativeHumanVerificationCode(runtime: NativeHumanAuthRuntime, request: NativeHumanVerificationRequest): Promise<NativeHumanVerificationResult> {
@@ -635,7 +664,15 @@ export async function startNativeHumanPasswordRecovery(
   return { transactionId: transaction.transactionId, state, status: result.status, expiresAt: result.expiresAt };
 }
 
-async function createNativeAuthorizationCode(runtime: NativeHumanAuthRuntime, transaction: NativeHumanAuthorizationTransactionClaims, challengeId: string, principal: NativeHumanPrincipal, now: number, expiresAt: number): Promise<string> {
+async function createNativeAuthorizationCode(
+  runtime: NativeHumanAuthRuntime,
+  transaction: NativeHumanAuthorizationTransactionClaims,
+  challengeId: string,
+  principal: NativeHumanPrincipal,
+  now: number,
+  expiresAt: number,
+  pmPasswordChangedAt?: number | null,
+): Promise<string> {
   return new EncryptJWT({
     typ: PLANLOOP_NATIVE_HUMAN_AUTH_TRANSACTION_KIND,
     challenge_id: challengeId, pl_org: runtime.config.organizationId,
@@ -643,6 +680,7 @@ async function createNativeAuthorizationCode(runtime: NativeHumanAuthRuntime, tr
     state_hash: transaction.state_hash, client_id: transaction.client_id,
     redirect_uri: transaction.redirect_uri, code_challenge: transaction.code_challenge,
     ...(transaction.pm_resource === undefined ? {} : { pm_resource: transaction.pm_resource }),
+    ...(pmPasswordChangedAt === undefined ? {} : { pm_password_changed_at: pmPasswordChangedAt }),
   } satisfies NativeHumanAuthorizationCodeClaims)
     .setProtectedHeader({ alg: "dir", enc: "A256GCM", typ: "JWT" })
     .setIssuer(runtime.config.issuer).setAudience(runtime.config.audience).setSubject(nativeSubject(principal.userId)).setJti(randomUUID())
@@ -760,7 +798,8 @@ export async function verifyNativeHumanPassword(runtime: NativeHumanAuthRuntime,
     now + configValue(runtime, "challengeTtlSeconds") * 1_000,
     now + configValue(runtime, "authorizationCodeTtlSeconds") * 1_000,
   );
-  const code = await createNativeAuthorizationCode(runtime, transaction, challengeId, principal, now, authorizationCodeExpiresAt);
+  const pmPasswordChangedAt = transaction.pm_offline_access === true && !credential.mustChangePassword ? credential.passwordChangedAt : undefined;
+  const code = await createNativeAuthorizationCode(runtime, transaction, challengeId, principal, now, authorizationCodeExpiresAt, pmPasswordChangedAt);
   await runtime.store.authorizeWithPassword({
     id: challengeId, organizationId: runtime.config.organizationId,
     transactionDigest: transactionDigest(runtime, transactionId), sourceDigest: sourceDigest(runtime, `password:${principal.userId}`),
@@ -869,22 +908,124 @@ async function exchangeNativeAuthorizationCode(
   if (!principal || !principalIsCanonical(principal, runtime.config.organizationId) || principal.userId !== claims.native_user_id || principal.membershipId !== claims.native_membership_id) {
     throw new CloudDomainError("HUMAN_AUTH_CODE_INVALID", "authorization code identity is invalid", 401);
   }
-  const pm = request.resource !== undefined;
-  const expiresIn = pm ? Math.min(configValue(runtime, "bearerTtlSeconds"), 3600) : configValue(runtime, "bearerTtlSeconds");
+  let renewal: NativePmRenewal | undefined;
+  if (request.resource !== undefined && claims.pm_password_changed_at !== undefined) {
+    await assertPmPasswordVersion(runtime, principal.userId, claims.pm_password_changed_at);
+    renewal = {
+      id: randomUUID(), expiresAt: Math.floor(now / 1_000) + NATIVE_PM_REFRESH_TTL_SECONDS,
+      passwordChangedAt: claims.pm_password_changed_at,
+    };
+  }
+  return issueNativeToken(runtime, principal, now, request.resource, renewal);
+}
+
+async function assertPmPasswordVersion(runtime: NativeHumanAuthRuntime, userId: string, changedAt: number | null): Promise<void> {
+  const credential = await runtime.passwordAuth?.store.findByUserId(userId).catch(() => {
+    throw new CloudDomainError("RUNTIME_NOT_READY", "PM credential status could not be read", 503);
+  });
+  if (!credential?.active || credential.mustChangePassword || credential.passwordChangedAt !== changedAt) {
+    throw new CloudDomainError("ACCESS_TOKEN_NOT_AUTHORIZED", "PM password validity changed", 401);
+  }
+}
+
+async function issueNativeToken(
+  runtime: NativeHumanAuthRuntime,
+  principal: NativeHumanPrincipal,
+  now: number,
+  resource?: string,
+  renewal?: NativePmRenewal,
+): Promise<NativeHumanTokenResponse> {
+  const nowSeconds = Math.floor(now / 1_000);
+  const bearerTtl = configValue(runtime, "bearerTtlSeconds");
+  const expiresIn = resource === undefined ? bearerTtl : Math.min(bearerTtl, 3_600, (renewal?.expiresAt ?? Infinity) - nowSeconds);
+  if (expiresIn <= 0) throw new CloudDomainError("ACCESS_TOKEN_NOT_AUTHORIZED", "PM consent has expired", 401);
+  const pm = resource !== undefined;
   const subject = nativeSubject(principal.userId);
   const token = await new SignJWT({
     typ: pm ? NATIVE_PM_BEARER_KIND : PLANLOOP_NATIVE_HUMAN_AUTH_TOKEN_KIND, pl_org: runtime.config.organizationId,
     pl_provider: PLANLOOP_NATIVE_HUMAN_AUTH_PROVIDER_ID, pl_identity_authority: NATIVE_IDENTITY_AUTHORITY,
     pl_identity_iss: runtime.config.issuer, pl_identity_sub: subject, pl_user: principal.userId, pl_membership: principal.membershipId,
     ...(pm ? { scope: NATIVE_PM_OAUTH_SCOPE } : {}),
+    ...(renewal ? { pm_grant_id: renewal.id } : {}),
   } satisfies NativeHumanBearerClaims)
-    .setProtectedHeader({ alg: "HS256", typ: "JWT" }).setIssuer(runtime.config.issuer).setAudience(request.resource ?? runtime.config.audience)
-    .setSubject(subject).setJti(randomUUID()).setIssuedAt(Math.floor(now / 1_000)).setExpirationTime(Math.floor(now / 1_000) + expiresIn)
+    .setProtectedHeader({ alg: "HS256", typ: "JWT" }).setIssuer(runtime.config.issuer).setAudience(resource ?? runtime.config.audience)
+    .setSubject(subject).setJti(randomUUID()).setIssuedAt(nowSeconds).setExpirationTime(nowSeconds + expiresIn)
     .sign(keyFor(runtime, pm ? "pm-bearer" : "bearer"));
-  return {
+  const response: NativeHumanTokenResponse = {
     access_token: token, token_type: PLANLOOP_NATIVE_HUMAN_AUTH_TOKEN_TYPE, expires_in: expiresIn,
     ...(pm ? { scope: NATIVE_PM_OAUTH_SCOPE } : {}),
   };
+  if (resource === undefined || !renewal) return response;
+
+  const refreshToken = await new EncryptJWT({
+    typ: NATIVE_PM_REFRESH_KIND, client_id: CHATGPT_PM_CLIENT_ID, pl_org: principal.organizationId,
+    pl_user: principal.userId, pl_membership: principal.membershipId, scope: NATIVE_PM_RENEWABLE_SCOPE,
+    grant_id: renewal.id, password_changed_at: renewal.passwordChangedAt,
+  })
+    .setProtectedHeader({ alg: "dir", enc: "A256GCM", typ: "JWT" })
+    .setIssuer(runtime.config.issuer).setAudience(resource).setSubject(subject)
+    .setJti(randomUUID()).setIssuedAt(nowSeconds).setExpirationTime(renewal.expiresAt)
+    .encrypt(keyFor(runtime, "pm-refresh"));
+  return { ...response, scope: NATIVE_PM_RENEWABLE_SCOPE, refresh_token: refreshToken };
+}
+
+async function readNativePmRefresh(runtime: NativeHumanAuthRuntime, token: string, resource: string): Promise<NativePmRefreshClaims> {
+  try {
+    const { payload } = await jwtDecrypt(token, keyFor(runtime, "pm-refresh"), {
+      keyManagementAlgorithms: ["dir"], contentEncryptionAlgorithms: ["A256GCM"],
+      issuer: runtime.config.issuer, audience: resource, currentDate: new Date(nowMs(runtime)),
+      requiredClaims: ["jti", "iat", "exp"],
+    });
+    if (payload.typ !== NATIVE_PM_REFRESH_KIND || payload.client_id !== CHATGPT_PM_CLIENT_ID
+        || payload.pl_org !== runtime.config.organizationId || payload.aud !== resource
+        || payload.scope !== NATIVE_PM_RENEWABLE_SCOPE || !isUuid(payload.jti) || !isUuid(payload.grant_id)
+        || !isUuid(payload.pl_user) || !isUuid(payload.pl_membership)
+        || payload.sub !== nativeSubject(payload.pl_user) || typeof payload.exp !== "number"
+        || !(payload.password_changed_at === null || Number.isSafeInteger(payload.password_changed_at))) {
+      throw new Error("invalid PM refresh token");
+    }
+    return payload as NativePmRefreshClaims;
+  } catch {
+    throw new CloudDomainError("ACCESS_TOKEN_NOT_AUTHORIZED", "PM refresh credential was not accepted", 401);
+  }
+}
+
+export async function refreshNativePmToken(
+  runtime: NativeHumanAuthRuntime,
+  request: { clientId: string; resource?: string; refreshToken: string; scope?: string },
+): Promise<NativeHumanTokenResponse> {
+  assertEnabled(runtime);
+  assertConfigured(runtime);
+  const { resource, revocations } = requirePmBearerConfiguration(runtime);
+  if (request.clientId !== CHATGPT_PM_CLIENT_ID || (request.resource !== undefined && request.resource !== resource)
+      || (request.scope !== undefined && !isNativePmScope(request.scope))) {
+    throw new CloudDomainError("HUMAN_AUTH_TOKEN_REQUEST_INVALID", "the PM refresh request is invalid", 400);
+  }
+  const claims = await readNativePmRefresh(runtime, request.refreshToken, resource);
+  const principal = await runtime.identityStore.findNativePrincipal({
+    organizationId: claims.pl_org, userId: claims.pl_user, membershipId: claims.pl_membership,
+  });
+  if (!principal || !principalIsCanonical(principal, claims.pl_org)
+      || principal.userId !== claims.pl_user || principal.membershipId !== claims.pl_membership) {
+    throw new CloudDomainError("ACCESS_TOKEN_NOT_AUTHORIZED", "PM consent no longer has an active membership", 401);
+  }
+  await assertPmPasswordVersion(runtime, claims.pl_user, claims.password_changed_at);
+  const receipt = { tokenId: claims.jti, grantId: claims.grant_id, organizationId: claims.pl_org, userId: claims.pl_user };
+  try {
+    if (!(await revocations.isRevoked(claims.grant_id))) {
+      if (await revocations.consumeRefresh(receipt)) {
+        return await issueNativeToken(runtime, principal, nowMs(runtime), resource, {
+          id: claims.grant_id, expiresAt: claims.exp, passwordChangedAt: claims.password_changed_at,
+        });
+      }
+      // All descendants share the grant ID, so replay also invalidates the current credential.
+      await revocations.revoke({ ...receipt, tokenId: claims.grant_id, kind: "grant" });
+    }
+  } catch (error) {
+    if (error instanceof CloudDomainError) throw error;
+    throw new CloudDomainError("RUNTIME_NOT_READY", "PM credential status could not be persisted", 503);
+  }
+  throw new CloudDomainError("ACCESS_TOKEN_NOT_AUTHORIZED", "PM refresh credential was not accepted", 401);
 }
 
 /** Validates only PlanLoop-issued native bearer claims; upstream credentials never pass here. */
@@ -912,6 +1053,7 @@ async function readNativeHumanBearer(token: string, runtime: NativeHumanAuthRunt
       || payload.pl_identity_iss !== runtime.config.issuer || !isUuid(userId) || !isUuid(membershipId)
       || subject !== nativeSubject(userId) || payload.sub !== subject
       || (pm && (payload.aud !== pmResource || payload.scope !== NATIVE_PM_OAUTH_SCOPE || !isUuid(payload.jti)))
+      || (payload.pm_grant_id !== undefined && (!pm || !isUuid(payload.pm_grant_id)))
     ) throw new Error("invalid bearer");
     return {
       subject, normalizedIssuer: runtime.config.issuer, organizationId: runtime.config.organizationId,
@@ -933,10 +1075,13 @@ function requirePmBearerConfiguration(runtime: NativeHumanAuthRuntime): { resour
 export async function validateNativePmBearer(token: string, runtime: NativeHumanAuthRuntime): Promise<ValidatedCloudIdentity> {
   const { resource, revocations } = requirePmBearerConfiguration(runtime);
   const identity = await readNativeHumanBearer(token, runtime, resource);
-  const revoked = await revocations.isRevoked(identity.claims.jti as string).catch(() => {
+  const grantId = identity.claims.pm_grant_id;
+  const checks = [revocations.isRevoked(identity.claims.jti as string)];
+  if (isUuid(grantId)) checks.push(revocations.isRevoked(grantId));
+  const revoked = await Promise.all(checks).catch(() => {
     throw new CloudDomainError("RUNTIME_NOT_READY", "PM credential status could not be read", 503);
   });
-  if (revoked) {
+  if (revoked.some(Boolean)) {
     throw new CloudDomainError("ACCESS_TOKEN_NOT_AUTHORIZED", "the PM credential was revoked", 401);
   }
   await resolveNativeHumanPrincipalFromValidatedBearer(runtime, identity);
@@ -949,18 +1094,25 @@ export function isNativePmIdentity(identity: ValidatedCloudIdentity): boolean {
 
 export async function revokeNativePmBearer(runtime: NativeHumanAuthRuntime, token: string): Promise<void> {
   const { resource, revocations } = requirePmBearerConfiguration(runtime);
-  let identity: ValidatedCloudIdentity;
+  let receipt: NativePmTokenReceipt & { kind?: "grant" };
   try {
-    identity = await readNativeHumanBearer(token, runtime, resource);
+    if (token.split(".").length === 5) {
+      const refresh = await readNativePmRefresh(runtime, token, resource);
+      receipt = { tokenId: refresh.grant_id, organizationId: refresh.pl_org, userId: refresh.pl_user, kind: "grant" };
+    } else {
+      const identity = await readNativeHumanBearer(token, runtime, resource);
+      const grantId = identity.claims.pm_grant_id;
+      receipt = {
+        tokenId: isUuid(grantId) ? grantId : identity.claims.jti as string,
+        organizationId: identity.organizationId, userId: identity.claims.pl_user as string,
+        ...(isUuid(grantId) ? { kind: "grant" } : {}),
+      };
+    }
   } catch (error) {
     if (error instanceof CloudDomainError && error.code === "ACCESS_TOKEN_NOT_AUTHORIZED") return;
     throw error;
   }
-  await revocations.revoke({
-    tokenId: identity.claims.jti as string,
-    organizationId: identity.organizationId,
-    userId: identity.claims.pl_user as string,
-  });
+  await revocations.revoke(receipt);
 }
 function nativePrincipalIdsFromValidatedIdentity(identity: ValidatedCloudIdentity): { userId: string; membershipId: string } | null {
   const userId = identity.claims.pl_user;

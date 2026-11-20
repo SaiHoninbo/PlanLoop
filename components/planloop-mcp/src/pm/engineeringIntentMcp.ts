@@ -101,6 +101,16 @@ const intentContextOutput = z.object({
   provenance: z.unknown(),
   authority: z.object({ executionAuthorized: z.literal(false) }).strict(),
 }).passthrough();
+// MCP requires an object schema at the root. Cloud-native PM supports two
+// existing response objects, selected by whether the caller supplies IDs.
+const cloudNativeContextOutput = z.object({
+  ...workspaceContextOutput.partial().shape,
+  ...intentContextOutput.partial().shape,
+  authority: z.union([workspaceContextOutput.shape.authority, intentContextOutput.shape.authority]),
+}).passthrough().refine(
+  value => workspaceContextOutput.safeParse(value).success || intentContextOutput.safeParse(value).success,
+  "Expected Cloud workspace discovery or Engineering Intent context",
+);
 
 export type EngineeringIntentMcpContext = {
   cloudClient?: EngineeringIntentCloudClient;
@@ -158,7 +168,7 @@ export function registerEngineeringIntentTools(server: McpServer, context: Engin
       ? "Read your authorized PlanLoop workspaces with no arguments, or provide both intentId and workspaceId to read the Cloud-authoritative PM context for an existing Engineering Intent. This does not authorize Goal execution."
       : "Read the Cloud-authoritative Engineering Intent PM bootstrap for a workspace. This is a read-only projection for Web GPT PM session resume and write acknowledgement reconciliation; it does not authorize Goal execution.",
     inputSchema: context.workspaceContext ? contextGetInput.partial() : contextGetInput,
-    outputSchema: context.workspaceContext ? workspaceContextOutput : intentContextOutput,
+    outputSchema: context.workspaceContext ? cloudNativeContextOutput : intentContextOutput,
     ...metadata(true, true, context.oauthScopes),
   }, async ({ intentId, workspaceId }: Partial<z.infer<typeof contextGetInput>>): Promise<CallToolResult> => {
     try {

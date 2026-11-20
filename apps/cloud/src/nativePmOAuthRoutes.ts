@@ -4,6 +4,7 @@ import { CloudDomainError } from "./errors.js";
 import {
   assertNativePmConsentTransaction,
   completeNativePmToken,
+  refreshNativePmToken,
   revokeNativePmBearer,
   startNativeHumanAuthorization,
   type NativeHumanAuthRuntime,
@@ -12,7 +13,7 @@ import {
   CHATGPT_PM_CLIENT_ID,
   CHATGPT_PM_REDIRECT_URI,
   NATIVE_PM_CONSENT_PATH,
-  NATIVE_PM_OAUTH_SCOPE,
+  isNativePmScope,
   nativePmAuthorizationCallback,
   nativePmAuthorizationServerMetadata,
 } from "./nativePmOAuth.js";
@@ -28,11 +29,11 @@ const authorization = callback.extend({
   response_type: z.literal("code"),
   code_challenge: z.string().min(43).max(128),
   code_challenge_method: z.literal("S256"),
-  scope: z.literal(NATIVE_PM_OAUTH_SCOPE),
+  scope: z.string().max(128).refine(isNativePmScope),
   // ChatGPT sends an optional language preference. It does not affect authorization.
   ui_locales: z.string().max(128).regex(/^[A-Za-z]{1,8}(?:-[A-Za-z0-9]{1,8})*(?: [A-Za-z]{1,8}(?:-[A-Za-z0-9]{1,8})*)*$/u).optional(),
 }).strict();
-const token = z.object({
+const authorizationCode = z.object({
   grant_type: z.literal("authorization_code"),
   client_id: z.literal(CHATGPT_PM_CLIENT_ID),
   redirect_uri: z.literal(CHATGPT_PM_REDIRECT_URI),
@@ -40,10 +41,18 @@ const token = z.object({
   code: z.string().min(1).max(4_096),
   code_verifier: z.string().min(43).max(128),
 }).strict();
+const refresh = z.object({
+  grant_type: z.literal("refresh_token"),
+  client_id: z.literal(CHATGPT_PM_CLIENT_ID),
+  resource: z.string().min(1).max(512).optional(),
+  refresh_token: z.string().min(1).max(8_192),
+  scope: z.string().max(128).refine(isNativePmScope).optional(),
+}).strict();
+const token = z.discriminatedUnion("grant_type", [authorizationCode, refresh]);
 const revocation = z.object({
   client_id: z.literal(CHATGPT_PM_CLIENT_ID),
   token: z.string().min(1).max(8_192),
-  token_type_hint: z.literal("access_token").optional(),
+  token_type_hint: z.enum(["access_token", "refresh_token"]).optional(),
 }).strict();
 const consent = z.object({ transaction_id: z.string().min(1).max(1024), state }).strict();
 
@@ -67,11 +76,13 @@ function consentHeaders(reply: FastifyReply): FastifyReply {
     .type("text/html; charset=utf-8");
 }
 
-function consentPage(transactionId: string, stateValue: string): string {
+function consentPage(transactionId: string, stateValue: string, offlineAccess: boolean): string {
   const binding = `<input type="hidden" name="transaction_id" value="${escapeHtml(transactionId)}"><input type="hidden" name="state" value="${escapeHtml(stateValue)}">`;
+  const renewal = offlineAccess ? "<p>This connection can renew the same permissions for up to seven days. You can disconnect it in ChatGPT settings.</p>" : "";
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Authorize ChatGPT in PlanLoop</title></head><body><main>
 <h1>Authorize ChatGPT in PlanLoop</h1>
 <p>ChatGPT can read your PlanLoop workspaces and engineering work context, create a work draft, and append revisions. Repository access and execution still require their own authorization.</p>
+${renewal}
 <form method="post" action="/v1/auth/human/password" autocomplete="on">${binding}
 <label>Email <input type="email" name="email" required maxlength="320" autocomplete="username"></label>
 <label>Password <input type="password" name="password" required maxlength="512" autocomplete="current-password"></label>
@@ -111,8 +122,8 @@ export function registerNativePmOAuthRoutes(app: FastifyInstance, runtime: Nativ
     reply.header("cache-control", "no-store");
     try {
       const query = consent.parse(request.query);
-      await assertNativePmConsentTransaction(runtime, query.transaction_id, query.state);
-      return consentHeaders(reply).send(consentPage(query.transaction_id, query.state));
+      const offlineAccess = await assertNativePmConsentTransaction(runtime, query.transaction_id, query.state);
+      return consentHeaders(reply).send(consentPage(query.transaction_id, query.state, offlineAccess));
     } catch {
       return consentHeaders(reply).code(400).send("PlanLoop could not verify this authorization request. Start again from ChatGPT.");
     }
@@ -133,7 +144,12 @@ export function registerNativePmOAuthRoutes(app: FastifyInstance, runtime: Nativ
     reply.header("cache-control", "no-store").header("pragma", "no-cache");
     try {
       const body = token.parse(parseForm(request.body));
-      if (body.resource !== resource) return reply.code(400).send({ error: "invalid_target" });
+      if (body.resource !== undefined && body.resource !== resource) return reply.code(400).send({ error: "invalid_target" });
+      if (body.grant_type === "refresh_token") {
+        return reply.send(await refreshNativePmToken(runtime, {
+          clientId: body.client_id, resource: body.resource, refreshToken: body.refresh_token, scope: body.scope,
+        }));
+      }
       return reply.send(await completeNativePmToken(runtime, {
         grantType: body.grant_type, clientId: body.client_id, redirectUri: body.redirect_uri,
         code: body.code, codeVerifier: body.code_verifier, resource: body.resource,

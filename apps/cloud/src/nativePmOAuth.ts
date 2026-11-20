@@ -3,7 +3,18 @@ import { CloudDomainError } from "./errors.js";
 export const CHATGPT_PM_CLIENT_ID = "https://chatgpt.com/oauth/client.json";
 export const CHATGPT_PM_REDIRECT_URI = "https://chatgpt.com/connector_platform_oauth_redirect";
 export const NATIVE_PM_OAUTH_SCOPE = "planloop.pm";
+export const NATIVE_PM_OFFLINE_SCOPE = "offline_access";
+export const NATIVE_PM_RENEWABLE_SCOPE = `${NATIVE_PM_OAUTH_SCOPE} ${NATIVE_PM_OFFLINE_SCOPE}` as const;
+export const NATIVE_PM_REFRESH_TTL_SECONDS = 7 * 24 * 60 * 60;
 export const NATIVE_PM_CONSENT_PATH = "/v1/auth/pm/consent";
+
+export function requestsPmOfflineAccess(scope: string): boolean {
+  return scope === NATIVE_PM_RENEWABLE_SCOPE || scope === `${NATIVE_PM_OFFLINE_SCOPE} ${NATIVE_PM_OAUTH_SCOPE}`;
+}
+
+export function isNativePmScope(scope: string): boolean {
+  return scope === NATIVE_PM_OAUTH_SCOPE || requestsPmOfflineAccess(scope);
+}
 
 export function parseNativePmResource(value: string): string {
   const resource = new URL(value);
@@ -24,10 +35,10 @@ export function nativePmAuthorizationServerMetadata(issuer: string) {
     client_id_metadata_document_supported: true,
     code_challenge_methods_supported: ["S256"],
     response_types_supported: ["code"],
-    grant_types_supported: ["authorization_code"],
+    grant_types_supported: ["authorization_code", "refresh_token"],
     token_endpoint_auth_methods_supported: ["none"],
     revocation_endpoint_auth_methods_supported: ["none"],
-    scopes_supported: [NATIVE_PM_OAUTH_SCOPE],
+    scopes_supported: [NATIVE_PM_OAUTH_SCOPE, NATIVE_PM_OFFLINE_SCOPE],
   };
 }
 
