@@ -219,6 +219,7 @@ const nativeHumanPasswordVerificationSchema = z.object({
   email: z.string().trim().min(1).max(320),
   password: z.string().min(1).max(512),
   pm_consent: z.literal("approve").optional(),
+  pm_renewal: z.literal("approve").optional(),
 }).strict();
 
 const nativeHumanPasswordChangeSchema = z.object({
@@ -1186,6 +1187,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         email: body.email,
         password: body.password,
         pmConsent: body.pm_consent === "approve",
+        pmRenewal: body.pm_renewal === "approve",
       });
       if (wantsJson(request)) return reply.send(result);
       return reply.header("referrer-policy", "no-referrer").redirect(result.issuer

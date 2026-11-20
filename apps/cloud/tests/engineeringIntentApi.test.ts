@@ -192,11 +192,12 @@ describe("Engineering Intent Cloud API", () => {
       expect(metadataReads).toBe(1);
       const consent = await app.inject(consentUrl.pathname + consentUrl.search);
       expect(consent.body).toContain("Sign in and authorize");
+      expect(consent.body).toContain('<input type="checkbox" name="pm_renewal" value="approve">');
       expect(consent.body).not.toContain("Use email verification");
       const fields = { transaction_id: consentUrl.searchParams.get("transaction_id")!, state: authorizationQuery.state };
       const cancelled = await form("/v1/auth/pm/cancel", fields);
       expect(new URL(cancelled.headers.location!).searchParams.get("error")).toBe("access_denied");
-      const withoutConsent = await form("/v1/auth/human/password", { ...fields, email, password });
+      const withoutConsent = await form("/v1/auth/human/password", { ...fields, email, password, pm_renewal: "approve" });
       expect(withoutConsent.statusCode).toBe(400);
       const permit = await form("/v1/auth/human/password", { ...fields, email, password, pm_consent: "approve" });
       const callback = new URL(permit.headers.location!);
@@ -260,19 +261,20 @@ describe("Engineering Intent Cloud API", () => {
       expect(revoked.size).toBe(1);
       expect((await app.inject({ method: "GET", url: "/v1/pm/bootstrap", headers })).statusCode).toBe(401);
 
-      const authorizeRenewal = async () => {
-        const started = await getAuthorization({ scope: NATIVE_PM_RENEWABLE_SCOPE });
+      const authorizeRenewal = async (scope: typeof NATIVE_PM_OAUTH_SCOPE | typeof NATIVE_PM_RENEWABLE_SCOPE = NATIVE_PM_RENEWABLE_SCOPE) => {
+        const started = await getAuthorization({ scope });
         const location = new URL(started.headers.location!);
         expect((await app.inject(location.pathname + location.search)).body).toContain("up to seven days");
         const signedIn = await form("/v1/auth/human/password", {
           email, password, transaction_id: location.searchParams.get("transaction_id")!,
           state: authorizationQuery.state, pm_consent: "approve",
+          ...(scope === NATIVE_PM_OAUTH_SCOPE ? { pm_renewal: "approve" } : {}),
         });
         const code = new URL(signedIn.headers.location!).searchParams.get("code")!;
         const response = await form("/v1/auth/pm/token", { ...exchange, code });
         expect(response.statusCode).toBe(200);
         expect(response.headers["cache-control"]).toBe("no-store");
-        expect(response.json()).toMatchObject({ scope: NATIVE_PM_RENEWABLE_SCOPE, refresh_token: expect.any(String) });
+        expect(response.json()).toMatchObject({ scope, refresh_token: expect.any(String) });
         return response.json() as { access_token: string; refresh_token: string };
       };
       const renew = (value: string, parameters: Record<string, string> = {}) => form("/v1/auth/pm/token", {
@@ -281,15 +283,17 @@ describe("Engineering Intent Cloud API", () => {
       const readWith = (value: string, url = "/v1/pm/bootstrap") => app.inject({
         method: "GET", url, headers: { authorization: "Bearer " + value },
       });
-      const firstGrant = await authorizeRenewal();
+      const firstGrant = await authorizeRenewal(NATIVE_PM_OAUTH_SCOPE);
       expect((await readWith(firstGrant.refresh_token)).statusCode).toBe(401);
       clock.now += 601_000;
       expect((await readWith(firstGrant.access_token)).statusCode).toBe(401);
       expect((await renew(firstGrant.refresh_token, { resource: resource.replace("/pm/mcp", "/mcp") })).json()).toEqual({ error: "invalid_target" });
       expect((await renew(firstGrant.refresh_token, { scope: "planloop.pm execution" })).json()).toEqual({ error: "invalid_request" });
+      expect((await renew(firstGrant.refresh_token, { scope: NATIVE_PM_RENEWABLE_SCOPE })).json()).toEqual({ error: "invalid_request" });
       const rotation = await renew(firstGrant.refresh_token, { resource, scope: NATIVE_PM_OAUTH_SCOPE });
       expect(rotation.statusCode).toBe(200);
       const rotated = rotation.json();
+      expect(rotated.scope).toBe(NATIVE_PM_OAUTH_SCOPE);
       expect(rotated.refresh_token).not.toBe(firstGrant.refresh_token);
       expect((await readWith(rotated.access_token)).statusCode).toBe(200);
       expect((await readWith(rotated.access_token, "/v1/account")).statusCode).toBe(401);

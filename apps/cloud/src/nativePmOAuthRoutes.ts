@@ -78,14 +78,16 @@ function consentHeaders(reply: FastifyReply): FastifyReply {
 
 function consentPage(transactionId: string, stateValue: string, offlineAccess: boolean): string {
   const binding = `<input type="hidden" name="transaction_id" value="${escapeHtml(transactionId)}"><input type="hidden" name="state" value="${escapeHtml(stateValue)}">`;
-  const renewal = offlineAccess ? "<p>This connection can renew the same permissions for up to seven days. You can disconnect it in ChatGPT settings.</p>" : "";
+  const renewal = offlineAccess
+    ? "<p>This connection can renew the same permissions for up to seven days. You can disconnect it in ChatGPT settings.</p>"
+    : '<label><input type="checkbox" name="pm_renewal" value="approve"> Stay connected with these permissions for up to seven days.</label>';
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Authorize ChatGPT in PlanLoop</title></head><body><main>
 <h1>Authorize ChatGPT in PlanLoop</h1>
 <p>ChatGPT can read your PlanLoop workspaces and engineering work context, create a work draft, and append revisions. Repository access and execution still require their own authorization.</p>
-${renewal}
 <form method="post" action="/v1/auth/human/password" autocomplete="on">${binding}
 <label>Email <input type="email" name="email" required maxlength="320" autocomplete="username"></label>
 <label>Password <input type="password" name="password" required maxlength="512" autocomplete="current-password"></label>
+${renewal}
 <button type="submit" name="pm_consent" value="approve">Sign in and authorize</button></form>
 <form method="post" action="/v1/auth/pm/cancel">${binding}<button type="submit">Cancel</button></form></main></body></html>`;
 }
