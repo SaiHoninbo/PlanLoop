@@ -9,6 +9,7 @@ import {
   CANDIDATE_INTEGRITY_VERIFIER_V1,
   PROVIDER_GOAL_BINDING_ATTESTATION_PATH,
   canonicalProviderGoalBindingAttestationRequestBytes,
+  canonicalExecutionAdmissionObservationV1Bytes,
   digestProviderGoalReadback,
   engineeringIntentDigest,
   engineeringIntentToGoalContractPayloadV2,
@@ -25,6 +26,7 @@ import { canonicalGenesisDeviceProofBytes, type GenesisAdmissionRequest } from "
 import { InMemoryProviderCandidateStore } from "../src/providerBinding.js";
 import { PrismaControlPlaneStore } from "../src/stores/prismaControlPlaneStore.js";
 import { PrismaDesktopConcurrencyStore } from "../src/stores/prismaDesktopConcurrencyStore.js";
+import { PrismaWriterLeaseCustodyStore } from "../src/writerLeaseRecoveryService.js";
 import { PrismaDeviceStore } from "../src/stores/prismaDeviceStore.js";
 import { freshPrismaTestDatabase } from "./helpers/freshPrismaTestDatabase.js";
 import { createNativeApiTestRuntime, issueNativeApiTestBearer } from "./helpers/nativeApiAuthFixture.js";
@@ -72,7 +74,7 @@ async function observeBundledCodexGoal(runtime: string, objective: string): Prom
 }
 
 describe.skipIf(!databaseUrl)("first work through the Cloud API and PostgreSQL", () => {
-  it(`binds the confirmed PM revision once and lets its Desktop claim the exact job${bundledRuntime ? " using bundled Codex" : ""}`, async () => {
+  it(`issues the first Writer lease only after exact scope approval and replays the same lease${bundledRuntime ? " using bundled Codex" : ""}`, async () => {
     const prisma = await freshPrismaTestDatabase(databaseUrl!);
     const identity = await createPrismaFixture(prisma);
     const { organizationId, workspaceId, userId, membershipId } = identity;
@@ -90,6 +92,7 @@ describe.skipIf(!databaseUrl)("first work through the Cloud API and PostgreSQL",
       repoLocalAuthorityPrisma: prisma,
       goalBindingPrisma: prisma,
       engineeringIntentPrisma: prisma,
+      writerLeaseCustody: new PrismaWriterLeaseCustodyStore(prisma),
       cloudAdministrationPrisma: prisma,
       nativeHumanAuth: createNativeApiTestRuntime(organizationId, { userId, membershipId }),
       resolveMembership: async (identity, candidateWorkspaceId) => ({
@@ -201,7 +204,7 @@ describe.skipIf(!databaseUrl)("first work through the Cloud API and PostgreSQL",
       });
       expect(await bootstrap()).toMatchObject({ intent: { revision: 2, state: "INTENT_READY" }, goal: { id: admitted.goalId }, authority: { executionAuthorized: false } });
       await expect(prisma.engineeringExecutionJob.count({ where: { intentId } })).resolves.toBe(0);
-      await expect(post("/v1/engineering-execution-jobs/claim", { workspaceId, sessionId: session.sessionId, deviceId }, 200)).resolves.toEqual({ job: null });
+      await expect(post("/v1/engineering-execution-jobs/claim", { workspaceId, sessionId: session.sessionId, deviceId }, 200)).resolves.toMatchObject({ job: null });
       const capabilityPath = `/v1/control-sessions/${session.sessionId}/capabilities`;
       await expect(post(capabilityPath, { ttlSeconds: 120 }, 409)).resolves.toEqual({ error: "FRESH_PROVIDER_ACTIVE_READBACK_REQUIRED" });
       const stored = await prisma.goalVersion.findUniqueOrThrow({ where: { id: admitted.goalVersionId } });
@@ -237,12 +240,17 @@ describe.skipIf(!databaseUrl)("first work through the Cloud API and PostgreSQL",
         sessionId: session.sessionId, workspaceId, deviceId, repositoryId,
         activeGoalRef: observed.providerGoalId, authorityRevision: admitted.authorityRevision + 1, defaultEffect: "DENY",
       });
+      await expect(post(`/v1/workspaces/${workspaceId}/capability-policy`, {
+        organizationId, expectedRevision: 0,
+        overrides: [{ capabilityId: "LOCAL_REPO_READONLY", effect: "ALLOW" }],
+      }, 200, "PUT")).resolves.toMatchObject({ revision: 1 });
       const exchange = { endpointIdentity, exchangeVersion: 1, repositoryAlias: declared.canonicalAlias };
       expect(await post("/v1/plugin-access/exchange", exchange)).not.toHaveProperty("capabilityPolicyV2");
       const fresh = parseControlAccessExchangeResponse(await post("/v1/plugin-access/exchange", { ...exchange, includeCapabilityPolicyV2: true }));
       expect(fresh.capabilityPolicyV2).toMatchObject({
         sessionId: session.sessionId, workspaceId, deviceId, repositoryId, canonicalRepoPathHash: pathHash,
         activeGoalRef: observed.providerGoalId, authorityRevision: admitted.authorityRevision + 1, defaultEffect: "DENY",
+        capabilities: [{ capabilityId: "LOCAL_REPO_READONLY", effect: "ALLOW" }],
       });
       await expect(post("/v1/provider-goals/adoption", adoptionRequest)).resolves.toMatchObject({ goalRepoBindingId: adopted.goalRepoBindingId });
       await expect(prisma.engineeringExecutionJob.count({ where: { intentId, repositoryBindingId: adopted.goalRepoBindingId } })).resolves.toBe(1);
@@ -264,6 +272,31 @@ describe.skipIf(!databaseUrl)("first work through the Cloud API and PostgreSQL",
         goalVersionId: admitted.goalVersionId, repositoryBindingId: adopted.goalRepoBindingId, deviceId, requestedPaths, status: "CLAIMED",
       });
       await expect(prisma.engineeringExecutionJob.count({ where: { intentId } })).resolves.toBe(1);
+      const facts = {
+        organizationId, workspaceId, sessionId: session.sessionId, deviceId, intentId, repositoryId,
+        goalId: admitted.goalId, goalVersionId: admitted.goalVersionId, repositoryBindingId: adopted.goalRepoBindingId,
+        branch: signed.branch, head: signed.inheritedHead, statusDigest: signed.inheritedStatusDigest,
+        worktreeIdentity: { pathDigest: pathHash, device: "42", inode: "911", locationRevision: declared.locationRevision },
+        requestId: randomUUID(), nonce: randomUUID(), issuedAt: new Date().toISOString(),
+      };
+      const request = {
+        requestVersion: 1, purpose: "EXECUTION_ADMISSION", facts,
+        signature: sign(null, Buffer.from(canonicalExecutionAdmissionObservationV1Bytes(facts)), keys.privateKey).toString("base64url"),
+      };
+      await expect(post("/v1/execution-admissions", request, 409)).resolves.toEqual({ error: "EXECUTION_SCOPE_NOT_ACTIVE" });
+      const approval = await post<{ id: string; scopeDigest: string }>(`/v1/goals/${admitted.goalId}/execution-scope-approvals`, {
+        workspaceId, goalVersionId: admitted.goalVersionId, repositoryBindingId: adopted.goalRepoBindingId,
+        allowedRelativePaths: requestedPaths, planPayload: { executionClass: "WRITER", deliverable: "Verify first admission on the isolated repo" },
+      });
+      const execution = await post<{ executionRunId: string; scopeApprovalId: string; writerLease: { leaseId: string } }>("/v1/execution-admissions", request);
+      expect(execution).toMatchObject({ engineeringExecutionJobId: claim.job.jobId, scopeApprovalId: approval.id, scopeDigest: approval.scopeDigest,
+        writerLease: { ownerId: deviceId, repositoryBindingId: adopted.goalRepoBindingId, allowedRelativePaths: requestedPaths, expectedHead: facts.head, epoch: 1, fencingToken: 1 },
+      });
+      await expect(post("/v1/execution-admissions", request, 200)).resolves.toEqual({ ...execution, reused: true });
+      await expect(prisma.engineeringExecutionJob.findUniqueOrThrow({ where: { id: claim.job.jobId } })).resolves.toMatchObject({
+        status: "RUNNING", executionRunId: execution.executionRunId, writerLeaseId: execution.writerLease.leaseId,
+      });
+
     } finally {
       await cloud.close();
       await prisma.$disconnect();

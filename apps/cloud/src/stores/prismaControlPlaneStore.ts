@@ -498,7 +498,7 @@ export class PrismaControlPlaneStore implements ControlPlaneStore {
       throw new CloudDomainError("CAPABILITY_POLICY_REVISION_INVALID", "expected capability policy revision is invalid", 400);
     }
     return this.prisma.$transaction(async tx => {
-      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`workspace-capability-policy:${input.organizationId}:${input.workspaceId}`}))`;
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`workspace-capability-policy:${input.organizationId}:${input.workspaceId}`}))::text`;
       const workspace = await tx.workspace.findUnique({ where: { id_organizationId: { id: input.workspaceId, organizationId: input.organizationId } }, select: { id: true, organizationId: true, active: true, organization: { select: { active: true } } } });
       if (!workspace || !workspace.active || !workspace.organization.active) throw new CloudDomainError("WORKSPACE_AUTHORITY_INVALID", "workspace authority is invalid", 403);
       const current = await tx.workspaceCapabilityPolicy.findUnique({ where: { workspaceId_organizationId: { workspaceId: input.workspaceId, organizationId: input.organizationId } } });
