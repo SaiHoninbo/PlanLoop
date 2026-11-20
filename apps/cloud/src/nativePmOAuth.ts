@@ -3,17 +3,24 @@ import { CloudDomainError } from "./errors.js";
 export const CHATGPT_PM_CLIENT_ID = "https://chatgpt.com/oauth/client.json";
 export const CHATGPT_PM_REDIRECT_URI = "https://chatgpt.com/connector_platform_oauth_redirect";
 export const NATIVE_PM_OAUTH_SCOPE = "planloop.pm";
+export const WORKSPACE_MCP_OAUTH_SCOPE = "planloop.workspace";
 export const NATIVE_PM_OFFLINE_SCOPE = "offline_access";
 export const NATIVE_PM_RENEWABLE_SCOPE = `${NATIVE_PM_OAUTH_SCOPE} ${NATIVE_PM_OFFLINE_SCOPE}` as const;
+export type NativeMcpScope = typeof NATIVE_PM_OAUTH_SCOPE | typeof WORKSPACE_MCP_OAUTH_SCOPE;
+export type NativeMcpGrant = NativeMcpScope | `${NativeMcpScope} ${typeof NATIVE_PM_OFFLINE_SCOPE}`;
 export const NATIVE_PM_REFRESH_TTL_SECONDS = 7 * 24 * 60 * 60;
 export const NATIVE_PM_CONSENT_PATH = "/v1/auth/pm/consent";
 
 export function requestsPmOfflineAccess(scope: string): boolean {
-  return scope === NATIVE_PM_RENEWABLE_SCOPE || scope === `${NATIVE_PM_OFFLINE_SCOPE} ${NATIVE_PM_OAUTH_SCOPE}`;
+  return scope.split(" ").includes(NATIVE_PM_OFFLINE_SCOPE);
 }
 
-export function isNativePmScope(scope: string): boolean {
-  return scope === NATIVE_PM_OAUTH_SCOPE || requestsPmOfflineAccess(scope);
+export function isNativePmScope(scope: string, base: NativeMcpScope = NATIVE_PM_OAUTH_SCOPE): boolean {
+  return scope === base || scope === `${base} ${NATIVE_PM_OFFLINE_SCOPE}` || scope === `${NATIVE_PM_OFFLINE_SCOPE} ${base}`;
+}
+
+export function isNativeMcpGrant(scope: string): boolean {
+  return isNativePmScope(scope) || isNativePmScope(scope, WORKSPACE_MCP_OAUTH_SCOPE);
 }
 
 export function parseNativePmResource(value: string): string {
@@ -25,7 +32,16 @@ export function parseNativePmResource(value: string): string {
   return resource.href;
 }
 
-export function nativePmAuthorizationServerMetadata(issuer: string) {
+export function parseWorkspaceMcpResource(value: string): string {
+  const resource = new URL(value);
+  if (resource.protocol !== "https:" || resource.username || resource.password || resource.search || resource.hash
+      || resource.pathname !== "/mcp" || resource.href !== value) {
+    throw new Error("PLANLOOP_WORKSPACE_MCP_OAUTH_RESOURCE must be the exact public HTTPS /mcp URL");
+  }
+  return resource.href;
+}
+
+export function nativePmAuthorizationServerMetadata(issuer: string, scopes: readonly NativeMcpScope[] = [NATIVE_PM_OAUTH_SCOPE]) {
   return {
     issuer,
     authorization_endpoint: `${issuer}/v1/auth/pm/authorize`,
@@ -38,7 +54,7 @@ export function nativePmAuthorizationServerMetadata(issuer: string) {
     grant_types_supported: ["authorization_code", "refresh_token"],
     token_endpoint_auth_methods_supported: ["none"],
     revocation_endpoint_auth_methods_supported: ["none"],
-    scopes_supported: [NATIVE_PM_OAUTH_SCOPE, NATIVE_PM_OFFLINE_SCOPE],
+    scopes_supported: [...scopes, NATIVE_PM_OFFLINE_SCOPE],
   };
 }
 

@@ -74,6 +74,7 @@ export type ProjectsServerContext = {
   cloudClient?: ProjectsCloudClient;
   bearer: string;
   resourceMetadataUri?: string;
+  oauthScopes?: readonly string[];
   /** Request-scoped capability admission; absent means legacy/non-formal lane. */
   authorizeOperation?: (operation: string) => Promise<boolean> | boolean;
 };
@@ -106,16 +107,19 @@ async function requireCapability(context: ProjectsServerContext, operation: stri
   }
 }
 
-function registerToolMetadata(readOnly: boolean, destructive: boolean, idempotent?: boolean) {
+function registerToolMetadata(context: ProjectsServerContext, readOnly: boolean, destructive: boolean, idempotent?: boolean) {
+  const securitySchemes = context.oauthScopes
+    ? [{ type: "oauth2", scopes: [...context.oauthScopes] }]
+    : PROJECTS_TOOL_SECURITY_SCHEMES;
   return {
-    securitySchemes: [{ type: "oauth2", scopes: ["openid", "profile"] }],
+    securitySchemes,
     annotations: {
       readOnlyHint: readOnly,
       destructiveHint: destructive,
       ...(idempotent === undefined ? {} : { idempotentHint: idempotent }),
       openWorldHint: false,
     },
-    _meta: toolMeta,
+    _meta: { ...toolMeta, securitySchemes },
   };
 }
 
@@ -156,7 +160,7 @@ export function registerProjectsTools(server: McpServer, context: ProjectsServer
     description: "Use this when you need to resolve the available Cloud-authoritative Projects in a workspace before working on Cards.",
     inputSchema: projectListInput,
     outputSchema: projectsListOutput,
-    ...registerToolMetadata(true, false, true),
+    ...registerToolMetadata(context, true, false, true),
   }, async ({ workspaceId, limit }) => {
     try { await requireCapability(context, "projects.projects_list"); return { structuredContent: { projects: await requireClient(context).listProjects(context.bearer, workspaceId, limit) }, content: [{ type: "text", text: "Projects loaded." }] }; }
     catch (error) { return safeErrorResponse(error, context); }
@@ -166,7 +170,7 @@ export function registerProjectsTools(server: McpServer, context: ProjectsServer
     description: "Create a Project in Cloud for the requested workspace.",
     inputSchema: projectCreateInput,
     outputSchema: projectCreateOutput,
-    ...registerToolMetadata(false, false),
+    ...registerToolMetadata(context, false, false),
   }, async ({ workspaceId, name }) => {
     try { await requireCapability(context, "projects.project_create"); return { structuredContent: { project: await requireClient(context).createProject(context.bearer, workspaceId, name) }, content: [{ type: "text", text: "Project created." }] }; }
     catch (error) { return safeErrorResponse(error, context); }
@@ -176,7 +180,7 @@ export function registerProjectsTools(server: McpServer, context: ProjectsServer
     description: "Use this to read the current non-deleted Cards before modifying a Project and again afterward to verify authoritative Cloud state.",
     inputSchema: cardListInput,
     outputSchema: cardsListOutput,
-    ...registerToolMetadata(true, false, true),
+    ...registerToolMetadata(context, true, false, true),
   }, async ({ projectId, workspaceId, limit }) => {
     try { await requireCapability(context, "projects.project_cards_list"); return { structuredContent: { cards: await requireClient(context).listProjectCards(context.bearer, projectId, workspaceId, limit) }, content: [{ type: "text", text: "Cards loaded." }] }; }
     catch (error) { return safeErrorResponse(error, context); }
@@ -186,7 +190,7 @@ export function registerProjectsTools(server: McpServer, context: ProjectsServer
     description: "Use this to create one Card in a Cloud-authoritative Project. Call it repeatedly in the same user task when several Cards are needed.",
     inputSchema: cardCreateInput,
     outputSchema: cardCreateOutput,
-    ...registerToolMetadata(false, false),
+    ...registerToolMetadata(context, false, false),
   }, async ({ projectId, workspaceId, title }) => {
     try { await requireCapability(context, "projects.project_card_create"); return { structuredContent: { card: await requireClient(context).createProjectCard(context.bearer, projectId, workspaceId, title) }, content: [{ type: "text", text: "Card created." }] }; }
     catch (error) { return safeErrorResponse(error, context); }
@@ -196,7 +200,7 @@ export function registerProjectsTools(server: McpServer, context: ProjectsServer
     description: "Use this to soft-delete multiple confirmed obsolete or duplicate Cards atomically in Cloud when authorization permits. Pass exact Card IDs returned by project_cards_list; do not delete by title guesses.",
     inputSchema: batchDeleteInput,
     outputSchema: batchDeleteOutput,
-    ...registerToolMetadata(false, true),
+    ...registerToolMetadata(context, false, true),
   }, async ({ projectId, workspaceId, cardIds }) => {
     try {
       await requireCapability(context, "projects.project_cards_batch_delete");
@@ -211,7 +215,8 @@ export function registerProjectsTools(server: McpServer, context: ProjectsServer
  * fields during registration. Normalize the actual tools/list wire payload so
  * ChatGPT receives the Apps SDK OAuth declaration without a dependency bump.
  */
-export function normalizeProjectsToolsListWireBody(body: string): string {
+export function normalizeProjectsToolsListWireBody(body: string, scopes?: readonly string[]): string {
+  const securitySchemes = scopes ? [{ type: "oauth2", scopes: [...scopes] }] : PROJECTS_TOOL_SECURITY_SCHEMES;
   const normalize = (payload: unknown): unknown => {
     if (!payload || typeof payload !== "object" || Array.isArray(payload)) return payload;
     const envelope = payload as Record<string, unknown>;
@@ -224,7 +229,7 @@ export function normalizeProjectsToolsListWireBody(body: string): string {
       result: {
         ...(result as Record<string, unknown>),
         tools: tools.map(tool => tool && typeof tool === "object" && !Array.isArray(tool)
-          ? { ...(tool as Record<string, unknown>), securitySchemes: PROJECTS_TOOL_SECURITY_SCHEMES }
+          ? { ...(tool as Record<string, unknown>), securitySchemes }
           : tool),
       },
     };

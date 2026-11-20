@@ -13,7 +13,10 @@ import {
   CHATGPT_PM_CLIENT_ID,
   CHATGPT_PM_REDIRECT_URI,
   NATIVE_PM_CONSENT_PATH,
-  isNativePmScope,
+  NATIVE_PM_OAUTH_SCOPE,
+  WORKSPACE_MCP_OAUTH_SCOPE,
+  isNativeMcpGrant,
+  type NativeMcpScope,
   nativePmAuthorizationCallback,
   nativePmAuthorizationServerMetadata,
 } from "./nativePmOAuth.js";
@@ -29,7 +32,7 @@ const authorization = callback.extend({
   response_type: z.literal("code"),
   code_challenge: z.string().min(43).max(128),
   code_challenge_method: z.literal("S256"),
-  scope: z.string().max(128).refine(isNativePmScope),
+  scope: z.string().max(128).refine(isNativeMcpGrant),
   // ChatGPT sends an optional language preference. It does not affect authorization.
   ui_locales: z.string().max(128).regex(/^[A-Za-z]{1,8}(?:-[A-Za-z0-9]{1,8})*(?: [A-Za-z]{1,8}(?:-[A-Za-z0-9]{1,8})*)*$/u).optional(),
 }).strict();
@@ -46,7 +49,7 @@ const refresh = z.object({
   client_id: z.literal(CHATGPT_PM_CLIENT_ID),
   resource: z.string().min(1).max(512).optional(),
   refresh_token: z.string().min(1).max(8_192),
-  scope: z.string().max(128).refine(isNativePmScope).optional(),
+  scope: z.string().max(128).refine(isNativeMcpGrant).optional(),
 }).strict();
 const token = z.discriminatedUnion("grant_type", [authorizationCode, refresh]);
 const revocation = z.object({
@@ -76,7 +79,7 @@ function consentHeaders(reply: FastifyReply): FastifyReply {
     .type("text/html; charset=utf-8");
 }
 
-function consentPage(transactionId: string, stateValue: string, offlineAccess: boolean): string {
+function consentPage(transactionId: string, stateValue: string, offlineAccess: boolean, scope: NativeMcpScope): string {
   const binding = `<input type="hidden" name="transaction_id" value="${escapeHtml(transactionId)}"><input type="hidden" name="state" value="${escapeHtml(stateValue)}">`;
   const renewal = offlineAccess
     ? "<p>This connection can renew the same permissions for up to seven days. You can disconnect it in ChatGPT settings.</p>"
@@ -84,6 +87,7 @@ function consentPage(transactionId: string, stateValue: string, offlineAccess: b
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Authorize ChatGPT in PlanLoop</title></head><body><main>
 <h1>Authorize ChatGPT in PlanLoop</h1>
 <p>ChatGPT can read your PlanLoop workspaces and engineering work context, create a work draft, and append revisions. Repository access and execution still require their own authorization.</p>
+${scope === WORKSPACE_MCP_OAUTH_SCOPE ? "<p>ChatGPT can also list and create Projects and Cards and delete selected Cards in workspaces you can access.</p>" : ""}
 <form method="post" action="/v1/auth/human/password" autocomplete="on">${binding}
 <label>Email <input type="email" name="email" required maxlength="320" autocomplete="username"></label>
 <label>Password <input type="password" name="password" required maxlength="512" autocomplete="current-password"></label>
@@ -93,12 +97,17 @@ ${renewal}
 }
 
 export function registerNativePmOAuthRoutes(app: FastifyInstance, runtime: NativeHumanAuthRuntime | undefined): void {
-  const resource = runtime?.config.pmOAuthResource;
-  if (!runtime || !resource || !runtime.passwordAuth || !runtime.pmTokenRevocations) return;
+  if (!runtime || !runtime.passwordAuth || !runtime.pmTokenRevocations) return;
+  const resources = [runtime.config.pmOAuthResource, runtime.config.workspaceMcpOAuthResource].filter((value): value is string => Boolean(value));
+  if (!resources.length) return;
+  const scopes = [
+    ...(runtime.config.pmOAuthResource ? [NATIVE_PM_OAUTH_SCOPE] : []),
+    ...(runtime.config.workspaceMcpOAuthResource ? [WORKSPACE_MCP_OAUTH_SCOPE] : []),
+  ] as NativeMcpScope[];
   const { issuer } = runtime.config;
 
   app.get("/.well-known/oauth-authorization-server", async (_request, reply) => {
-    return reply.header("cache-control", "no-store").send(nativePmAuthorizationServerMetadata(issuer));
+    return reply.header("cache-control", "no-store").send(nativePmAuthorizationServerMetadata(issuer, scopes));
   });
 
   app.get("/v1/auth/pm/authorize", async (request, reply) => {
@@ -107,7 +116,7 @@ export function registerNativePmOAuthRoutes(app: FastifyInstance, runtime: Nativ
     if (!trusted.success) return reply.code(400).send({ error: "invalid_request" });
     try {
       const query = authorization.parse(request.query);
-      if (query.resource !== resource) return reply.redirect(nativePmAuthorizationCallback(issuer, query.state, { error: "invalid_target" }));
+      if (!resources.includes(query.resource)) return reply.redirect(nativePmAuthorizationCallback(issuer, query.state, { error: "invalid_target" }));
       const result = await startNativeHumanAuthorization(runtime, {
         responseType: query.response_type, clientId: query.client_id, redirectUri: query.redirect_uri,
         scope: query.scope, state: query.state, resource: query.resource,
@@ -124,8 +133,8 @@ export function registerNativePmOAuthRoutes(app: FastifyInstance, runtime: Nativ
     reply.header("cache-control", "no-store");
     try {
       const query = consent.parse(request.query);
-      const offlineAccess = await assertNativePmConsentTransaction(runtime, query.transaction_id, query.state);
-      return consentHeaders(reply).send(consentPage(query.transaction_id, query.state, offlineAccess));
+      const { offlineAccess, scope } = await assertNativePmConsentTransaction(runtime, query.transaction_id, query.state);
+      return consentHeaders(reply).send(consentPage(query.transaction_id, query.state, offlineAccess, scope));
     } catch {
       return consentHeaders(reply).code(400).send("PlanLoop could not verify this authorization request. Start again from ChatGPT.");
     }
@@ -146,7 +155,7 @@ export function registerNativePmOAuthRoutes(app: FastifyInstance, runtime: Nativ
     reply.header("cache-control", "no-store").header("pragma", "no-cache");
     try {
       const body = token.parse(parseForm(request.body));
-      if (body.resource !== undefined && body.resource !== resource) return reply.code(400).send({ error: "invalid_target" });
+      if (body.resource !== undefined && !resources.includes(body.resource)) return reply.code(400).send({ error: "invalid_target" });
       if (body.grant_type === "refresh_token") {
         return reply.send(await refreshNativePmToken(runtime, {
           clientId: body.client_id, resource: body.resource, refreshToken: body.refresh_token, scope: body.scope,

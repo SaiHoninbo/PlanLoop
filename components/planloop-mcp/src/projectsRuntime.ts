@@ -1,10 +1,12 @@
 import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js";
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { Request, Response } from "express";
 import type { Server as HttpServer } from "node:http";
-import { EngineeringIntentCloudClient } from "./pm/engineeringIntentCloudClient.js";
+import { EngineeringIntentCloudClient, EngineeringIntentCloudError } from "./pm/engineeringIntentCloudClient.js";
 import { mountEngineeringIntentRoutes } from "./pm/engineeringIntentHttp.js";
-import { PM_INTENT_OAUTH_SCOPE, resolveEngineeringIntentMcpOAuth, type EngineeringIntentMcpOAuthConfig } from "./pm/engineeringIntentOAuth.js";
+import { registerEngineeringIntentTools, type EngineeringIntentMcpContext } from "./pm/engineeringIntentMcp.js";
+import { PM_INTENT_OAUTH_SCOPE, WORKSPACE_MCP_OAUTH_SCOPE, resolveEngineeringIntentMcpOAuth, type EngineeringIntentMcpOAuthConfig } from "./pm/engineeringIntentOAuth.js";
 import {
   createModernProtocolHandler,
   isModernProtocolRequest,
@@ -189,7 +191,7 @@ function buildProjectsCloudClient(config: ProjectsRuntimeConfig, dependencies: P
   return new ProjectsCloudClient(options);
 }
 
-async function handleProjectsMcpRequest(req: Request, res: Response, run: () => Promise<void>): Promise<void> {
+async function handleProjectsMcpRequest(req: Request, res: Response, run: () => Promise<void>, scopes?: readonly string[]): Promise<void> {
   if (!req.body || typeof req.body !== "object" || (req.body as { method?: unknown }).method !== "tools/list") {
     await run();
     return;
@@ -219,7 +221,7 @@ async function handleProjectsMcpRequest(req: Request, res: Response, run: () => 
     res.end = originalEnd as typeof res.end;
     res.writeHead = originalWriteHead as typeof res.writeHead;
     const raw = Buffer.concat(chunks).toString("utf8");
-    const normalized = normalizeProjectsToolsListWireBody(raw);
+    const normalized = normalizeProjectsToolsListWireBody(raw, scopes);
     return originalEnd(Buffer.from(normalized, "utf8"));
   }) as typeof res.end;
   await run();
@@ -238,26 +240,37 @@ export function createProjectsApp(config: ProjectsRuntimeConfig, dependencies: P
   if (config.profile === "cloud_native" && authMode !== "direct_bearer") {
     throw new Error("Cloud-native MCP runtime accepts PlanLoop bearer auth only.");
   }
+  const workspaceMcp = config.oauthScopes?.includes(WORKSPACE_MCP_OAUTH_SCOPE) ?? false;
+  if (workspaceMcp && (config.profile !== "cloud_native" || config.oauthScopes?.length !== 1
+      || !config.projectsCloudUrl || config.oauthIssuer !== config.projectsCloudUrl
+      || !config.publicOrigin.startsWith("https://"))) {
+    throw new Error("Workspace MCP must use the configured PlanLoop Cloud issuer and one HTTPS MCP resource.");
+  }
+  const pmOAuth = config.profile === "cloud_native" ? config.engineeringIntentMcpOAuth : undefined;
+  const pmClient = config.projectsCloudUrl && (pmOAuth || workspaceMcp)
+    ? dependencies.engineeringIntentCloudClient
+      ?? new EngineeringIntentCloudClient({ baseUrl: config.projectsCloudUrl, timeoutMs: config.projectsCloudTimeoutMs })
+    : undefined;
   const publicHostname = new URL(config.publicOrigin).hostname;
-  const allowedHosts = [...new Set([...LOOPBACK_HOSTS, publicHostname, ...(config.allowedHosts ?? [])])];
+  const legacyPmHostname = pmOAuth && workspaceMcp ? new URL(pmOAuth.publicOrigin).hostname : publicHostname;
+  const allowedHosts = [...new Set([...LOOPBACK_HOSTS, publicHostname, legacyPmHostname, ...(config.allowedHosts ?? [])])];
   const app = createMcpExpressApp({ host: config.host, allowedHosts });
   const resourceUri = `${config.publicOrigin}${PROJECTS_RUNTIME_MCP_PATH}`;
   const resourceMetadataUri = `${config.publicOrigin}${PROJECTS_RESOURCE_METADATA_PATH}`;
 
-  if (config.profile === "cloud_native" && config.engineeringIntentMcpOAuth) {
-    const oauth = config.engineeringIntentMcpOAuth;
+  if (pmOAuth) {
+    const oauth = pmOAuth;
     const cloudUrl = config.projectsCloudUrl;
     if (!cloudUrl || new URL(oauth.oauthIssuer).origin !== cloudUrl) {
       throw new Error("PM OAuth issuer must belong to the configured PlanLoop Cloud origin.");
     }
-    if (oauth.publicOrigin !== config.publicOrigin || !oauth.publicOrigin.startsWith("https://")) {
+    if ((!workspaceMcp && oauth.publicOrigin !== config.publicOrigin) || !oauth.publicOrigin.startsWith("https://")) {
       throw new Error("PM public origin must match the cloud-native MCP HTTPS origin.");
     }
     if (oauth.oauthScopes.length !== 1 || oauth.oauthScopes[0] !== PM_INTENT_OAUTH_SCOPE) {
       throw new Error(`Cloud-native PM requires the ${PM_INTENT_OAUTH_SCOPE} scope.`);
     }
-    const pmClient = dependencies.engineeringIntentCloudClient
-      ?? new EngineeringIntentCloudClient({ baseUrl: cloudUrl, timeoutMs: config.projectsCloudTimeoutMs });
+    if (!pmClient) throw new Error("PlanLoop Cloud PM client is not configured.");
     mountEngineeringIntentRoutes(app, {
       cloudClient: pmClient,
       oauth,
@@ -270,7 +283,7 @@ export function createProjectsApp(config: ProjectsRuntimeConfig, dependencies: P
       status: "ok",
       service: config.profile === "cloud_native" ? "planloop-cloud-native-mcp" : "planloop-projects",
       endpoint: PROJECTS_RUNTIME_MCP_PATH,
-      toolCount: 5,
+      toolCount: workspaceMcp ? 8 : 5,
       ...(config.profile === "cloud_native" ? { profile: "cloud_native" } : {}),
     });
   });
@@ -296,8 +309,16 @@ export function createProjectsApp(config: ProjectsRuntimeConfig, dependencies: P
         ? parseCloudflareAccessAssertion(req.headers["cf-access-jwt-assertion"])
         : parseProjectsBearer(req.headers.authorization);
       if (!cloudClient) throw new ProjectsCloudError("CLOUD_UNAVAILABLE", "Projects Cloud is not configured.", 503);
-      await cloudClient.validateHumanIdentity(bearer);
-      const context = { cloudClient, bearer, resourceMetadataUri };
+      const scopes = workspaceMcp ? [WORKSPACE_MCP_OAUTH_SCOPE] : undefined;
+      let pmContext: EngineeringIntentMcpContext | undefined;
+      if (workspaceMcp) {
+        if (!pmClient) throw new ProjectsCloudError("CLOUD_UNAVAILABLE", "PlanLoop Cloud is not configured.", 503);
+        const workspaceContext = await pmClient.readWorkspaceContext(bearer, true);
+        pmContext = { cloudClient: pmClient, bearer, resourceMetadataUri, oauthScopes: scopes, workspaceContext };
+      } else {
+        await cloudClient.validateHumanIdentity(bearer);
+      }
+      const context = { cloudClient, bearer, resourceMetadataUri, oauthScopes: scopes };
       if (config.profile === "cloud_native") {
         const version = validateProtocolVersionHeader(req.headers["mcp-protocol-version"]);
         if (!version.valid) {
@@ -312,27 +333,33 @@ export function createProjectsApp(config: ProjectsRuntimeConfig, dependencies: P
           return;
         }
         if (await isModernProtocolRequest(req, req.body)) {
-          const handler = createModernProtocolHandler(context, buildModernProjectsMcpServer);
-          await handleProjectsMcpRequest(req, res, () => handler.handle(req, res, req.body));
+          const handler = createModernProtocolHandler(context, (requestContext) => {
+            const server = buildModernProjectsMcpServer(requestContext);
+            if (pmContext) registerEngineeringIntentTools(server as unknown as McpServer, pmContext);
+            return server;
+          });
+          await handleProjectsMcpRequest(req, res, () => handler.handle(req, res, req.body), scopes);
           return;
         }
       }
 
       const server = buildProjectsMcpServer(context);
+      if (pmContext) registerEngineeringIntentTools(server, pmContext);
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
       res.on("close", () => { void transport.close(); void server.close(); });
       await server.connect(transport);
-      await handleProjectsMcpRequest(req, res, async () => await transport.handleRequest(req, res, req.body));
+      await handleProjectsMcpRequest(req, res, async () => await transport.handleRequest(req, res, req.body), scopes);
     } catch (error) {
       if (res.headersSent) return;
-      const isAuth = error instanceof ProjectsCloudError && error.code === "AUTH_REQUIRED";
+      const known = error instanceof ProjectsCloudError || error instanceof EngineeringIntentCloudError;
+      const isAuth = known && error.code === "AUTH_REQUIRED";
       if (isAuth) {
         const metadata = config.oauthIssuer ? `, resource_metadata="${resourceMetadataUri}"` : "";
         res.setHeader("www-authenticate", `Bearer realm="planloop-projects"${metadata}`);
       }
-      const cloudUnavailable = error instanceof ProjectsCloudError && (error.code === "CLOUD_UNAVAILABLE" || error.code === "CLOUD_TIMEOUT");
-      const status = cloudUnavailable ? 503 : error instanceof ProjectsCloudError ? error.httpStatus : 500;
-      const code = error instanceof ProjectsCloudError ? error.code : "PROJECTS_MCP_UNAVAILABLE";
+      const cloudUnavailable = known && (error.code === "CLOUD_UNAVAILABLE" || error.code === "CLOUD_TIMEOUT");
+      const status = cloudUnavailable ? 503 : known ? error.httpStatus : 500;
+      const code = known ? error.code : "PROJECTS_MCP_UNAVAILABLE";
       res.status(status).json({ error: code });
     }
   });

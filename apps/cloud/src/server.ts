@@ -97,7 +97,7 @@ export function createNativeHumanAuthProductionWiring(
     config,
     store: new PrismaNativeHumanAuthStore(prisma),
     identityStore: new PrismaNativeHumanAuthIdentityStore(prisma),
-    ...(config.pmOAuthResource ? {
+    ...(config.pmOAuthResource || config.workspaceMcpOAuthResource ? {
       pmTokenRevocations: {
         async isRevoked(tokenId: string): Promise<boolean> {
           return (await prisma.auditEvent.findUnique({ where: { id: tokenId }, select: { id: true } })) !== null;

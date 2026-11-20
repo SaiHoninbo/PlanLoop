@@ -197,8 +197,9 @@ export class EngineeringIntentCloudClient {
     }
   }
 
-  async readWorkspaceContext(bearer: string): Promise<EngineeringIntentWorkspaceContext> {
-    const payload = await this.request(bearer, "/v1/pm/bootstrap", { method: "GET" });
+  async readWorkspaceContext(bearer: string, workspaceMcp = false): Promise<EngineeringIntentWorkspaceContext> {
+    const path = workspaceMcp ? "/v1/pm/bootstrap?workspaceMcp=true" : "/v1/pm/bootstrap";
+    const payload = await this.request(bearer, path, { method: "GET" });
     const context = workspaceContextSchema.safeParse(payload);
     if (!context.success) {
       throw new EngineeringIntentCloudError("CLOUD_RESPONSE_INVALID", "Cloud PM workspace context is malformed.", 502);

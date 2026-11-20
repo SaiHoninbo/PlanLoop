@@ -118,6 +118,11 @@ describe("cloud runtime configuration", () => {
     const config = loadRuntimeConfig(env);
     expect(config.nativeHumanAuth?.pmOAuthResource).toBe(resource);
     expect(config.nativeHumanAuthDelivery).toBeNull();
+    const workspaceResource = "https://workspace-mcp.example.test/mcp";
+    const workspace = loadRuntimeConfig({ ...env, PLANLOOP_WORKSPACE_MCP_OAUTH_RESOURCE: workspaceResource });
+    expect(workspace.nativeHumanAuth).toMatchObject({ pmOAuthResource: resource, workspaceMcpOAuthResource: workspaceResource });
+    expect(() => loadRuntimeConfig({ ...env, PLANLOOP_WORKSPACE_MCP_OAUTH_RESOURCE: workspaceResource + "?other=true" }))
+      .toThrowError("exact public HTTPS /mcp URL");
     const records = new Set<string>();
     const db = { auditEvent: {
       findUnique: async ({ where }: { where: { id: string } }) => records.has(where.id) ? { id: where.id } : null,

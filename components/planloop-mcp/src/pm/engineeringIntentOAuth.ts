@@ -9,6 +9,7 @@ export const PM_OAUTH_SCOPE_MAX_LENGTH = 128;
 /** The path-specific RFC 9728 metadata document for the PM MCP resource. */
 export const PM_INTENT_RESOURCE_METADATA_PATH = "/.well-known/oauth-protected-resource/pm/mcp";
 export const PM_INTENT_OAUTH_SCOPE = "planloop.pm";
+export const WORKSPACE_MCP_OAUTH_SCOPE = "planloop.workspace";
 
 export interface EngineeringIntentMcpOAuthConfig {
   publicOrigin: string;

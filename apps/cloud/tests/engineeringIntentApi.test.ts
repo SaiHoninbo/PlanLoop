@@ -10,7 +10,7 @@ import { createEngineeringIntent } from "../src/engineeringIntentService.js";
 import { createOrReplacePlanLoopPasswordCredential, InMemoryPasswordCredentialLifecycleStore } from "../src/passwordAuthService.js";
 import {
   CHATGPT_PM_CLIENT_ID, CHATGPT_PM_REDIRECT_URI, NATIVE_PM_OAUTH_SCOPE, NATIVE_PM_OFFLINE_SCOPE,
-  NATIVE_PM_REFRESH_TTL_SECONDS, NATIVE_PM_RENEWABLE_SCOPE,
+  NATIVE_PM_REFRESH_TTL_SECONDS, NATIVE_PM_RENEWABLE_SCOPE, WORKSPACE_MCP_OAUTH_SCOPE,
 } from "../src/nativePmOAuth.js";
 
 const organizationId = "11111111-1111-4111-8111-111111111111";
@@ -101,10 +101,12 @@ function draftPayload() {
 describe("Engineering Intent Cloud API", () => {
   it("connects the ChatGPT public client, creates the first draft, and rejects revoked and cross-resource grants", async () => {
     const resource = "https://planloop-cloud-native-mcp-production.up.railway.app/pm/mcp";
+    const workspaceResource = "https://workspace-mcp.example.test/mcp";
     const email = "pm-member@example.test";
     const password = "isolated-PM-fixture-password-2026";
     const native = createNativeApiTestRuntime(organizationId, { userId: actorUserId, membershipId: actorMembershipId, email });
     native.config.pmOAuthResource = resource;
+    native.config.workspaceMcpOAuthResource = workspaceResource;
     const clock = { now: Date.now() };
     native.now = () => clock.now;
     const credentials = new InMemoryPasswordCredentialLifecycleStore();
@@ -134,6 +136,21 @@ describe("Engineering Intent Cloud API", () => {
       });
     };
     const store = persistence();
+    const projects: Array<{ id: string; createdByUserId: string; name: string }> = [];
+    const projectsDb = {
+      organization: { findUnique: async () => ({ id: organizationId, active: true }) },
+      workspace: { findUnique: async () => ({ id: workspaceId, organizationId, active: true }) },
+      membership: { findFirst: async () => ({ id: actorMembershipId, userId: actorUserId, workspaceId, status: "ACTIVE", role: "workspace_owner" }) },
+      project: {
+        create: async ({ data }: { data: typeof projects[number] }) => {
+          projects.push(data);
+          return { ...data, createdAt: new Date(), updatedAt: new Date() };
+        },
+        findMany: async () => projects.map(project => ({ ...project, createdAt: new Date(), updatedAt: new Date() })),
+      },
+      auditEvent: { create: async () => ({}) },
+      $transaction: async (work: (db: unknown) => unknown) => work(projectsDb),
+    };
     let active = true;
     const workspace = {
       organizationId, workspaceId, membershipId: actorMembershipId, role: "workspace_owner", displayName: "PM Fixture",
@@ -143,6 +160,7 @@ describe("Engineering Intent Cloud API", () => {
       providerStore: new InMemoryProviderCandidateStore([]),
       deviceStore: new InMemoryDeviceStore(),
       engineeringIntentPrisma: store,
+      projectsPrisma: projectsDb as never,
       goalBindingPrisma: store,
       resolveMembership: async (_identity, requestedWorkspace) => ({
         membershipActive: active && requestedWorkspace === workspaceId,
@@ -171,7 +189,7 @@ describe("Engineering Intent Cloud API", () => {
       expect(discovery.json()).toMatchObject({
         issuer: NATIVE_API_TEST_ISSUER, authorization_response_iss_parameter_supported: true,
         client_id_metadata_document_supported: true, token_endpoint_auth_methods_supported: ["none"],
-        scopes_supported: [NATIVE_PM_OAUTH_SCOPE, NATIVE_PM_OFFLINE_SCOPE], code_challenge_methods_supported: ["S256"],
+        scopes_supported: [NATIVE_PM_OAUTH_SCOPE, WORKSPACE_MCP_OAUTH_SCOPE, NATIVE_PM_OFFLINE_SCOPE], code_challenge_methods_supported: ["S256"],
         grant_types_supported: ["authorization_code", "refresh_token"],
       });
       expect(discovery.json()).not.toHaveProperty("registration_endpoint");
@@ -186,6 +204,8 @@ describe("Engineering Intent Cloud API", () => {
       const unsupportedField = await getAuthorization({ ui_locales: "zh-TW", audience: resource });
       expect(new URL(unsupportedField.headers.location!).searchParams.get("error")).toBe("invalid_request");
       expect(metadataReads).toBe(0);
+      const crossScope = await getAuthorization({ resource: workspaceResource, scope: NATIVE_PM_OAUTH_SCOPE });
+      expect(new URL(crossScope.headers.location!).searchParams.get("error")).toBe("invalid_request");
       const started = await getAuthorization({ ui_locales: "zh-TW en" });
       const consentUrl = new URL(started.headers.location!);
       expect(consentUrl.pathname).toBe("/v1/auth/pm/consent");
@@ -225,6 +245,9 @@ describe("Engineering Intent Cloud API", () => {
         authority: "CLOUD_AUTHORITATIVE", source: "CLOUD_CONTROL_PLANE", executionAuthorized: false, workspaces: [workspace],
       });
       expect((await app.inject({ method: "GET", url: "/v1/account", headers })).statusCode).toBe(401);
+      expect((await app.inject({ method: "GET", url: "/v1/pm/bootstrap?workspaceMcp=true", headers })).statusCode).toBe(401);
+      expect((await app.inject({ method: "POST", url: "/v1/projects", headers, payload: { workspaceId, name: "Denied" } })).statusCode).toBe(401);
+      expect(projects).toHaveLength(0);
       const payload = draftPayload();
       const created = await app.inject({
         method: "POST", url: "/v1/engineering-intents", headers,
@@ -317,8 +340,39 @@ describe("Engineering Intent Cloud API", () => {
       expect((await renew(finalRotation.json().refresh_token)).json()).toEqual({ error: "invalid_grant" });
 
       const beforePasswordChange = await authorizeRenewal();
+      const workspaceAuthorization = await getAuthorization({ resource: workspaceResource, scope: `${WORKSPACE_MCP_OAUTH_SCOPE} offline_access` });
+      const workspaceConsent = new URL(workspaceAuthorization.headers.location!);
+      expect((await app.inject(workspaceConsent.pathname + workspaceConsent.search)).body).toContain("delete selected Cards");
+      const workspaceLogin = await form("/v1/auth/human/password", {
+        email, password, transaction_id: workspaceConsent.searchParams.get("transaction_id")!,
+        state: authorizationQuery.state, pm_consent: "approve",
+      });
+      const workspaceCode = new URL(workspaceLogin.headers.location!).searchParams.get("code")!;
+      expect((await form("/v1/auth/pm/token", { ...exchange, code: workspaceCode })).json()).toEqual({ error: "invalid_grant" });
+      const workspaceGrantResponse = await form("/v1/auth/pm/token", { ...exchange, resource: workspaceResource, code: workspaceCode });
+      expect(workspaceGrantResponse.statusCode).toBe(200);
+      const workspaceGrant = workspaceGrantResponse.json();
+      expect(workspaceGrant).toMatchObject({ scope: `${WORKSPACE_MCP_OAUTH_SCOPE} offline_access`, refresh_token: expect.any(String) });
+      expect((await readWith(workspaceGrant.access_token)).statusCode).toBe(401);
+      const workspaceReadback = "/v1/pm/bootstrap?workspaceMcp=true";
+      expect((await readWith(workspaceGrant.access_token, workspaceReadback)).json()).toMatchObject({ workspaces: [workspace], executionAuthorized: false });
+      expect((await readWith(workspaceGrant.access_token, "/v1/account")).statusCode).toBe(401);
+      expect((await readWith(workspaceGrant.access_token, "/v1/pm/bootstrap?intentId=" + payload.intentId + "&workspaceId=" + workspaceId)).statusCode).toBe(200);
+      const workspaceHeaders = { authorization: "Bearer " + workspaceGrant.access_token };
+      expect((await app.inject({ method: "POST", url: "/v1/projects", headers: workspaceHeaders, payload: { workspaceId, name: "Scoped Project" } })).statusCode).toBe(201);
+      expect(projects).toHaveLength(1);
+      expect((await app.inject({
+        method: "POST", url: "/v1/engineering-intents/" + payload.intentId + "/goal-link", headers: workspaceHeaders,
+        payload: { organizationId, workspaceId, expectedCurrentRevision: 2, goalId: actorMembershipId },
+      })).statusCode).toBe(401);
+      expect((await renew(workspaceGrant.refresh_token, { resource })).json()).toEqual({ error: "invalid_grant" });
+      const renewedWorkspace = await renew(workspaceGrant.refresh_token);
+      expect(renewedWorkspace.statusCode).toBe(200);
+      expect((await readWith(renewedWorkspace.json().access_token, workspaceReadback)).statusCode).toBe(200);
       await createOrReplacePlanLoopPasswordCredential(passwordRuntime, { userId: actorUserId, password: password + "-changed" });
       expect((await renew(beforePasswordChange.refresh_token)).json()).toEqual({ error: "invalid_grant" });
+      expect((await readWith(renewedWorkspace.json().access_token, workspaceReadback)).statusCode).toBe(401);
+      expect((await renew(renewedWorkspace.json().refresh_token)).json()).toEqual({ error: "invalid_grant" });
     } finally {
       await app.close();
     }

@@ -8,6 +8,8 @@ import {
 import { createProjectsApp, parseProjectsRuntimeConfig } from "../src/projectsRuntime.js";
 import { ProjectsCloudError } from "../src/projects/projectsCloudClient.js";
 import { PROJECTS_TOOL_NAMES, PROJECTS_TOOL_SECURITY_SCHEMES } from "../src/projects/projectsMcp.js";
+import { EngineeringIntentCloudClient } from "../src/pm/engineeringIntentCloudClient.js";
+import { PM_INTENT_OAUTH_SCOPE, WORKSPACE_MCP_OAUTH_SCOPE } from "../src/pm/engineeringIntentOAuth.js";
 
 const fakeClient = {
   validateHumanIdentity: async () => undefined,
@@ -57,8 +59,9 @@ async function withConfiguredApp(
   config: Parameters<typeof createProjectsApp>[0],
   client: unknown,
   run: (baseUrl: string) => Promise<void>,
+  engineeringIntentCloudClient?: EngineeringIntentCloudClient,
 ): Promise<void> {
-  const app = createProjectsApp(config, { cloudClient: client as never });
+  const app = createProjectsApp(config, { cloudClient: client as never, engineeringIntentCloudClient });
   const server = await new Promise<http.Server>((resolve, reject) => {
     const candidate = app.listen(0, "127.0.0.1", () => resolve(candidate));
     candidate.once("error", reject);
@@ -67,6 +70,92 @@ async function withConfiguredApp(
   assert.ok(address && typeof address === "object");
   try { await run(`http://127.0.0.1:${address.port}`); } finally { await new Promise<void>(resolve => server.close(() => resolve())); }
 }
+
+test("the existing Cloud-native runtime presents PM and Projects at one workspace-authorized MCP resource", async () => {
+  const issuer = "https://planloop-cloud.example.test";
+  const publicOrigin = "https://workspace-mcp.example.test";
+  const legacyPm = "https://pm-mcp.example.test";
+  const workspaces = [{
+    organizationId: "00000000-0000-4000-8000-000000000002",
+    workspaceId,
+    membershipId: "00000000-0000-4000-8000-000000000007",
+    role: "workspace_owner", displayName: "Company",
+  }];
+  const pmClient = new EngineeringIntentCloudClient({
+    baseUrl: issuer,
+    fetchImpl: async (url, init) => {
+      const request = new URL(String(url));
+      assert.equal(request.origin, issuer);
+      assert.equal(request.pathname, "/v1/pm/bootstrap");
+      const expected = request.searchParams.has("workspaceMcp") ? "Bearer workspace-test" : "Bearer pm-test";
+      if (new Headers(init?.headers).get("authorization") !== expected) return Response.json({}, { status: 401 });
+      return Response.json({ authority: "CLOUD_AUTHORITATIVE", source: "CLOUD_CONTROL_PLANE", executionAuthorized: false, workspaces });
+    },
+  });
+  const projects = {
+    ...fakeClient,
+    validateHumanIdentity: async () => { throw new Error("the combined resource requires a workspace grant"); },
+    listProjects: async (bearer: string, requestedWorkspace: string) => {
+      assert.equal(bearer, "Bearer workspace-test");
+      assert.equal(requestedWorkspace, workspaceId);
+      return [];
+    },
+  };
+  await withConfiguredApp({
+    host: "127.0.0.1", port: 0, profile: "cloud_native", publicOrigin,
+    projectsCloudUrl: issuer, oauthIssuer: issuer, oauthScopes: [WORKSPACE_MCP_OAUTH_SCOPE],
+    engineeringIntentMcpOAuth: { publicOrigin: legacyPm, oauthIssuer: issuer, oauthScopes: [PM_INTENT_OAUTH_SCOPE] },
+  }, projects, async baseUrl => {
+    const readMetadata = async (path: string) => (await fetch(`${baseUrl}/.well-known/oauth-protected-resource${path}`)).json();
+    assert.deepEqual(await readMetadata("/mcp"), {
+      resource: `${publicOrigin}/mcp`, authorization_servers: [issuer], scopes_supported: [WORKSPACE_MCP_OAUTH_SCOPE], bearer_methods_supported: ["header"],
+    });
+    assert.deepEqual(await readMetadata("/pm/mcp"), {
+      resource: `${legacyPm}/pm/mcp`, authorization_servers: [issuer], scopes_supported: [PM_INTENT_OAUTH_SCOPE], bearer_methods_supported: ["header"],
+    });
+    const modern = (path: string, bearer: string, method: string, params: Record<string, unknown> = {}) => fetch(`${baseUrl}${path}`, {
+      method: "POST",
+      headers: {
+        accept: "application/json", "content-type": "application/json", authorization: bearer,
+        "mcp-protocol-version": "2026-07-28", "mcp-method": method,
+        ...(typeof params.name === "string" ? { "mcp-name": params.name } : {}),
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: { ...params, _meta: {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {},
+      } } }),
+    });
+    const oldGrant = await modern("/mcp", "Bearer pm-test", "tools/list");
+    assert.equal(oldGrant.status, 401);
+    const list = await modern("/mcp", "Bearer workspace-test", "tools/list");
+    assert.equal(list.status, 200, await list.clone().text());
+    const tools = (await list.json()).result.tools as Array<{ name: string; securitySchemes: unknown }>;
+    assert.equal(tools.length, 8);
+    assert.deepEqual(tools.map(tool => tool.name).sort(), [
+      ...PROJECTS_TOOL_NAMES, "planloop_pm_context_get", "planloop_engineering_intent_create", "planloop_engineering_intent_revision_append",
+    ].sort());
+    for (const tool of tools) {
+      assert.deepEqual(tool.securitySchemes, [{ type: "oauth2", scopes: [WORKSPACE_MCP_OAUTH_SCOPE] }]);
+    }
+    const call = (name: string, args: Record<string, unknown>) =>
+      modern("/mcp", "Bearer workspace-test", "tools/call", { name, arguments: args });
+    const workspace = await call("planloop_pm_context_get", {});
+    assert.equal(workspace.status, 200);
+    assert.deepEqual((await workspace.json()).result.structuredContent.workspaces, workspaces);
+    const project = await call("projects_list", { workspaceId });
+    assert.equal(project.status, 200);
+    assert.deepEqual((await project.json()).result.structuredContent, { projects: [] });
+
+    const pm = await modern("/pm/mcp", "Bearer pm-test", "tools/list");
+    assert.equal(pm.status, 200);
+    assert.equal((await pm.json()).result.tools.length, 3);
+    const legacy = await postWithHeaders(baseUrl, { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }, {
+      accept: "application/json, text/event-stream", "content-type": "application/json", authorization: "Bearer workspace-test",
+    });
+    assert.equal(legacy.status, 200);
+    const legacyTools = (parseEvents(await legacy.text())[0]?.result as { tools: Array<{ name: string }> }).tools;
+    assert.deepEqual(legacyTools.map(tool => tool.name).sort(), tools.map(tool => tool.name).sort());
+  }, pmClient);
+});
 
 test("standalone Projects runtime exposes health and exactly five bearer-gated tools without a filesystem root", async () => {
   await withApp(async baseUrl => {
