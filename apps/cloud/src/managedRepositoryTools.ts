@@ -174,4 +174,3 @@ export async function callManagedRepositoryTool(
     await revokeReadonlyCapability(capability.capabilityId, store).catch(() => {});
   }
 }
-

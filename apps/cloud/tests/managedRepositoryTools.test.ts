@@ -3,6 +3,9 @@ import { MANAGED_REPOSITORY_CAPABILITY_HEADER } from "@planloop/shared-contracts
 import { deriveCloudflareManagedTransportRoute, type CloudflareManagedTransportBinding } from "../src/cloudflareManagedTransportProvider.js";
 import type { ControlPlaneStore } from "../src/controlPlaneService.js";
 import { callManagedRepositoryTool, type ManagedRepositoryToolRequest } from "../src/managedRepositoryTools.js";
+import { buildCloudApp } from "../src/app.js";
+import { InMemoryDeviceStore } from "../src/deviceService.js";
+import { InMemoryProviderCandidateStore } from "../src/providerBinding.js";
 
 const authority = {
   organizationId: "11111111-1111-4111-8111-111111111111",
@@ -97,7 +100,7 @@ function fixture() {
     bindings: { find: vi.fn(async () => binding), save: vi.fn() },
     fetch,
   };
-  return { session, sessions, binding, transport, issued, revoked, policy,
+  return { session, sessions, binding, transport, issued, revoked, policy, store, snapshot,
     call: (input = request) => callManagedRepositoryTool(prisma as never, store, transport, authority, input) };
 }
 
@@ -128,5 +131,36 @@ describe("workspace MCP managed repository routing", () => {
     await expect(state.call()).rejects.toMatchObject({ code: "MANAGED_REPOSITORY_TRANSPORT_UNAVAILABLE" });
     expect(state.revoked).toHaveBeenCalledOnce();
   });
-});
 
+  it("returns the fresh policy only for the registered endpoint of the capability's device", async () => {
+    const state = fixture();
+    const devices = new InMemoryDeviceStore();
+    devices.findEndpointRegistrationsByIdentity = async (id) => id === endpointIdentity ? [{
+      id: "fixture-registration", deviceId, endpointIdentity, status: "ACTIVE",
+      revokedAt: null, createdAt: Date.now(), updatedAt: Date.now(),
+    }] : [];
+    const app = buildCloudApp({
+      deviceStore: devices, controlPlaneStore: state.store, providerStore: new InMemoryProviderCandidateStore([]),
+      resolveMembership: async () => ({ membershipActive: false, role: "workspace_member" }),
+    });
+    try {
+      const introspect = (payload: object) => app.inject({
+        method: "POST", url: "/v1/control-capabilities/introspect",
+        headers: { authorization: "Bearer " + "a".repeat(43) }, payload,
+      });
+      const legacy = await introspect({});
+      expect(legacy.statusCode).toBe(200);
+      expect(legacy.json()).toEqual(state.snapshot);
+      const other = await introspect({ managedEndpointIdentity: "another_fixture_endpoint" });
+      expect(other.statusCode).toBe(401);
+      const current = await introspect({ managedEndpointIdentity: endpointIdentity });
+      expect(current.statusCode).toBe(200);
+      expect(current.json()).toMatchObject({
+        snapshot: state.snapshot, capabilityPolicyV2: { snapshotVersion: 2, deviceId, repositoryId },
+      });
+      expect(state.policy).toHaveBeenCalledOnce();
+    } finally {
+      await app.close();
+    }
+  });
+});
