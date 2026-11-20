@@ -25,7 +25,7 @@ import {
   type SourceAuthorityEnvelope,
 } from "../repositorySourceAuthority.js";
 
-const readFileInputSchema = z.object({
+export const readFileInputSchema = z.object({
   repository_alias: z.string().optional(),
   relative_path: z.string(),
   source_scope: sourceScopeSchema.optional(),

@@ -898,6 +898,11 @@ test("formal planloop_context_get consumes only validated Cloud runtime binding 
       controlPlaneClient: {
         exchangePluginHumanBearer: async () => ({ exchangeVersion: 1, capabilityToken: VALID_TOKEN, expiresAt: "2099-01-01T00:00:00.000Z" }),
         introspectCapability: async () => authority,
+        introspectManagedEndpointCapability: async (token: string, endpointIdentity: string) => {
+          assert.equal(token, VALID_TOKEN);
+          assert.equal(endpointIdentity, "endpoint_identity_123456");
+          return { snapshot: authority, capabilityPolicyV2 };
+        },
         getAuthoritativeGoalRepoBindingReadback: async () => authoritativeGoalReadback(),
       } as never,
     });
@@ -926,6 +931,23 @@ test("formal planloop_context_get consumes only validated Cloud runtime binding 
       };
       assert.equal(payload.result?.structuredContent?.data?.engineering_goal_state_delivery?.runtimeSelection?.formal?.classification, "FORMAL_DESKTOP_PLUGIN");
       assert.equal(payload.result?.structuredContent?.data?.engineering_goal_state_delivery?.runtimeSelection?.formal?.formalEligible, true);
+      const relay = (repository_alias: string) => fetch(`http://127.0.0.1:${address.port}/mcp`, {
+        method: "POST",
+        headers: { "x-planloop-repository-capability": VALID_TOKEN, accept: "application/json, text/event-stream", "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: "repository-relay", method: "tools/call",
+          params: { name: "read_file", arguments: { repository_alias, relative_path: "README.md" } } }),
+      });
+      const scopedRead = await relay("planloop");
+      assert.equal(scopedRead.status, 200);
+      const readback = await scopedRead.text();
+      const resultLine = readback.split(/\r?\n/u).find(line => line.startsWith("data:"));
+      assert.ok(resultLine);
+      const readResult = JSON.parse(resultLine.slice(5));
+      assert.equal(readResult.result?.structuredContent?.data?.content, "bound\n");
+      assert.equal(readback.includes(VALID_TOKEN), false);
+      const otherRepository = await relay("different-repo");
+      assert.equal(otherRepository.status, 403);
+      assert.match(await otherRepository.text(), /REPOSITORY_ALIAS_MISMATCH/);
     } finally {
       await new Promise<void>(resolve => server.close(() => resolve()));
     }

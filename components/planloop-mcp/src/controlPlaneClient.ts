@@ -1,9 +1,11 @@
 import {
   parseControlAccessExchangeResponse,
+  parseControlAuthoritySnapshotV2,
   parseAuthoritativeGoalRepoBindingReadbackV2,
   parseEngineeringIntentBootstrap,
   type ControlAccessExchangeResponse,
   type ControlAuthoritySnapshot,
+  type ControlAuthoritySnapshotV2,
   type AuthoritativeGoalRepoBindingReadback,
   type EngineeringIntentBootstrapContext,
   parseFreshSessionWorkContextReadback,
@@ -68,6 +70,10 @@ export interface ControlPlaneClient {
   exchangePluginHumanBearer?(bearer: string, endpointIdentity: string, repositoryAlias?: string, traceContext?: McpTraceContext, includeCapabilityPolicyV2?: boolean): Promise<ControlAccessExchangeResponse>;
   exchangeDiscoveryAssertion(assertion: string, endpointIdentity: string, traceContext?: McpTraceContext): Promise<WorkspaceRepoDiscoveryExchange>;
   introspectCapability(token: string, traceContext?: McpTraceContext): Promise<ControlAuthoritySnapshot>;
+  introspectManagedEndpointCapability?(token: string, endpointIdentity: string, traceContext?: McpTraceContext): Promise<{
+    snapshot: ControlAuthoritySnapshot;
+    capabilityPolicyV2: ControlAuthoritySnapshotV2;
+  }>;
   getAuthoritativeGoalRepoBindingReadback(token: string, sessionId: string, traceContext?: McpTraceContext): Promise<AuthoritativeGoalRepoBindingReadback>;
   resolveFreshSessionWorkContext?(token: string, query: { workspaceId: string; sessionId: string; deviceId?: string }, traceContext?: McpTraceContext): Promise<FreshSessionWorkContextReadback>;
   getEngineeringWorkStatus?(token: string, query: EngineeringWorkStatusClientQuery, traceContext?: McpTraceContext): Promise<Record<string, unknown>>;
@@ -330,6 +336,21 @@ export class HttpControlPlaneClient implements ControlPlaneClient {
   }
 
   async introspectCapability(token: string, traceContext?: McpTraceContext): Promise<ControlAuthoritySnapshot> {
+    return this.readCapability(token, {}, parseAuthorityResponse, traceContext);
+  }
+
+  async introspectManagedEndpointCapability(token: string, endpointIdentity: string, traceContext?: McpTraceContext) {
+    return this.readCapability(token, { managedEndpointIdentity: endpointIdentity }, payload => {
+      try {
+        const value = payload as Record<string, unknown>;
+        return { snapshot: parseAuthorityResponse(value.snapshot), capabilityPolicyV2: parseControlAuthoritySnapshotV2(value.capabilityPolicyV2) };
+      } catch {
+        throw new ControlledAuthorityError("AUTHORITY_RESPONSE_INVALID", "Managed Desktop authority response is invalid.", 503);
+      }
+    }, traceContext);
+  }
+
+  private async readCapability<Result>(token: string, body: Record<string, string>, parse: (value: unknown) => Result, traceContext?: McpTraceContext): Promise<Result> {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
     const startedAt = Date.now();
@@ -343,7 +364,7 @@ export class HttpControlPlaneClient implements ControlPlaneClient {
       const response = await this.fetchImpl(`${this.baseUrl}/v1/control-capabilities/introspect`, {
         method: "POST",
         headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-        body: "{}",
+        body: JSON.stringify(body),
         signal: controller.signal,
         redirect: "error",
       });
@@ -371,7 +392,7 @@ export class HttpControlPlaneClient implements ControlPlaneClient {
       } catch {
         throw new ControlledAuthorityError("AUTHORITY_RESPONSE_INVALID", "Control authority response is invalid.", 503);
       }
-      const parsed = parseAuthorityResponse(payload);
+      const result = parse(payload);
       traceContext?.channel.write({
         request_id: traceContext.requestId,
         stage: "authority.introspection.result",
@@ -380,7 +401,7 @@ export class HttpControlPlaneClient implements ControlPlaneClient {
         elapsed_ms: Date.now() - startedAt,
       });
       resultTraced = true;
-      return parsed;
+      return result;
     } catch (error) {
       if (error instanceof ControlledAuthorityError) {
         if (!resultTraced) {

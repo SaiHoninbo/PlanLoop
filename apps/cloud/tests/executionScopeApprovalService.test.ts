@@ -1,7 +1,7 @@
 import { createNativeApiTestRuntime, issueNativeApiTestBearer } from "./helpers/nativeApiAuthFixture.js";
 import { createSecretKey } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { readGoalContinuationSuccessorAuthorizationV1 } from "@planloop/shared-contracts";
+import { engineeringIntentDigest, parseEngineeringIntent, readGoalContinuationSuccessorAuthorizationV1 } from "@planloop/shared-contracts";
 import { buildCloudApp } from "../src/app.js";
 import { InMemoryDeviceStore } from "../src/deviceService.js";
 import { canonicalizeApprovedRelativePaths, canonicalizeExecutionPlanPayload, executionPlanDigest, executionScopeDigest, freezeExecutionScope } from "../src/executionScopeApprovalService.js";
@@ -63,6 +63,7 @@ function makePersistence(change: (state: any) => void = () => {}) {
     goalVersion: { findUnique: async () => state.goalVersion },
     goalRepoBinding: { findUnique: async () => state.binding },
     controlSession: { findUnique: async () => state.session },
+    engineeringExecutionJob: { findUnique: async ({ where }: any) => state.job?.id === where.id ? state.job : null },
     executionScopeApprovalVersion: {
       findFirst: async ({ where }: any) => {
         const matching = state.scopes.filter((row: any) => row.repositoryBindingId === where.repositoryBindingId && (!where.status || row.status === where.status));
@@ -100,6 +101,38 @@ const validInput = {
   approvedAt: new Date("2026-09-29T00:00:00.000Z"),
 };
 
+const jobId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const intentId = "first-work";
+const intentRevisionId = "first-work-revision";
+const firstJobPlan = {
+  schema: "planloop.execution-plan", version: 2, operationClass: "SOURCE_MUTATION",
+  action: "Repair the login flow within the reviewed file",
+};
+function prepareFirstJob(state: any) {
+  const payload = parseEngineeringIntent({
+    kind: "planloop.engineering-intent", version: 1, intentId, state: "INTENT_READY",
+    originalHumanIntentReference: "reviewed-work", problem: "A scope is needed for the first run.",
+    desiredOutcome: "Authorize the exact claimed work.", currentReality: "The work is ready.",
+    targetCapability: "Execution admission", engineeringDelta: "Verify the login flow.",
+    requestedPaths: ["src/login.ts"], nonGoals: [], acceptance: [{
+      criterionId: "first-run", description: "The login flow is verified.", required: true,
+      verification: { verifierId: "verifier", verifierVersion: "1", verifierPolicyVersion: "1",
+        typedParameters: {}, expectedResult: { outcome: "PASS" }, freeFormCommand: false },
+    }],
+    assumptions: [], unresolvedMaterialDecisions: [], engineeringQuestions: [],
+    revisionIdentity: { revisionId: intentRevisionId, revisionNumber: 1, reason: "HUMAN_REQUIREMENT_CHANGED" },
+  });
+  const deviceId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  state.session.projectRef = intentId;
+  state.session.deviceId = deviceId;
+  state.job = {
+    id: jobId, organizationId, workspaceId, goalId, goalVersionId, repositoryBindingId, repositoryId,
+    intentId, intentRevisionId, targetDeviceId: deviceId, status: "CLAIMED", executionRunId: null,
+    intent: { goalId, currentState: "INTENT_READY", currentRevision: 1 },
+    intentRevision: { revisionNumber: 1, payloadDigest: engineeringIntentDigest(payload), payload },
+  };
+}
+
 describe("ExecutionScopeApprovalVersion canonical contract", () => {
   it("normalizes separators, removes duplicates, and sorts approved paths", () => {
     expect(canonicalizeApprovedRelativePaths(["z/file.ts", "src\\login.ts", "src/login.ts", "a/file.ts"]))
@@ -133,6 +166,31 @@ describe("ExecutionScopeApprovalVersion canonical contract", () => {
 });
 
 describe("freezeExecutionScope", () => {
+  it("allows only the claimed Job's immutable paths and reuses an identical first approval", async () => {
+    const persistence = makePersistence(prepareFirstJob);
+    const approval = { ...validInput, firstExecutionJobId: jobId, allowedRelativePaths: ["src/login.ts"], planPayload: firstJobPlan };
+    await expect(freezeExecutionScope(persistence.prisma, { ...approval, allowedRelativePaths: ["src/other.ts"] }))
+      .rejects.toMatchObject({ code: "EXECUTION_SCOPE_JOB_PATHS_MISMATCH" });
+    await expect(freezeExecutionScope(persistence.prisma, { ...approval, planPayload: { executionClass: "WRITER" } }))
+      .rejects.toMatchObject({ code: "EXECUTION_PLAN_V2_INVALID" });
+    expect(persistence.state.scopes).toHaveLength(0);
+    const first = await freezeExecutionScope(persistence.prisma, approval);
+    await expect(freezeExecutionScope(persistence.prisma, approval)).resolves.toEqual(first);
+    await expect(freezeExecutionScope(persistence.prisma, { ...approval, planPayload: { ...firstJobPlan, action: "Update the login checks" } }))
+      .rejects.toMatchObject({ code: "EXECUTION_SCOPE_ALREADY_REVIEWED" });
+    expect(persistence.state.scopes).toHaveLength(1);
+    expect(persistence.state.scopes[0].status).toBe("ACTIVE");
+  });
+
+  it("refuses initial approval when the claimed Job no longer has the session's current revision", async () => {
+    const persistence = makePersistence(prepareFirstJob);
+    persistence.state.job.intent.currentRevision += 1;
+    await expect(freezeExecutionScope(persistence.prisma, {
+      ...validInput, firstExecutionJobId: jobId, allowedRelativePaths: ["src/login.ts"],
+    })).rejects.toMatchObject({ code: "EXECUTION_SCOPE_JOB_NOT_CURRENT" });
+    expect(persistence.state.scopes).toHaveLength(0);
+  });
+
   it("persists the canonical plan and paths, then supersedes the prior active version", async () => {
     const persistence = makePersistence();
     const first = await freezeExecutionScope(persistence.prisma, validInput);
@@ -249,7 +307,7 @@ describe("freezeExecutionScope", () => {
 
 describe("execution scope approval product route", () => {
   it("takes the approver only from Cloud-authenticated membership identity", async () => {
-    const persistence = makePersistence();
+    const persistence = makePersistence(prepareFirstJob);
     const server = buildCloudApp({
       nativeHumanAuth: createNativeApiTestRuntime(provider.organizationId),
       providerStore: new InMemoryProviderCandidateStore([provider]),
@@ -275,7 +333,7 @@ describe("execution scope approval product route", () => {
       method: "POST",
       url,
       headers: { authorization },
-      payload: { workspaceId, goalVersionId, repositoryBindingId, planPayload: validInput.planPayload, allowedRelativePaths: ["src/login.ts"] },
+      payload: { workspaceId, goalVersionId, repositoryBindingId, firstExecutionJobId: jobId, planPayload: firstJobPlan, allowedRelativePaths: ["src/login.ts"] },
     });
     expect(response.statusCode).toBe(201);
     expect(response.headers["cache-control"]).toBe("no-store");

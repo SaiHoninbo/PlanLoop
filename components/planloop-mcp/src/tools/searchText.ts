@@ -37,7 +37,7 @@ import {
   type SourceAuthorityEnvelope,
 } from "../repositorySourceAuthority.js";
 
-const searchTextInputSchema = z.object({
+export const searchTextInputSchema = z.object({
   repository_alias: z.string().optional(),
   query: z.string(),
   relative_path: z.string().optional().default(""),

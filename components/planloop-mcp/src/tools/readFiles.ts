@@ -41,7 +41,7 @@ const readFilesItemSchema = z.object({
   expected_content_digest: z.string().regex(/^[a-f0-9]{64}$/iu).optional(),
 }).strict();
 
-const readFilesInputSchema = z.object({
+export const readFilesInputSchema = z.object({
   repository_alias: z.string().optional(),
   source_scope: sourceScopeSchema.optional(),
   requests: z.array(readFilesItemSchema).min(1).max(MAX_REQUESTS),

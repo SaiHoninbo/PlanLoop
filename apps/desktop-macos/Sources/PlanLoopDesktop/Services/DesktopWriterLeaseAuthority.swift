@@ -80,6 +80,27 @@ struct EngineeringExecutionJobResultReadback: Decodable, Equatable, Sendable {
     let terminalAt: String
 }
 
+struct DesktopExecutionScopeApprovalReadback: Decodable, Sendable {
+    let id: String
+    let organizationId: String
+    let workspaceId: String
+    let goalId: String
+    let goalVersionId: String
+    let repositoryBindingId: String
+    let scopeDigest: String
+    let status: String
+    let allowedRelativePaths: [String]
+}
+
+protocol DesktopExecutionScopeApprovalCloudAPI: Sendable {
+    func approveInitialExecutionScope(
+        accessToken: String,
+        workspaceId: String,
+        job: EngineeringExecutionJobClaim,
+        action: String,
+    ) async throws -> DesktopExecutionScopeApprovalReadback
+}
+
 struct EngineeringExecutionPmAcceptanceCandidateReadback: Decodable, Equatable, Sendable {
     let custodyRevision: Int
     let baselineCommit: String

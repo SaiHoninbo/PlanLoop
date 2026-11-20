@@ -3,6 +3,16 @@ import { parseControlAuthoritySnapshotV2, type ControlAuthoritySnapshotV2 } from
 export const CONTROL_PLANE_CONTRACT_VERSION = 1 as const;
 export const CONTROL_ACCESS_EXCHANGE_VERSION = 1 as const;
 export const READONLY_CAPABILITY_SCOPE = "readonly_filesystem" as const;
+export const MANAGED_REPOSITORY_CAPABILITY_HEADER = "x-planloop-repository-capability";
+export const MANAGED_REPOSITORY_TOOLS = [
+  "list_dir", "read_file", "read_files", "search_text",
+  "repo_git_snapshot_get", "planloop_engineering_work_status_get",
+] as const;
+export type ManagedRepositoryTool = typeof MANAGED_REPOSITORY_TOOLS[number];
+
+export function isManagedRepositoryTool(value: unknown): value is ManagedRepositoryTool {
+  return (MANAGED_REPOSITORY_TOOLS as readonly unknown[]).includes(value);
+}
 
 export type ControlSessionStatus = "ACTIVE" | "CLOSED";
 export type LogicalRepositoryStatus = "ACTIVE" | "INACTIVE";

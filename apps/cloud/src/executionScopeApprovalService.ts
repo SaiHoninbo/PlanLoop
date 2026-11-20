@@ -1,11 +1,15 @@
 import { createHash, randomUUID } from "node:crypto";
-import { Prisma, type PrismaClient } from "@prisma/client";
+import { Prisma, type ExecutionScopeApprovalVersion, type PrismaClient } from "@prisma/client";
 import { CloudDomainError } from "./errors.js";
 import {
+  admitExecutionRequest,
   goalContinuationSuccessorAuthorizationDigestV1,
+  engineeringIntentDigest,
+  parseEngineeringIntentByVersion,
   readGoalContinuationSuccessorAuthorizationFromGoalContractV1,
   readGoalContinuationSuccessorAuthorizationV1,
 } from "@planloop/shared-contracts";
+import { parseExecutionPlanV2 } from "./executionPlanV2.js";
 
 const AUTHORITY_ROLES = new Set(["workspace_owner", "workspace_admin"]);
 const MAX_PATHS = 2_048;
@@ -23,6 +27,7 @@ export interface FreezeExecutionScopeInput {
   approvedByUserId: string;
   planPayload: unknown;
   allowedRelativePaths: readonly string[];
+  firstExecutionJobId?: string;
   approvedAt?: Date;
 }
 
@@ -43,6 +48,16 @@ export interface ExecutionScopeApprovalReadback {
   approvedByUserId: string;
   approvedAt: string;
   createdAt: string;
+}
+
+function readActiveScope(scope: ExecutionScopeApprovalVersion): ExecutionScopeApprovalReadback {
+  return {
+    ...scope,
+    status: "ACTIVE",
+    planPayload: scope.planPayload as Record<string, unknown>,
+    approvedAt: scope.approvedAt.toISOString(),
+    createdAt: scope.createdAt.toISOString(),
+  };
 }
 
 function invalid(code: string, message: string, status = 400): never {
@@ -231,6 +246,41 @@ export async function freezeExecutionScope(
       where: { repositoryBindingId: binding.id },
       orderBy: { scopeVersion: "desc" },
     });
+    if (input.firstExecutionJobId) {
+      const job = await tx.engineeringExecutionJob.findUnique({
+        where: { id: input.firstExecutionJobId },
+        include: { intent: true, intentRevision: true },
+      });
+      if (!job || job.organizationId !== input.organizationId || job.workspaceId !== input.workspaceId
+          || job.repositoryBindingId !== binding.id || job.repositoryId !== binding.repositoryId
+          || job.goalId !== input.goalId || job.goalVersionId !== input.goalVersionId
+          || session.projectRef !== job.intentId || session.deviceId !== job.targetDeviceId
+          || job.status !== "CLAIMED" || job.executionRunId !== null
+          || job.intent.currentState !== "INTENT_READY" || job.intent.goalId !== input.goalId
+          || job.intent.currentRevision !== job.intentRevision.revisionNumber) {
+        invalid("EXECUTION_SCOPE_JOB_NOT_CURRENT", "the initial scope must apply to the current claimed Job", 409);
+      }
+      const payload = parseEngineeringIntentByVersion(job.intentRevision.payload);
+      if (payload.intentId !== job.intentId || payload.revisionIdentity.revisionId !== job.intentRevisionId
+          || engineeringIntentDigest(payload) !== job.intentRevision.payloadDigest
+          || JSON.stringify(canonicalizeApprovedRelativePaths(payload.requestedPaths ?? [])) !== JSON.stringify(allowedRelativePaths)) {
+        invalid("EXECUTION_SCOPE_JOB_PATHS_MISMATCH", "approved paths must match the immutable Job revision", 409);
+      }
+      const plan = parseExecutionPlanV2(normalizedPlan.payload);
+      if (plan.operationClass !== "SOURCE_MUTATION" || plan.successorExecutionV1 !== undefined || admitExecutionRequest({
+        goal: input.goalId, action: plan.action, scope: allowedRelativePaths, source: "USER",
+        authority: { kind: "USER_DELEGATION", verified: true, authorityRef: input.approvedByUserId },
+      }).executionRequest !== "YES") {
+        invalid("EXECUTION_PLAN_ACTION_NOT_RECOGNIZED", "the first job needs a bounded, owner-approved action", 409);
+      }
+      if (latest) {
+        if (latest.status === "ACTIVE" && latest.planDigest === planDigest
+            && JSON.stringify(latest.allowedRelativePaths) === JSON.stringify(allowedRelativePaths)) {
+          return readActiveScope(latest);
+        }
+        invalid("EXECUTION_SCOPE_ALREADY_REVIEWED", "the binding already has an execution scope history", 409);
+      }
+    }
     const scopeVersion = (latest?.scopeVersion ?? 0) + 1;
     if (!Number.isSafeInteger(scopeVersion) || scopeVersion < 1) {
       invalid("EXECUTION_SCOPE_VERSION_EXHAUSTED", "the execution scope version cannot be advanced", 409);
@@ -278,23 +328,6 @@ export async function freezeExecutionScope(
       },
     });
 
-    return {
-      id: created.id,
-      organizationId: created.organizationId,
-      workspaceId: created.workspaceId,
-      goalId: created.goalId,
-      goalVersionId: created.goalVersionId,
-      repositoryBindingId: created.repositoryBindingId,
-      planVersionId: created.planVersionId,
-      planPayload: created.planPayload as Record<string, unknown>,
-      planDigest: created.planDigest,
-      scopeVersion: created.scopeVersion,
-      allowedRelativePaths: created.allowedRelativePaths as string[],
-      scopeDigest: created.scopeDigest,
-      status: "ACTIVE",
-      approvedByUserId: created.approvedByUserId,
-      approvedAt: created.approvedAt.toISOString(),
-      createdAt: created.createdAt.toISOString(),
-    };
+    return readActiveScope(created);
   });
 }

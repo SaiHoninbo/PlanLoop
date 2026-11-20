@@ -9,7 +9,6 @@ import {
   type NodeIncomingMessageLike,
   type NodeServerResponseLike,
 } from "@modelcontextprotocol/node";
-import type { PolicyContext } from "./policy.js";
 
 export const MODERN_RUNTIME_ENABLEMENT_ENV = "PLANLOOP_MCP_MODERN_RUNTIME_ENABLED" as const;
 /**
@@ -87,8 +86,6 @@ export function writeProtocolVersionHeaderError(
   response.end(JSON.stringify(payload));
 }
 
-export type ModernServerFactory = (context: PolicyContext) => McpServer;
-
 export function isModernRuntimeEnabled(): boolean {
   return process.env[MODERN_RUNTIME_ENABLEMENT_ENV] === "true";
 }
@@ -134,17 +131,17 @@ export function writeModernRuntimeDisabled(
 
 /**
  * A request-scoped v2 handler.  The v2 factory is invoked for each exchange,
- * and the closure binds the policy snapshot for only this request.
+ * and the closure binds the context for only this request.
  */
-export function createModernProtocolHandler(
-  policyContext: PolicyContext,
-  buildServer: ModernServerFactory,
+export function createModernProtocolHandler<Context>(
+  context: Context,
+  buildServer: (context: Context) => McpServer,
 ): {
   handle: (request: NodeIncomingMessageLike, response: NodeServerResponseLike, parsedBody: unknown) => Promise<void>;
   close: () => Promise<void>;
 } {
   const handler = createMcpHandler(
-    () => buildServer(policyContext),
+    () => buildServer(context),
     { legacy: "reject", responseMode: "json" },
   );
   const nodeHandler = toNodeHandler(handler);

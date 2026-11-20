@@ -4,6 +4,7 @@ import {
   parseEngineeringIntentBootstrap,
   type EngineeringIntentPayload,
   type EngineeringIntentBootstrapContext,
+  type ManagedRepositoryTool,
 } from "@planloop/shared-contracts";
 import * as z from "zod";
 
@@ -28,6 +29,12 @@ const workspaceContextSchema = z.object({
 });
 
 export type EngineeringIntentWorkspaceContext = z.infer<typeof workspaceContextSchema>;
+
+const managedRepositoryToolResult = z.object({
+  content: z.array(z.object({ type: z.literal("text"), text: z.string() })),
+  structuredContent: z.record(z.string(), z.unknown()).optional(),
+  isError: z.boolean().optional(),
+}).strict();
 
 export interface EngineeringIntentCreateRequest {
   organizationId: string;
@@ -167,10 +174,13 @@ export class EngineeringIntentCloudClient {
     if (!Number.isInteger(this.maxResponseBytes) || this.maxResponseBytes < 1_024 || this.maxResponseBytes > 4 * 1024 * 1024) throw new Error("Engineering Intent Cloud response bound is invalid.");
   }
 
-  private async request(bearer: string, path: string, init: RequestInit): Promise<unknown> {
+  private async request(
+    bearer: string, path: string, init: RequestInit,
+    limits = { timeoutMs: this.timeoutMs, maxResponseBytes: this.maxResponseBytes },
+  ): Promise<unknown> {
     validateBearer(bearer);
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    const timer = setTimeout(() => controller.abort(), limits.timeoutMs);
     try {
       let response: Response;
       try {
@@ -191,19 +201,31 @@ export class EngineeringIntentCloudClient {
         throw new EngineeringIntentCloudError("CLOUD_UNAVAILABLE", "Engineering Intent Cloud could not be reached.", 503);
       }
       if (!response.ok) throw mapHttpError(response.status);
-      return await readBoundedJson(response, this.maxResponseBytes);
+      return await readBoundedJson(response, limits.maxResponseBytes);
     } finally {
       clearTimeout(timer);
     }
   }
 
-  async readWorkspaceContext(bearer: string): Promise<EngineeringIntentWorkspaceContext> {
-    const payload = await this.request(bearer, "/v1/pm/bootstrap", { method: "GET" });
+  async readWorkspaceContext(bearer: string, workspaceMcp = false): Promise<EngineeringIntentWorkspaceContext> {
+    const path = workspaceMcp ? "/v1/pm/bootstrap?workspaceMcp=true" : "/v1/pm/bootstrap";
+    const payload = await this.request(bearer, path, { method: "GET" });
     const context = workspaceContextSchema.safeParse(payload);
     if (!context.success) {
       throw new EngineeringIntentCloudError("CLOUD_RESPONSE_INVALID", "Cloud PM workspace context is malformed.", 502);
     }
     return context.data;
+  }
+
+  async callManagedRepositoryTool(bearer: string, input: {
+    workspaceId: string; repositoryAlias: string; tool: ManagedRepositoryTool; arguments: Record<string, unknown>;
+  }) {
+    const value = await this.request(bearer, "/v1/workspace-mcp/repository-tool", {
+      method: "POST", body: JSON.stringify(input),
+    }, { timeoutMs: 22_000, maxResponseBytes: 2 * 1024 * 1024 });
+    const parsed = managedRepositoryToolResult.safeParse(value);
+    if (!parsed.success) throw new EngineeringIntentCloudError("CLOUD_RESPONSE_INVALID", "Managed repository tool response is malformed.", 502);
+    return parsed.data;
   }
 
   async readBootstrap(bearer: string, intentId: string, workspaceId: string): Promise<EngineeringIntentBootstrapContext> {

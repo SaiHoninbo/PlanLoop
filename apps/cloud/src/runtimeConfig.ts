@@ -3,7 +3,7 @@ import type { PlatformBootstrapConfig } from "./platformBootstrapService.js";
 import type { BootstrapOauthConfig } from "./bootstrapOauthService.js";
 import type { ProviderBindingReconciliationConfig } from "./providerBindingReconciliationService.js";
 import type { NativeHumanAuthConfig } from "./nativeHumanAuthService.js";
-import { parseNativePmResource } from "./nativePmOAuth.js";
+import { parseNativePmResource, parseWorkspaceMcpResource } from "./nativePmOAuth.js";
 import type { PasswordAuthConfig } from "./passwordAuthService.js";
 import type { CloudflareEmailVerificationDeliveryConfig } from "./cloudflareEmailVerificationDelivery.js";
 import { canonicalProviderReconciliationMetadata, CANONICAL_PROVIDER_ORGANIZATION_SLUG } from "./providerBindingReconciliationService.js";
@@ -293,8 +293,9 @@ function loadNativeHumanAuthConfig(
   }
   const audience = requiredEnv(env, "PLANLOOP_NATIVE_HUMAN_AUTH_AUDIENCE", gate);
   const pmResource = env.PLANLOOP_PM_OAUTH_RESOURCE?.trim();
-  if (pmResource && (!passwordAuthEnabled || new URL(issuer).origin !== issuer)) {
-    throw new Error("PLANLOOP_PM_OAUTH_RESOURCE requires native password authentication and an HTTPS origin issuer");
+  const workspaceMcpResource = env.PLANLOOP_WORKSPACE_MCP_OAUTH_RESOURCE?.trim();
+  if ((pmResource || workspaceMcpResource) && (!passwordAuthEnabled || new URL(issuer).origin !== issuer)) {
+    throw new Error("PlanLoop MCP OAuth requires native password authentication and an HTTPS origin issuer");
   }
   const organizationId = assertUuid(requiredEnv(env, "PLANLOOP_NATIVE_HUMAN_AUTH_ORGANIZATION_ID", gate), "PLANLOOP_NATIVE_HUMAN_AUTH_ORGANIZATION_ID");
   const signingSecret = requiredEnv(env, "PLANLOOP_NATIVE_HUMAN_AUTH_SIGNING_SECRET_V1", gate);
@@ -325,6 +326,7 @@ function loadNativeHumanAuthConfig(
       subjectHashSecret,
       signingSecret,
       ...(pmResource ? { pmOAuthResource: parseNativePmResource(pmResource) } : {}),
+      ...(workspaceMcpResource ? { workspaceMcpOAuthResource: parseWorkspaceMcpResource(workspaceMcpResource) } : {}),
     },
     delivery,
   };
@@ -429,6 +431,7 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): CloudRu
   const passwordAuth = loadPasswordAuthConfig(env);
   const nativeHumanAuth = loadNativeHumanAuthConfig(env, subjectHashSecret, passwordAuth !== null);
   if (env.PLANLOOP_PM_OAUTH_RESOURCE?.trim() && !nativeHumanAuth) throw new Error("PLANLOOP_PM_OAUTH_RESOURCE requires native human authentication");
+  if (env.PLANLOOP_WORKSPACE_MCP_OAUTH_RESOURCE?.trim() && !nativeHumanAuth) throw new Error("PLANLOOP_WORKSPACE_MCP_OAUTH_RESOURCE requires native human authentication");
   if (platformBootstrap?.firstUser && nativeHumanAuth && platformBootstrap.firstUser.organizationId !== nativeHumanAuth.config.organizationId) {
     throw new Error("PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_ID must match the native human auth organization");
   }
