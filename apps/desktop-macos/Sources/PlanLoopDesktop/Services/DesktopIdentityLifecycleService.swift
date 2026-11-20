@@ -524,7 +524,7 @@ enum DesktopRepositoryDiscoveryValidator {
     }
 
     private static func jsonString(_ value: String) -> String {
-        guard let data = try? JSONSerialization.data(withJSONObject: [value]),
+        guard let data = try? JSONSerialization.data(withJSONObject: [value], options: .withoutEscapingSlashes),
               let encoded = String(data: data, encoding: .utf8),
               encoded.count >= 2 else { return "\"\"" }
         return String(encoded.dropFirst().dropLast())
@@ -2217,7 +2217,8 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         let goalId = authority.goalId ?? previousReadback?.goal.goalId
         let goalVersionId = authority.goalVersionId ?? previousReadback?.goal.goalVersionId
         let goalRepoBindingId = authority.goalRepoBindingId ?? previousReadback?.repository.repositoryBindingId
-        guard let repositoryId, let goalId, let goalVersionId, let goalRepoBindingId else {
+        guard let repositoryId, let goalId, let goalVersionId, let goalRepoBindingId,
+              let observedPathDigest = Self.repositoryPathDigest(path: localObservation.root.path) else {
             return nil
         }
         if let authoritativeRepositoryId = authority.repositoryId,
@@ -2228,8 +2229,8 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         let matchingBindings = authority.repositoryBindings.filter {
             $0.repositoryId == repositoryId &&
             $0.root.alias == localObservation.root.alias &&
-            Self.repositoryPathDigest(path: $0.root.path) == Self.repositoryPathDigest(path: localObservation.root.path) &&
-            $0.canonicalRepoPathHash == Self.repositoryPathDigest(path: localObservation.root.path) &&
+            Self.repositoryPathDigest(path: $0.root.path) == observedPathDigest &&
+            $0.canonicalRepoPathHash == observedPathDigest &&
             $0.root.filesystemDeviceId == localObservation.root.filesystemDeviceId &&
             $0.root.filesystemInode == localObservation.root.filesystemInode
         }
@@ -2858,8 +2859,8 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         return updated
     }
 
-    private static func repositoryPathDigest(path: String) -> String {
-        let canonicalPath = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
+    private static func repositoryPathDigest(path: String) -> String? {
+        guard let canonicalPath = BundleRuntimeLocator.canonicalFilesystemPath(path) else { return nil }
         return SHA256.hash(data: Data(canonicalPath.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
@@ -3563,13 +3564,36 @@ final class DesktopIdentityLifecycleService: ObservableObject {
 
         if case .attachInitialRepository = operation {
             guard let context = configuration.firstRepository,
-                  let root = roots.first(where: { $0.alias == context.repository.canonicalAlias }) else {
+                  let root = roots.first(where: { $0.alias == context.repository.canonicalAlias }),
+                  let pathHash = Self.repositoryPathDigest(path: root.path) else {
                 throw DesktopIdentityLifecycleError.localRepositoryDeclarationRebindRequired
             }
-            if !discovery.projection.repositories.contains(where: { $0.logicalRepositoryId == context.repository.repositoryId }) {
+            let existing = discovery.projection.repositories.first { $0.logicalRepositoryId == context.repository.repositoryId }
+            if let existing {
+                guard existing.canonicalAlias == root.alias, existing.normalizedRemoteIdentity == root.normalizedRemoteIdentity,
+                      existing.defaultBranch == root.defaultBranch else {
+                    throw DesktopIdentityLifecycleError.repositoryDeclarationReadbackMismatch
+                }
+                if existing.location.canonicalRepoPathHash != pathHash {
+                    // Older Desktop builds hashed Foundation's abbreviated Mac path. Only
+                    // repair an already declared location for this same selected directory.
+                    let legacyPath = URL(fileURLWithPath: root.path).standardizedFileURL.resolvingSymlinksInPath().path
+                    let legacyHash = SHA256.hash(data: Data(legacyPath.utf8)).map { String(format: "%02x", $0) }.joined()
+                    guard legacyHash == existing.location.canonicalRepoPathHash,
+                          let physicalRoot = BundleRuntimeLocator.canonicalFilesystemPath(root.path),
+                          BundleRuntimeLocator.canonicalFilesystemPath(legacyPath) == physicalRoot else {
+                        throw DesktopIdentityLifecycleError.localRepositoryDeclarationRebindRequired
+                    }
+                    discovery = try await attachInitialRepositoryLocation(
+                        cloud: cloud, repoCloud: repoCloud, accessToken: accessToken, deviceId: deviceId,
+                        configuration: configuration, root: root, pathHash: pathHash, candidate: context.repository,
+                        registryRevision: discovery.projection.registryRevision, previousLocation: existing.location,
+                    )
+                }
+            } else {
                 discovery = try await attachInitialRepositoryLocation(
                     cloud: cloud, repoCloud: repoCloud, accessToken: accessToken, deviceId: deviceId,
-                    configuration: configuration, root: root, candidate: context.repository,
+                    configuration: configuration, root: root, pathHash: pathHash, candidate: context.repository,
                     registryRevision: discovery.projection.registryRevision,
                 )
             }
@@ -3592,7 +3616,9 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                       DesktopStore.isCanonicalRepositoryAlias(root.alias) else {
                     throw DesktopIdentityLifecycleError.responseBindingMismatch
                 }
-                let pathHash = Self.repositoryPathDigest(path: root.path)
+                guard let pathHash = Self.repositoryPathDigest(path: root.path) else {
+                    throw DesktopIdentityLifecycleError.localRepositoryDeclarationRebindRequired
+                }
                 let matches = discovery.projection.repositories.filter {
                     $0.canonicalAlias == root.alias || $0.synonyms.contains(root.alias)
                 }
@@ -3774,8 +3800,10 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         deviceId: String,
         configuration: DesktopIdentityLifecycleConfiguration,
         root: RepoRoot,
+        pathHash: String,
         candidate: FreshSessionWorkContextDiscoveryRepositoryCandidate,
         registryRevision: Int,
+        previousLocation: DeviceRepositoryDiscoveryLocation? = nil,
     ) async throws -> DeviceRepositoryDiscoveryResponse {
         guard let lease = activeDesktopLease, lease.deviceId == deviceId, lease.accessToken == accessToken,
               lease.organizationId == configuration.organizationId, lease.workspaceId == configuration.workspaceId,
@@ -3784,7 +3812,6 @@ final class DesktopIdentityLifecycleService: ObservableObject {
               let remote = root.normalizedRemoteIdentity, let branch = root.defaultBranch else {
             throw DesktopIdentityLifecycleError.repositoryDeclarationUnavailable
         }
-        let pathHash = Self.repositoryPathDigest(path: root.path)
         try Task.checkCancellation()
         let declaration = try await locationCloud.attachInitialRepositoryLocation(accessToken: accessToken, input: RepositoryDeclarationBody(
             organizationId: configuration.organizationId, workspaceId: configuration.workspaceId,
@@ -3792,14 +3819,17 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             displayName: candidate.displayName, canonicalAlias: candidate.canonicalAlias, synonyms: [],
             normalizedRemoteIdentity: remote, defaultBranch: branch, canonicalRepoPathHash: pathHash,
             repositoryId: candidate.repositoryId, expectedRegistryRevision: registryRevision,
-            expectedLocationRevision: nil, initialLocationOnly: true,
+            expectedLocationRevision: previousLocation?.locationRevision, initialLocationOnly: true,
+            expectedCanonicalRepoPathHash: previousLocation?.canonicalRepoPathHash,
         ))
         try Task.checkCancellation()
         guard declaration.workspaceId == configuration.workspaceId, declaration.membershipId == configuration.membershipId,
               declaration.deviceId == deviceId, declaration.logicalRepositoryId == candidate.repositoryId,
               declaration.canonicalAlias == candidate.canonicalAlias, declaration.normalizedRemoteIdentity == remote,
               declaration.defaultBranch == branch, declaration.canonicalRepoPathHash == pathHash,
-              declaration.locationRevision == 1, declaration.registryRevision == registryRevision + 1 else {
+              declaration.locationRevision == (previousLocation?.locationRevision ?? 0) + 1,
+              previousLocation.map({ $0.deviceRepositoryLocationId == declaration.deviceRepositoryLocationId }) ?? true,
+              declaration.registryRevision == registryRevision + 1 else {
             throw DesktopIdentityLifecycleError.repositoryDeclarationReadbackMismatch
         }
         let readback = try DesktopRepositoryDiscoveryValidator.validate(

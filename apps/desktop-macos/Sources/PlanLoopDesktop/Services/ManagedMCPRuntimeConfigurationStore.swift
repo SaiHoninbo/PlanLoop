@@ -303,15 +303,14 @@ final class ManagedMCPRuntimeConfigurationStore: ManagedMCPRuntimeConfigurationS
         var canonicalPaths = Set<String>()
         var filesystemIdentities = Set<String>()
         for binding in bindings {
-            let rootURL = URL(fileURLWithPath: binding.root.path).standardizedFileURL.resolvingSymlinksInPath()
-            guard !rootURL.path.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 }) else {
+            guard let rootPath = BundleRuntimeLocator.canonicalFilesystemPath(binding.root.path),
+                  !rootPath.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 }) else {
                 throw ManagedMCPRuntimeError.invalidManagedBinding
             }
             var isDirectory: ObjCBool = false
-            guard fileManager.fileExists(atPath: rootURL.path, isDirectory: &isDirectory), isDirectory.boolValue else {
+            guard fileManager.fileExists(atPath: rootPath, isDirectory: &isDirectory), isDirectory.boolValue else {
                 throw ManagedMCPRuntimeError.invalidManagedBinding
             }
-            let rootPath = rootURL.path
             let rootAttributes = try fileManager.attributesOfItem(atPath: rootPath)
             guard let filesystemDevice = rootAttributes[.systemNumber] as? NSNumber,
                   let filesystemInode = rootAttributes[.systemFileNumber] as? NSNumber,
@@ -385,7 +384,7 @@ final class ManagedMCPRuntimeConfigurationStore: ManagedMCPRuntimeConfigurationS
             port: DesktopConfiguration.managedMCPPort,
         )), to: descriptorURL)
 
-        let selected = repositoryId.flatMap { id in bindings.first(where: { $0.repositoryId == id }) }
+        let selected = repositoryId.flatMap { id in mappings.first(where: { $0.logicalRepoId == id }) }
 
         return ManagedMCPRuntimeConfiguration(
             endpointIdentity: endpointIdentity,
@@ -394,8 +393,8 @@ final class ManagedMCPRuntimeConfigurationStore: ManagedMCPRuntimeConfigurationS
             approvalsURL: approvalsURL,
             googleAccountBindingURL: googleAccountBindingURL,
             descriptorURL: descriptorURL,
-            rootAlias: selected?.root.alias ?? (bindings.count == 1 ? bindings[0].root.alias : ""),
-            rootPath: selected.map { URL(fileURLWithPath: $0.root.path).standardizedFileURL.resolvingSymlinksInPath().path } ?? (bindings.count == 1 ? URL(fileURLWithPath: bindings[0].root.path).standardizedFileURL.resolvingSymlinksInPath().path : ""),
+            rootAlias: selected?.alias ?? (mappings.count == 1 ? mappings[0].alias : ""),
+            rootPath: selected?.absolutePath ?? (mappings.count == 1 ? mappings[0].absolutePath : ""),
             port: DesktopConfiguration.managedMCPPort,
             controlPlaneURL: canonicalControlPlaneURL,
             pluginAuthMode: pluginAuth.mode,
@@ -533,7 +532,7 @@ final class ManagedMCPRuntimeConfigurationStore: ManagedMCPRuntimeConfigurationS
         filesystemDeviceId: String,
         filesystemInode: String,
     ) -> String {
-        let value = "{\"deviceId\":\(jsonString(deviceId)),\"workspaceId\":\(jsonString(workspaceId)),\"logicalRepoId\":\(jsonString(logicalRepoId)),\"alias\":\(jsonString(alias)),\"absolutePath\":\(jsonString(URL(fileURLWithPath: absolutePath).standardizedFileURL.path)),\"mappingUpdatedAt\":\(jsonString(mappingUpdatedAt)),\"canonicalRepoPathHash\":\(jsonString(canonicalRepoPathHash)),\"locationRevision\":\(locationRevision),\"registryRevision\":\(registryRevision),\"filesystemDeviceId\":\(jsonString(filesystemDeviceId)),\"filesystemInode\":\(jsonString(filesystemInode))}"
+        let value = "{\"deviceId\":\(jsonString(deviceId)),\"workspaceId\":\(jsonString(workspaceId)),\"logicalRepoId\":\(jsonString(logicalRepoId)),\"alias\":\(jsonString(alias)),\"absolutePath\":\(jsonString(absolutePath)),\"mappingUpdatedAt\":\(jsonString(mappingUpdatedAt)),\"canonicalRepoPathHash\":\(jsonString(canonicalRepoPathHash)),\"locationRevision\":\(locationRevision),\"registryRevision\":\(registryRevision),\"filesystemDeviceId\":\(jsonString(filesystemDeviceId)),\"filesystemInode\":\(jsonString(filesystemInode))}"
         let digest = SHA256.hash(data: Data(value.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
     }
@@ -543,8 +542,9 @@ final class ManagedMCPRuntimeConfigurationStore: ManagedMCPRuntimeConfigurationS
     }
 
     private static func jsonString(_ value: String) -> String {
-        let encoded = String(decoding: try! JSONEncoder().encode(value), as: UTF8.self)
-        return encoded.replacingOccurrences(of: "\\/", with: "/")
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
+        return String(decoding: try! encoder.encode(value), as: UTF8.self)
     }
 }
 

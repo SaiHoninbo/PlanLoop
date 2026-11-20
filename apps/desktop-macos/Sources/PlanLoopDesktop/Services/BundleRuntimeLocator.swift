@@ -44,8 +44,8 @@ struct BundleRuntimeLocator {
               components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }),
               let resourceURL = bundle.resourceURL,
               let runtimeDirectory,
-              let resolvedResourcePath = canonicalPath(resourceURL.path),
-              let resolvedRuntimePath = canonicalPath(runtimeDirectory.path),
+              let resolvedResourcePath = Self.canonicalFilesystemPath(resourceURL.path),
+              let resolvedRuntimePath = Self.canonicalFilesystemPath(runtimeDirectory.path),
               resolvedRuntimePath == resolvedResourcePath + "/Runtime",
               isDirectoryWithoutFollowingLinks(runtimeDirectory.path) else {
             return nil
@@ -72,8 +72,8 @@ struct BundleRuntimeLocator {
     var codexBinaryURL: URL? {
         guard let runtimeDirectory,
               let resourceURL = bundle.resourceURL,
-              let resolvedResourcePath = canonicalPath(resourceURL.path),
-              let resolvedRuntimePath = canonicalPath(runtimeDirectory.path),
+              let resolvedResourcePath = Self.canonicalFilesystemPath(resourceURL.path),
+              let resolvedRuntimePath = Self.canonicalFilesystemPath(runtimeDirectory.path),
               resolvedRuntimePath == resolvedResourcePath + "/Runtime",
               isDirectoryWithoutFollowingLinks(runtimeDirectory.path) else {
             return nil
@@ -127,7 +127,7 @@ struct BundleRuntimeLocator {
               info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
               info.st_size > 0,
               info.st_size <= maximumBytes,
-              canonicalPath(path) == path else {
+              Self.canonicalFilesystemPath(path) == path else {
             return nil
         }
         return try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe)
@@ -138,14 +138,14 @@ struct BundleRuntimeLocator {
               info.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR) else {
             return false
         }
-        return canonicalPath(path) == path
+        return Self.canonicalFilesystemPath(path) == path
     }
 
     private func isCanonicalRegularFile(_ path: String, runtimeRoot: String) -> Bool {
         guard let info = fileInfoWithoutFollowingLinks(atPath: path),
               info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
               info.st_size > 0,
-              canonicalPath(path) == path else {
+              Self.canonicalFilesystemPath(path) == path else {
             return false
         }
         return path == runtimeRoot + "/" + Self.codexBinaryRelativePath
@@ -165,7 +165,7 @@ struct BundleRuntimeLocator {
         return info
     }
 
-    private func canonicalPath(_ path: String) -> String? {
+    static func canonicalFilesystemPath(_ path: String) -> String? {
         var resolved = [CChar](repeating: 0, count: Int(PATH_MAX))
         let result = path.withCString { pathPointer in
             resolved.withUnsafeMutableBufferPointer { buffer in
