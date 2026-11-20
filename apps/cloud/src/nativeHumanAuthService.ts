@@ -293,6 +293,7 @@ export interface NativeHumanPasswordVerificationRequest {
   email: string;
   password: string;
   pmConsent?: boolean;
+  pmRenewal?: boolean;
 }
 export interface NativeHumanPasswordChangeRequest {
   userId: string;
@@ -316,7 +317,7 @@ export interface NativeHumanTokenResponse {
   access_token: string;
   token_type: typeof PLANLOOP_NATIVE_HUMAN_AUTH_TOKEN_TYPE;
   expires_in: number;
-  scope?: typeof NATIVE_PM_OAUTH_SCOPE | typeof NATIVE_PM_RENEWABLE_SCOPE;
+  scope?: NativePmScope;
   refresh_token?: string;
   id_token?: never;
 }
@@ -343,6 +344,7 @@ interface NativeHumanAuthorizationCodeClaims extends JWTPayload {
   code_challenge: string;
   pm_resource?: string;
   pm_password_changed_at?: number | null;
+  pm_renewal_scope?: NativePmScope;
 }
 interface NativeHumanBearerClaims extends JWTPayload {
   typ: typeof PLANLOOP_NATIVE_HUMAN_AUTH_TOKEN_KIND | typeof NATIVE_PM_BEARER_KIND;
@@ -363,14 +365,16 @@ interface NativePmRefreshClaims extends JWTPayload {
   pl_org: string;
   pl_user: string;
   pl_membership: string;
-  scope: typeof NATIVE_PM_RENEWABLE_SCOPE;
+  scope: NativePmScope;
   grant_id: string;
   password_changed_at: number | null;
   jti: string;
   exp: number;
 }
 
-type NativePmRenewal = { id: string; expiresAt: number; passwordChangedAt: number | null };
+type NativePmScope = typeof NATIVE_PM_OAUTH_SCOPE | typeof NATIVE_PM_RENEWABLE_SCOPE;
+type NativePmRenewalConsent = { scope: NativePmScope; passwordChangedAt: number | null };
+type NativePmRenewal = NativePmRenewalConsent & { id: string; expiresAt: number };
 
 function nowMs(runtime: NativeHumanAuthRuntime): number {
   return runtime.now?.() ?? Date.now();
@@ -671,7 +675,7 @@ async function createNativeAuthorizationCode(
   principal: NativeHumanPrincipal,
   now: number,
   expiresAt: number,
-  pmPasswordChangedAt?: number | null,
+  pmRenewal?: NativePmRenewalConsent,
 ): Promise<string> {
   return new EncryptJWT({
     typ: PLANLOOP_NATIVE_HUMAN_AUTH_TRANSACTION_KIND,
@@ -680,7 +684,7 @@ async function createNativeAuthorizationCode(
     state_hash: transaction.state_hash, client_id: transaction.client_id,
     redirect_uri: transaction.redirect_uri, code_challenge: transaction.code_challenge,
     ...(transaction.pm_resource === undefined ? {} : { pm_resource: transaction.pm_resource }),
-    ...(pmPasswordChangedAt === undefined ? {} : { pm_password_changed_at: pmPasswordChangedAt }),
+    ...(pmRenewal ? { pm_password_changed_at: pmRenewal.passwordChangedAt, pm_renewal_scope: pmRenewal.scope } : {}),
   } satisfies NativeHumanAuthorizationCodeClaims)
     .setProtectedHeader({ alg: "dir", enc: "A256GCM", typ: "JWT" })
     .setIssuer(runtime.config.issuer).setAudience(runtime.config.audience).setSubject(nativeSubject(principal.userId)).setJti(randomUUID())
@@ -772,7 +776,8 @@ export async function verifyNativeHumanPassword(runtime: NativeHumanAuthRuntime,
   const password = validatePasswordInput(request.password);
   const transaction = await decodeAuthorizationTransaction(runtime, transactionId);
   assertTransactionState(runtime, transaction, state);
-  if (transaction.pm_resource !== undefined && request.pmConsent !== true) {
+  if ((transaction.pm_resource !== undefined && request.pmConsent !== true)
+      || (request.pmRenewal === true && transaction.pm_resource === undefined)) {
     throw new CloudDomainError("HUMAN_AUTH_REQUEST_INVALID", "explicit PM consent is required", 400);
   }
   const now = nowMs(runtime);
@@ -798,8 +803,14 @@ export async function verifyNativeHumanPassword(runtime: NativeHumanAuthRuntime,
     now + configValue(runtime, "challengeTtlSeconds") * 1_000,
     now + configValue(runtime, "authorizationCodeTtlSeconds") * 1_000,
   );
-  const pmPasswordChangedAt = transaction.pm_offline_access === true && !credential.mustChangePassword ? credential.passwordChangedAt : undefined;
-  const code = await createNativeAuthorizationCode(runtime, transaction, challengeId, principal, now, authorizationCodeExpiresAt, pmPasswordChangedAt);
+  const pmRenewal: NativePmRenewalConsent | undefined = transaction.pm_resource !== undefined
+      && (transaction.pm_offline_access === true || request.pmRenewal === true) && !credential.mustChangePassword
+    ? {
+      passwordChangedAt: credential.passwordChangedAt,
+      scope: transaction.pm_offline_access === true ? NATIVE_PM_RENEWABLE_SCOPE : NATIVE_PM_OAUTH_SCOPE,
+    }
+    : undefined;
+  const code = await createNativeAuthorizationCode(runtime, transaction, challengeId, principal, now, authorizationCodeExpiresAt, pmRenewal);
   await runtime.store.authorizeWithPassword({
     id: challengeId, organizationId: runtime.config.organizationId,
     transactionDigest: transactionDigest(runtime, transactionId), sourceDigest: sourceDigest(runtime, `password:${principal.userId}`),
@@ -914,6 +925,8 @@ async function exchangeNativeAuthorizationCode(
     renewal = {
       id: randomUUID(), expiresAt: Math.floor(now / 1_000) + NATIVE_PM_REFRESH_TTL_SECONDS,
       passwordChangedAt: claims.pm_password_changed_at,
+      // Codes created before the consent option was added only supported the offline scope.
+      scope: claims.pm_renewal_scope ?? NATIVE_PM_RENEWABLE_SCOPE,
     };
   }
   return issueNativeToken(runtime, principal, now, request.resource, renewal);
@@ -959,14 +972,14 @@ async function issueNativeToken(
 
   const refreshToken = await new EncryptJWT({
     typ: NATIVE_PM_REFRESH_KIND, client_id: CHATGPT_PM_CLIENT_ID, pl_org: principal.organizationId,
-    pl_user: principal.userId, pl_membership: principal.membershipId, scope: NATIVE_PM_RENEWABLE_SCOPE,
+    pl_user: principal.userId, pl_membership: principal.membershipId, scope: renewal.scope,
     grant_id: renewal.id, password_changed_at: renewal.passwordChangedAt,
   })
     .setProtectedHeader({ alg: "dir", enc: "A256GCM", typ: "JWT" })
     .setIssuer(runtime.config.issuer).setAudience(resource).setSubject(subject)
     .setJti(randomUUID()).setIssuedAt(nowSeconds).setExpirationTime(renewal.expiresAt)
     .encrypt(keyFor(runtime, "pm-refresh"));
-  return { ...response, scope: NATIVE_PM_RENEWABLE_SCOPE, refresh_token: refreshToken };
+  return { ...response, scope: renewal.scope, refresh_token: refreshToken };
 }
 
 async function readNativePmRefresh(runtime: NativeHumanAuthRuntime, token: string, resource: string): Promise<NativePmRefreshClaims> {
@@ -978,7 +991,8 @@ async function readNativePmRefresh(runtime: NativeHumanAuthRuntime, token: strin
     });
     if (payload.typ !== NATIVE_PM_REFRESH_KIND || payload.client_id !== CHATGPT_PM_CLIENT_ID
         || payload.pl_org !== runtime.config.organizationId || payload.aud !== resource
-        || payload.scope !== NATIVE_PM_RENEWABLE_SCOPE || !isUuid(payload.jti) || !isUuid(payload.grant_id)
+        || (payload.scope !== NATIVE_PM_OAUTH_SCOPE && payload.scope !== NATIVE_PM_RENEWABLE_SCOPE)
+        || !isUuid(payload.jti) || !isUuid(payload.grant_id)
         || !isUuid(payload.pl_user) || !isUuid(payload.pl_membership)
         || payload.sub !== nativeSubject(payload.pl_user) || typeof payload.exp !== "number"
         || !(payload.password_changed_at === null || Number.isSafeInteger(payload.password_changed_at))) {
@@ -1002,6 +1016,9 @@ export async function refreshNativePmToken(
     throw new CloudDomainError("HUMAN_AUTH_TOKEN_REQUEST_INVALID", "the PM refresh request is invalid", 400);
   }
   const claims = await readNativePmRefresh(runtime, request.refreshToken, resource);
+  if (request.scope !== undefined && requestsPmOfflineAccess(request.scope) && claims.scope !== NATIVE_PM_RENEWABLE_SCOPE) {
+    throw new CloudDomainError("HUMAN_AUTH_TOKEN_REQUEST_INVALID", "the requested scope was not granted", 400);
+  }
   const principal = await runtime.identityStore.findNativePrincipal({
     organizationId: claims.pl_org, userId: claims.pl_user, membershipId: claims.pl_membership,
   });
@@ -1016,6 +1033,7 @@ export async function refreshNativePmToken(
       if (await revocations.consumeRefresh(receipt)) {
         return await issueNativeToken(runtime, principal, nowMs(runtime), resource, {
           id: claims.grant_id, expiresAt: claims.exp, passwordChangedAt: claims.password_changed_at,
+          scope: claims.scope,
         });
       }
       // All descendants share the grant ID, so replay also invalidates the current credential.
