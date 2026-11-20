@@ -60,7 +60,7 @@ struct DesktopStoreTests {
         let root = try DesktopStore.materializeRepositoryRoot(alias: "planloop", path: repository.path)
 
         #expect(root.alias == "planloop")
-        #expect(root.path == repository.resolvingSymlinksInPath().path)
+        #expect(root.path == (try #require(BundleRuntimeLocator.canonicalFilesystemPath(repository.path))))
         #expect(root.normalizedRemoteIdentity == "https://github.com/saihoninbo/planloop")
         #expect(root.defaultBranch == "main")
         #expect(root.observedStatusDigest?.count == 64)

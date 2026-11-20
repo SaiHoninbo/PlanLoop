@@ -4772,6 +4772,7 @@ struct RepositoryDeclarationBody: Encodable {
     let expectedRegistryRevision: Int?
     let expectedLocationRevision: Int?
     var initialLocationOnly: Bool? = nil
+    var expectedCanonicalRepoPathHash: String? = nil
 }
 
 struct RepositoryBindingBody: Encodable {

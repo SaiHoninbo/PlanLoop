@@ -12,7 +12,7 @@ const digest = (value: string) => createHash("sha256").update(value).digest("hex
 describe.skipIf(!databaseUrl)("V4 device-declaration-scoped registry readback", () => {
   afterAll(async () => { await prisma?.$disconnect(); prisma = null; });
 
-  it("serializes first-location registration and preserves the assigned repository aliases", async () => {
+  it("serializes first-location registration and refreshes its digest without replacing the location or aliases", async () => {
     prisma = new PrismaClient({ datasources: { db: { url: databaseUrl! } } });
     const fixture = await createPrismaFixture(prisma);
     const deviceId = randomUUID();
@@ -46,6 +46,31 @@ describe.skipIf(!databaseUrl)("V4 device-declaration-scoped registry readback", 
         registryRevision: 2, repositories: [{ logicalRepositoryId: repositoryId, canonicalAlias: input.canonicalAlias,
           synonyms: ["project"], defaultBranch: "main", canonicalRepoPathHash: input.canonicalRepoPathHash, locationRevision: 1 }],
       });
+      const initial = results.find(result => result.status === "fulfilled")!.value;
+      const refresh = {
+        ...input, expectedRegistryRevision: 2, expectedLocationRevision: 1,
+        expectedCanonicalRepoPathHash: input.canonicalRepoPathHash,
+        canonicalRepoPathHash: digest("/private/verified-checkout"),
+      };
+      await expect(declareRepositoryForDevice(prisma, { ...refresh, expectedCanonicalRepoPathHash: digest("/another-checkout") }))
+        .rejects.toMatchObject({ code: "STALE_REPOSITORY_LOCATION_HASH" });
+      await expect(declareRepositoryForDevice(prisma, { ...refresh, expectedLocationRevision: 0 }))
+        .rejects.toMatchObject({ code: "STALE_LOCATION_REVISION" });
+      const session = await prisma.controlSession.create({ data: { ...memberScope, deviceId, repositoryId } });
+      await expect(declareRepositoryForDevice(prisma, refresh))
+        .rejects.toMatchObject({ code: "REPOSITORY_LOCATION_IN_USE" });
+      await prisma.controlSession.update({ where: { id: session.id }, data: { status: "CLOSED", closedAt: new Date() } });
+      await expect(declareRepositoryForDevice(prisma, refresh)).resolves.toMatchObject({
+        logicalRepositoryId: repositoryId, deviceRepositoryLocationId: initial.deviceRepositoryLocationId,
+        synonyms: ["project"], canonicalRepoPathHash: refresh.canonicalRepoPathHash, locationRevision: 2, registryRevision: 3,
+      });
+      const refreshed = await listDeclaredRepositories(prisma, { ...memberScope, deviceId });
+      expect(refreshed.registryRevision).toBe(3);
+      expect(refreshed.repositories).toEqual([expect.objectContaining({
+        logicalRepositoryId: repositoryId, deviceRepositoryLocationId: initial.deviceRepositoryLocationId,
+        canonicalAlias: input.canonicalAlias, synonyms: ["project"], defaultBranch: "main",
+        canonicalRepoPathHash: refresh.canonicalRepoPathHash, locationRevision: 2,
+      })]);
     } finally { await cleanupPrismaFixture(prisma, fixture); }
   });
 

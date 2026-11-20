@@ -20,6 +20,11 @@ private func testPluginProvider(
     )
 }
 
+private func canonicalRootHash(_ root: URL) throws -> String {
+    let path = try #require(BundleRuntimeLocator.canonicalFilesystemPath(root.path))
+    return SHA256.hash(data: Data(path.utf8)).map { String(format: "%02x", $0) }.joined()
+}
+
 @Suite
 struct ManagedMCPRuntimeConfigurationStoreTests {
     @Test
@@ -43,7 +48,7 @@ struct ManagedMCPRuntimeConfigurationStoreTests {
             projectRef: "g1-controlled-authority",
         )
         let store = ManagedMCPRuntimeConfigurationStore(runtimeDirectory: runtime)
-        let rootHash = SHA256.hash(data: Data(root.standardizedFileURL.resolvingSymlinksInPath().path.utf8)).map { String(format: "%02x", $0) }.joined()
+        let rootHash = try canonicalRootHash(root)
         let bindings = [
             ManagedMCPRepositoryBinding(
                 root: configuration.roots[0],
@@ -80,7 +85,7 @@ struct ManagedMCPRuntimeConfigurationStoreTests {
 
         #expect(first.endpointIdentity == second.endpointIdentity)
         #expect(first.port == DesktopConfiguration.managedMCPPort)
-        #expect(first.rootPath == root.path)
+        #expect(first.rootPath == (try #require(BundleRuntimeLocator.canonicalFilesystemPath(root.path))))
         #expect((try FileManager.default.attributesOfItem(atPath: first.endpointIdentityURL.path)[.posixPermissions] as? NSNumber)?.intValue == 0o600)
         #expect((try FileManager.default.attributesOfItem(atPath: first.mappingsURL.path)[.posixPermissions] as? NSNumber)?.intValue == 0o600)
         #expect((try FileManager.default.attributesOfItem(atPath: first.approvalsURL.path)[.posixPermissions] as? NSNumber)?.intValue == 0o600)
@@ -170,7 +175,7 @@ struct ManagedMCPRuntimeConfigurationStoreTests {
             membershipId: "00000000-0000-0000-0000-000000000003",
             projectRef: "project",
         )
-        let rootHash = SHA256.hash(data: Data(root.standardizedFileURL.resolvingSymlinksInPath().path.utf8)).map { String(format: "%02x", $0) }.joined()
+        let rootHash = try canonicalRootHash(root)
         let binding = ManagedMCPRepositoryBinding(
             root: configuration.roots[0],
             repositoryId: "repository-1",
@@ -215,7 +220,7 @@ struct ManagedMCPRuntimeConfigurationStoreTests {
             membershipId: "00000000-0000-0000-0000-000000000003",
             projectRef: "project",
         )
-        let rootHash = SHA256.hash(data: Data(root.standardizedFileURL.resolvingSymlinksInPath().path.utf8)).map { String(format: "%02x", $0) }.joined()
+        let rootHash = try canonicalRootHash(root)
         let binding = ManagedMCPRepositoryBinding(
             root: configuration.roots[0],
             repositoryId: "repository-1",
@@ -257,8 +262,8 @@ struct ManagedMCPRuntimeConfigurationStoreTests {
         }
         try FileManager.default.createDirectory(at: runtime, withIntermediateDirectories: true)
         let store = ManagedMCPRuntimeConfigurationStore(runtimeDirectory: runtime)
-        let firstRootHash = SHA256.hash(data: Data(root.standardizedFileURL.path.utf8)).map { String(format: "%02x", $0) }.joined()
-        let secondRootHash = SHA256.hash(data: Data(secondRoot.standardizedFileURL.resolvingSymlinksInPath().path.utf8)).map { String(format: "%02x", $0) }.joined()
+        let firstRootHash = try canonicalRootHash(root)
+        let secondRootHash = try canonicalRootHash(secondRoot)
         let configuration = DesktopConfiguration(
             roots: [
                 RepoRoot(alias: "planloop", path: root.path),
@@ -300,7 +305,7 @@ struct ManagedMCPRuntimeConfigurationStoreTests {
             workspaceId: "workspace-fixed",
             logicalRepoId: "repo-fixed",
             alias: "planloop",
-            absolutePath: "/private/tmp/planloop-fixed-vector",
+            absolutePath: "/private/tmp",
             mappingUpdatedAt: "2026-08-09T00:00:00.000Z",
             canonicalRepoPathHash: String(repeating: "a", count: 64),
             locationRevision: 3,
@@ -308,7 +313,7 @@ struct ManagedMCPRuntimeConfigurationStoreTests {
             filesystemDeviceId: "16777244",
             filesystemInode: "70941",
         )
-        #expect(fingerprint == "c65b980bf41fa9896d34da4a6b812c97b00e6c590206c005d42292d8ac4cba50")
+        #expect(fingerprint == "319c372cfeb49782bf6a2d9d4867ae2b592bc72f4771d896de5638954b864342")
     }
 
     @Test
@@ -321,7 +326,7 @@ struct ManagedMCPRuntimeConfigurationStoreTests {
             try? FileManager.default.removeItem(at: root)
             try? FileManager.default.removeItem(at: runtime)
         }
-        let hash = SHA256.hash(data: Data(root.standardizedFileURL.resolvingSymlinksInPath().path.utf8)).map { String(format: "%02x", $0) }.joined()
+        let hash = try canonicalRootHash(root)
         let first = RepoRoot(alias: "planloop", path: root.path)
         let second = RepoRoot(alias: "desktop_control", path: root.path)
         let configuration = DesktopConfiguration(roots: [first, second], cloudBaseURL: "https://cloud.example", organizationSlug: "org", organizationId: "org", workspaceId: "workspace", membershipId: "member", projectRef: "project")
@@ -356,7 +361,7 @@ struct ManagedMCPRuntimeConfigurationStoreTests {
             try? FileManager.default.removeItem(at: root)
             try? FileManager.default.removeItem(at: runtime)
         }
-        let hash = SHA256.hash(data: Data(root.standardizedFileURL.resolvingSymlinksInPath().path.utf8)).map { String(format: "%02x", $0) }.joined()
+        let hash = try canonicalRootHash(root)
         let planloop = RepoRoot(alias: "planloop", path: root.path)
         let linked = RepoRoot(alias: "desktop_control", path: link.path)
         let configuration = DesktopConfiguration(roots: [planloop, linked], cloudBaseURL: "https://cloud.example", organizationSlug: "org", organizationId: "org", workspaceId: "workspace", membershipId: "member", projectRef: "project")

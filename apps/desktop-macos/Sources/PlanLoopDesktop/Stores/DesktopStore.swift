@@ -470,7 +470,8 @@ final class DesktopStore: ObservableObject {
             throw RepositoryIdentityError.repositoryPathIsSymlink
         }
         var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: candidateURL.path, isDirectory: &isDirectory), isDirectory.boolValue else {
+        guard let canonicalPath = BundleRuntimeLocator.canonicalFilesystemPath(candidateURL.path),
+              FileManager.default.fileExists(atPath: canonicalPath, isDirectory: &isDirectory), isDirectory.boolValue else {
             throw RepositoryIdentityError.pathIsNotDirectory(candidateURL.path)
         }
 
@@ -507,18 +508,18 @@ final class DesktopStore: ObservableObject {
         guard head.range(of: "^[a-f0-9]{40}$", options: .regularExpression) != nil else {
             throw RepositoryIdentityError.gitCommandFailed("rev-parse HEAD")
         }
-        let attributes = try FileManager.default.attributesOfItem(atPath: candidateURL.path)
+        let attributes = try FileManager.default.attributesOfItem(atPath: canonicalPath)
         guard let device = attributes[.systemNumber] as? NSNumber,
               let inode = attributes[.systemFileNumber] as? NSNumber,
               device.uint64Value > 0,
               inode.uint64Value > 0 else {
             throw RepositoryIdentityError.pathIsNotDirectory(candidateURL.path)
         }
-        let statusDigest = try inheritedStatusDigest(for: candidateURL.path)
+        let statusDigest = try inheritedStatusDigest(for: canonicalPath)
 
         return RepoRoot(
             alias: alias,
-            path: candidateURL.path,
+            path: canonicalPath,
             normalizedRemoteIdentity: remote,
             defaultBranch: branch,
             observedHead: head,

@@ -67,6 +67,7 @@ export interface DeclareRepositoryInput {
   expectedRegistryRevision?: number;
   expectedLocationRevision?: number;
   initialLocationOnly?: true;
+  expectedCanonicalRepoPathHash?: string;
   observedAt?: Date;
 }
 
@@ -78,8 +79,10 @@ export async function declareRepositoryForDevice(prisma: PrismaClient, input: De
   const remote = normalizeRemote(input.normalizedRemoteIdentity);
   const defaultBranch = normalizeBranch(input.defaultBranch);
   const pathHash = assertHash(input.canonicalRepoPathHash);
-  if (input.initialLocationOnly && (!input.repositoryId || input.expectedRegistryRevision === undefined ||
-      input.expectedLocationRevision !== undefined || synonyms.length !== 0)) {
+  const previousPathHash = input.expectedCanonicalRepoPathHash;
+  if ((previousPathHash !== undefined && (!input.initialLocationOnly || input.expectedLocationRevision === undefined)) ||
+      (input.initialLocationOnly && (!input.repositoryId || input.expectedRegistryRevision === undefined ||
+      (input.expectedLocationRevision !== undefined && previousPathHash === undefined) || synonyms.length !== 0))) {
     throw new CloudDomainError("INITIAL_REPOSITORY_LOCATION_SCOPE_INVALID", "an existing repository and its registry revision are required for an initial location", 400);
   }
   return prisma.$transaction(async tx => {
@@ -89,7 +92,8 @@ export async function declareRepositoryForDevice(prisma: PrismaClient, input: De
     if (repository && (repository.workspaceId !== input.workspaceId || repository.organizationId !== input.organizationId || repository.status !== "ACTIVE")) throw new CloudDomainError("REPOSITORY_BINDING_MISMATCH", "repository is outside the requested workspace", 403);
     if (input.initialLocationOnly) {
       if (!repository?.normalizedRemoteIdentity || normalizeRemote(repository.normalizedRemoteIdentity) !== remote ||
-          (repository.defaultBranch !== null && repository.defaultBranch !== defaultBranch)) {
+          (repository.defaultBranch !== null && repository.defaultBranch !== defaultBranch) ||
+          (previousPathHash !== undefined && (repository.defaultBranch !== defaultBranch || repository.normalizedRemoteIdentity !== remote))) {
         throw new CloudDomainError("REPOSITORY_IDENTITY_MISMATCH", "the local checkout must match the assigned repository", 409);
       }
       const assignment = await tx.membershipRepositoryAssignment.findUnique({
@@ -132,8 +136,15 @@ export async function declareRepositoryForDevice(prisma: PrismaClient, input: De
       throw new CloudDomainError("REPOSITORY_BINDING_MISMATCH", "existing repository location is outside the requested membership scope", 403);
     }
     if (existingLocation && input.expectedLocationRevision !== existingLocation.locationRevision) throw new CloudDomainError("STALE_LOCATION_REVISION", "repository declaration is stale", 409);
-    const location = await tx.deviceRepositoryLocation.upsert({ where: { deviceId_repositoryId: { deviceId: input.deviceId, repositoryId: repository.id } }, update: { organizationId: input.organizationId, workspaceId: input.workspaceId, membershipId: input.membershipId, canonicalRepoPathHash: pathHash, observedAt: input.observedAt ?? new Date(), locationRevision: { increment: 1 } }, create: { id: randomUUID(), organizationId: input.organizationId, workspaceId: input.workspaceId, membershipId: input.membershipId, deviceId: input.deviceId, repositoryId: repository.id, canonicalRepoPathHash: pathHash, observedAt: input.observedAt ?? new Date() } });
+    if (previousPathHash !== undefined && (!existingLocation
+        || existingLocation.canonicalRepoPathHash !== previousPathHash || pathHash === previousPathHash)) {
+      throw new CloudDomainError("STALE_REPOSITORY_LOCATION_HASH", "the declared repository location hash changed", 409);
+    }
     const sessions = await tx.controlSession.findMany({ where: { organizationId: input.organizationId, workspaceId: input.workspaceId, membershipId: input.membershipId, deviceId: input.deviceId, repositoryId: repository.id, status: "ACTIVE" }, select: { id: true, authorityRevision: true } });
+    if (previousPathHash !== undefined && sessions.length !== 0) {
+      throw new CloudDomainError("REPOSITORY_LOCATION_IN_USE", "the path digest can only be repaired before a control session is active", 409);
+    }
+    const location = await tx.deviceRepositoryLocation.upsert({ where: { deviceId_repositoryId: { deviceId: input.deviceId, repositoryId: repository.id } }, update: { organizationId: input.organizationId, workspaceId: input.workspaceId, membershipId: input.membershipId, canonicalRepoPathHash: pathHash, observedAt: input.observedAt ?? new Date(), locationRevision: { increment: 1 } }, create: { id: randomUUID(), organizationId: input.organizationId, workspaceId: input.workspaceId, membershipId: input.membershipId, deviceId: input.deviceId, repositoryId: repository.id, canonicalRepoPathHash: pathHash, observedAt: input.observedAt ?? new Date() } });
     for (const session of sessions) {
       await tx.readonlyCapability.updateMany({ where: { sessionId: session.id, revokedAt: null }, data: { revokedAt: new Date() } });
       await tx.controlSession.update({ where: { id: session.id }, data: { authorityRevision: { increment: 1 } } });
