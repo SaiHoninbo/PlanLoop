@@ -1044,6 +1044,16 @@ final class DesktopStore: ObservableObject {
         guard let configuredRoot = configuration.roots.first else {
             return nil
         }
+        guard identityLifecycleService.currentAuthority != nil else {
+            return EngineeringRepositoryObservation(
+                root: configuredRoot,
+                currentBranch: nil,
+                currentHead: nil,
+                currentStatusDigest: nil,
+                status: .partial,
+                reason: "取得 Desktop 控制授權後會讀取 Git 狀態。",
+            )
+        }
         do {
             let freshRoot = try Self.materializeRepositoryRoot(alias: configuredRoot.alias, path: configuredRoot.path)
             let currentBranch = try Self.currentCheckoutBranch(for: configuredRoot.path)
@@ -1090,7 +1100,7 @@ final class DesktopStore: ObservableObject {
     /// Takes a new readonly local observation for one explicit admission
     /// request. Unlike the dashboard readback, this accepts a changed HEAD and
     /// signs the current value; Cloud revalidates the frozen scope and binding.
-    private func currentFreshExecutionAdmissionObservation() throws -> EngineeringRepositoryObservation {
+    func currentFreshExecutionAdmissionObservation() throws -> EngineeringRepositoryObservation {
         let selectedRoot = selectedRootID.flatMap { selectedID in
             configuration.roots.first { $0.id == selectedID }
         } ?? configuration.roots.first
@@ -1098,7 +1108,7 @@ final class DesktopStore: ObservableObject {
             throw RepositoryIdentityError.gitCommandFailed("selected repository")
         }
         let root = try Self.materializeRepositoryRoot(alias: configuredRoot.alias, path: configuredRoot.path)
-        guard root.path == URL(fileURLWithPath: configuredRoot.path).standardizedFileURL.path,
+        guard root.path == BundleRuntimeLocator.canonicalFilesystemPath(configuredRoot.path),
               configuredRoot.normalizedRemoteIdentity == nil
                 || root.normalizedRemoteIdentity == configuredRoot.normalizedRemoteIdentity,
               configuredRoot.filesystemDeviceId == nil
