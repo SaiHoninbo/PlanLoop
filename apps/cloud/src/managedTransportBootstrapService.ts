@@ -133,8 +133,13 @@ export function isManagedTransportBootstrapHostname(value: string): boolean {
     /^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$/.test(value);
 }
 
-function isValidOpaqueToken(value: string): boolean {
-  return /^[A-Za-z0-9_-]{32,512}$/.test(value);
+export function isManagedTransportBootstrapToken(value: unknown): value is string {
+  if (typeof value !== "string" || value.length < 32 || value.length > 512) return false;
+  if (!/[^A-Za-z0-9_-]/u.test(value)) return true;
+  // Cloudflare issues canonical standard Base64. Keep its exact bytes for
+  // the replay digest and for cloudflared's token-file input.
+  return value.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/u.test(value) &&
+    Buffer.from(value, "base64").toString("base64") === value;
 }
 
 function isUUID(value: string): boolean {
@@ -169,7 +174,7 @@ export function validateManagedTransportBootstrapResponse(
     !isUUID(response.workspaceId) ||
     !isUUID(response.membershipId) ||
     !isUUID(response.sessionId) ||
-    !isValidOpaqueToken(response.token) ||
+    !isManagedTransportBootstrapToken(response.token) ||
     !isManagedTransportBootstrapHostname(response.tunnelHostname) ||
     response.endpointIdentity !== input.endpointIdentity ||
     response.organizationId !== input.organizationId ||
@@ -563,7 +568,7 @@ export async function consumeManagedTransportBootstrap(
   if (!runtime?.issuer.consume) {
     throw new CloudDomainError("MANAGED_TRANSPORT_BOOTSTRAP_CONSUMPTION_UNAVAILABLE", "managed transport bootstrap consumption is not configured", 503);
   }
-  if (!isUUID(request.bootstrapId) || !isValidOpaqueToken(request.token)) {
+  if (!isUUID(request.bootstrapId) || !isManagedTransportBootstrapToken(request.token)) {
     throw new CloudDomainError("MANAGED_TRANSPORT_BOOTSTRAP_INVALID", "managed transport bootstrap is invalid", 401);
   }
   await runtime.issuer.consume(request, binding, now);

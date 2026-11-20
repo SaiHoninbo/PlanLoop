@@ -119,7 +119,7 @@ struct ManagedTransportBootstrapResponse: Decodable, Equatable, Sendable {
               uuidV4(workspaceId),
               uuidV4(membershipId),
               uuidV4(sessionId),
-              token.range(of: "^[A-Za-z0-9_-]{32,512}$", options: .regularExpression) != nil,
+              Self.isValidTransportToken(token),
               tunnelHostname.range(of: "^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$", options: .regularExpression) != nil,
               tunnelHostname.count <= 253,
               !tunnelHostname.contains("/"),
@@ -136,6 +136,13 @@ struct ManagedTransportBootstrapResponse: Decodable, Equatable, Sendable {
             }
             throw ManagedTransportBootstrapError.invalidResponse
         }
+    }
+
+    private static func isValidTransportToken(_ token: String) -> Bool {
+        guard (32...512).contains(token.utf8.count) else { return false }
+        if token.range(of: "\\A[A-Za-z0-9_-]+\\z", options: .regularExpression) != nil { return true }
+        guard let bytes = Data(base64Encoded: token) else { return false }
+        return bytes.base64EncodedString() == token
     }
 
     private func uuidV4(_ value: String) -> Bool {

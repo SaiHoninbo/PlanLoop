@@ -31,6 +31,22 @@ struct ManagedTransportBootstrapTests {
     }
 
     @Test
+    func preservesPaddedCloudflareTokenAndRejectsMalformedInput() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let token = Data(repeating: 0xfb, count: 34).base64EncodedString()
+        let response = try makeResponse(binding: binding, now: now, token: token)
+        try response.validate(for: binding, now: now)
+        #expect(response.token == token)
+
+        for invalid in [token + "\n", token + "=", String(repeating: "a", count: 513)] {
+            let rejected = try makeResponse(binding: binding, now: now, token: invalid)
+            #expect(throws: ManagedTransportBootstrapError.invalidResponse) {
+                try rejected.validate(for: binding, now: now)
+            }
+        }
+    }
+
+    @Test
     func rejectsUnknownShape() throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let response = try makeResponse(binding: binding, now: now)
@@ -62,6 +78,7 @@ struct ManagedTransportBootstrapTests {
         now: Date,
         expiresAt: Date? = nil,
         endpointIdentity: String? = nil,
+        token: String = String(repeating: "a", count: 48),
     ) throws -> ManagedTransportBootstrapResponse {
         let json: [String: Any] = [
             "kind": "planloop.managed-transport-bootstrap",
@@ -75,7 +92,7 @@ struct ManagedTransportBootstrapTests {
             "sessionId": binding.sessionId,
             "endpointIdentity": endpointIdentity ?? binding.endpointIdentity,
             "tunnelHostname": "mcp.example.test",
-            "token": String(repeating: "a", count: 48),
+            "token": token,
             "issuedAt": ISO8601DateFormatter().string(from: now),
             "expiresAt": ISO8601DateFormatter().string(from: expiresAt ?? now.addingTimeInterval(90)),
             "oneShot": true,

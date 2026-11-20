@@ -46,14 +46,22 @@ function fakePrismaAuditLedger() {
 }
 
 describe("managed transport production adapter", () => {
-  it("keeps provider issuance injectable and consumes a grant exactly once", async () => {
-    const provider = { issue: vi.fn(async () => ({ token: "t".repeat(48) })) };
+  it("preserves padded provider credentials and consumes a grant exactly once", async () => {
+    const token = Buffer.alloc(34, 0xfb).toString("base64");
+    const provider = { issue: vi.fn(async () => ({ token })) };
     const issuer = new ProviderManagedTransportBootstrapIssuer(provider);
     const now = Date.parse("2026-09-15T00:00:00.000Z");
     const response = await issuer.issue(binding, { tunnelHostname: "mcp.example.test", ttlSeconds: 90, now });
 
     expect(provider.issue).toHaveBeenCalledOnce();
     expect(response.oneShot).toBe(true);
+    expect(response.token).toBe(token);
+    await expect(consumeManagedTransportBootstrap(runtime(issuer), {
+      bootstrapId: response.bootstrapId, token: token + "\n",
+    }, binding, now + 1)).rejects.toMatchObject({
+      code: "MANAGED_TRANSPORT_BOOTSTRAP_INVALID",
+      httpStatus: 401,
+    });
     await consumeManagedTransportBootstrap(runtime(issuer), { bootstrapId: response.bootstrapId, token: response.token }, binding, now + 1);
     await expect(consumeManagedTransportBootstrap(runtime(issuer), { bootstrapId: response.bootstrapId, token: response.token }, binding, now + 2)).rejects.toMatchObject({
       code: "MANAGED_TRANSPORT_BOOTSTRAP_REPLAY",
