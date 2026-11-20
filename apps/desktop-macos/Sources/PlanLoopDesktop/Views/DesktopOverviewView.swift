@@ -80,7 +80,7 @@ struct DesktopOverviewView: View {
                             Text(pending.intent.goalRef).font(.caption.monospaced())
                                 .textSelection(.enabled)
                             if pending.intent.goalContractPayload.engineeringIntentRef != nil {
-                                Text("確認後會將這筆已備妥的工作繫結至目標並加入工程佇列。")
+                                Text("確認後會將工作繫結至 Codex Goal，並在 Cloud 核對裝置證明後加入工程佇列。")
                                     .font(.caption).foregroundStyle(DesktopPalette.muted)
                             }
                             HStack {

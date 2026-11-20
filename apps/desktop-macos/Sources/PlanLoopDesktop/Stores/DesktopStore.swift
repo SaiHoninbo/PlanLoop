@@ -939,14 +939,22 @@ final class DesktopStore: ObservableObject {
                 guard let self else { return }
                 defer { self.isConfirmingGenesisAdmission = false }
                 do {
-                    let response = try await lifecycle.admitInitialGenesis(
-                        intent: pending.intent,
-                        repositoryRoot: freshRoot,
-                    )
+                    if pending.intent.goalContractPayload.engineeringIntentRef != nil {
+                        let runtime = self.runtimeService
+                        _ = try await lifecycle.completeConfirmedFirstWork(
+                            intent: pending.intent, repositoryRoot: freshRoot,
+                            prepareGoal: { try await runtime.prepareCodexGoal(objective: $0) },
+                            observeGoal: { try await runtime.observeCodexGoal($0) },
+                        )
+                        self.notice = "Codex Goal 已取得 Cloud 授權，工作已加入工程佇列。"
+                        self.scheduleAutomaticExecutionJobPoll()
+                    } else {
+                        let response = try await lifecycle.admitInitialGenesis(intent: pending.intent, repositoryRoot: freshRoot)
+                        self.notice = response.created
+                            ? "已建立 Cloud 工程目標。"
+                            : "Cloud 已讀回原本的工程目標。"
+                    }
                     self.pendingGenesisAdmission = nil
-                    self.notice = response.created
-                        ? "Genesis 已由使用者確認並建立 ACTIVE Goal。"
-                        : "Genesis intent 已安全重播；Cloud 回傳既有 ACTIVE Goal。"
                     self.refreshProductReadiness()
                 } catch {
                     // Keep the pending intent visible so a failed or stale

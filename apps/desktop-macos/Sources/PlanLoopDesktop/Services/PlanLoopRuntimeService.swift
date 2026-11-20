@@ -365,6 +365,38 @@ final class PlanLoopRuntimeService: ObservableObject {
 
     var isCompanionRunning: Bool { companionProcess.isRunning }
 
+    func prepareCodexGoal(objective: String) async throws -> PreparedDesktopCodexGoal {
+        let prepared: PreparedDesktopCodexGoal = try await runCodexGoalCommand(
+            "--prepare-provider-goal", input: ["objective": objective],
+        )
+        guard prepared.matches(objective: objective) else { throw DesktopCodexGoalAdoptionError.invalidReadback }
+        return prepared
+    }
+
+    func observeCodexGoal(_ prepared: PreparedDesktopCodexGoal) async throws -> DesktopCodexGoalReadback {
+        let readback: DesktopCodexGoalReadback = try await runCodexGoalCommand("--observe-provider-goal", input: prepared)
+        guard readback.matches(prepared) else { throw DesktopCodexGoalAdoptionError.invalidReadback }
+        return readback
+    }
+
+    private func runCodexGoalCommand<Input: Encodable, Result: Decodable & Sendable>(
+        _ mode: String,
+        input: Input,
+    ) async throws -> Result {
+        guard locator.missingCompanionResources().isEmpty,
+              let node = locator.nodeURL, let entrypoint = locator.companionEntrypointURL,
+              let runtime = locator.mcpRuntimeDirectory else { throw DesktopCodexGoalAdoptionError.runtimeUnavailable }
+        let workspaces = try companionWorkspaceRoot.prepare().resolvingSymlinksInPath()
+        let codexHome = try companionWorkspaceRoot.prepareCodexHome().resolvingSymlinksInPath()
+        return try await DesktopCodexGoalAdoptionCommand.run(
+            node: node, entrypoint: entrypoint, mode: mode, workingDirectory: workspaces,
+            environment: Self.companionChildEnvironment(
+                codexHomeDirectory: codexHome.path, isolatedWorkspaceRoot: workspaces.path, runtimeDirectory: runtime.path,
+            ),
+            input: JSONEncoder().encode(input),
+        )
+    }
+
     private static func companionControlPlaneHello(now: Date = Date()) -> [String: Any] {
         let formatter = ISO8601DateFormatter()
         let issuedAt = formatter.string(from: now)

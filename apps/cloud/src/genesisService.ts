@@ -56,7 +56,7 @@ export interface GenesisAdmissionRequest {
   deviceProofDigest?: string;
   deviceKeySignature?: string;
   requestDigest?: string;
-  /** Signed opt-in for linking the exact ready Intent and queuing its Job. */
+  /** Signed opt-in for linking the exact ready Intent before provider adoption. */
   linkReadyIntent?: true;
 }
 
@@ -73,6 +73,7 @@ export interface GenesisAdmissionReadback {
   goalId: string;
   goalVersionId: string;
   goalVersion: number;
+  goalContractDigest?: string;
   goalRepoBindingId: string;
   authorityRevision: number;
   requestDigest: string;
@@ -286,7 +287,7 @@ function resultDigest(row: any, payload: string): string {
   return digest({ genesisId: row.id, guardId: row.guardId, operationId: row.operationId, requestDigest: row.requestDigest, payloadDigest: payload });
 }
 
-function mapReadback(bootstrap: any, audit: any, created: boolean): GenesisAdmissionReadback {
+function mapReadback(bootstrap: any, audit: any, created: boolean, linkReadyIntent: boolean): GenesisAdmissionReadback {
   return {
     created,
     genesisId: bootstrap.id,
@@ -300,6 +301,7 @@ function mapReadback(bootstrap: any, audit: any, created: boolean): GenesisAdmis
     goalId: bootstrap.goalId,
     goalVersionId: bootstrap.goalVersionId,
     goalVersion: bootstrap.goalVersion,
+    ...(linkReadyIntent ? { goalContractDigest: bootstrap.goalContractDigest } : {}),
     goalRepoBindingId: bootstrap.goalRepoBindingId,
     authorityRevision: bootstrap.authorityRevision,
     requestDigest: bootstrap.requestDigest,
@@ -320,7 +322,7 @@ async function replayIfExact(tx: Tx, actorUserId: string, request: GenesisAdmiss
   if (existingGuard.requestDigest !== digestValue || bootstrap.requestDigest !== digestValue || audit.requestDigest !== digestValue) fail("GENESIS_IDEMPOTENCY_CONFLICT", "operationId was reused with a different Genesis request");
   const payload = payloadDigest(bootstrap);
   if (payload !== audit.payloadDigest || resultDigest(bootstrap, payload) !== bootstrap.resultDigest || auditDigest(bootstrap, payload, auditMetadata(bootstrap)) !== audit.auditDigest) fail("GENESIS_INTEGRITY_FAILURE", "Genesis audit integrity verification failed");
-  return mapReadback(bootstrap, audit, false);
+  return mapReadback(bootstrap, audit, false, request.linkReadyIntent === true);
 }
 
 async function transact(prisma: Db, actorUserId: string, request: GenesisAdmissionRequest): Promise<GenesisAdmissionReadback> {
@@ -447,7 +449,7 @@ async function transact(prisma: Db, actorUserId: string, request: GenesisAdmissi
     const bootstrap = await tx.genesisBootstrap.create({ data: { ...base, resultDigest: finalResultDigest } });
     const metadata = auditMetadata(bootstrap);
     const audit = await tx.genesisAuditEvent.create({ data: { id: randomUUID(), genesisId, guardId, operationId: request.operationId, organizationId: request.organizationId, workspaceId: request.workspaceId, actorUserId, action: "GENESIS_ADMITTED", requestDigest: digestValue, payloadDigest: payload, auditDigest: auditDigest(bootstrap, payload, metadata), metadata, sequence: 1, previousDigest: null, createdAt } });
-    return mapReadback(bootstrap, audit, true);
+    return mapReadback(bootstrap, audit, true, request.linkReadyIntent === true);
   }, { isolationLevel: "Serializable" });
 }
 

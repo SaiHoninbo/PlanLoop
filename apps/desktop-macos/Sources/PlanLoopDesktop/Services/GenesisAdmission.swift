@@ -478,6 +478,7 @@ struct GenesisAdmissionResponse: Decodable, Equatable, Sendable {
     let goalId: String
     let goalVersionId: String
     let goalVersion: Int
+    let goalContractDigest: String?
     let goalRepoBindingId: String
     let authorityRevision: Int
     let capabilityPolicyV2: CapabilityPolicyV2Snapshot?
@@ -488,7 +489,7 @@ struct GenesisAdmissionResponse: Decodable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey, CaseIterable {
         case created, genesisId, guardId, operationId, organizationId, workspaceId, repositoryId,
-             actorUserId, status, goalId, goalVersionId, goalVersion, goalRepoBindingId,
+             actorUserId, status, goalId, goalVersionId, goalVersion, goalContractDigest, goalRepoBindingId,
              authorityRevision, capabilityPolicyV2, requestDigest, resultDigest, auditDigest, createdAt
     }
 
@@ -507,6 +508,7 @@ struct GenesisAdmissionResponse: Decodable, Equatable, Sendable {
         goalId = try value.decode(String.self, forKey: .goalId)
         goalVersionId = try value.decode(String.self, forKey: .goalVersionId)
         goalVersion = try value.decode(Int.self, forKey: .goalVersion)
+        goalContractDigest = try value.decodeIfPresent(String.self, forKey: .goalContractDigest)
         goalRepoBindingId = try value.decode(String.self, forKey: .goalRepoBindingId)
         authorityRevision = try value.decode(Int.self, forKey: .authorityRevision)
         capabilityPolicyV2 = try value.decodeIfPresent(CapabilityPolicyV2Snapshot.self, forKey: .capabilityPolicyV2)

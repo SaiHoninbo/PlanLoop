@@ -13,6 +13,7 @@ import {
   engineeringIntentDigest,
   engineeringIntentToGoalContractPayloadV2,
   parseAuthoritativeGoalRepoBindingReadbackV2,
+  parseControlAccessExchangeResponse,
   parseEngineeringIntent,
   parseEngineeringIntentV2,
   parseGoalContractPayloadV2,
@@ -151,9 +152,11 @@ describe.skipIf(!databaseUrl)("first work through the Cloud API and PostgreSQL",
       });
       expect(await bootstrap()).toMatchObject({ intent: { revision: 2, state: "INTENT_READY" }, goal: { id: null } });
       await post(`/v1/devices/${deviceId}/desktop-lease`, scope);
+      const endpointIdentity = randomUUID().replaceAll("-", "");
+      await post(`/v1/devices/${deviceId}/endpoint`, { endpointIdentity }, 200, "PUT");
       const remote = "https://example.test/first-work";
       const pathHash = sha256("local integration checkout");
-      const declared = await post<{ logicalRepositoryId: string; locationRevision: number; registryRevision: number; deviceRepositoryLocationId: string; deviceRepositoryObservedAt: string }>(
+      const declared = await post<{ logicalRepositoryId: string; canonicalAlias: string; locationRevision: number; registryRevision: number; deviceRepositoryLocationId: string; deviceRepositoryObservedAt: string }>(
         "/v1/repositories/declarations", {
           ...scope, deviceId, logicalKey: "first-work", canonicalAlias: "first-work", displayName: "First work",
           normalizedRemoteIdentity: remote, defaultBranch: "main", canonicalRepoPathHash: pathHash,
@@ -187,12 +190,13 @@ describe.skipIf(!databaseUrl)("first work through the Cloud API and PostgreSQL",
         authorityRevision: binding.authorityRevision, currentGoalRepoBindingId: null, activeGoalRef: null,
       });
       const signed = requestFor(ready);
-      const admitted = await post<{ genesisId: string; goalId: string; goalVersionId: string; goalRepoBindingId: string; authorityRevision: number }>("/v1/genesis", signed);
+      const admitted = await post<{ genesisId: string; goalId: string; goalVersionId: string; goalContractDigest: string; goalRepoBindingId: string; authorityRevision: number }>("/v1/genesis", signed);
       await expect(post("/v1/genesis", signed, 200)).resolves.toMatchObject({
         created: false,
         genesisId: admitted.genesisId,
         goalId: admitted.goalId,
         goalVersionId: admitted.goalVersionId,
+        goalContractDigest: admitted.goalContractDigest,
         goalRepoBindingId: admitted.goalRepoBindingId,
       });
       expect(await bootstrap()).toMatchObject({ intent: { revision: 2, state: "INTENT_READY" }, goal: { id: admitted.goalId }, authority: { executionAuthorized: false } });
@@ -201,6 +205,7 @@ describe.skipIf(!databaseUrl)("first work through the Cloud API and PostgreSQL",
       const capabilityPath = `/v1/control-sessions/${session.sessionId}/capabilities`;
       await expect(post(capabilityPath, { ttlSeconds: 120 }, 409)).resolves.toEqual({ error: "FRESH_PROVIDER_ACTIVE_READBACK_REQUIRED" });
       const stored = await prisma.goalVersion.findUniqueOrThrow({ where: { id: admitted.goalVersionId } });
+      expect(admitted.goalContractDigest).toBe(stored.contractDigest);
       const inspection = await prisma.goalRepoBinding.findUniqueOrThrow({ where: { id: admitted.goalRepoBindingId } });
       while (Date.now() <= inspection.boundAt.getTime() + 5) await new Promise(resolve => setTimeout(resolve, 5));
       const objective = parseGoalContractPayloadV2(stored.contractPayload).objective;
@@ -222,12 +227,23 @@ describe.skipIf(!databaseUrl)("first work through the Cloud API and PostgreSQL",
         goalRepoBindingId: admitted.goalRepoBindingId, providerGoalId: observed.providerGoalId, providerThreadId: observed.providerThreadId,
         sessionId: session.sessionId, deviceId, repositoryId, expectedAuthorityRevision: admitted.authorityRevision,
         canonicalRemoteIdentity: remote, branch: signed.branch, inheritedHead: signed.inheritedHead, inheritedStatusDigest: signed.inheritedStatusDigest,
-        goalContractDigest: stored.contractDigest, providerAttestationRequest: {
+        goalContractDigest: admitted.goalContractDigest, includeCapabilityPolicyV2: true, providerAttestationRequest: {
           ...proof, deviceKeySignature: sign(null, Buffer.from(canonicalProviderGoalBindingAttestationRequestBytes(proof)), keys.privateKey).toString("base64url"),
         },
       };
-      const adopted = await post<{ goalRepoBindingId: string }>("/v1/provider-goals/adoption", adoptionRequest);
+      const adopted = await post<{ goalRepoBindingId: string; capabilityPolicyV2: unknown }>("/v1/provider-goals/adoption", adoptionRequest);
       expect(adopted.goalRepoBindingId).not.toBe(admitted.goalRepoBindingId);
+      expect(adopted.capabilityPolicyV2).toMatchObject({
+        sessionId: session.sessionId, workspaceId, deviceId, repositoryId,
+        activeGoalRef: observed.providerGoalId, authorityRevision: admitted.authorityRevision + 1, defaultEffect: "DENY",
+      });
+      const exchange = { endpointIdentity, exchangeVersion: 1, repositoryAlias: declared.canonicalAlias };
+      expect(await post("/v1/plugin-access/exchange", exchange)).not.toHaveProperty("capabilityPolicyV2");
+      const fresh = parseControlAccessExchangeResponse(await post("/v1/plugin-access/exchange", { ...exchange, includeCapabilityPolicyV2: true }));
+      expect(fresh.capabilityPolicyV2).toMatchObject({
+        sessionId: session.sessionId, workspaceId, deviceId, repositoryId, canonicalRepoPathHash: pathHash,
+        activeGoalRef: observed.providerGoalId, authorityRevision: admitted.authorityRevision + 1, defaultEffect: "DENY",
+      });
       await expect(post("/v1/provider-goals/adoption", adoptionRequest)).resolves.toMatchObject({ goalRepoBindingId: adopted.goalRepoBindingId });
       await expect(prisma.engineeringExecutionJob.count({ where: { intentId, repositoryBindingId: adopted.goalRepoBindingId } })).resolves.toBe(1);
       const capability = await post<{ token: string }>(capabilityPath, { ttlSeconds: 120 });

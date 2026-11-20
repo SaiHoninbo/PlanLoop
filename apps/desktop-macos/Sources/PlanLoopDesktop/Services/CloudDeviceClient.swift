@@ -1084,6 +1084,7 @@ struct InitialProviderGoalAdoptionInput: Sendable {
     let attestationRequestId: String
     let attestationIssuedAt: String
     let attestationNonce: String
+    var includeCapabilityPolicyV2: Bool? = nil
 }
 
 struct ProviderGoalBindingAttestationWire: Decodable, Equatable, Sendable {
@@ -1204,11 +1205,12 @@ struct ProviderGoalAdoptionResponse: Decodable, Equatable, Sendable {
     let providerThreadId: String
     let authorityRevision: Int
     let attestation: ProviderGoalBindingAttestationReadbackWire
+    let capabilityPolicyV2: CapabilityPolicyV2Snapshot?
 
     private enum CodingKeys: String, CodingKey, CaseIterable {
         case classification, goalId, goalVersionId, goalVersion, predecessorGoalRepoBindingId, goalRepoBindingId,
              providerThreadBindingId, sessionId, providerGoalId, providerThreadId,
-             authorityRevision, attestation
+             authorityRevision, attestation, capabilityPolicyV2
     }
 
     init(from decoder: Decoder) throws {
@@ -1226,6 +1228,7 @@ struct ProviderGoalAdoptionResponse: Decodable, Equatable, Sendable {
         providerThreadId = try value.decode(String.self, forKey: .providerThreadId)
         authorityRevision = try value.decode(Int.self, forKey: .authorityRevision)
         attestation = try value.decode(ProviderGoalBindingAttestationReadbackWire.self, forKey: .attestation)
+        capabilityPolicyV2 = try value.decodeIfPresent(CapabilityPolicyV2Snapshot.self, forKey: .capabilityPolicyV2)
     }
 }
 
@@ -3736,6 +3739,7 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
             inheritedStatusDigest: input.inheritedStatusDigest,
             goalContractDigest: input.goalContractDigest,
             providerAttestationRequest: attestation,
+            includeCapabilityPolicyV2: input.includeCapabilityPolicyV2,
         )
         var request = bearerRequest(path: "v1/provider-goals/adoption", accessToken: accessToken)
         request.httpMethod = "POST"
@@ -3933,7 +3937,7 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
             response.workspaceId, response.repositoryId, response.actorUserId,
             response.goalId, response.goalVersionId, response.goalRepoBindingId,
         ]
-        let digests = [response.requestDigest, response.resultDigest, response.auditDigest]
+        let digests = [response.requestDigest, response.resultDigest, response.auditDigest] + [response.goalContractDigest].compactMap { $0 }
         return response.status == "ACTIVE" &&
             response.operationId == input.operationId &&
             response.organizationId == input.organizationId &&
@@ -3942,6 +3946,7 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
             response.goalVersion == 1 &&
             response.authorityRevision == input.expectedAuthorityRevision + 1 &&
             response.requestDigest == expectedRequestDigest &&
+            (input.linkReadyIntent != true || response.goalContractDigest != nil) &&
             identifiers.allSatisfy { UUID(uuidString: $0) != nil } &&
             digests.allSatisfy { $0.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil } &&
             parseGenesisTimestamp(response.createdAt) != nil
@@ -4516,6 +4521,12 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
         now: Date = Date(),
     ) -> Bool {
         let attestation = response.attestation.attestation
+        if let policy = response.capabilityPolicyV2 {
+            guard policy.workspaceId == input.workspaceId, policy.sessionId == input.sessionId,
+                  policy.deviceId == input.deviceId, policy.repositoryId == input.repositoryId,
+                  policy.activeGoalRef == response.providerGoalId, policy.authorityRevision == response.authorityRevision,
+                  (try? policy.validate(now: now)) != nil else { return false }
+        }
         guard response.classification == "PROVIDER_GOAL_GENERIC_ADOPTED",
               response.goalVersion > 0,
               response.goalId == input.goalId,
@@ -4944,4 +4955,5 @@ private struct GenericProviderGoalAdoptionBody: Encodable {
     let inheritedStatusDigest: String
     let goalContractDigest: String
     let providerAttestationRequest: ProviderGoalBindingAttestationRequestBody
+    let includeCapabilityPolicyV2: Bool?
 }
