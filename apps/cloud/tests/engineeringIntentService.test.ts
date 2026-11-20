@@ -2,6 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
   canonicalGoalVersionBytes,
+  CANDIDATE_INTEGRITY_SCOPE_V1,
+  CANDIDATE_INTEGRITY_VERIFIER_V1,
   createGoalContinuationSuccessorIntentV3,
   createGoalContinuationSuccessorLineageV1,
   engineeringIntentDigest,
@@ -12,6 +14,7 @@ import {
   GOAL_CONTRACT_SCHEMA_VERSION_V2,
   parseEngineeringIntentV2,
   parseEngineeringIntentV3,
+  projectGoalV2ExecutableVerification,
   type EngineeringIntent,
 } from "@planloop/shared-contracts";
 import {
@@ -242,11 +245,22 @@ describe("Engineering Intent Cloud persistence", () => {
     expect(bootstrap.authority.executionAuthorized).toBe(false);
   });
 
-  it("persists V2 semantics and re-derives the exact linked GoalVersion digest on readback", async () => {
+  it.each(["generic", "candidate integrity"])("re-derives the linked V2 GoalVersion digest with %s evidence", async verificationMode => {
     const prisma = store();
+    const candidateIntegrity = verificationMode === "candidate integrity";
+    const candidateCriterion = {
+      criterionId: "candidate-integrity",
+      description: "Verify the bytes of the exact candidate in the approved runtime.",
+      required: true,
+      verification: {
+        ...CANDIDATE_INTEGRITY_VERIFIER_V1, typedParameters: { timeoutMs: 60_000 },
+        expectedResult: { status: "PASS" }, freeFormCommand: false,
+      },
+    };
     const readyV2 = parseEngineeringIntentV2({
       ...payload({ state: "INTENT_READY", revisionIdentity: { revisionId: "revision-v2-ready", revisionNumber: 1, reason: "HUMAN_REQUIREMENT_CHANGED" } }),
       version: 2,
+      ...(candidateIntegrity ? { candidateIntegrityCriterionId: candidateCriterion.criterionId, acceptance: [candidateCriterion] } : {}),
       semanticRequirements: [
         { semanticId: "intent-v2.invariant", statement: "Required semantics remain in the Goal contract.", semanticClass: "INVARIANT", closureBlocking: true },
         { semanticId: "intent-v2.note", statement: "The PM may retain this informative note.", semanticClass: "ASSUMPTION", closureBlocking: false },
@@ -258,6 +272,11 @@ describe("Engineering Intent Cloud persistence", () => {
     const goalId = randomUUID();
     prisma.state.goals.set(goalId, { id: goalId, organizationId, workspaceId });
     const contract = engineeringIntentToGoalContractPayloadV2(readyV2);
+    if (candidateIntegrity) {
+      expect(projectGoalV2ExecutableVerification(contract)?.proofObligationBindings).toEqual([{
+        obligationId: "candidate-integrity:proof", claimId: "candidate-integrity", semanticScope: CANDIDATE_INTEGRITY_SCOPE_V1,
+      }]);
+    }
     expect(contract.invariants).toContain("Required semantics remain in the Goal contract.");
     expect(contract.assumptions).toContain("The PM may retain this informative note.");
     prisma.state.goalVersions.set("goal-version-v2-intent", {

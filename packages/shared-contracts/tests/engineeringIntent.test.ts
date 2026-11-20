@@ -29,6 +29,8 @@ import {
   disabledGoalContinuationSuccessorAuthorizationV1,
   goalContinuationSuccessorAuthorizationDigestV1,
 } from "../src/goalContinuationSuccessorV1.js";
+import { CANDIDATE_INTEGRITY_SCOPE_V1, CANDIDATE_INTEGRITY_VERIFIER_V1 } from "../src/candidateIntegrityEvidenceV1.js";
+import { projectGoalV2ExecutableVerification } from "../src/goalExecutableVerifierBindingV1.js";
 
 const criterion = {
   criterionId: "criterion-1",
@@ -67,6 +69,49 @@ function intent(overrides: Partial<EngineeringIntent> = {}): EngineeringIntent {
 }
 
 describe("PM operating contract and Engineering Intent", () => {
+  it("preserves an explicit candidate verifier through draft revision and Goal compilation", () => {
+    const draft = intent({ state: "INTENT_DRAFT", acceptance: [] });
+    const verification = {
+      ...CANDIDATE_INTEGRITY_VERIFIER_V1,
+      typedParameters: { timeoutMs: 60_000 },
+      expectedResult: { status: "PASS" },
+      freeFormCommand: false,
+    };
+    const candidate = { criterionId: "candidate", description: "Verify the exact candidate in the approved isolated runtime.", required: true, verification };
+    const legacy = parseEngineeringIntentV2({
+      ...draft, state: "INTENT_READY", version: 2, acceptance: [criterion, candidate],
+      semanticRequirements: [{ semanticId: "isolated", statement: "Use the authorized checkout.", semanticClass: "INVARIANT", closureBlocking: false }],
+      revisionIdentity: { revisionId: "revision-2", revisionNumber: 2, reason: "VERIFICATION_GAP" },
+    });
+    const oldContract = engineeringIntentToGoalContractPayloadV2(legacy);
+    expect(projectGoalV2ExecutableVerification(oldContract)).toBeNull();
+    expect(oldContract.acceptanceClaims.find(claim => claim.claimId === "candidate")?.scope).toEqual({ criterionId: "candidate" });
+
+    const ready = parseEngineeringIntentV2({ ...legacy, candidateIntegrityCriterionId: "candidate" });
+    expect(() => validateEngineeringIntentRevision(draft, ready)).not.toThrow();
+    expect(projectEngineeringIntentForPm(ready).candidateIntegrityCriterionId).toBe("candidate");
+    expect(projectEngineeringIntentForCodex(ready)).toMatchObject({ candidateIntegrityCriterionId: "candidate", executionAuthorized: false });
+    const contract = engineeringIntentToGoalContractPayloadV2(ready);
+    expect(contract.acceptanceClaims.find(claim => claim.claimId === "candidate")?.scope).toEqual({ kind: CANDIDATE_INTEGRITY_SCOPE_V1 });
+    expect(contract.proofObligations.find(proof => proof.claimId === "candidate")).toMatchObject({
+      acceptableEvidenceClasses: ["CANDIDATE_INTEGRITY"], completenessRequirement: { required: true, kind: CANDIDATE_INTEGRITY_SCOPE_V1 },
+    });
+    expect(contract.proofObligations.find(proof => proof.claimId === criterion.criterionId))
+      .toEqual(oldContract.proofObligations.find(proof => proof.claimId === criterion.criterionId));
+    expect(projectGoalV2ExecutableVerification(contract)).toEqual({
+      proofObligationBindings: [{ obligationId: "candidate:proof", claimId: "candidate", semanticScope: CANDIDATE_INTEGRITY_SCOPE_V1 }],
+      verificationCriteria: [{ criterionId: "candidate:proof", description: candidate.description, required: true, verification }],
+    });
+    expect(engineeringIntentDigest(parseEngineeringIntentByVersion(JSON.parse(JSON.stringify(ready))))).toBe(engineeringIntentDigest(ready));
+
+    expect(() => parseEngineeringIntentV2({ ...legacy, candidateIntegrityCriterionId: "missing" })).toThrow("required acceptance criterion");
+    expect(() => parseEngineeringIntentV2({ ...legacy, candidateIntegrityCriterionId: criterion.criterionId })).toThrow("CANDIDATE_INTEGRITY_SEMANTIC_SCOPE_REJECTED");
+    expect(() => parseEngineeringIntentV2({
+      ...legacy, candidateIntegrityCriterionId: "candidate",
+      acceptance: [criterion, { ...candidate, verification: { ...verification, typedParameters: { timeoutMs: 60_000, command: "override" } } }],
+    })).toThrow("CANDIDATE_INTEGRITY_SEMANTIC_SCOPE_REJECTED");
+  });
+
   it("exposes one versioned responsibility contract with fail-closed routing", () => {
     expect(getPmOperatingContract()).toEqual(PM_OPERATING_CONTRACT);
     expect(parsePmOperatingContract(PM_OPERATING_CONTRACT)).toEqual(PM_OPERATING_CONTRACT);
