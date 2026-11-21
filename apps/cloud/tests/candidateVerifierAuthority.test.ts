@@ -40,7 +40,7 @@ function fixture() {
       terminalProofDigest: "b".repeat(64), candidateContentDigest: "c".repeat(64), changedPathsDigest: "d".repeat(64), finalHead: "f".repeat(40) } };
   const terminalEvent = { action: "WRITER_LEASE_TERMINAL_RECORDED", organizationId: ids.organizationId, workspaceId: ids.workspaceId, repositoryBindingId: ids.bindingId,
     lease: { leaseId: job.writerLeaseId, executionRunId: ids.executionRunId, repositoryBindingId: ids.bindingId, ownerId: ids.deviceId,
-      expectedHead: job.terminalResult.finalHead, epoch: 2, fencingToken: 3 },
+      expectedHead: job.terminalResult.finalHead, allowedRelativePaths: ["src/Feature.swift"], epoch: 2, fencingToken: 3 },
     terminal: { terminalProofDigest: job.terminalResult.terminalProofDigest, candidateContentDigest: job.terminalResult.candidateContentDigest,
       changedPathsDigest: job.terminalResult.changedPathsDigest, canonicalHead: job.terminalResult.finalHead, executionStatus: "completed" } };
   const terminalAuditRow = {
@@ -59,7 +59,7 @@ function fixture() {
       repositoryBindingId: ids.bindingId,
       lease: { contractVersion: 1, messageType: "writer.lease", leaseId: job.writerLeaseId, ownerId: ids.deviceId,
         repositoryBindingId: ids.bindingId, executionRunId: ids.executionRunId, scopeDigest: "8".repeat(64),
-        expectedHead: job.terminalResult.finalHead, allowedRelativePaths: ["src/"],
+        expectedHead: job.terminalResult.finalHead, allowedRelativePaths: terminalEvent.lease.allowedRelativePaths,
         issuedAt: "2026-10-04T00:00:00.000Z", expiresAt: "2026-10-04T00:15:00.000Z", renewBy: "2026-10-04T00:13:00.000Z",
         epoch: 2, fencingToken: 3 },
       occurredAt: "2026-10-04T00:00:03.000Z",
@@ -109,7 +109,8 @@ describe("candidate verifier authoritative readonly composition", () => {
     const f = fixture();
     const result = await readCandidateVerifierAuthority(f.prisma, f.custody, input);
     expect(result).toMatchObject({ ...input, goalId: ids.goalId, goalVersionId: ids.goalVersionId, repositoryBindingId: ids.bindingId,
-      candidateContentDigest: f.job.terminalResult.candidateContentDigest, writerEpoch: 2, writerFencingToken: 3, contractSchemaVersion: 1 });
+      candidateContentDigest: f.job.terminalResult.candidateContentDigest, writerEpoch: 2, writerFencingToken: 3,
+      allowedRelativePaths: ["src/Feature.swift"], contractSchemaVersion: 1 });
     expect(result.verificationCriteria).toEqual(f.version.contractPayload.acceptanceCriteria);
     expect(result.goalContractPayload).toEqual(f.version.contractPayload);
     expect(f.custody.listEvents).toHaveBeenCalledWith({ organizationId: ids.organizationId, workspaceId: ids.workspaceId, repositoryBindingId: ids.bindingId });

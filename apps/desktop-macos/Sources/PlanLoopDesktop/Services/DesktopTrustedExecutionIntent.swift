@@ -10,12 +10,22 @@ struct TrustedExecutionIntentRequestBody: Encodable, Equatable, Sendable {
 enum DesktopTrustedExecutionPathSelection {
     static let maximumRequestedPaths = 64
 
+    private static func canonicalSelection(_ paths: [String]) -> [String]? {
+        guard !paths.isEmpty, paths.count <= maximumRequestedPaths,
+              Set(paths).count == paths.count, paths.allSatisfy(isCanonicalRelativePath) else { return nil }
+        return paths.sorted()
+    }
+
+    /// Approval selects entries from the immutable revision without applying
+    /// directory-prefix semantics to the source list.
+    static func canonicalExactSubset(_ selectedPaths: [String], of requestedPaths: [String]) -> [String]? {
+        guard let canonical = canonicalSelection(selectedPaths),
+              Set(canonical).isSubset(of: Set(requestedPaths)) else { return nil }
+        return canonical
+    }
+
     static func canonicalSubset(_ selectedPaths: [String], of approvedPaths: [String]) -> [String]? {
-        guard !selectedPaths.isEmpty,
-              selectedPaths.count <= maximumRequestedPaths,
-              Set(selectedPaths).count == selectedPaths.count,
-              selectedPaths.allSatisfy(isCanonicalRelativePath) else { return nil }
-        let canonical = selectedPaths.sorted()
+        guard let canonical = canonicalSelection(selectedPaths) else { return nil }
         guard canonical.allSatisfy({ requested in
             approvedPaths.contains { allowed in
                 isCanonicalRelativePath(allowed)
@@ -101,6 +111,15 @@ struct DesktopAutomaticExecutionRetryHold {
 }
 
 enum DesktopAutomaticExecutionDispatchPolicy {
+    static func executionPaths(for job: EngineeringExecutionJobClaim, leasePaths: [String]) -> [String]? {
+        if job.successorRootIntentId == nil {
+            return DesktopTrustedExecutionPathSelection.canonicalExactSubset(leasePaths, of: job.requestedPaths) == leasePaths
+                ? leasePaths : nil
+        }
+        return DesktopTrustedExecutionPathSelection.canonicalSubset(job.requestedPaths, of: leasePaths) == job.requestedPaths
+            ? job.requestedPaths : nil
+    }
+
     static func matchesAuthority(
         _ authority: DesktopIdentityAuthority,
         ownerBinding: DesktopCompanionOwnerBinding,

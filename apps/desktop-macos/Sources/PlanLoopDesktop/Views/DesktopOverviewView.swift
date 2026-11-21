@@ -7,6 +7,7 @@ struct DesktopOverviewView: View {
     @ObservedObject var quotaSource: DesktopCodexQuotaBridgeClient
     @ObservedObject var hudController: PlanLoopFloatingHUDController
     @State private var requestedWriterAction = ""
+    @State private var selectedWriterPaths = Set<String>()
 
     private var usage: DesktopUsagePresentation {
         DesktopUsagePresentation(snapshot: usageProjection.snapshot.accountQuotaSnapshot)
@@ -112,10 +113,19 @@ struct DesktopOverviewView: View {
                         VStack(alignment: .leading, spacing: 8) {
                             Text("審閱工作執行範圍").font(.headline)
                             Text(job.intentId).font(.caption.monospaced()).textSelection(.enabled)
-                            Text("核准後，這筆工作可申請 Writer 租約，並在隔離工作樹處理以下路徑。")
+                            Text("選取本次 Writer 可在隔離工作樹修改的路徑。")
                                 .font(.callout)
                             ForEach(job.requestedPaths, id: \.self) { path in
-                                Text(path).font(.caption.monospaced()).textSelection(.enabled)
+                                Toggle(isOn: Binding(
+                                    get: { selectedWriterPaths.contains(path) },
+                                    set: { selected in
+                                        if selected { selectedWriterPaths.insert(path) }
+                                        else { selectedWriterPaths.remove(path) }
+                                    },
+                                )) {
+                                    Text(path).font(.caption.monospaced())
+                                }
+                                .disabled(store.isApprovingInitialExecutionScope)
                             }
                             TextField("輸入要執行的具體修改", text: $requestedWriterAction)
                                 .textFieldStyle(.roundedBorder)
@@ -123,17 +133,25 @@ struct DesktopOverviewView: View {
                             Text(store.executionAdmissionStatus).font(.caption).foregroundStyle(DesktopPalette.muted)
                             Button(store.isApprovingInitialExecutionScope ? "核准中…" : "核准此工作範圍") {
                                 let action = requestedWriterAction.trimmingCharacters(in: .whitespacesAndNewlines)
-                                Task { await store.approveInitialExecutionScope(job, action: action) }
+                                let paths = job.requestedPaths.filter(selectedWriterPaths.contains)
+                                Task { await store.approveInitialExecutionScope(job, paths: paths, action: action) }
                             }
                             .disabled(store.isApprovingInitialExecutionScope || store.isRequestingExecutionAdmission
+                                || selectedWriterPaths.isEmpty
                                 || requestedWriterAction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                             .accessibilityIdentifier("planloop.overview.execution-scope.approve")
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(18)
                     }
-                    .onChange(of: job.jobId) { _, _ in requestedWriterAction = "" }
-                    .onDisappear { requestedWriterAction = "" }
+                    .onChange(of: job.jobId, initial: true) { _, _ in
+                        requestedWriterAction = ""
+                        selectedWriterPaths = job.requestedPaths.count == 1 ? Set(job.requestedPaths) : []
+                    }
+                    .onDisappear {
+                        requestedWriterAction = ""
+                        selectedWriterPaths.removeAll()
+                    }
                 }
 
                 DesktopCard {

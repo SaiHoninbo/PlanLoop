@@ -114,7 +114,7 @@ function prepareFirstJob(state: any) {
     originalHumanIntentReference: "reviewed-work", problem: "A scope is needed for the first run.",
     desiredOutcome: "Authorize the exact claimed work.", currentReality: "The work is ready.",
     targetCapability: "Execution admission", engineeringDelta: "Verify the login flow.",
-    requestedPaths: ["src/login.ts"], nonGoals: [], acceptance: [{
+    requestedPaths: ["src/login.ts", "tests/login.test.ts"], nonGoals: [], acceptance: [{
       criterionId: "first-run", description: "The login flow is verified.", required: true,
       verification: { verifierId: "verifier", verifierVersion: "1", verifierPolicyVersion: "1",
         typedParameters: {}, expectedResult: { outcome: "PASS" }, freeFormCommand: false },
@@ -166,16 +166,23 @@ describe("ExecutionScopeApprovalVersion canonical contract", () => {
 });
 
 describe("freezeExecutionScope", () => {
-  it("allows only the claimed Job's immutable paths and reuses an identical first approval", async () => {
+  it("freezes only the selected subset of the claimed Job and reuses an identical first approval", async () => {
     const persistence = makePersistence(prepareFirstJob);
     const approval = { ...validInput, firstExecutionJobId: jobId, allowedRelativePaths: ["src/login.ts"], planPayload: firstJobPlan };
-    await expect(freezeExecutionScope(persistence.prisma, { ...approval, allowedRelativePaths: ["src/other.ts"] }))
-      .rejects.toMatchObject({ code: "EXECUTION_SCOPE_JOB_PATHS_MISMATCH" });
+    for (const outside of ["src/other.ts", "src", "src/login.ts/child.ts"]) {
+      await expect(freezeExecutionScope(persistence.prisma, { ...approval, allowedRelativePaths: ["src/login.ts", outside] }))
+        .rejects.toMatchObject({ code: "EXECUTION_SCOPE_JOB_PATHS_MISMATCH" });
+    }
+    await expect(freezeExecutionScope(persistence.prisma, { ...approval, allowedRelativePaths: [] }))
+      .rejects.toMatchObject({ code: "EXECUTION_SCOPE_PATHS_INVALID" });
     await expect(freezeExecutionScope(persistence.prisma, { ...approval, planPayload: { executionClass: "WRITER" } }))
       .rejects.toMatchObject({ code: "EXECUTION_PLAN_V2_INVALID" });
     expect(persistence.state.scopes).toHaveLength(0);
     const first = await freezeExecutionScope(persistence.prisma, approval);
+    expect(first.allowedRelativePaths).toEqual(["src/login.ts"]);
     await expect(freezeExecutionScope(persistence.prisma, approval)).resolves.toEqual(first);
+    await expect(freezeExecutionScope(persistence.prisma, { ...approval, allowedRelativePaths: ["src/login.ts", "tests/login.test.ts"] }))
+      .rejects.toMatchObject({ code: "EXECUTION_SCOPE_ALREADY_REVIEWED" });
     await expect(freezeExecutionScope(persistence.prisma, { ...approval, planPayload: { ...firstJobPlan, action: "Update the login checks" } }))
       .rejects.toMatchObject({ code: "EXECUTION_SCOPE_ALREADY_REVIEWED" });
     expect(persistence.state.scopes).toHaveLength(1);

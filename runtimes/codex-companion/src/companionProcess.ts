@@ -564,7 +564,7 @@ async function* remainingLines(iterator: AsyncIterator<string>): AsyncGenerator<
 
 if (isDirectEntrypoint()) {
   const mode = process.argv[2];
-  const adoption = mode === "--prepare-provider-goal" || mode === "--observe-provider-goal";
+  const adoption = mode === "--prepare-provider-goal" || mode === "--observe-provider-goal" || mode === "--read-active-provider-goal";
   const launch = adoption
     ? runCodexGoalAdoptionCommand(mode)
     : runBundledCompanionEntrypoint();

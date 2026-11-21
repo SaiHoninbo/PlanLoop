@@ -66,11 +66,10 @@ async function humanBearer(): Promise<string> {
   return issueNativeApiTestBearer(provider.organizationId, actorUserId);
 }
 
-function makeScope(scopeDigestOverride?: string) {
+function makeScope(scopeDigestOverride?: string, allowedRelativePaths = ["src/example.ts"]) {
   const canonicalPlan = canonicalizeExecutionPlanPayload({ executionClass: "WRITER", deliverable: "test" });
   const planVersionId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
   const planDigest = executionPlanDigest(canonicalPlan.bytes);
-  const allowedRelativePaths = ["src/example.ts"];
   const scopeDigest = executionScopeDigest({
     organizationId,
     workspaceId,
@@ -109,6 +108,7 @@ function createAdmissionDatabase(scope = makeScope()) {
     workspaceId,
     deviceId,
     repositoryId,
+    projectRef: intentId,
     status: "ACTIVE",
     authorityRevision: 3,
     membershipId: actorUserId,
@@ -208,7 +208,7 @@ function createAdmissionDatabase(scope = makeScope()) {
       }
     },
   };
-  return { prisma, events, nonces, session, device };
+  return { prisma, tx, events, nonces, session, device };
 }
 
 function signedRequest(input: { requestId: string; nonce: string; now: number; head?: string }) {
@@ -238,6 +238,22 @@ function signedRequest(input: { requestId: string; nonce: string; now: number; h
 const writerLeaseCustody = {} as any;
 
 describe("Cloud execution admission service", () => {
+  it("does not issue a lease when an active scope contains a parent absent from the root Job revision", async () => {
+    const database = createAdmissionDatabase(makeScope(undefined, ["src"]));
+    database.tx.engineeringExecutionJob.findUnique = async () => ({
+      id: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee", intentId, goalId, organizationId, workspaceId,
+      repositoryBindingId, targetDeviceId: deviceId, executionRunId: null, status: "CLAIMED",
+      intentRevisionId: admissionIntentPayload.revisionIdentity.revisionId,
+    });
+    const now = Date.now();
+    await expect(admitExecutionAndIssueWriterLease({
+      prisma: database.prisma, writerLeaseCustody, organizationId, actorUserId, now,
+      request: signedRequest({ requestId: "admission-overbroad-root", nonce: "nonce-overbroad-root", now }),
+    })).rejects.toMatchObject({ code: "EXECUTION_SCOPE_JOB_PATHS_MISMATCH" });
+    expect(database.events).toHaveLength(0);
+    expect(database.nonces).toHaveLength(0);
+  });
+
   it("rejects a signed device belonging to a different workspace member", async () => {
     const database = createAdmissionDatabase();
     const otherMembershipId = randomUUID();

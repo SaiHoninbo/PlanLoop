@@ -267,6 +267,10 @@ final class DesktopStore: ObservableObject {
         self.identityLifecycleService.onReadonlyCapabilityGrantAvailable = { [weak self] in
             self?.startOwnerCapabilitySocketIfReady()
         }
+        let goalRuntime = self.runtimeService
+        self.identityLifecycleService.readBoundProviderGoal = { cloudGoalId, providerGoalId in
+            try await goalRuntime.readActiveCodexGoal(cloudGoalId: cloudGoalId, providerGoalId: providerGoalId)
+        }
         self.identityLifecycleService.onHeartbeat = { [weak self] in
             self?.resumeApprovedFirstWorkIfNeeded()
             self?.scheduleAutomaticExecutionJobPoll()
@@ -1515,7 +1519,7 @@ final class DesktopStore: ObservableObject {
         _ = await requestExecutionAdmission(claimedJob: nil, automatic: false)
     }
 
-    func approveInitialExecutionScope(_ job: EngineeringExecutionJobClaim, action: String) async {
+    func approveInitialExecutionScope(_ job: EngineeringExecutionJobClaim, paths: [String], action: String) async {
         guard runtimeLaunchMode.allowsWriterPolling,
               pendingInitialExecutionScope == job, automaticClaimedJob == job,
               !isApprovingInitialExecutionScope, !isRequestingExecutionAdmission,
@@ -1523,7 +1527,7 @@ final class DesktopStore: ObservableObject {
         isApprovingInitialExecutionScope = true
         defer { isApprovingInitialExecutionScope = false }
         do {
-            try await identityLifecycleService.approveInitialExecutionScope(for: job, action: action)
+            try await identityLifecycleService.approveInitialExecutionScope(for: job, allowedRelativePaths: paths, action: action)
             guard pendingInitialExecutionScope == job else { return }
             pendingInitialExecutionScope = nil
             executionAdmissionStatus = "Cloud 已確認此工作的執行範圍。正在重新驗證准入與租約。"
@@ -1650,6 +1654,15 @@ final class DesktopStore: ObservableObject {
                   !automatic || binding.engineeringExecutionJobId == claimedJob?.jobId else {
                 executionAdmissionStatus = "Cloud admission 未沿用同一個 Execution Job identity；fail closed。"
                 return false
+            }
+            if automatic, let claimedJob {
+                guard let paths = DesktopAutomaticExecutionDispatchPolicy.executionPaths(
+                    for: claimedJob, leasePaths: binding.writerLease.allowedRelativePaths,
+                ) else {
+                    executionAdmissionStatus = "已簽發的 Writer 租約與此工作的執行路徑不符。"
+                    return false
+                }
+                automaticExecutionRequestedPaths = paths
             }
             pendingCompanionExecutionAdmission = binding
             guard runtimeService.bindCompanionExecutionAdmission(binding) else {
@@ -2914,7 +2927,7 @@ final class DesktopStore: ObservableObject {
                     of: admission.writerLease.allowedRelativePaths,
                   ) == requestedPaths else {
                 if admission.engineeringExecutionJobId == automaticExecutionJobId {
-                    trustedExecutionIntentStatus = "此 Job 的 immutable requested paths 不在目前 Cloud WriterLease 範圍內；未送出 Execute。"
+                    trustedExecutionIntentStatus = "目前的 Writer 租約已不涵蓋此工作的執行路徑。"
                 }
                 return
             }

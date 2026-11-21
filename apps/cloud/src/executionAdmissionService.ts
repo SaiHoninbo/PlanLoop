@@ -202,7 +202,7 @@ export async function admitExecutionAndIssueWriterLease(input: AdmitExecutionInp
         now,
       });
 
-      await assertEngineeringExecutionJobAdmissionEligible(tx, {
+      const rootJobRequestedPaths = await assertEngineeringExecutionJobAdmissionEligible(tx, {
         organizationId: input.organizationId,
         workspaceId: facts.workspaceId,
         intentId: facts.intentId,
@@ -308,6 +308,9 @@ export async function admitExecutionAndIssueWriterLease(input: AdmitExecutionInp
         fail("SUCCESSOR_AUTHORIZATION_GOAL_VERSION_MISMATCH", "the successor authorization does not match the active GoalVersion", 409);
       }
       assertScopeIntegrity(scope, facts);
+      if (rootJobRequestedPaths && scope.allowedRelativePaths.some((path: string) => !rootJobRequestedPaths.has(path))) {
+        fail("EXECUTION_SCOPE_JOB_PATHS_MISMATCH", "active approval includes a path outside the immutable Job revision");
+      }
 
       const issued = await issueWriterLeaseWithinLockedTransaction(ledger, {
         organizationId: input.organizationId,

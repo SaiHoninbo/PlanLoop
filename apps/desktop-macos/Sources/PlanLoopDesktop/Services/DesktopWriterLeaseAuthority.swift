@@ -97,6 +97,7 @@ protocol DesktopExecutionScopeApprovalCloudAPI: Sendable {
         accessToken: String,
         workspaceId: String,
         job: EngineeringExecutionJobClaim,
+        allowedRelativePaths: [String],
         action: String,
     ) async throws -> DesktopExecutionScopeApprovalReadback
 }

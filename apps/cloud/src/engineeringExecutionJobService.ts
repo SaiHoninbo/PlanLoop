@@ -529,12 +529,12 @@ function requireAdmissionIntentRevision(revision: any, input: {
 }
 
 /** Reserve the Job identity before the existing admission issues a lease or
- * executionRunId, so a second request cannot create a parallel Run. */
+ * Run. For a new root Job, return the immutable path ceiling for issuance. */
 export async function assertEngineeringExecutionJobAdmissionEligible(
   txValue: unknown,
   input: Pick<ExecutionJobAdmissionBindingInput, "organizationId" | "workspaceId" | "intentId" | "goalId" | "repositoryBindingId" | "deviceId" | "requestId" | "requestDigest">
     & { sessionId: string; writerLeaseCustody: Pick<WriterLeaseCustodyStore, "listEvents">; now: Date },
-): Promise<void> {
+): Promise<ReadonlySet<string> | undefined> {
   const tx = txValue as any;
   const session = await tx.controlSession?.findUnique?.({ where: { id: input.sessionId } });
   if (!session || session.status !== "ACTIVE" || session.organizationId !== input.organizationId || session.workspaceId !== input.workspaceId
@@ -628,6 +628,9 @@ export async function assertEngineeringExecutionJobAdmissionEligible(
     }
   }
   if (job.status !== "CLAIMED") fail("EXECUTION_JOB_NOT_CLAIMED", "Execution Admission requires the target job to be claimed by its Desktop", 409);
+  return session.projectRef === input.intentId && !isSuccessorIntent
+    ? new Set(canonicalRequestedPaths(payload.requestedPaths ?? []))
+    : undefined;
 }
 
 /** Bind the existing admission's Run, repository observation and WriterLease
