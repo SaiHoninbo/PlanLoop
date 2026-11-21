@@ -262,6 +262,15 @@ struct BundleRuntimeLocatorTests {
 
         let bytes = try Data(contentsOf: binary)
         let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        let runtimeBin = binary.deletingLastPathComponent()
+        var helperDigests: [String: String] = [:]
+        for name in ["codex-code-mode-host", "codex-responses-api-proxy"] {
+            let helper = runtimeBin.appendingPathComponent(name)
+            let payload = Data("#!/bin/sh\n# \(name)\nexit 0\n".utf8)
+            try payload.write(to: helper)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helper.path)
+            helperDigests[name] = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        }
         let manifest: [String: Any] = [
             "manifest_version": 1,
             "codex_runtime": [
@@ -270,6 +279,7 @@ struct BundleRuntimeLocatorTests {
                 "version": BundleRuntimeLocator.codexRuntimeVersion,
                 "source_release_url": BundleRuntimeLocator.codexRuntimeSourceReleaseURL,
                 "artifact_sha256": digest,
+                "helper_sha256": helperDigests,
             ],
         ]
         let data = try JSONSerialization.data(withJSONObject: manifest, options: [.sortedKeys])
@@ -305,6 +315,11 @@ struct BundleRuntimeLocatorTests {
         try data.write(to: runtime.appendingPathComponent("runtime-manifest.json"))
 
         try Data("modified".utf8).write(to: binary)
+        #expect(locator.codexBinaryURL == nil)
+        try bytes.write(to: binary)
+        #expect(locator.codexBinaryURL?.standardizedFileURL == binary.standardizedFileURL)
+
+        try FileManager.default.removeItem(at: runtimeBin.appendingPathComponent("codex-code-mode-host"))
         #expect(locator.codexBinaryURL == nil)
         #expect(!locator.missingCodexRuntimeResources().isEmpty)
     }

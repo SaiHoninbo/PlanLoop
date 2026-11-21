@@ -31,13 +31,25 @@ prepare_codex_runtime_input
 [[ "$(shasum -a 256 "$CODEX_RUNTIME_BIN" | awk '{print $1}')" == "$CODEX_RUNTIME_BINARY_SHA256_PIN" ]]
 
 APP_RESOURCES="$TEST_ROOT/resources"
-mkdir -p "$APP_RESOURCES/codex/bin"
+stage_codex_runtime
 cp "$ROOT_DIR/Runtime/runtime-manifest.json" "$APP_RESOURCES/runtime-manifest.json"
-cp "$CODEX_RUNTIME_BIN" "$APP_RESOURCES/$CODEX_RUNTIME_RELATIVE_PATH"
 write_staged_codex_runtime_manifest
 [[ "$(jq -er '.codex_runtime.version' "$APP_RESOURCES/runtime-manifest.json")" == "$CODEX_VERSION" ]]
 [[ "$(jq -er '.codex_runtime.source_release_url' "$APP_RESOURCES/runtime-manifest.json")" == "$CODEX_ARCHIVE_URL" ]]
 [[ "$(jq -er '.codex_runtime.artifact_sha256' "$APP_RESOURCES/runtime-manifest.json")" == "$CODEX_RUNTIME_BINARY_SHA256_PIN" ]]
 
-printf 'Official signed CI artifact input and staged runtime manifest: PASS\n'
+for index in 1 2; do
+  member="${CODEX_RUNTIME_MEMBER_NAMES[$index]}"
+  manifest_sha="$(jq -er --arg member "$member" '.codex_runtime.helper_sha256[$member]' "$APP_RESOURCES/runtime-manifest.json")"
+  [[ "$manifest_sha" == "${CODEX_RUNTIME_MEMBER_DIGESTS[$index]}" ]]
+  [[ "$manifest_sha" == "$(shasum -a 256 "$APP_RESOURCES/codex/bin/$member" | awk '{print $1}')" ]]
+done
+
+mv "$APP_RESOURCES/codex/bin/codex-code-mode-host" "$TEST_ROOT/code-mode-host"
+if (write_staged_codex_runtime_manifest) >"$TEST_ROOT/missing-helper.log" 2>&1; then
+  echo "Codex packager accepted a runtime without the code-mode host." >&2
+  exit 1
+fi
+
+printf 'Official signed CI artifact, staged runtime helpers and manifest: PASS\n'
 printf 'codex_sha256=%s\n' "$CODEX_RUNTIME_BINARY_SHA256"

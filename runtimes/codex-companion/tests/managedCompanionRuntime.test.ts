@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -91,8 +91,13 @@ function codexRuntimeFixture() {
   const binaryPath = join(root, "codex", "bin", "codex");
   mkdirSync(join(root, "codex", "bin"), { recursive: true });
   const artifact = Buffer.from("#!/bin/sh\nexit 0\n", "utf8");
-  writeFileSync(binaryPath, artifact);
-  chmodSync(binaryPath, 0o755);
+  writeFileSync(binaryPath, artifact, { mode: 0o755 });
+  const helperDigests: Record<string, string> = {};
+  for (const name of ["codex-code-mode-host", "codex-responses-api-proxy"]) {
+    const helper = Buffer.from(`#!/bin/sh\n# ${name}\nexit 0\n`, "utf8");
+    writeFileSync(join(root, "codex", "bin", name), helper, { mode: 0o755 });
+    helperDigests[name] = createHash("sha256").update(helper).digest("hex");
+  }
   writeFileSync(join(root, "runtime-manifest.json"), JSON.stringify({
     manifest_version: 1,
     codex_runtime: {
@@ -101,9 +106,10 @@ function codexRuntimeFixture() {
       version: "0.157.1",
       source_release_url: "https://github.com/openai/codex/releases/download/rust-v0.157.1/codex-aarch64-apple-darwin.tar.gz",
       artifact_sha256: createHash("sha256").update(artifact).digest("hex"),
+      helper_sha256: helperDigests,
     },
   }));
-  return { root, binaryPath };
+  return { root, binaryPath, helperDigests };
 }
 
 function managedAccelerationProjectionInput(
@@ -432,9 +438,24 @@ test("Codex manifest digest mismatch and noncanonical executable path fail close
         version: "0.157.1",
         source_release_url: "https://github.com/openai/codex/releases/download/rust-v0.157.1/codex-aarch64-apple-darwin.tar.gz",
         artifact_sha256: createHash("sha256").update("changed").digest("hex"),
+        helper_sha256: fixture.helperDigests,
       },
     }));
     assert.throws(() => resolveVerifiedBundledCodexRuntime(fixture.root), /CODEX_RUNTIME_PROVENANCE_INVALID/);
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("Codex resolver rejects a missing or modified code-mode host", () => {
+  const fixture = codexRuntimeFixture();
+  const host = join(fixture.root, "codex", "bin", "codex-code-mode-host");
+  try {
+    assert.equal(resolveVerifiedBundledCodexRuntime(fixture.root).binaryPath, fixture.binaryPath);
+    writeFileSync(host, "changed");
+    assert.throws(() => resolveVerifiedBundledCodexRuntime(fixture.root), /CODEX_RUNTIME_BINARY_DIGEST_MISMATCH/);
+    rmSync(host);
+    assert.throws(() => resolveVerifiedBundledCodexRuntime(fixture.root), /CODEX_RUNTIME_BINARY_MISSING/);
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }

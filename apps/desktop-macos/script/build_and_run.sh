@@ -80,6 +80,14 @@ CODEX_CI_SIGNED_BINARIES_ZIP_SHA256="6cab611df8d1de45ccc12df55812f5c42ad4907f234
 CODEX_CI_SIGNING_REPORT_ARTIFACT_ID="10893167918"
 CODEX_CI_SIGNING_REPORT_ZIP_SHA256="f20419f23c33a688d15d4174bd2f7ad07f2d81bab14002f8443b0ab068b94ef0"
 CODEX_RUNTIME_RELATIVE_PATH="codex/bin/codex"
+CODEX_CODE_MODE_HOST_SHA256_PIN="80fdf166c3da068282d5692f67a852715a327ae7dc1913abb93b8c3d3030103f"
+CODEX_RESPONSES_API_PROXY_SHA256_PIN="19f447df66387a04e4748d04f979e61437bc15291a96cc193610bf6bc07fb0ef"
+CODEX_RUNTIME_MEMBER_NAMES=(codex codex-code-mode-host codex-responses-api-proxy)
+CODEX_RUNTIME_MEMBER_DIGESTS=(
+  "$CODEX_RUNTIME_BINARY_SHA256_PIN"
+  "$CODEX_CODE_MODE_HOST_SHA256_PIN"
+  "$CODEX_RESPONSES_API_PROXY_SHA256_PIN"
+)
 CODEX_RUNTIME_ARCHIVE_INPUT="${PLANLOOP_CODEX_RUNTIME_ARCHIVE:-}"
 CODEX_RUNTIME_SIGNED_BINARIES_ZIP_INPUT="${PLANLOOP_CODEX_RUNTIME_SIGNED_BINARIES_ZIP:-}"
 CODEX_RUNTIME_SIGNING_REPORT_ZIP_INPUT="${PLANLOOP_CODEX_RUNTIME_SIGNING_REPORT_ZIP:-}"
@@ -272,10 +280,9 @@ prepare_node_runtime_input() {
 }
 
 codex_runtime_signature_identity_matches() {
-  local verification_output="$1" signature_details="$2" designated_requirement="$3"
+  local verification_output="$1" signature_details="$2" designated_requirement="$3" member="${4:-codex}"
   local required_fragment
   local expected_fragments=(
-    'identifier codex'
     'anchor apple generic'
     'certificate 1[field.1.2.840.113635.100.6.2.6]'
     'certificate leaf[field.1.2.840.113635.100.6.1.13]'
@@ -284,6 +291,7 @@ codex_runtime_signature_identity_matches() {
 
   [[ "$verification_output" == *"valid on disk"* && "$verification_output" == *"satisfies its Designated Requirement"* ]] || return 1
   [[ "$signature_details" == *"Authority=Developer ID Application: OpenAI OpCo, LLC (2DC432GLL2)"* && "$signature_details" == *"TeamIdentifier=2DC432GLL2"* ]] || return 1
+  [[ "$designated_requirement" == *"identifier $member and "* || "$designated_requirement" == *"identifier \"$member\" and "* ]] || return 1
   # Keep the original Developer ID display check and also verify that the
   # signed designated requirement is Apple-anchored and bound to OpenAI's team.
   for required_fragment in "${expected_fragments[@]}"; do
@@ -292,7 +300,7 @@ codex_runtime_signature_identity_matches() {
 }
 
 verify_codex_runtime_signature() {
-  local binary="$1" verification_output signature_details designated_requirement
+  local binary="$1" member="$2" verification_output signature_details designated_requirement
   [[ -f "$binary" && ! -L "$binary" && -x "$binary" ]] || {
     echo "Pinned Codex runtime is not an executable regular file." >&2
     return 1
@@ -308,21 +316,40 @@ verify_codex_runtime_signature() {
   }
   signature_details="$(codesign -dv --verbose=4 "$binary" 2>&1)" || return 1
   designated_requirement="$(codesign -d -r- "$binary" 2>&1)" || return 1
-  codex_runtime_signature_identity_matches "$verification_output" "$signature_details" "$designated_requirement" || {
+  codex_runtime_signature_identity_matches "$verification_output" "$signature_details" "$designated_requirement" "$member" || {
     echo "Pinned Codex runtime does not satisfy the expected OpenAI Developer ID requirement." >&2
     return 1
   }
 }
 
-verify_codex_runtime_binary() {
-  local binary="$1" actual_sha
-  verify_codex_runtime_signature "$binary" || exit 1
-  actual_sha="$(sha256_file "$binary")"
-  [[ "$actual_sha" == "$CODEX_RUNTIME_BINARY_SHA256_PIN" ]] || {
-    echo "Pinned Codex runtime executable SHA-256 mismatch." >&2
+verify_codex_runtime_member() {
+  local binary="$1" member="$2" expected_sha="$3"
+  verify_codex_runtime_signature "$binary" "$member" || exit 1
+  [[ "$(sha256_file "$binary")" == "$expected_sha" ]] || {
+    echo "Pinned Codex runtime executable SHA-256 mismatch: $member." >&2
     exit 1
   }
-  CODEX_RUNTIME_BINARY_SHA256="$actual_sha"
+}
+
+verify_codex_runtime_members() {
+  local directory="$1" index member
+  for index in "${!CODEX_RUNTIME_MEMBER_NAMES[@]}"; do
+    member="${CODEX_RUNTIME_MEMBER_NAMES[$index]}"
+    verify_codex_runtime_member "$directory/$member" "$member" "${CODEX_RUNTIME_MEMBER_DIGESTS[$index]}"
+  done
+}
+
+verify_codex_runtime_signing_report() {
+  local report="$1" member="$2" expected_sha="$3"
+  local report_binary_sha report_team_id report_notary_sha report_notary_status
+  report_binary_sha="$(unzip -p "$report" "$member/signature-info.yaml" | awk '$1 == "file_sha256:" {print $2; exit}')"
+  report_team_id="$(unzip -p "$report" "$member/signature-info.yaml" | awk '$1 == "team_name:" {print $2; exit}')"
+  report_notary_sha="$(unzip -p "$report" "$member/$member-notarization-summary.txt" | awk -F= '$1 == "binary_sha256" {print $2; exit}')"
+  report_notary_status="$(unzip -p "$report" "$member/$member-notarization-developer-log.json" | jq -er '.status')"
+  [[ "$report_binary_sha" == "$expected_sha" && "$report_notary_sha" == "$expected_sha" && "$report_team_id" == "2DC432GLL2" && "$report_notary_status" == "Accepted" ]] || {
+    echo "Official Codex signing/notarization report does not match the pinned executable: $member." >&2
+    exit 1
+  }
 }
 
 validate_private_codex_input() {
@@ -341,7 +368,7 @@ validate_private_codex_input() {
 
 prepare_codex_runtime_input() {
   local archive_path archive_listing verbose_listing archive_sha
-  local report_zip report_sha report_binary_sha report_team_id report_notary_sha report_notary_status
+  local report_zip report_sha index
   local expected_members actual_members
   CODEX_RUNTIME_TEMP_DIR="$(mktemp -d /private/tmp/planloop-codex-runtime.XXXXXX)"
   chmod 700 "$CODEX_RUNTIME_TEMP_DIR"
@@ -358,16 +385,11 @@ prepare_codex_runtime_input() {
     report_sha="$(sha256_file "$report_zip")"
     [[ "$report_sha" == "$CODEX_CI_SIGNING_REPORT_ZIP_SHA256" ]] || { echo "Official Codex signing-report ZIP SHA-256 mismatch." >&2; exit 1; }
     actual_members="$(unzip -Z1 "$archive_path" | LC_ALL=C sort)"
-    expected_members="$(printf '%s\n' codex codex-code-mode-host codex-responses-api-proxy | LC_ALL=C sort)"
+    expected_members="$(printf '%s\n' "${CODEX_RUNTIME_MEMBER_NAMES[@]}" | LC_ALL=C sort)"
     [[ "$actual_members" == "$expected_members" ]] || { echo "Official signed-binaries ZIP has an unexpected member set." >&2; exit 1; }
-    report_binary_sha="$(unzip -p "$report_zip" codex/signature-info.yaml | awk '$1 == "file_sha256:" {print $2; exit}')"
-    report_team_id="$(unzip -p "$report_zip" codex/signature-info.yaml | awk '$1 == "team_name:" {print $2; exit}')"
-    report_notary_sha="$(unzip -p "$report_zip" codex/codex-notarization-summary.txt | awk -F= '$1 == "binary_sha256" {print $2; exit}')"
-    report_notary_status="$(unzip -p "$report_zip" codex/codex-notarization-developer-log.json | jq -er '.status')"
-    [[ "$report_binary_sha" == "$CODEX_RUNTIME_BINARY_SHA256_PIN" && "$report_notary_sha" == "$CODEX_RUNTIME_BINARY_SHA256_PIN" && "$report_team_id" == "2DC432GLL2" && "$report_notary_status" == "Accepted" ]] || {
-      echo "Official Codex signing/notarization report does not match the pinned executable identity." >&2
-      exit 1
-    }
+    for index in "${!CODEX_RUNTIME_MEMBER_NAMES[@]}"; do
+      verify_codex_runtime_signing_report "$report_zip" "${CODEX_RUNTIME_MEMBER_NAMES[$index]}" "${CODEX_RUNTIME_MEMBER_DIGESTS[$index]}"
+    done
     CODEX_RUNTIME_ARCHIVE_PATH="$archive_path"
     CODEX_RUNTIME_SOURCE_KIND="OPENAI_GITHUB_ACTIONS_SIGNED_ARTIFACT"
     local signed_artifact_directory="$CODEX_RUNTIME_TEMP_DIR/signed-artifact"
@@ -377,7 +399,7 @@ prepare_codex_runtime_input() {
     # extraction path even though the artifact digest and binary bytes matched.
     ditto -x -k "$archive_path" "$signed_artifact_directory"
     CODEX_RUNTIME_BIN="$signed_artifact_directory/codex"
-    [[ -f "$CODEX_RUNTIME_BIN" && ! -L "$CODEX_RUNTIME_BIN" && -x "$CODEX_RUNTIME_BIN" ]] || { echo "Codex member missing or not executable in signed artifact ZIP." >&2; exit 1; }
+    verify_codex_runtime_members "$signed_artifact_directory"
   else
     if [[ -n "$CODEX_RUNTIME_ARCHIVE_INPUT" ]]; then
       CODEX_RUNTIME_ARCHIVE_PATH="$(validate_private_codex_input PLANLOOP_CODEX_RUNTIME_ARCHIVE "$CODEX_RUNTIME_ARCHIVE_INPUT")"
@@ -395,9 +417,30 @@ prepare_codex_runtime_input() {
     CODEX_RUNTIME_BIN="$CODEX_RUNTIME_TEMP_DIR/$CODEX_ARCHIVE_MEMBER"
     tar -xOzf "$CODEX_RUNTIME_ARCHIVE_PATH" "$CODEX_ARCHIVE_MEMBER" > "$CODEX_RUNTIME_BIN"
     chmod 755 "$CODEX_RUNTIME_BIN"
+    verify_codex_runtime_member "$CODEX_RUNTIME_BIN" codex "$CODEX_RUNTIME_BINARY_SHA256_PIN"
   fi
 
-  verify_codex_runtime_binary "$CODEX_RUNTIME_BIN"
+  CODEX_RUNTIME_BINARY_SHA256="$CODEX_RUNTIME_BINARY_SHA256_PIN"
+}
+
+require_signed_codex_runtime_inputs() {
+  [[ -n "$CODEX_RUNTIME_SIGNED_BINARIES_ZIP_INPUT" && -n "$CODEX_RUNTIME_SIGNING_REPORT_ZIP_INPUT" && -z "$CODEX_RUNTIME_ARCHIVE_INPUT" ]] || {
+    echo "Desktop packaging needs PLANLOOP_CODEX_RUNTIME_SIGNED_BINARIES_ZIP and PLANLOOP_CODEX_RUNTIME_SIGNING_REPORT_ZIP for the complete Codex runtime." >&2
+    exit 1
+  }
+}
+
+stage_codex_runtime() {
+  local member source_directory
+  [[ "$CODEX_RUNTIME_SOURCE_KIND" == "OPENAI_GITHUB_ACTIONS_SIGNED_ARTIFACT" ]] || {
+    echo "Desktop packaging requires the complete signed Codex runtime." >&2
+    exit 1
+  }
+  source_directory="$(dirname "$CODEX_RUNTIME_BIN")"
+  mkdir -p "$APP_RESOURCES/codex/bin"
+  for member in "${CODEX_RUNTIME_MEMBER_NAMES[@]}"; do
+    cp "$source_directory/$member" "$APP_RESOURCES/codex/bin/$member"
+  done
 }
 
 run_npm() {
@@ -996,6 +1039,7 @@ write_staged_mcp_manifest() {
 }
 
 write_staged_codex_runtime_manifest() {
+  verify_codex_runtime_members "$APP_RESOURCES/codex/bin"
   local destination="$APP_RESOURCES/runtime-manifest.json"
   local temporary="$destination.tmp"
   local staged_sha
@@ -1009,7 +1053,13 @@ write_staged_codex_runtime_manifest() {
     --arg source "$CODEX_ARCHIVE_URL" \
     --arg relative_path "$CODEX_RUNTIME_RELATIVE_PATH" \
     --arg artifact "$staged_sha" \
-    '.codex_runtime = {status: "INCLUDED", relative_path: $relative_path, version: $version, source_release_url: $source, artifact_sha256: $artifact}' \
+    --arg code_mode_host "$CODEX_CODE_MODE_HOST_SHA256_PIN" \
+    --arg responses_api_proxy "$CODEX_RESPONSES_API_PROXY_SHA256_PIN" \
+    '.codex_runtime = {
+      status: "INCLUDED", relative_path: $relative_path, version: $version,
+      source_release_url: $source, artifact_sha256: $artifact,
+      helper_sha256: {"codex-code-mode-host": $code_mode_host, "codex-responses-api-proxy": $responses_api_proxy}
+    }' \
     "$destination" > "$temporary"
   mv "$temporary" "$destination"
 }
@@ -1080,7 +1130,7 @@ stage_runtime() {
   cp "$NODE_RUNTIME_BIN" "$APP_RESOURCES/node"
   cp "$CLOUDFLARED_BIN" "$APP_RESOURCES/cloudflared"
   cp "$RIPGREP_BIN" "$APP_RESOURCES/rg"
-  cp "$CODEX_RUNTIME_BIN" "$APP_RESOURCES/$CODEX_RUNTIME_RELATIVE_PATH"
+  stage_codex_runtime
   chmod +x "$APP_RESOURCES/node" "$APP_RESOURCES/cloudflared" "$APP_RESOURCES/rg"
   bundle_node_dependencies
   relocate_staged_node_dependencies
@@ -1436,7 +1486,7 @@ sign_local_bundle() {
     echo "Packaged Desktop nested signature verification failed." >&2
     exit 1
   }
-  verify_codex_runtime_binary "$APP_RESOURCES/$CODEX_RUNTIME_RELATIVE_PATH"
+  verify_codex_runtime_members "$APP_RESOURCES/codex/bin"
   [[ "$CODEX_RUNTIME_BINARY_SHA256" == "$(jq -er '.codex_runtime.artifact_sha256' "$APP_RESOURCES/runtime-manifest.json")" ]] || {
     echo "Final Codex executable bytes differ from the runtime manifest after app signing." >&2
     exit 1
@@ -1448,6 +1498,7 @@ sign_local_bundle() {
 }
 
 build_bundle() {
+  require_signed_codex_runtime_inputs
   rm -rf "$APP_BUNDLE"
   mkdir -p "$APP_MACOS"
   build_desktop_binary
