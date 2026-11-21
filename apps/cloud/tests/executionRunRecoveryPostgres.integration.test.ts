@@ -451,6 +451,40 @@ describe.skipIf(!databaseUrl)("PostgreSQL recovery readback persistence", () => 
     expect(hasEffectiveCapabilityV2(boundedSnapshot, "LOCAL_SOURCE_WRITE", expiresAt)).toBe(false);
     await expect(projectUnstartedWriterRecoveryCapability(prisma, events[2]!, laterSnapshot, expiresAt))
       .rejects.toMatchObject({ code: "RECOVERY_AUTHORIZATION_NOT_ACTIVE" });
+
+    const expiryClock = vi.spyOn(Date, "now").mockReturnValue(expiresAt);
+    try {
+      const replay = await app.inject({ method: "POST", url: "/v1/execution-admissions", headers, payload: request });
+      expect(replay.statusCode, replay.body).toBe(200);
+      expect(replay.json()).toMatchObject({ executionRunId: f.runId, reused: true, writerLease: first.writerLease });
+      await expect(readWriterLeaseCustody(store, scope, expiresAt)).resolves.toMatchObject({
+        resolutionStatus: "EXPIRED", lease: first.writerLease,
+      });
+      const rejectedIntent = await readIntent();
+      expect(rejectedIntent.statusCode).toBe(403);
+      expect(rejectedIntent.json()).toEqual({ error: "RECOVERY_AUTHORIZATION_NOT_ACTIVE" });
+
+      const nextRecovery = { ...recovery, predecessorLeaseId: first.writerLease.leaseId };
+      const nextRequest = makeRequest({
+        issuedAt: new Date(expiresAt).toISOString(),
+        unstartedRecovery: {
+          ...nextRecovery,
+          companionObservationDigest: unstartedExecutionRunObservationDigestV1({
+            ...nextRecovery, goalId: f.goalId, head: f.expectedHead,
+          }),
+        },
+      });
+      const denied = await app.inject({ method: "POST", url: "/v1/execution-admissions", headers, payload: nextRequest });
+      expect(denied.statusCode).toBe(409);
+      expect(denied.json()).toEqual({ error: "RECOVERY_WRITER_LEASE_ALREADY_REPLACED" });
+      await expect(store.listEvents(scope)).resolves.toEqual(events);
+      await expect(readMaterialAuthorization(prisma, scope.organizationId, grant.approvalRef)).resolves.toMatchObject({
+        status: "CONSUMED", consumptionRef: request.facts.requestId,
+      });
+    } finally {
+      expiryClock.mockRestore();
+    }
+
     const changedPaths = [...first.writerLease.allowedRelativePaths];
     const terminal = {
       ...scope, actorUserId: f.identity.userId, executionStatus: "completed" as const, canonicalHead: f.expectedHead,
