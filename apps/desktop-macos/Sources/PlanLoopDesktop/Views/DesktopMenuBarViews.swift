@@ -31,7 +31,7 @@ enum DesktopMenuTab: String, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .overview: return "house"
-        case .repository: return "externaldrive.stack"
+        case .repository: return "externaldrive"
         case .account: return "person.crop.circle"
         case .settings: return "gearshape"
         }

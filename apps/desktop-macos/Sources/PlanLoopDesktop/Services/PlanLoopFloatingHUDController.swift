@@ -534,12 +534,12 @@ struct PlanLoopFloatingHUDView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 8) {
                 header
-                executionSection
-                Divider().overlay(Color.white.opacity(colorScheme == .dark ? 0.14 : 0.10))
                 accountSummary
                 quotaSummary
-                localSummary
                 composerActions
+                Divider().overlay(Color.white.opacity(colorScheme == .dark ? 0.14 : 0.10))
+                executionSection
+                localSummary
             }
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)

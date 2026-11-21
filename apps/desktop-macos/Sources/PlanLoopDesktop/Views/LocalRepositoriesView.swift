@@ -24,7 +24,7 @@ struct LocalRepositoriesView: View {
         VStack(alignment: .leading, spacing: 18) {
             DesktopPageHeading(
                 title: "儲存庫", english: "Repository",
-                subtitle: "管理本機路徑、工作繫結及驗證狀態", symbol: "externaldrive.stack",
+                subtitle: "管理本機路徑、工作繫結及驗證狀態", symbol: DesktopMenuTab.repository.icon,
             )
 
             if store.identityLifecycleService.canAttachInitialRepository {
@@ -288,6 +288,7 @@ struct LocalRepositoriesView: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .truncationMode(.middle)
+                .help(value)
                 .textSelection(.enabled)
         }
         .padding(.horizontal, 12)
