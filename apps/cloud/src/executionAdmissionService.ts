@@ -308,8 +308,18 @@ export async function admitExecutionAndIssueWriterLease(input: AdmitExecutionInp
         fail("SUCCESSOR_AUTHORIZATION_GOAL_VERSION_MISMATCH", "the successor authorization does not match the active GoalVersion", 409);
       }
       assertScopeIntegrity(scope, facts);
-      if (rootJobRequestedPaths && scope.allowedRelativePaths.some((path: string) => !rootJobRequestedPaths.has(path))) {
-        fail("EXECUTION_SCOPE_JOB_PATHS_MISMATCH", "active approval includes a path outside the immutable Job revision");
+      if (rootJobRequestedPaths) {
+        if (scope.allowedRelativePaths.some((path: string) => !rootJobRequestedPaths.has(path))) {
+          fail("EXECUTION_SCOPE_JOB_PATHS_MISMATCH", "active approval includes a path outside the immutable Job revision");
+        }
+        // Check the same workspace prerequisite used at dispatch before binding the Job's one Run.
+        const policy = await rawTx.workspaceCapabilityPolicy.findUnique({
+          where: { workspaceId_organizationId: { workspaceId: facts.workspaceId, organizationId: input.organizationId } },
+          select: { overrides: { where: { capabilityId: "LOCAL_SOURCE_WRITE" }, select: { effect: true } } },
+        });
+        if (policy?.overrides[0]?.effect !== "ALLOW") {
+          fail("EXECUTION_SOURCE_WRITE_NOT_ALLOWED", "workspace policy must allow source mutation before Writer admission", 403);
+        }
       }
 
       const issued = await issueWriterLeaseWithinLockedTransaction(ledger, {
