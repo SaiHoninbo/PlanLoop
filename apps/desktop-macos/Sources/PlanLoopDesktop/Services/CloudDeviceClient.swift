@@ -2873,6 +2873,7 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
         accessToken: String,
         workspaceId: String,
         job: EngineeringExecutionJobClaim,
+        allowedRelativePaths: [String],
         action: String,
     ) async throws -> DesktopExecutionScopeApprovalReadback {
         struct Plan: Encodable {
@@ -2890,6 +2891,7 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
             let allowedRelativePaths: [String]
         }
         guard UUID(uuidString: job.goalId) != nil,
+              let paths = DesktopTrustedExecutionPathSelection.canonicalExactSubset(allowedRelativePaths, of: job.requestedPaths),
               !action.isEmpty, action.utf16.count <= 512, action.rangeOfCharacter(from: .controlCharacters) == nil,
               isBoundedOpaqueValue(accessToken, maximumUTF8Length: 4_096) else {
             throw CloudDeviceClientError.invalidResponse
@@ -2904,7 +2906,7 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
             repositoryBindingId: job.repositoryBindingId,
             firstExecutionJobId: job.jobId,
             planPayload: Plan(action: action),
-            allowedRelativePaths: job.requestedPaths,
+            allowedRelativePaths: paths,
         ))
         return try await execute(request, operation: .executionScopeApproval, redactingCredential: accessToken)
     }

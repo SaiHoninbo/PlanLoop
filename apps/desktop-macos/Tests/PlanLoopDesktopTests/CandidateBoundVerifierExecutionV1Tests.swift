@@ -629,6 +629,35 @@ struct CandidateBoundVerifierExecutionV1Tests {
     }
 
     @Test @MainActor
+    func productRejectsCandidateChangesOutsideTheTerminalWriterLeaseBeforeStartingVerifier() async throws {
+        let cases = [
+            [
+                CandidateVerifierEntryV1(path: "README.md", bytes: Data("candidate".utf8)),
+                CandidateVerifierEntryV1(path: "other.txt", bytes: Data("outside scope".utf8)),
+            ],
+            [
+                CandidateVerifierEntryV1(path: "README.md", bytes: Data(), kind: .deletedFile),
+                CandidateVerifierEntryV1(path: "README.md/child.txt", bytes: Data("outside scope".utf8)),
+            ],
+        ]
+        for entries in cases {
+            let parent = temporaryDirectory("formal-product-scope-deny")
+            defer { try? FileManager.default.removeItem(at: parent) }
+            let fixture = try makeProductFixture(parent: parent, entries: entries)
+            var authorityJSON = fixture.authorityJSON
+            authorityJSON["allowedRelativePaths"] = ["README.md"]
+            let authority = try JSONDecoder().decode(CandidateVerifierCloudAuthorityV1.self, from: JSONSerialization.data(withJSONObject: authorityJSON))
+            await #expect(throws: CandidateBoundVerifierProductV1Error.mutationProjectionRejected) {
+                try await fixture.product.verify(
+                    context: fixture.context, repository: fixture.repository, candidateBytesRoot: fixture.escrowRoot,
+                    scratchRoot: parent, readAuthority: { authority },
+                )
+            }
+            #expect(fixture.process.startCount == 0)
+        }
+    }
+
+    @Test @MainActor
     func v2ProductCallerRejectsMissingAmbiguousAndUnsupportedExecutableSelections() async throws {
         let parent = temporaryDirectory("formal-product-v2-deny")
         defer { try? FileManager.default.removeItem(at: parent) }
@@ -1182,6 +1211,7 @@ struct CandidateBoundVerifierExecutionV1Tests {
             "goalId": context.goalId, "goalVersionId": context.goalVersionId, "repositoryId": context.repositoryId, "repositoryBindingId": context.repositoryBindingId, "authorityRevision": context.authorityRevision,
             "canonicalRemoteIdentity": repo.registeredRoot.normalizedRemoteIdentity!, "branch": "main", "baselineCommit": context.expectedHead, "jobId": context.engineeringExecutionJobId, "executionRunId": context.executionRunId, "writerLeaseId": context.writerLeaseId, "writerEpoch": context.writerEpoch, "writerFencingToken": context.writerFencingToken,
             "terminalProofDigest": context.terminalProofDigest, "changedPathsDigest": context.changedPathsDigest, "candidateContentDigest": candidateDigest, "contractDigest": String(repeating: "b", count: 64), "contractSchemaVersion": 1,
+            "allowedRelativePaths": entries.map(\.path).sorted(),
             "verificationCriteria": [["criterionId": "candidate-test", "description": "test candidate", "required": true, "verification": ["verifierId": RegisteredVerifierV1.qemuReadonlyCandidateId, "verifierVersion": RegisteredVerifierV1.version, "verifierPolicyVersion": RegisteredVerifierV1.policyVersion, "typedParameters": ["timeoutMs": realRegistry == nil ? 2_000 : 15_000], "expectedResult": ["status": "PASS"], "freeFormCommand": false]]],
         ]
         let authority = try JSONDecoder().decode(CandidateVerifierCloudAuthorityV1.self, from: JSONSerialization.data(withJSONObject: authorityJSON))

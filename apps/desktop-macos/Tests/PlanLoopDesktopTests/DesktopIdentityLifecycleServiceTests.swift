@@ -5658,6 +5658,7 @@ private final class MockLifecycleCandidateVerifierCloud: MockLifecycleCloud, Des
             "authorityRevision": context.authorityRevision, "canonicalRemoteIdentity": repository.normalizedRemoteIdentity!, "branch": repository.defaultBranch!,
             "baselineCommit": context.expectedHead, "jobId": context.engineeringExecutionJobId, "executionRunId": context.executionRunId,
             "writerLeaseId": context.writerLeaseId, "writerEpoch": context.writerEpoch, "writerFencingToken": context.writerFencingToken,
+            "allowedRelativePaths": ["README.md"],
             "terminalProofDigest": context.terminalProofDigest, "changedPathsDigest": context.changedPathsDigest,
             "candidateContentDigest": context.candidateContentDigest!, "contractDigest": String(repeating: "d", count: 64), "contractSchemaVersion": 1, "verificationCriteria": []]
         if integrity {

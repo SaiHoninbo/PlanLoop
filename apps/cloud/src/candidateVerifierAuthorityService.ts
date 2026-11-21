@@ -97,6 +97,7 @@ async function readTerminalAuthorityInTransaction(
       canonicalRemoteIdentity: readback.binding.canonicalRemoteIdentity, branch: readback.binding.branch,
       baselineCommit: event.lease.expectedHead.toLowerCase(), jobId: job.id, executionRunId: job.executionRunId,
       writerLeaseId: event.lease.leaseId, writerEpoch: event.lease.epoch, writerFencingToken: event.lease.fencingToken,
+      allowedRelativePaths: event.lease.allowedRelativePaths,
       terminalProofDigest: terminal.terminalProofDigest, changedPathsDigest: terminal.changedPathsDigest,
       candidateContentDigest: terminal.candidateContentDigest,
       contractDigest: readback.goalVersion.contractDigest, contractSchemaVersion,
