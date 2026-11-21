@@ -484,7 +484,10 @@ export async function executeTrustedDirectiveV2(input: ExecuteTrustedDirectiveV2
   await runtime.ingress.run(fresh.scopedBinding, fresh.executionRequest, async ({ host }) => {
     await host.start();
     if (host.currentState === "IDLE") {
-      await host.startTurn([{ type: "text", text: fresh.request.parameters.action }]);
+      const action = fresh.executionRequest.action;
+      const writePaths = JSON.stringify(fresh.executionRequest.scope);
+      const text = `${action}\n\nThe write scope for this turn is ${writePaths} (repository-relative paths).`;
+      await host.startTurn([{ type: "text", text }]);
     }
     const proof = host.currentRecoveredTerminalProof ?? await host.waitForTerminal(fresh.request.timeoutMs);
     executionProof = proof;
