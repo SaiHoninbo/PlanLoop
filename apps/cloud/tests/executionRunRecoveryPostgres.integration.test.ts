@@ -13,7 +13,9 @@ import { admitExecutionAndIssueWriterLease, readUnstartedWriterRecoveryCandidate
 import { persistEngineeringExecutionTerminalResult } from "../src/engineeringExecutionJobService.js";
 import { readMaterialAuthorization } from "../src/materialAuthorizationService.js";
 import { projectTrustedExecutionIntent } from "../src/trustedExecutionIntentProjection.js";
-import { projectUnstartedWriterRecoveryCapability } from "../src/unstartedWriterRecoveryAuthorization.js";
+import {
+  issueUnstartedWriterRecoveryAuthorization, projectUnstartedWriterRecoveryCapability, unstartedWriterRecoveryAuthorizationTarget,
+} from "../src/unstartedWriterRecoveryAuthorization.js";
 import { InMemoryProviderCandidateStore, type ValidatedCloudIdentity } from "../src/providerBinding.js";
 import { PrismaControlPlaneStore } from "../src/stores/prismaControlPlaneStore.js";
 import { PrismaDesktopConcurrencyStore } from "../src/stores/prismaDesktopConcurrencyStore.js";
@@ -513,6 +515,184 @@ describe.skipIf(!databaseUrl)("PostgreSQL recovery readback persistence", () => 
     expect((await app.inject({ method: "GET", url: reviewUrl, headers })).json()).toEqual({ review: null });
     await expect(policyStore.readWorkspaceCapabilityPolicy(scope.organizationId, scope.workspaceId)).resolves.toEqual(basePolicy);
   });
+
+
+  it.each(["unstarted", "terminal", "competing Writer"] as const)(
+    "requires the selected second-stage authorization and original Run when predecessor state is %s",
+    async (predecessorState) => {
+      const prisma = client();
+      const f = await createFixture(prisma, 180_000, true);
+      const scope = f.custodyScope;
+      const store = new PrismaWriterLeaseCustodyStore(prisma);
+      const lookup = { organizationId: scope.organizationId, workspaceId: scope.workspaceId, userId: f.identity.userId, deviceId: f.deviceId, sessionId: f.sessionId };
+      const makeRequest = (predecessorLeaseId: string, issuedAt = new Date().toISOString()) => {
+        const recovery = { jobId: f.jobId, executionRunId: f.runId, predecessorLeaseId };
+        const facts: ExecutionAdmissionObservationV1ProofPayload = {
+          organizationId: scope.organizationId, workspaceId: scope.workspaceId, sessionId: f.sessionId, deviceId: f.deviceId,
+          intentId: f.intentId, repositoryId: f.repositoryId, goalId: f.goalId, goalVersionId: f.goalVersionId,
+          repositoryBindingId: f.bindingId, branch: "main", head: f.expectedHead, statusDigest: f.statusDigest,
+          worktreeIdentity: { pathDigest: f.pathDigest, device: "1", inode: "2", locationRevision: 1 },
+          requestId: randomUUID(), nonce: randomUUID(), issuedAt,
+          unstartedRecovery: { ...recovery, companionObservationDigest: unstartedExecutionRunObservationDigestV1({ ...recovery, goalId: f.goalId, head: f.expectedHead }) },
+        };
+        return {
+          requestVersion: 1, purpose: "EXECUTION_ADMISSION", facts,
+          signature: sign(null, canonicalExecutionAdmissionObservationV1Bytes(facts), f.keys.privateKey).toString("base64url"),
+        };
+      };
+      const admit = (body: ReturnType<typeof makeRequest>, allowedSecondStageTargetDigest?: string) => admitExecutionAndIssueWriterLease({
+        prisma, writerLeaseCustody: store, organizationId: scope.organizationId, actorUserId: f.identity.userId, request: body,
+        allowedSecondStageTargetDigest,
+      });
+      const policy = new PrismaControlPlaneStore(prisma);
+      const firstAuthorization = await issueUnstartedWriterRecoveryAuthorization(prisma, {
+        organizationId: scope.organizationId, workspaceId: scope.workspaceId, sessionId: f.sessionId, deviceId: f.deviceId, userId: f.identity.userId,
+        jobId: f.jobId, executionRunId: f.runId, repositoryBindingId: f.bindingId, predecessorLeaseId: f.issuedLease.leaseId,
+        scopeApprovalId: f.scopeId, scopeDigest: f.issuedLease.scopeDigest, expectedHead: f.expectedHead,
+        allowedRelativePaths: f.issuedLease.allowedRelativePaths, expectedPolicyRevision: 0,
+        expiresAt: new Date(Date.now() + 5 * 60_000),
+      });
+      const first = await admit(makeRequest(f.issuedLease.leaseId));
+      expect(first.writerLease.leaseId).not.toBe(f.issuedLease.leaseId);
+      expect(firstAuthorization.status).toBe("ACTIVE");
+
+      const firstExpiry = Date.parse(first.writerLease.expiresAt);
+      const firstEvents = await store.listEvents(scope);
+      const firstIssue = firstEvents[2]!;
+      const currentJob = await prisma.engineeringExecutionJob.findUniqueOrThrow({ where: { id: f.jobId } });
+      const session = await prisma.controlSession.findUniqueOrThrow({ where: { id: f.sessionId } });
+      const { targetDigest } = unstartedWriterRecoveryAuthorizationTarget(
+        currentJob, session, f.identity.userId, first.writerLease.leaseId, firstIssue.admission!, 0, 2,
+      );
+
+      if (predecessorState === "terminal") {
+        await recordWriterLeaseTerminal(store, {
+          ...scope, leaseId: first.writerLease.leaseId, expectedEpoch: first.writerLease.epoch,
+          expectedFencingToken: first.writerLease.fencingToken, expectedLeaseDigest: computeWriterLeaseDigest(first.writerLease),
+          executionStatus: "completed", canonicalHead: f.expectedHead, terminalProofDigest: "f".repeat(64),
+          changedPathsDigest: computePayloadDigest({ changedPaths: [...first.writerLease.allowedRelativePaths] }),
+          candidateContentDigest: "a".repeat(64), testSummary: null, buildSummary: null,
+        });
+      } else if (predecessorState === "competing Writer") {
+        // A separate binding in the workspace can hold a lease even without an EngineeringExecutionJob.
+        const competingBinding = { ...scope, repositoryBindingId: randomUUID() };
+        await store.withScopeLock(competingBinding, locked => issueWriterLeaseWithinLockedTransaction(locked, {
+          ...competingBinding, actorUserId: f.identity.userId, deviceId: f.deviceId,
+          expectedHead: f.expectedHead, allowedRelativePaths: first.writerLease.allowedRelativePaths,
+          scopeApprovalId: f.scopeId, scopeDigest: first.scopeDigest, requestId: randomUUID(), requestDigest: "c".repeat(64),
+          sessionId: f.sessionId, leaseTtlMs: 15 * 60_000,
+        }));
+      }
+
+      const app = buildCloudApp({
+        nativeHumanAuth: createNativeApiTestRuntime(f.identity.organizationId, { userId: f.identity.userId, membershipId: f.identity.membershipId }),
+        providerStore: new InMemoryProviderCandidateStore([]), deviceStore: new PrismaDeviceStore(prisma),
+        controlPlaneStore: policy, goalBindingPrisma: prisma, engineeringIntentPrisma: prisma, writerLeaseCustody: store,
+        secondStageWriterRecoveryTargetDigest: targetDigest,
+        resolveMembership: async (identity, workspaceId) => ({
+          membershipActive: identity.organizationId === scope.organizationId && workspaceId === scope.workspaceId,
+          userId: f.identity.userId, membershipId: f.identity.membershipId, role: "workspace_owner",
+        }),
+      });
+      onTestFinished(() => app.close());
+      const token = await issueNativeApiTestBearer(scope.organizationId, f.identity.userId, { membershipId: f.identity.membershipId });
+      const headers = { authorization: `Bearer ${token}` };
+      const reviewUrl = `/v1/admin/sessions/${f.sessionId}/unstarted-writer-recovery?workspaceId=${scope.workspaceId}&deviceId=${f.deviceId}`;
+      const authorizeUrl = `/v1/engineering-execution-jobs/${f.jobId}/unstarted-writer-recovery-authorization`;
+      const owner = { ...lookup, jobId: f.jobId, executionRunId: f.runId, repositoryBindingId: f.bindingId,
+        predecessorLeaseId: first.writerLease.leaseId, scopeApprovalId: f.scopeId, scopeDigest: first.scopeDigest,
+        expectedHead: f.expectedHead, allowedRelativePaths: first.writerLease.allowedRelativePaths, expectedPolicyRevision: 0,
+        recoveryStage: 2 as const, expiresAt: new Date(firstExpiry + 4 * 60_000),
+      };
+      const review = () => app.inject({ method: "GET", url: reviewUrl, headers });
+      expect((await review()).json()).toEqual({ review: null });
+
+      const clock = vi.spyOn(Date, "now").mockReturnValue(firstExpiry);
+      try {
+        const secondRequest = makeRequest(first.writerLease.leaseId, new Date(firstExpiry).toISOString());
+        await expect(admit(secondRequest)).rejects.toMatchObject({ code: "RECOVERY_WRITER_LEASE_ALREADY_REPLACED" });
+        await expect(issueUnstartedWriterRecoveryAuthorization(prisma, owner, "d".repeat(64)))
+          .rejects.toMatchObject({ code: "RECOVERY_AUTHORIZATION_SCOPE_MISMATCH" });
+        if (predecessorState !== "unstarted") {
+          expect((await review()).json()).toEqual({ review: null });
+          await expect(issueUnstartedWriterRecoveryAuthorization(prisma, owner, targetDigest))
+            .rejects.toMatchObject({ code: "RECOVERY_AUTHORIZATION_SCOPE_MISMATCH" });
+          await expect(admit(secondRequest, targetDigest)).rejects.toMatchObject({ code: "SECOND_STAGE_WRITER_RECOVERY_NOT_ELIGIBLE" });
+          return;
+        }
+
+        const preview = await review();
+        expect(preview.statusCode, preview.body).toBe(200);
+        const approval = preview.json().review.approval;
+        expect(approval).toMatchObject({ recoveryStage: 2, executionRunId: f.runId,
+          predecessorLeaseId: first.writerLease.leaseId, expectedHead: f.expectedHead,
+          allowedRelativePaths: first.writerLease.allowedRelativePaths });
+        await expect(admit(secondRequest, targetDigest)).rejects.toMatchObject({ code: "RECOVERY_AUTHORIZATION_NOT_ACTIVE" });
+        const approve = (payload: object) => app.inject({ method: "POST", url: authorizeUrl, headers, payload });
+        const secondPayload = { ...approval, expiresAt: owner.expiresAt.toISOString() };
+        expect((await approve({ ...secondPayload, recoveryStage: 1 })).json()).toEqual({ error: "RECOVERY_AUTHORIZATION_SCOPE_MISMATCH" });
+        expect((await approve({ ...secondPayload, allowedRelativePaths: ["other.ts"] })).json()).toEqual({ error: "RECOVERY_AUTHORIZATION_SCOPE_MISMATCH" });
+        const approved = await approve(secondPayload);
+        expect(approved.statusCode, approved.body).toBe(200);
+        const approvedGrant = approved.json();
+        expect(approvedGrant).toMatchObject({ operation: "WRITER_RECOVERY_STAGE_2", status: "ACTIVE",
+          replayPolicy: "SINGLE_USE", expiresAt: owner.expiresAt.toISOString() });
+        expect(approvedGrant.approvalRef).not.toBe(firstAuthorization.approvalRef);
+
+        await expect(admit(makeRequest(first.writerLease.leaseId, new Date(firstExpiry - 1).toISOString()), targetDigest))
+          .rejects.toMatchObject({ code: "SECOND_STAGE_WRITER_OBSERVATION_STALE" });
+        const [second, identical] = await Promise.all([
+          admit(secondRequest, targetDigest),
+          admit(secondRequest, targetDigest),
+        ]);
+        expect([second.reused, identical.reused].sort()).toEqual([false, true]);
+        expect(second.writerLease).toEqual(identical.writerLease);
+        expect(second.executionRunId).toBe(f.runId);
+        expect(second.writerLease.leaseId).not.toBe(first.writerLease.leaseId);
+        expect(second.writerLease.epoch).toBeGreaterThan(first.writerLease.epoch);
+        expect(second.writerLease.fencingToken).toBeGreaterThan(first.writerLease.fencingToken);
+        expect(second.writerLease.allowedRelativePaths).toEqual(first.writerLease.allowedRelativePaths);
+        expect(second.writerLease.expiresAt).toBe(owner.expiresAt.toISOString());
+        const events = await store.listEvents(scope);
+        expect(events.slice(0, 3)).toEqual(firstEvents);
+        expect(events.slice(3).map(event => event.action)).toEqual(["WRITER_LEASE_FENCED", "WRITER_LEASE_ISSUED"]);
+        expect(events[3]!.lease.leaseId).toBe(first.writerLease.leaseId);
+        expect(events[4]!.replacement).toMatchObject({ recoveryStage: 2, predecessorLeaseId: first.writerLease.leaseId,
+          authorizationRef: approvedGrant.approvalRef });
+        await expect(readMaterialAuthorization(prisma, scope.organizationId, firstAuthorization.approvalRef))
+          .resolves.toMatchObject({ status: "CONSUMED", operation: "NEW_CAPABILITY_AUTHORITY" });
+        await expect(readMaterialAuthorization(prisma, scope.organizationId, approvedGrant.approvalRef))
+          .resolves.toMatchObject({ status: "CONSUMED", consumptionRef: secondRequest.facts.requestId });
+        const readIntent = (requestId: string, requestedPaths = [...first.writerLease.allowedRelativePaths]) =>
+          app.inject({ method: "POST", url: `/v1/execution-admissions/${requestId}/trusted-intent`, headers, payload: { requestedPaths } });
+        const liveIntent = await readIntent(secondRequest.facts.requestId);
+        expect(liveIntent.statusCode, liveIntent.body).toBe(200);
+        expect(liveIntent.json().directiveIntent).toMatchObject({
+          executionRunId: f.runId, writerLeaseId: second.writerLease.leaseId, expectedHead: f.expectedHead,
+          requestedPaths: first.writerLease.allowedRelativePaths,
+        });
+        expect((await readIntent(secondRequest.facts.requestId, ["other.ts"])).statusCode).toBe(409);
+        expect((await readIntent(firstIssue.admission!.requestId)).statusCode).toBe(403);
+        const workspaceSnapshot = await policy.readCapabilityPolicyV2ForSession(f.sessionId, firstExpiry);
+        expect(hasEffectiveCapabilityV2(workspaceSnapshot, "LOCAL_SOURCE_WRITE", firstExpiry)).toBe(false);
+        const runSnapshot = await projectUnstartedWriterRecoveryCapability(prisma, events[4]!, workspaceSnapshot, firstExpiry);
+        expect(hasEffectiveCapabilityV2(runSnapshot, "LOCAL_SOURCE_WRITE", firstExpiry)).toBe(true);
+        await expect(policy.readWorkspaceCapabilityPolicy(scope.organizationId, scope.workspaceId)).resolves.toMatchObject({ revision: 0, overrides: [] });
+
+        const secondExpiry = Date.parse(second.writerLease.expiresAt);
+        clock.mockReturnValue(secondExpiry);
+        const expiredIntent = await readIntent(secondRequest.facts.requestId);
+        expect(expiredIntent.statusCode).toBe(403);
+        expect(expiredIntent.json()).toEqual({ error: "RECOVERY_AUTHORIZATION_NOT_ACTIVE" });
+        await expect(admit(makeRequest(second.writerLease.leaseId, new Date(secondExpiry).toISOString()), targetDigest))
+          .rejects.toMatchObject({ code: "RECOVERY_WRITER_LEASE_ALREADY_REPLACED" });
+        expect(await store.listEvents(scope)).toEqual(events);
+        expect((await review()).json()).toEqual({ review: null });
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
 
   it("uses persisted Prisma rows and audit custody across client restart, rejecting drift and duplicate authority", async () => {
     const writer = client();

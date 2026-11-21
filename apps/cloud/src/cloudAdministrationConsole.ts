@@ -135,6 +135,7 @@ const SCRIPT = String.raw`
       if (workspaceId !== state.current) return;
       const approval = review.approval;
       const details = [
+        ...(review.recoveryStage === 2 ? ["Second-stage Writer recovery", "Expired lease " + approval.predecessorLeaseId] : []),
         "Work " + review.intentId,
         "Repository " + session.repositoryName,
         "Run " + approval.executionRunId,

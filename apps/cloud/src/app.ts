@@ -492,6 +492,7 @@ const unstartedWriterRecoveryAuthorizationSchema = z.object({
   expectedHead: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/),
   allowedRelativePaths: z.array(z.string().min(1).max(512)).min(1).max(MAX_REQUESTED_PATHS),
   expectedPolicyRevision: z.number().int().min(0),
+  recoveryStage: z.union([z.literal(1), z.literal(2)]).optional(),
   expiresAt: z.string().datetime({ offset: true }).transform(value => new Date(value)),
 }).strict();
 const executionRunRecoveryQuerySchema = z.object({ workspaceId: uuid, sessionId: uuid, executionRunId: uuid }).strict();
@@ -782,6 +783,8 @@ export interface CloudAppDependencies {
   onMembershipResolutionRejected?: (diagnostic: MembershipResolutionDiagnostic) => void;
   readiness?: () => Promise<void>;
   writerLeaseCustody?: WriterLeaseCustodyStore;
+  /** Selects the exact candidate in the second-stage recovery contract. Absent by default. */
+  secondStageWriterRecoveryTargetDigest?: string;
   /** Server-owned provider verifier. Absence fails closed; no provider credentials are accepted by this API. */
   externalDurableEscrowProviderVerifier?: ExternalDurableEscrowProviderVerifier;
   managedTransportBootstrap?: ManagedTransportBootstrapRuntime;
@@ -2813,6 +2816,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       const review = await reviewUnstartedWriterRecoveryAuthorization(
         dependencies.goalBindingPrisma, dependencies.writerLeaseCustody,
         { organizationId: identity.organizationId, workspaceId, sessionId, deviceId, userId: membership.userId },
+        Date.now(), dependencies.secondStageWriterRecoveryTargetDigest,
       );
       return reply.send({ review });
     } catch (error) {
@@ -2834,7 +2838,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       }
       const grant = await issueUnstartedWriterRecoveryAuthorization(dependencies.goalBindingPrisma, {
         ...body, jobId, organizationId: identity.organizationId, userId: membership.userId,
-      });
+      }, dependencies.secondStageWriterRecoveryTargetDigest);
       return reply.send(grant);
     } catch (error) {
       const domain = asCloudError(error, "RECOVERY_AUTHORIZATION_REJECTED", 400);
@@ -2862,6 +2866,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         organizationId: identity.organizationId,
         actorUserId: membership.userId,
         request: signedRequest,
+        allowedSecondStageTargetDigest: dependencies.secondStageWriterRecoveryTargetDigest,
       });
       return reply.code(result.reused ? 200 : 201).send({
         contractVersion: 1,
@@ -2908,6 +2913,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         job = await readUnstartedWriterRecoveryCandidate(
           dependencies.engineeringIntentPrisma, dependencies.writerLeaseCustody,
           { organizationId: identity.organizationId, workspaceId: body.workspaceId, sessionId: body.sessionId, deviceId: body.deviceId, userId: membership.userId },
+          Date.now(), dependencies.secondStageWriterRecoveryTargetDigest,
         );
       }
       if (!job && membership.userId && dependencies.goalBindingPrisma && dependencies.writerLeaseCustody) {

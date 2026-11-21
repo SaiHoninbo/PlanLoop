@@ -16,7 +16,8 @@ import {
 import { CloudDomainError } from "./errors.js";
 import { consumeMaterialAuthorization } from "./materialAuthorizationService.js";
 import {
-  lockRecoveryWorkspacePolicy, MIN_RECOVERY_LEASE_WINDOW_MS, readActiveUnstartedWriterRecoveryAuthorization,
+  isSecondStageWriterRecoveryEligible, lockRecoveryWorkspacePolicy, MIN_RECOVERY_LEASE_WINDOW_MS,
+  readActiveUnstartedWriterRecoveryAuthorization,
   readRecoveryWorkspacePolicyRevision, readUnstartedWriterRecoveryTarget, unstartedWriterRecoveryAuthorizationTarget,
 } from "./unstartedWriterRecoveryAuthorization.js";
 import { assertEngineeringExecutionJobAdmissionEligible, bindEngineeringExecutionJobToAdmission } from "./engineeringExecutionJobService.js";
@@ -61,6 +62,7 @@ export interface AdmitExecutionInput {
   organizationId: string;
   actorUserId: string;
   request: unknown;
+  allowedSecondStageTargetDigest?: string | null;
   now?: number;
 }
 
@@ -163,6 +165,7 @@ async function replaceUnstartedWriterLease(
   actorUserId: string,
   membershipId: string,
   now: number,
+  allowedSecondStageTargetDigest?: string | null,
 ): Promise<ExecutionAdmissionResult> {
   const { facts } = request;
   const proof = facts.unstartedRecovery;
@@ -181,31 +184,33 @@ async function replaceUnstartedWriterLease(
   }
 
   const events = await ledger.listEvents(scope);
-  const prior = events.find(event => event.replacement?.jobId === job.id);
-  if (prior) {
-    if (prior.admission?.requestId === facts.requestId && prior.admission.requestDigest === requestDigest
-      && prior.actorUserId === actorUserId && prior.replacement?.predecessorLeaseId === proof.predecessorLeaseId
-      && prior.lease.leaseId === job.writerLeaseId) {
-      return {
-        requestId: facts.requestId, executionRunId: proof.executionRunId, executionJobId: job.id,
-        writerLease: prior.lease, scopeApprovalId: prior.admission.scopeApprovalId, scopeDigest: prior.admission.scopeDigest, reused: true,
-      };
-    }
-    fail("RECOVERY_WRITER_LEASE_ALREADY_REPLACED", "this Job already received its one replacement Writer lease");
+  const replacements = events.filter(event => event.replacement?.jobId === job.id);
+  const prior = replacements.at(-1);
+  if (prior?.admission?.requestId === facts.requestId && prior.admission.requestDigest === requestDigest
+    && prior.actorUserId === actorUserId && prior.replacement?.predecessorLeaseId === proof.predecessorLeaseId
+    && prior.lease.leaseId === job.writerLeaseId) {
+    return {
+      requestId: facts.requestId, executionRunId: proof.executionRunId, executionJobId: job.id,
+      writerLease: prior.lease, scopeApprovalId: prior.admission.scopeApprovalId, scopeDigest: prior.admission.scopeDigest, reused: true,
+    };
   }
-  if (job.writerLeaseId !== proof.predecessorLeaseId) fail("RECOVERY_JOB_BINDING_MISMATCH", "the original Writer lease does not match the Job");
+  if (replacements.length > 1 || (prior && (!allowedSecondStageTargetDigest || prior.lease.leaseId !== proof.predecessorLeaseId))) {
+    fail("RECOVERY_WRITER_LEASE_ALREADY_REPLACED", "the Job has no remaining recovery stage for this predecessor");
+  }
+  const recoveryStage = prior ? 2 : 1;
+  if (job.writerLeaseId !== proof.predecessorLeaseId) fail("RECOVERY_JOB_BINDING_MISMATCH", "the predecessor Writer lease does not match the Job");
 
   const oldIssue = events.find(event => event.action === "WRITER_LEASE_ISSUED" && event.lease.leaseId === proof.predecessorLeaseId);
   const original = oldIssue?.admission;
   const oldLease = oldIssue?.lease;
-  if (!oldIssue || !oldLease || !original || oldIssue.replacement || oldIssue.actorUserId !== actorUserId
+  if (!oldIssue || !oldLease || !original || oldIssue.actorUserId !== actorUserId
     || original.sessionId !== facts.sessionId || original.requestId !== job.repositoryObservationId
     || original.requestDigest !== job.repositoryObservationDigest || facts.requestId === original.requestId
     || oldLease.executionRunId !== proof.executionRunId || oldLease.ownerId !== facts.deviceId
     || oldLease.expectedHead !== facts.head || Date.parse(oldLease.expiresAt) > now
-    || events.some(event => event !== oldIssue
-      && (event.lease.executionRunId === proof.executionRunId || event.lease.leaseId === proof.predecessorLeaseId)
-      && (event.action !== "WRITER_LEASE_FENCED" || event.lease.leaseId !== proof.predecessorLeaseId))) {
+    || (recoveryStage === 1 && (oldIssue.replacement || events.some(event => event !== oldIssue
+      && event.lease.executionRunId === proof.executionRunId
+      && (event.action !== "WRITER_LEASE_FENCED" || event.lease.leaseId !== proof.predecessorLeaseId))))) {
     fail("RECOVERY_PREDECESSOR_NOT_UNSTARTED", "the predecessor must be expired with no renewal, terminal work, or prior replacement");
   }
 
@@ -262,13 +267,21 @@ async function replaceUnstartedWriterLease(
   if (policyRevision === null) {
     fail("RECOVERY_PREDECESSOR_DISPATCH_UNPROVEN", "the workspace policy cannot prove source mutation was denied for the predecessor");
   }
-  const { prefix, ...grantExpectation } = unstartedWriterRecoveryAuthorizationTarget(
-    job, session, actorUserId, oldLease.leaseId, original, policyRevision,
+  const target = unstartedWriterRecoveryAuthorizationTarget(
+    job, session, actorUserId, oldLease.leaseId, original, policyRevision, recoveryStage,
   );
-  const grant = await readActiveUnstartedWriterRecoveryAuthorization(tx, { prefix, ...grantExpectation }, now);
+  if (recoveryStage === 2 && !await isSecondStageWriterRecoveryEligible(tx, {
+    job, session, actorUserId, issue: oldIssue, events, policyRevision, target,
+    allowedTargetDigest: allowedSecondStageTargetDigest, now,
+  })) fail("SECOND_STAGE_WRITER_RECOVERY_NOT_ELIGIBLE", "the selected unstarted Run is no longer eligible for a second recovery stage", 409);
+
+  const grant = await readActiveUnstartedWriterRecoveryAuthorization(tx, target, now);
   const leaseTtlMs = grant?.expiresAt ? Date.parse(grant.expiresAt) - now : 0;
   if (!grant || leaseTtlMs < MIN_RECOVERY_LEASE_WINDOW_MS) {
     fail("RECOVERY_AUTHORIZATION_NOT_ACTIVE", "an exact, unexpired owner authorization is required for Writer recovery", 403);
+  }
+  if (recoveryStage === 2 && Date.parse(facts.issuedAt) < Date.parse(grant.approvedAt)) {
+    fail("SECOND_STAGE_WRITER_OBSERVATION_STALE", "the second stage requires a new device-signed Companion observation", 403);
   }
 
   const custody = await readWriterLeaseCustody(ledger, scope, now);
@@ -283,7 +296,7 @@ async function replaceUnstartedWriterLease(
   }
   await consumeAdmissionObservation(tx, request, now);
   await consumeMaterialAuthorization(tx, {
-    ...grantExpectation, planDigest: null, approvalRef: grant.approvalRef, actorUserId,
+    ...target, planDigest: null, approvalRef: grant.approvalRef, actorUserId,
     consumedBy: facts.deviceId, consumptionRef: facts.requestId, consumedAt: new Date(now),
   });
   const fence = custody.resolutionStatus === "FENCED" ? custody.recovery : (await recoverOrphanedWriterWithinLockedTransaction(ledger, {
@@ -293,11 +306,15 @@ async function replaceUnstartedWriterLease(
     fencedWorktreeDigests: [], overlappingPaths: [],
   })).recovery;
   if (!fence) fail("RECOVERY_PREDECESSOR_FENCE_REQUIRED", "a durable fence is required before replacing the predecessor");
+  const replacement = {
+    jobId: job.id, predecessorLeaseId: oldLease.leaseId, fenceRecoveryId: fence.recoveryId,
+    companionObservationDigest: proof.companionObservationDigest,
+  };
   const issued = await issueWriterLeaseWithinLockedTransaction(ledger, {
     ...scope, actorUserId, deviceId: facts.deviceId, executionRunId: proof.executionRunId, expectedHead: facts.head,
     allowedRelativePaths: approval.allowedRelativePaths, scopeApprovalId: approval.id, scopeDigest: approval.scopeDigest,
     requestId: facts.requestId, requestDigest, sessionId: facts.sessionId, now, leaseTtlMs,
-    replacement: { jobId: job.id, predecessorLeaseId: oldLease.leaseId, fenceRecoveryId: fence.recoveryId, companionObservationDigest: proof.companionObservationDigest },
+    replacement: recoveryStage === 2 ? { ...replacement, recoveryStage: 2, authorizationRef: grant.approvalRef } : replacement,
   });
   if (issued.reused) fail("RECOVERY_ADMISSION_REQUEST_CONFLICT", "the replacement request identity was already used");
   const updated = await tx.engineeringExecutionJob.updateMany({
@@ -317,8 +334,9 @@ export async function readUnstartedWriterRecoveryCandidate(
   ledger: WriterLeaseLedgerStore,
   input: { organizationId: string; workspaceId: string; sessionId: string; deviceId: string; userId: string },
   now = Date.now(),
+  allowedSecondStageTargetDigest?: string | null,
 ) {
-  const candidate = await readUnstartedWriterRecoveryTarget(prisma, ledger, input, now);
+  const candidate = await readUnstartedWriterRecoveryTarget(prisma, ledger, input, now, allowedSecondStageTargetDigest);
   if (!candidate) return null;
   const grant = await readActiveUnstartedWriterRecoveryAuthorization(prisma, candidate.target, now);
   if (!grant?.expiresAt || Date.parse(grant.expiresAt) - now < MIN_RECOVERY_LEASE_WINDOW_MS) return null;
@@ -408,7 +426,10 @@ export async function admitExecutionAndIssueWriterLease(input: AdmitExecutionInp
         now,
       });
       if (facts.unstartedRecovery) {
-        return replaceUnstartedWriterLease(rawTx, ledger, request, requestDigest, input.actorUserId, membership.id, input.now ?? Date.now());
+        return replaceUnstartedWriterLease(
+          rawTx, ledger, request, requestDigest, input.actorUserId, membership.id, input.now ?? Date.now(),
+          input.allowedSecondStageTargetDigest,
+        );
       }
 
       const rootJobRequestedPaths = await assertEngineeringExecutionJobAdmissionEligible(tx, {
