@@ -385,16 +385,39 @@ final class PlanLoopRuntimeService: ObservableObject {
         return readback
     }
 
+    func readUnstartedWriterProof(
+        job: EngineeringExecutionJobClaim,
+        observation: EngineeringRepositoryObservation,
+    ) async throws -> DesktopUnstartedWriterRecoveryProof {
+        struct Readback: Decodable, Sendable { let companionObservationDigest: String }
+        guard job.isUnstartedRecoveryCandidate, let runId = job.executionRunId, let leaseId = job.unstartedRecoveryLeaseId,
+              let head = observation.currentHead else { throw DesktopCodexGoalAdoptionError.invalidReadback }
+        let readback: Readback = try await runCodexGoalCommand(
+            "--observe-unstarted-run",
+            input: ["jobId": job.jobId, "executionRunId": runId, "predecessorLeaseId": leaseId, "goalId": job.goalId, "head": head],
+            canonicalRepositoryPath: observation.root.path,
+        )
+        guard readback.companionObservationDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil else {
+            throw DesktopCodexGoalAdoptionError.invalidReadback
+        }
+        return DesktopUnstartedWriterRecoveryProof(
+            jobId: job.jobId, executionRunId: runId, predecessorLeaseId: leaseId,
+            companionObservationDigest: readback.companionObservationDigest,
+        )
+    }
+
     private func runCodexGoalCommand<Input: Encodable, Result: Decodable & Sendable>(
         _ mode: String,
         input: Input,
+        canonicalRepositoryPath: String? = nil,
     ) async throws -> Result {
         guard let paths = locator.companionLaunchPaths else { throw DesktopCodexGoalAdoptionError.runtimeUnavailable }
         let directories = try prepareCompanionDirectories()
         return try await DesktopCodexGoalAdoptionCommand.run(
             node: paths.node, entrypointPath: paths.entrypoint, mode: mode, workingDirectory: directories.workspace,
             environment: Self.companionChildEnvironment(
-                codexHomeDirectory: directories.codexHomePath, isolatedWorkspaceRoot: directories.workspacePath, runtimeDirectory: paths.runtime,
+                codexHomeDirectory: directories.codexHomePath, canonicalRepositoryPath: canonicalRepositoryPath,
+                isolatedWorkspaceRoot: directories.workspacePath, runtimeDirectory: paths.runtime,
             ),
             input: JSONEncoder().encode(input),
         )

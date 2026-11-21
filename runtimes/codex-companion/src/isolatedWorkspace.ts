@@ -50,6 +50,13 @@ export interface GitCommandRunner {
   (args: readonly string[], cwd?: string): Promise<{ stdout: string; stderr: string }>;
 }
 
+export function managedRunWorktreeBranch(executionRunId: string): string {
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/u.test(executionRunId) || executionRunId.includes("..") || executionRunId.endsWith(".")) {
+    throw new Error("MANAGED_RUN_BRANCH_INVALID");
+  }
+  return `codex/planloop-run-${executionRunId}`;
+}
+
 function parseStatusPaths(status: string): readonly string[] {
   const paths: string[] = [];
   for (const line of status.split("\n")) {

@@ -7,7 +7,7 @@ import {
   type CandidateBytesSnapshotV1,
 } from "./candidateBytesSnapshotV1.js";
 import { createExecutionBinding, type AuthorityLeaseSnapshot, type CodexExecutionBinding, type CodexExecutionBindingInput, type RepositoryReadback } from "./executionBinding.js";
-import type { ChangedPathSnapshot, IsolatedWorkspace, IsolatedWorkspaceProvider } from "./isolatedWorkspace.js";
+import { managedRunWorktreeBranch, type ChangedPathSnapshot, type IsolatedWorkspace, type IsolatedWorkspaceProvider } from "./isolatedWorkspace.js";
 import {
   executionRunRecoveryIdentityMatchesV1,
   type ExecutionRunRecoveryIdentityV1,
@@ -74,7 +74,7 @@ export interface ManagedExecutionAuthorityReadback {
  * implement this port, while tests may provide a deterministic readback stub.
  */
 export interface ManagedExecutionAuthorityPort {
-  read(binding: CodexExecutionBinding, workspace: IsolatedWorkspace, expectedBranch: string): Promise<ManagedExecutionAuthorityReadback>;
+  read(binding: CodexExecutionBinding, workspace: IsolatedWorkspace, expectedBranch: string, expectedWorktreeBranch?: string): Promise<ManagedExecutionAuthorityReadback>;
 }
 
 /**
@@ -131,7 +131,10 @@ function assertRunBinding(input: ManagedExecutionRunBinding): void {
   nonEmpty(input.expectedBranch, "expectedBranch");
   if (input.engineeringExecutionJobId !== undefined) nonEmpty(input.engineeringExecutionJobId, "engineeringExecutionJobId");
   if (input.branchRef !== undefined) nonEmpty(input.branchRef, "branchRef");
-  if (input.branchRef !== undefined && input.branchRef !== input.expectedBranch) throw new Error("MANAGED_BINDING_MISMATCH: Goal branchRef must match the admitted worktree branch.");
+  if (input.branchRef !== undefined && input.branchRef !== input.expectedBranch
+    && input.branchRef !== managedRunWorktreeBranch(input.execution.executionRunId)) {
+    throw new Error("MANAGED_BINDING_MISMATCH: Goal branchRef must match the admitted worktree branch.");
+  }
   if (!input.execution || typeof input.execution !== "object") throw new Error("MANAGED_BINDING_REQUIRED: execution binding is missing.");
   if (input.execution.goalVersionId !== input.goalVersionId) throw new Error("MANAGED_BINDING_MISMATCH: Goal identity does not match the execution binding.");
   if (input.execution.repositoryBindingId !== input.repositoryBindingId) throw new Error("MANAGED_BINDING_MISMATCH: repository identity does not match the execution binding.");
@@ -364,7 +367,7 @@ export class ManagedExecutionWorkspaceLifecycle {
       }
 
       const binding = createExecutionBinding(bindingInput.execution);
-      const authorityReadback = await this.options.authority.read(binding, workspace, bindingInput.expectedBranch);
+      const authorityReadback = await this.options.authority.read(binding, workspace, bindingInput.expectedBranch, bindingInput.branchRef);
       assertAuthorityReadback(authorityReadback, binding, workspace, bindingInput.expectedBranch);
 
       if (recoveryStore && recoveryIdentity) {

@@ -99,7 +99,7 @@ async function observeBundledCodexGoal(runtime: string, objective: string, cloud
 }
 
 describe.skipIf(!databaseUrl)("first work through the Cloud API and PostgreSQL", () => {
-  it(`issues the first Writer lease only after exact scope approval and replays the same lease${bundledRuntime ? " using bundled Codex" : ""}`, async () => {
+  it(`issues the first Writer lease only after exact scope and workspace approval, then replays the same lease${bundledRuntime ? " using bundled Codex" : ""}`, async () => {
     const prisma = await freshPrismaTestDatabase(databaseUrl!);
     const identity = await createPrismaFixture(prisma);
     const { organizationId, workspaceId, userId, membershipId } = identity;
@@ -353,6 +353,21 @@ describe.skipIf(!databaseUrl)("first work through the Cloud API and PostgreSQL",
       expect(replayedApproval).toEqual(approval);
       expect(approval).toMatchObject({ allowedRelativePaths: approvedPaths });
       await expect(prisma.executionScopeApprovalVersion.count({ where: { repositoryBindingId: adopted.goalRepoBindingId } })).resolves.toBe(1);
+      await expect(post("/v1/execution-admissions", request, 403))
+        .resolves.toEqual({ error: "EXECUTION_SOURCE_WRITE_NOT_ALLOWED" });
+      await expect(prisma.engineeringExecutionJob.findUniqueOrThrow({ where: { id: claim.job.jobId } }))
+        .resolves.toMatchObject({ status: "CLAIMED", executionRunId: null, writerLeaseId: null });
+      await expect(prisma.authoritySnapshotNonce.count({ where: { requestId: facts.requestId } })).resolves.toBe(0);
+      await expect(prisma.auditEvent.count({
+        where: { organizationId, resourceType: "WRITER_LEASE", resourceId: adopted.goalRepoBindingId, action: "WRITER_LEASE_ISSUED" },
+      })).resolves.toBe(0);
+      await expect(post(`/v1/workspaces/${workspaceId}/capability-policy`, {
+        organizationId, expectedRevision: 1,
+        overrides: [
+          { capabilityId: "LOCAL_REPO_READONLY", effect: "ALLOW" },
+          { capabilityId: "LOCAL_SOURCE_WRITE", effect: "ALLOW" },
+        ],
+      }, 200, "PUT")).resolves.toMatchObject({ revision: 2 });
       const execution = await post<{ executionRunId: string; scopeApprovalId: string; writerLease: { leaseId: string } }>("/v1/execution-admissions", request);
       expect(execution).toMatchObject({ engineeringExecutionJobId: claim.job.jobId, scopeApprovalId: approval.id, scopeDigest: approval.scopeDigest,
         writerLease: { ownerId: deviceId, repositoryBindingId: adopted.goalRepoBindingId, allowedRelativePaths: approvedPaths, expectedHead: facts.head, epoch: 1, fencingToken: 1 },

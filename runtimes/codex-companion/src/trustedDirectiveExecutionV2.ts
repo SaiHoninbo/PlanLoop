@@ -24,6 +24,7 @@ import {
 } from "@planloop/shared-contracts";
 import type { ManagedSourceMutationRuntime } from "./managedCompanionRuntime.js";
 import type { ManagedExecutionRunBinding } from "./managedExecutionWorkspace.js";
+import { managedRunWorktreeBranch } from "./isolatedWorkspace.js";
 import type { TurnTerminalProof } from "./codexExecutionHost.js";
 import type { CandidateBytesSnapshotV1 } from "./candidateBytesSnapshotV1.js";
 import type { CandidateBytesSinkReceiptV1 } from "./candidateBytesEscrowSinkV1.js";
@@ -420,7 +421,7 @@ function prepareTrustedDirectiveV2(input: ExecuteTrustedDirectiveV2Input): Prepa
   if (binding.engineeringExecutionJobId !== admission.engineeringExecutionJobId
     || binding.goalVersionId !== admission.goalVersionId
     || binding.repositoryBindingId !== admission.repositoryBindingId
-    || binding.expectedBranch !== binding.branchRef
+    || (binding.expectedBranch !== binding.branchRef && binding.branchRef !== managedRunWorktreeBranch(lease.executionRunId))
     || binding.execution.expectedHead !== lease.expectedHead
     || binding.execution.executionRunId !== lease.executionRunId
     || binding.execution.leaseId !== lease.leaseId

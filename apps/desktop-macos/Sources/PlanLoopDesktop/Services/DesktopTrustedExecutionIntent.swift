@@ -155,8 +155,7 @@ enum DesktopAutomaticExecutionDispatchPolicy {
         intentId: String,
     ) -> Bool {
         UUID(uuidString: job.jobId) != nil
-            && job.status == "CLAIMED"
-            && job.executionRunId == nil
+            && (job.isInitialClaim || job.isUnstartedRecoveryCandidate)
             && authority.deviceStatus == "ACTIVE"
             && authority.sessionStatus == "ACTIVE"
             && authority.projectRef == intentId

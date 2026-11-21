@@ -147,6 +147,7 @@ struct EngineeringWorkStatusV2Context: Equatable, Sendable {
     let goalVersionId: String
     let goalRepoBindingId: String
     let worktreeIdentity: WorktreeIdentityProjection
+    var unstartedRecovery: DesktopUnstartedWriterRecoveryProof? = nil
 
     init?(
         repositoryId: String?,

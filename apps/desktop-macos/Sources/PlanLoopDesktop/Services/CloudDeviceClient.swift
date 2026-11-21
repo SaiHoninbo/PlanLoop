@@ -47,6 +47,7 @@ struct ExecutionAdmissionObservationV1Facts: Encodable, Equatable, Sendable {
     let requestId: String
     let nonce: String
     let issuedAt: String
+    var unstartedRecovery: DesktopUnstartedWriterRecoveryProof? = nil
 }
 
 struct ExecutionAdmissionObservationV1Request: Encodable, Equatable, Sendable {
@@ -1819,6 +1820,7 @@ private struct EngineeringExecutionJobClaimBody: Encodable {
     let workspaceId: String
     let sessionId: String
     let deviceId: String
+    let includeUnstartedRecovery: Bool?
 }
 
 private struct EngineeringExecutionJobClaimEnvelope: Decodable {
@@ -2315,6 +2317,19 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
         sessionId: String,
         deviceId: String,
     ) async throws -> EngineeringExecutionJobClaim? {
+        try await claimEngineeringExecutionJob(
+            accessToken: accessToken, workspaceId: workspaceId, sessionId: sessionId, deviceId: deviceId,
+            includeUnstartedRecovery: false,
+        )
+    }
+
+    func claimEngineeringExecutionJob(
+        accessToken: String,
+        workspaceId: String,
+        sessionId: String,
+        deviceId: String,
+        includeUnstartedRecovery: Bool,
+    ) async throws -> EngineeringExecutionJobClaim? {
         guard UUID(uuidString: workspaceId) != nil,
               UUID(uuidString: sessionId) != nil,
               UUID(uuidString: deviceId) != nil,
@@ -2330,6 +2345,7 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
             workspaceId: workspaceId,
             sessionId: sessionId,
             deviceId: deviceId,
+            includeUnstartedRecovery: includeUnstartedRecovery ? true : nil,
         ))
         let response: EngineeringExecutionJobClaimEnvelope = try await execute(
             request,
@@ -2347,8 +2363,7 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
               UUID(uuidString: job.repositoryId) != nil,
               UUID(uuidString: job.repositoryBindingId) != nil,
               job.deviceId == deviceId,
-              job.status == "CLAIMED",
-              job.executionRunId == nil,
+              job.isInitialClaim || (includeUnstartedRecovery && job.isUnstartedRecoveryCandidate),
               canonicalRequestedPaths == job.requestedPaths,
               !job.intentId.isEmpty,
               !job.intentRevisionId.isEmpty,
@@ -2825,6 +2840,7 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
             requestId: requestId,
             nonce: nonce,
             issuedAt: issuedAt,
+            unstartedRecovery: v2Context.unstartedRecovery,
         )
         guard let repositoryObservation = DesktopExecutionAdmissionRepositoryObservation(facts: facts) else {
             throw CloudDeviceClientError.invalidResponse
@@ -2849,6 +2865,7 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
             requestId: requestId,
             nonce: nonce,
             issuedAt: issuedAt,
+            unstartedRecovery: v2Context.unstartedRecovery,
         )
         let signature: String
         if let asyncIdentity = identity as? any AsyncDeviceProofSigner {

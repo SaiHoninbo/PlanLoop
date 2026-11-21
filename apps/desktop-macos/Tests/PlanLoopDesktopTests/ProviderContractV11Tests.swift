@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Testing
 @testable import PlanLoopDesktop
@@ -80,8 +81,8 @@ struct ProviderContractV11Tests {
         #expect(v2Text.contains("worktree_location_revision1:7"))
     }
 
-    @Test
-    func executionAdmissionObservationMatchesSharedGoldenVector() throws {
+    @Test(arguments: [false, true])
+    func executionAdmissionObservationMatchesSharedGoldenVector(recovering: Bool) throws {
         let fixtureURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -91,6 +92,10 @@ struct ProviderContractV11Tests {
             .appending(path: "packages/shared-contracts/fixtures/executionAdmissionObservationV1.json")
         let fixture = try JSONDecoder().decode(ExecutionAdmissionObservationFixture.self, from: Data(contentsOf: fixtureURL))
         let payload = fixture.payload
+        let recovery = recovering ? DesktopUnstartedWriterRecoveryProof(
+            jobId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd", executionRunId: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+            predecessorLeaseId: "ffffffff-ffff-4fff-8fff-ffffffffffff", companionObservationDigest: String(repeating: "e", count: 64),
+        ) : nil
         let bytes = ProviderContractV11.executionAdmissionObservationV1Bytes(
             organizationId: payload.organizationId,
             workspaceId: payload.workspaceId,
@@ -111,9 +116,15 @@ struct ProviderContractV11Tests {
             requestId: payload.requestId,
             nonce: payload.nonce,
             issuedAt: payload.issuedAt,
+            unstartedRecovery: recovery,
         )
-        #expect(bytes.base64EncodedString() == fixture.canonicalBase64)
-        #expect(String(decoding: bytes, as: UTF8.self).hasPrefix("PLANLOOP_EXECUTION_ADMISSION_OBSERVATION_V1\n"))
+        if recovering {
+            let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+            #expect(digest == "deda9d6712fa931258f6691c3207fb9c3d948f22f2d7eac8d6ea3cbcc9c5b080")
+        } else {
+            #expect(bytes.base64EncodedString() == fixture.canonicalBase64)
+            #expect(String(decoding: bytes, as: UTF8.self).hasPrefix("PLANLOOP_EXECUTION_ADMISSION_OBSERVATION_V1\n"))
+        }
     }
 
     @Test
