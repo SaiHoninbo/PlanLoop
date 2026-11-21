@@ -1010,6 +1010,7 @@ struct ControlSessionResponse: Decodable {
     let status: String
     let capabilityPolicyV2: CapabilityPolicyV2Snapshot?
     let pendingProviderGenesis: PendingProviderGenesisReadback?
+    let adoptedGoalBinding: AdoptedGoalBindingReadback?
 
     init(
         sessionId: String,
@@ -1022,6 +1023,7 @@ struct ControlSessionResponse: Decodable {
         status: String,
         capabilityPolicyV2: CapabilityPolicyV2Snapshot? = nil,
         pendingProviderGenesis: PendingProviderGenesisReadback? = nil,
+        adoptedGoalBinding: AdoptedGoalBindingReadback? = nil,
     ) {
         self.sessionId = sessionId
         self.workspaceId = workspaceId
@@ -1033,10 +1035,11 @@ struct ControlSessionResponse: Decodable {
         self.status = status
         self.capabilityPolicyV2 = capabilityPolicyV2
         self.pendingProviderGenesis = pendingProviderGenesis
+        self.adoptedGoalBinding = adoptedGoalBinding
     }
 
     private enum CodingKeys: String, CodingKey {
-        case sessionId, workspaceId, deviceId, projectRef, repositoryId, activeGoalRef, authorityRevision, status, capabilityPolicyV2, pendingProviderGenesis
+        case sessionId, workspaceId, deviceId, projectRef, repositoryId, activeGoalRef, authorityRevision, status, capabilityPolicyV2, pendingProviderGenesis, adoptedGoalBinding
     }
 
     init(from decoder: Decoder) throws {
@@ -1051,14 +1054,29 @@ struct ControlSessionResponse: Decodable {
         status = try container.decode(String.self, forKey: .status)
         capabilityPolicyV2 = try container.decodeIfPresent(CapabilityPolicyV2Snapshot.self, forKey: .capabilityPolicyV2)
         pendingProviderGenesis = try container.decodeIfPresent(PendingProviderGenesisReadback.self, forKey: .pendingProviderGenesis)
+        adoptedGoalBinding = try container.decodeIfPresent(AdoptedGoalBindingReadback.self, forKey: .adoptedGoalBinding)
     }
 }
 
 struct PendingProviderGenesisReadback: Decodable, Equatable, Sendable {
     let receipt: GenesisAdmissionResponse
     let goalContractPayload: GenesisGoalContractPayload
+    let canonicalRemoteIdentity: String
+    let branch: String
     let inheritedHead: String
     let inheritedStatusDigest: String
+}
+
+struct AdoptedGoalBindingReadback: Decodable, Sendable {
+    let organizationId: String
+    let workspaceId: String
+    let sessionId: String
+    let repositoryId: String
+    let authorityRevision: Int
+    let codexGoalId: String
+    let goalId: String
+    let goalVersionId: String
+    let goalRepoBindingId: String
 }
 
 private struct ManagedTransportBootstrapRequestBody: Encodable {

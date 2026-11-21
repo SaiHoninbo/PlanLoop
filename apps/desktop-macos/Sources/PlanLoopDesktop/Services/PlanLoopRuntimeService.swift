@@ -365,9 +365,9 @@ final class PlanLoopRuntimeService: ObservableObject {
 
     var isCompanionRunning: Bool { companionProcess.isRunning }
 
-    func prepareCodexGoal(objective: String) async throws -> PreparedDesktopCodexGoal {
+    func prepareCodexGoal(objective: String, cloudGoalId: String) async throws -> PreparedDesktopCodexGoal {
         let prepared: PreparedDesktopCodexGoal = try await runCodexGoalCommand(
-            "--prepare-provider-goal", input: ["objective": objective],
+            "--prepare-provider-goal", input: ["objective": objective, "cloudGoalId": cloudGoalId],
         )
         guard prepared.matches(objective: objective) else { throw DesktopCodexGoalAdoptionError.invalidReadback }
         return prepared

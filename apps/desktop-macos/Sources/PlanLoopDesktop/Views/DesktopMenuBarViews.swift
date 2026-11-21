@@ -4,6 +4,7 @@ import SwiftUI
 
 enum DesktopMenuTab: String, CaseIterable, Identifiable {
     case overview
+    case repository
     case account
     case settings
 
@@ -12,6 +13,7 @@ enum DesktopMenuTab: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .overview: return "概覽"
+        case .repository: return "儲存庫"
         case .account: return "帳號"
         case .settings: return "設定"
         }
@@ -20,6 +22,7 @@ enum DesktopMenuTab: String, CaseIterable, Identifiable {
     var english: String {
         switch self {
         case .overview: return "Overview"
+        case .repository: return "Repository"
         case .account: return "Account"
         case .settings: return "Settings"
         }
@@ -28,6 +31,7 @@ enum DesktopMenuTab: String, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .overview: return "house"
+        case .repository: return "externaldrive.stack"
         case .account: return "person.crop.circle"
         case .settings: return "gearshape"
         }
@@ -78,10 +82,15 @@ struct MenuBarView: View {
                             quotaSource: quotaSource,
                             hudController: hudController,
                         )
+                    case .repository:
+                        LocalRepositoriesView(
+                            store: store, catalog: localRepositories, isIsolatedUIValidation: isIsolatedUIValidation,
+                        )
                     case .account:
                         AccountTabView(
                             store: store, usageProjection: usageProjection,
-                            onOpenCloud: openCloud, isIsolatedUIValidation: isIsolatedUIValidation,
+                            onOpenCloud: openCloud, onOpenRepository: { selectedTab = .repository },
+                            isIsolatedUIValidation: isIsolatedUIValidation,
                         )
                     case .settings:
                         DesktopPreferencesView(
@@ -90,9 +99,6 @@ struct MenuBarView: View {
                             hudPosition: hudController.placement,
                             onSetHUDEnabled: hudController.setTrackingEnabled,
                             onSetHUDPosition: hudController.setPlacement,
-                            onOpenCloud: openCloud,
-                            localRepositories: localRepositories,
-                            versionText: versionText,
                         )
                     }
                 }

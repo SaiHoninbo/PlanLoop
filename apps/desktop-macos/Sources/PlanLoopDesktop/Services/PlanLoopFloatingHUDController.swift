@@ -17,9 +17,13 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
     @Published private(set) var isCodexFocused = false
     @Published private(set) var isFollowingCodexWindow = false
     @Published private(set) var trackingSummary = "等待 Codex 原生 App"
+    @Published private(set) var composerActionStatus: String?
+    @Published private(set) var composerActionInProgress = false
 
     private let store: DesktopStore
     private let usageProjection: CodexUsageProjectionProvider
+    private let quotaSource: DesktopCodexQuotaBridgeClient
+    private let allowsComposerActions: Bool
     private let defaults: any DesktopPreferenceStorage
     private var workspaceObserver: NSObjectProtocol?
     private var geometryTimer: Timer?
@@ -36,10 +40,14 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
     init(
         store: DesktopStore,
         usageProjection: CodexUsageProjectionProvider,
+        quotaSource: DesktopCodexQuotaBridgeClient,
+        allowsComposerActions: Bool = true,
         defaults: any DesktopPreferenceStorage = UserDefaults.standard
     ) {
         self.store = store
         self.usageProjection = usageProjection
+        self.quotaSource = quotaSource
+        self.allowsComposerActions = allowsComposerActions
         self.defaults = defaults
         trackingEnabled = defaults.object(forKey: Self.trackingPreferenceKey) as? Bool ?? true
         placement = (defaults.object(forKey: Self.placementPreferenceKey) as? String)
@@ -141,6 +149,25 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
         hidePanel()
     }
 
+    var showsComposerActions: Bool { allowsComposerActions && isCodexFocused }
+
+    var canUseComposerActions: Bool {
+        showsComposerActions && !composerActionInProgress && AXIsProcessTrusted()
+    }
+
+    func useComposerAction(_ action: CodexUsageHUDAction) {
+        guard canUseComposerActions, let application = NSWorkspace.shared.frontmostApplication,
+              application.bundleIdentifier == PlanLoopHUDVisibilityPolicy.nativeCodexBundleIdentifier,
+              !application.isTerminated else { return }
+        composerActionInProgress = true
+        composerActionStatus = nil
+        CodexUsageHUDActionRouter.perform(action, processID: application.processIdentifier) { [weak self] succeeded in
+            guard let self else { return }
+            self.composerActionInProgress = false
+            self.composerActionStatus = succeeded ? "已執行「\(action.title)」" : "無法對目前的 Codex 輸入框執行「\(action.title)」"
+        }
+    }
+
     func contentDidChange() {
         guard let panel,
               panel.isVisible,
@@ -216,7 +243,7 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
 
     private func makePanel() -> NSPanel {
         let panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 390, height: 520),
+            contentRect: NSRect(x: 0, y: 0, width: 430, height: 480),
             styleMask: [.titled, .closable, .resizable, .utilityWindow, .nonactivatingPanel],
             backing: .buffered,
             defer: false,
@@ -239,6 +266,7 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
             rootView: PlanLoopFloatingHUDView(
                 controller: self,
                 usageProjection: usageProjection,
+                quotaSource: quotaSource,
             )
         )
         lastPanelFrame = panel.frame
@@ -487,6 +515,7 @@ struct PlanLoopFloatingHUDView: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var controller: PlanLoopFloatingHUDController
     @ObservedObject var usageProjection: CodexUsageProjectionProvider
+    @ObservedObject var quotaSource: DesktopCodexQuotaBridgeClient
 
     private var usage: PlanLoopHUDUsageProjection {
         PlanLoopHUDUsageProjection.project(usageProjection.snapshot)
@@ -498,12 +527,13 @@ struct PlanLoopFloatingHUDView: View {
                 header
                 executionSection
                 Divider().overlay(Color.white.opacity(colorScheme == .dark ? 0.14 : 0.10))
-                localSummary
                 accountSummary
                 quotaSummary
+                localSummary
+                composerActions
             }
-            .padding(10)
-            .frame(width: 480, alignment: .leading)
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .background(panelSurface)
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -523,12 +553,13 @@ struct PlanLoopFloatingHUDView: View {
         .onChange(of: usageProjection.snapshot) { _, _ in
             controller.contentDidChange()
         }
+        .onChange(of: quotaSource.snapshotV2) { _, _ in controller.contentDidChange() }
     }
 
     private var executionSection: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
-                Label("Chat 執行追蹤（\(usage.sessions.count)）", systemImage: "bubble.left.and.bubble.right.fill")
+                Label("Chat 執行追蹤 · 本機", systemImage: "bubble.left.and.bubble.right.fill")
                     .font(.system(size: 13, weight: .semibold, design: .rounded))
                     .lineLimit(1)
                 Spacer(minLength: 4)
@@ -623,10 +654,10 @@ struct PlanLoopFloatingHUDView: View {
                 metricCell("模型", session.model)
                 metricCell("已執行", session.elapsed)
                 metricCell("本輪 Tokens", session.currentTurnTokens)
-                metricCell("Token 速率", session.tokenRate)
-                metricCell("ETA", session.eta)
-                metricCell("信心", session.etaConfidence)
-                metricCell("輸出速度", session.outputSpeed)
+                metricCell("本機 Token 速率", session.tokenRate)
+                metricCell("預估完成時間", session.eta)
+                metricCell("估算信心", session.etaConfidence)
+                metricCell("模型輸出速度", session.outputSpeed)
             }
         }
         .padding(8)
@@ -689,7 +720,7 @@ struct PlanLoopFloatingHUDView: View {
 
     private var accountSummary: some View {
         HStack(spacing: 7) {
-            compactChip("來源帳號（未核對）", usage.account)
+            compactChip("帳號未核對", usage.account)
             compactChip("方案", usage.plan)
             Spacer(minLength: 2)
             Text("v\(appVersion)")
@@ -702,38 +733,74 @@ struct PlanLoopFloatingHUDView: View {
     }
 
     private var quotaSummary: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 5) {
-                Text(quotaWindowTitle)
-                    .font(.caption.weight(.semibold))
-                Text(evidenceText(usage.rollingQuota))
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(evidenceColor(usage.rollingQuota))
-                Spacer(minLength: 2)
-                Text("剩餘 \(evidenceText(usage.quotaRemaining))")
-                    .font(.caption2)
-                    .foregroundStyle(evidenceColor(usage.quotaRemaining))
+        let now = Date()
+        let snapshot = quotaSource.snapshotV2
+        let credits = DesktopQuotaV2Presentation.credits(snapshot, now: now)
+        return VStack(alignment: .leading, spacing: 6) {
+            Text("Codex 帳號額度 · CodexUsageStatus")
+                .font(.caption.weight(.semibold))
+            HStack(alignment: .top, spacing: 8) {
+                quotaWindow("5 小時", DesktopQuotaV2Presentation.window(snapshot?.fiveHour, in: snapshot, now: now))
+                quotaWindow("7 天", DesktopQuotaV2Presentation.window(snapshot?.sevenDay, in: snapshot, now: now))
             }
             HStack(spacing: 7) {
-                Text("重置 \(evidenceText(usage.quotaReset))")
-                Text("重置券／到期 \(evidenceText(usage.resetTickets))")
+                Text(credits.map { "重置券 \($0.count) 張" } ?? "重置券尚未取得")
+                if let expiry = credits?.earliestExpiry {
+                    Text("最早到期 \(expiry.formatted(date: .abbreviated, time: .shortened))")
+                }
                 Spacer(minLength: 0)
-                Text("Token 速率保留 \(evidenceText(usage.tokenRateRetention))")
             }
             .font(.caption2)
             .foregroundStyle(.secondary)
-            .lineLimit(1)
-            .minimumScaleFactor(0.75)
         }
         .padding(.vertical, 3)
         .accessibilityIdentifier("hud.usage.quota-summary")
     }
 
-    private var quotaWindowTitle: String {
-        if case let .available(value, _) = usage.quotaWindowLabel, !value.isEmpty {
-            return "\(value) 額度"
+    private func quotaWindow(_ title: String, _ window: DesktopCodexQuotaV2.Window?) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title).font(.caption.weight(.semibold))
+            if let window {
+                Text("剩餘 \(window.remainingPercent)%").font(.callout.monospacedDigit())
+                Text("重置 \(window.resetsAt.formatted(date: .abbreviated, time: .shortened))")
+                    .font(.caption2).foregroundStyle(.secondary)
+                Text("更新 \(window.observedAt.formatted(date: .omitted, time: .shortened))")
+                    .font(.caption2).foregroundStyle(.secondary)
+            } else {
+                Text("尚無有效額度").font(.caption).foregroundStyle(.secondary)
+            }
         }
-        return "額度"
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(7)
+        .background(DesktopPalette.cardHighlight.opacity(0.65), in: RoundedRectangle(cornerRadius: 8))
+        .accessibilityElement(children: .combine)
+    }
+
+    private var composerActions: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if controller.showsComposerActions {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 105), spacing: 6)], spacing: 6) {
+                    ForEach(CodexUsageHUDAction.allCases, id: \.self) { action in
+                        Button {
+                            controller.useComposerAction(action)
+                        } label: {
+                            Label(action.title, systemImage: action.systemImage)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .disabled(!controller.canUseComposerActions)
+                        .accessibilityIdentifier("hud.action.\(action.rawValue)")
+                    }
+                }
+                .controlSize(.small)
+                if !controller.composerActionInProgress && !controller.canUseComposerActions {
+                    Text("macOS 輔助使用授權後可操作 Codex 輸入框。").font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+            if let status = controller.composerActionStatus {
+                Text(status).font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+        .accessibilityIdentifier("hud.composer-actions")
     }
 
     private var header: some View {

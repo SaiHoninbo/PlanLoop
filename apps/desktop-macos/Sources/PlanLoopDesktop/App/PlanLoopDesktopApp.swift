@@ -101,6 +101,8 @@ struct PlanLoopDesktopApp: App {
         let hudController = PlanLoopFloatingHUDController(
             store: store,
             usageProjection: usageProjection,
+            quotaSource: quotaSource,
+            allowsComposerActions: profile == nil,
             defaults: preferences,
         )
         _hudController = StateObject(wrappedValue: hudController)

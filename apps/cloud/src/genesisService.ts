@@ -354,6 +354,8 @@ export async function readPendingProviderGenesis(prisma: PrismaClient, actorUser
     return {
       receipt: mapReadback(bootstrap, audit, false, true),
       goalContractPayload: payload,
+      canonicalRemoteIdentity: bootstrap.canonicalRemoteIdentity,
+      branch: bootstrap.branch,
       inheritedHead: bootstrap.inheritedHead,
       inheritedStatusDigest: bootstrap.inheritedStatusDigest,
     };

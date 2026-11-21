@@ -1,4 +1,4 @@
-import { lstat, mkdtemp, realpath } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { digestProviderGoalReadback, type ProviderGoalReadback } from "@planloop/shared-contracts";
 import { resolveVerifiedBundledCodexRuntime } from "./bundledCodexRuntime.js";
@@ -98,22 +98,54 @@ async function readUnstartedGoal(
 async function prepareCodexGoalForAdoption(
   objective: string,
   codexHomePath: string,
-  workspacePath: string,
+  workspace: { path: string; created: boolean },
   newServer: (cwd: string) => CodexAppServerProcess,
 ): Promise<CodexGoalMetadata> {
-  const server = newServer(workspacePath);
+  const server = newServer(workspace.path);
   await server.start(async () => { await server.readLocalExecutorProcessIdentity(); });
   try {
+    if (!workspace.created) {
+      await requireUnloaded(server);
+      // The bundled app-server records its current sessions as "vscode".
+      const existing = await server.request("thread/list", {
+        cwd: workspace.path, limit: 2, sourceKinds: ["vscode", "appServer"], useStateDbOnly: true,
+      });
+      if (!Array.isArray(existing.data) || existing.data.length !== 1 || existing.nextCursor != null) {
+        throw new Error("CODEX_GOAL_METADATA_THREAD_NOT_UNIQUE");
+      }
+      const thread = object(existing.data[0]);
+      if (thread.cwd !== workspace.path) throw new Error("CODEX_GOAL_METADATA_WORKSPACE_MISMATCH");
+      const threadId = uuid(thread.id);
+      const { status: _status, ...observed } = await readUnstartedGoal(server, codexHomePath, dirname(workspace.path), threadId, objective);
+      return observed;
+    }
     const { thread } = await server.request("thread/start", {
-      cwd: workspacePath, sandbox: "read-only", approvalPolicy: "never", ephemeral: false,
+      cwd: workspace.path, sandbox: "read-only", approvalPolicy: "never", ephemeral: false,
     });
     const threadId = uuid(object(thread).id);
     await server.request("thread/goal/set", { threadId, objective, status: "paused" });
-    const observed = await readUnstartedGoal(server, codexHomePath, dirname(workspacePath), threadId, objective);
+    const observed = await readUnstartedGoal(server, codexHomePath, dirname(workspace.path), threadId, objective);
     if (observed.status !== "paused") throw new Error("CODEX_GOAL_PAUSE_NOT_PROVEN");
     return { providerGoalId: observed.providerGoalId, providerThreadId: threadId, objective };
   } finally {
     await server.shutdown();
+  }
+}
+
+async function goalMetadataWorkspace(workspaceRoot: string, cloudGoalId: unknown) {
+  if (cloudGoalId === undefined) {
+    return { path: await mkdtemp(join(workspaceRoot, METADATA_WORKSPACE_PREFIX)), created: true };
+  }
+  const path = join(workspaceRoot, METADATA_WORKSPACE_PREFIX + uuid(cloudGoalId));
+  try {
+    // Creating the workspace is the one opportunity to start a new metadata
+    // thread for this Cloud Goal. Reopens must read the provider's existing
+    // thread, even when the first command's response was lost.
+    await mkdir(path, { mode: 0o700 });
+    return { path, created: true };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    return { path: await privateDirectory(path), created: false };
   }
 }
 
@@ -157,13 +189,15 @@ export async function runCodexGoalAdoptionCommand(mode: "--prepare-provider-goal
   }
   const input = object(JSON.parse(Buffer.concat(chunks).toString("utf8")));
   const objective = objectiveText(input.objective);
-  const expectedKeys = mode === "--prepare-provider-goal" ? ["objective"] : ["objective", "providerGoalId", "providerThreadId"];
+  const expectedKeys = mode === "--prepare-provider-goal"
+    ? ("cloudGoalId" in input ? ["cloudGoalId", "objective"] : ["objective"])
+    : ["objective", "providerGoalId", "providerThreadId"];
   if (Object.keys(input).sort().join(",") !== expectedKeys.join(",")) throw new Error("CODEX_GOAL_REQUEST_INVALID");
   const newServer = (directory: string) => new CodexAppServerProcess({
     binaryPath, cwd: directory, env: managedCodexAppServerEnvironment(codexHomePath),
   });
   const result = mode === "--prepare-provider-goal"
-    ? await prepareCodexGoalForAdoption(objective, codexHomePath, await mkdtemp(join(workspaceRoot, METADATA_WORKSPACE_PREFIX)), newServer)
+    ? await prepareCodexGoalForAdoption(objective, codexHomePath, await goalMetadataWorkspace(workspaceRoot, input.cloudGoalId), newServer)
     : await observeCodexGoalForAdoption({
       objective, providerGoalId: uuid(input.providerGoalId), providerThreadId: uuid(input.providerThreadId),
     }, codexHomePath, workspaceRoot, newServer);

@@ -3838,9 +3838,10 @@ struct DesktopIdentityLifecycleServiceTests {
         var holdPreparation = reopenAfterGenesis
         func attempt() async throws -> ProviderGoalAdoptionResponse {
             try await service.completeConfirmedFirstWork(
-                intent: intent, repositoryRoot: root,
-                prepareGoal: { objective in
+                intent: reopenAfterGenesis && !holdPreparation ? nil : intent, repositoryRoot: root,
+                prepareGoal: { objective, goalId in
                     if holdPreparation { throw DesktopCodexGoalAdoptionError.commandFailed }
+                    #expect(goalId == service.currentAuthority?.goalId)
                     preparations += 1
                     return PreparedDesktopCodexGoal(providerGoalId: "00000000-0000-4000-8000-000000000031",
                         providerThreadId: "00000000-0000-4000-8000-000000000032", objective: objective)
@@ -3859,17 +3860,20 @@ struct DesktopIdentityLifecycleServiceTests {
             await #expect(throws: DesktopCodexGoalAdoptionError.self) { _ = try await attempt() }
             #expect(preparations == 0)
             let receipt = try #require(cloud.genesisReceiptForResume)
+            #expect(service.approvedFirstWorkGoalID == receipt.goalId)
             cloud.sessionRepositoryId = receipt.repositoryId
             cloud.sessionActiveGoalRef = intent.goalRef
             cloud.sessionAuthorityRevision = receipt.authorityRevision
             cloud.sessionPendingProviderGenesis = PendingProviderGenesisReadback(
                 receipt: receipt, goalContractPayload: intent.goalContractPayload,
+                canonicalRemoteIdentity: claim.canonicalRemoteIdentity, branch: claim.branch,
                 inheritedHead: claim.inheritedHead, inheritedStatusDigest: claim.inheritedStatusDigest,
             )
             service.stop()
             service.start(configuration: Self.configuration(roots: [root]))
             try await waitUntil { service.snapshot.state == .active }
             #expect(service.currentAuthority?.goalId == receipt.goalId)
+            #expect(service.approvedFirstWorkGoalID == receipt.goalId)
             #expect(cloud.adoptionInputs.isEmpty)
             holdPreparation = false
         } else {
@@ -3887,6 +3891,7 @@ struct DesktopIdentityLifecycleServiceTests {
         let originalProof = try #require(cloud.adoptionInputs.first)
         cloud.adoptionError = nil
         let adopted = try await attempt()
+        #expect(service.approvedFirstWorkGoalID == nil)
         #expect(cloud.adoptionInputs.count == 2)
         #expect(cloud.adoptionInputs.last?.attestationRequestId == originalProof.attestationRequestId)
         #expect(cloud.adoptionInputs.last?.providerEvidenceDigest == originalProof.providerEvidenceDigest)
@@ -3899,6 +3904,26 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(service.currentAuthority?.authorityRevision == adopted.authorityRevision)
         let heartbeatCount = cloud.heartbeatCount
         try await waitUntil { cloud.heartbeatCount > heartbeatCount }
+
+        let current = try #require(service.currentAuthority)
+        cloud.sessionActiveGoalRef = adopted.providerGoalId
+        cloud.sessionRepositoryId = originalProof.repositoryId
+        cloud.sessionAuthorityRevision = adopted.authorityRevision
+        cloud.sessionPendingProviderGenesis = nil
+        cloud.sessionAdoptedGoalBinding = AdoptedGoalBindingReadback(
+            organizationId: current.organizationId, workspaceId: current.workspaceId, sessionId: current.sessionId,
+            repositoryId: originalProof.repositoryId, authorityRevision: adopted.authorityRevision,
+            codexGoalId: adopted.providerGoalId, goalId: adopted.goalId, goalVersionId: adopted.goalVersionId,
+            goalRepoBindingId: adopted.goalRepoBindingId,
+        )
+        service.stop()
+        service.start(configuration: Self.configuration(roots: [root]))
+        try await waitUntil { service.snapshot.state == .active }
+        #expect(service.currentAuthority?.goalId == adopted.goalId)
+        #expect(service.currentAuthority?.goalVersionId == adopted.goalVersionId)
+        #expect(service.currentAuthority?.goalRepoBindingId == adopted.goalRepoBindingId)
+        #expect(service.approvedFirstWorkGoalID == nil)
+        #expect(cloud.adoptionInputs.count == 2)
     }
 
     @Test
@@ -5100,6 +5125,7 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
     var sessionActiveGoalRef: String?
     var sessionAuthorityRevision = 1
     var sessionPendingProviderGenesis: PendingProviderGenesisReadback?
+    var sessionAdoptedGoalBinding: AdoptedGoalBindingReadback?
     var genesisReceiptForResume: GenesisAdmissionResponse?
     var leaseAcquireCount = 0
     var leaseReleaseCount = 0
@@ -5397,6 +5423,7 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
             sessionId: fixtureSessionId, workspaceId: workspaceId, deviceId: deviceId, projectRef: projectRef,
             repositoryId: sessionRepositoryId, activeGoalRef: sessionActiveGoalRef,
             authorityRevision: sessionAuthorityRevision, status: "ACTIVE", pendingProviderGenesis: sessionPendingProviderGenesis,
+            adoptedGoalBinding: sessionAdoptedGoalBinding,
         )
     }
 

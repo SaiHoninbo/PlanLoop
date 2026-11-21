@@ -134,6 +134,7 @@ final class DesktopStore: ObservableObject {
     @Published private(set) var pendingGenesisAdmission: PendingGenesisAdmission? = nil
     @Published private(set) var isConfirmingGenesisAdmission = false
     @Published private(set) var genesisAdmissionFeedback: String?
+    private var attemptedAutomaticHandoffGoalID: String?
     @Published private(set) var pendingMaterialOperation: PendingMaterialOperationEvent? = nil
     @Published private(set) var materialApprovalState: MaterialApprovalUIState = .idle
     @Published private(set) var materialAuthorizationReadback: MaterialAuthorizationReadback? = nil
@@ -267,6 +268,7 @@ final class DesktopStore: ObservableObject {
             self?.startOwnerCapabilitySocketIfReady()
         }
         self.identityLifecycleService.onHeartbeat = { [weak self] in
+            self?.resumeApprovedFirstWorkIfNeeded()
             self?.scheduleAutomaticExecutionJobPoll()
         }
         observeReadinessDependencies()
@@ -881,8 +883,8 @@ final class DesktopStore: ObservableObject {
 
     /// Accepts only the non-authoritative intent carried by a planloop:// URL.
     /// Parsing, expiry, size, and replay checks happen in the strict receiver;
-    /// this method additionally compares claims with the configured local Repo.
-    /// It never calls Cloud or creates a Goal.
+    /// This method also compares claims with the configured local Repo and
+    /// hands an existing Cloud-approved binding back to its lifecycle owner.
     func receiveGenesisDeepLink(_ url: URL) {
         guard !isConfirmingGenesisAdmission else { return }
         do {
@@ -900,6 +902,21 @@ final class DesktopStore: ObservableObject {
             }
             guard root.observedHead == pending.intent.repositoryClaim.inheritedHead else {
                 throw GenesisAdmissionCarrierError.repositoryClaimMismatch("inheritedHead")
+            }
+            if let intentRef = pending.intent.goalContractPayload.engineeringIntentRef,
+               let authority = identityLifecycleService.currentAuthority, authority.projectRef == intentRef,
+               let goalID = authority.goalId {
+                if identityLifecycleService.approvedFirstWorkGoalID == goalID {
+                    pendingGenesisAdmission = nil
+                    resumeApprovedFirstWorkIfNeeded()
+                    return
+                }
+                if let providerGoal = authority.activeGoalRef, providerGoal != intentRef {
+                    pendingGenesisAdmission = nil
+                    genesisAdmissionFeedback = "此工作已有工程目標，請接續現有工作。"
+                    refreshProductReadiness()
+                    return
+                }
             }
             pendingGenesisAdmission = pending
             genesisAdmissionFeedback = nil
@@ -966,7 +983,7 @@ final class DesktopStore: ObservableObject {
                         let runtime = self.runtimeService
                         _ = try await lifecycle.completeConfirmedFirstWork(
                             intent: pending.intent, repositoryRoot: freshRoot,
-                            prepareGoal: { try await runtime.prepareCodexGoal(objective: $0) },
+                            prepareGoal: { try await runtime.prepareCodexGoal(objective: $0, cloudGoalId: $1) },
                             observeGoal: { try await runtime.observeCodexGoal($0) },
                         )
                         self.genesisAdmissionFeedback = "Codex Goal 已取得 Cloud 授權，工作已加入工程佇列。"
@@ -981,8 +998,9 @@ final class DesktopStore: ObservableObject {
                     self.pendingGenesisAdmission = nil
                     self.refreshProductReadiness()
                 } catch {
-                    // Keep the pending intent visible so a failed or stale
-                    // authority cannot be mistaken for successful admission.
+                    if lifecycle.approvedFirstWorkGoalID != nil {
+                        self.pendingGenesisAdmission = nil
+                    }
                     self.genesisAdmissionFeedback = error.localizedDescription
                     self.refreshProductReadiness()
                 }
@@ -991,6 +1009,40 @@ final class DesktopStore: ObservableObject {
             genesisAdmissionFeedback = error.localizedDescription
         }
         refreshProductReadiness()
+    }
+
+    private func resumeApprovedFirstWorkIfNeeded() {
+        guard runtimeLaunchMode.allowsWriterPolling, !isConfirmingGenesisAdmission,
+              let goalID = identityLifecycleService.approvedFirstWorkGoalID,
+              attemptedAutomaticHandoffGoalID != goalID,
+              let authority = identityLifecycleService.currentAuthority,
+              let boundRoot = authority.repositoryBindings.first(where: { $0.repositoryId == authority.repositoryId })?.root else { return }
+        attemptedAutomaticHandoffGoalID = goalID
+        if pendingGenesisAdmission?.intent.goalRef == authority.projectRef {
+            pendingGenesisAdmission = nil
+        }
+        isConfirmingGenesisAdmission = true
+        genesisAdmissionFeedback = "正在接續已核准的工程目標…"
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.isConfirmingGenesisAdmission = false }
+            do {
+                let root = try Self.materializeRepositoryRoot(alias: boundRoot.alias, path: boundRoot.path)
+                let runtime = self.runtimeService
+                _ = try await self.identityLifecycleService.completeConfirmedFirstWork(
+                    repositoryRoot: root,
+                    prepareGoal: { try await runtime.prepareCodexGoal(objective: $0, cloudGoalId: $1) },
+                    observeGoal: { try await runtime.observeCodexGoal($0) },
+                )
+                self.pendingGenesisAdmission = nil
+                self.genesisAdmissionFeedback = "工程目標已繫結至 Codex，工作已加入工程佇列。"
+                self.refreshEngineeringWorkStatus()
+                self.scheduleAutomaticExecutionJobPoll()
+            } catch {
+                self.genesisAdmissionFeedback = error.localizedDescription
+            }
+            self.refreshProductReadiness()
+        }
     }
 
     /// Executes the one user-facing action for the current readiness state.
@@ -3717,6 +3769,7 @@ final class DesktopStore: ObservableObject {
             )
         } else {
             googleAccountAuthorizationService.clearRuntimeBinding()
+            attemptedAutomaticHandoffGoalID = nil
             configuration.enrolledDeviceId = ""
             configuration.activeSessionId = ""
             managedEndpointIdentity = nil

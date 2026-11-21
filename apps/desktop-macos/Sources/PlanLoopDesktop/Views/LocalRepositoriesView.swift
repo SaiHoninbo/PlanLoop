@@ -1,11 +1,14 @@
 import SwiftUI
 
 struct LocalRepositoriesView: View {
+    @ObservedObject var store: DesktopStore
     @ObservedObject var catalog: LocalRepositoryCatalog
+    let isIsolatedUIValidation: Bool
     @Environment(\.colorScheme) private var colorScheme
     @State private var searchText = ""
     @State private var editingAlias = false
     @State private var aliasDraft = ""
+    @State private var bindingError: String?
 
     private var filteredItems: [LocalRepositoryEntry] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -19,19 +22,28 @@ struct LocalRepositoriesView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            HStack(alignment: .top, spacing: 12) {
-                Image(systemName: "externaldrive.stack")
-                    .font(.system(size: 25))
-                    .foregroundStyle(.primary)
-                    .frame(width: 38)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("本地 Repo")
-                        .font(.title2.weight(.bold))
-                    Text("管理此 Mac 的本機儲存庫與 Worktree。")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+            DesktopPageHeading(
+                title: "儲存庫", english: "Repository",
+                subtitle: "管理本機路徑、工作繫結及驗證狀態", symbol: "externaldrive.stack",
+            )
+
+            if store.identityLifecycleService.canAttachInitialRepository {
+                HStack {
+                    Text("目前工作等待繫結此 Mac 的 Repo。").font(.callout)
+                    Spacer()
+                    Button("繫結本機 Repo") {
+                        bindingError = nil
+                        do { try store.chooseInitialRepositoryLocation() }
+                        catch { bindingError = error.localizedDescription }
+                    }
+                    .disabled(isIsolatedUIValidation)
+                    .accessibilityIdentifier("planloop.repository.attach-repo")
                 }
-                Spacer(minLength: 0)
+            }
+            if let bindingError {
+                Label(bindingError, systemImage: "exclamationmark.circle")
+                    .font(.callout)
+                    .foregroundStyle(DesktopPalette.warning)
             }
 
             HStack(spacing: 10) {
@@ -52,6 +64,7 @@ struct LocalRepositoriesView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
+                .disabled(isIsolatedUIValidation)
                 .accessibilityIdentifier("local-repo.add")
 
                 Button { catalog.rescan() } label: {
@@ -65,7 +78,7 @@ struct LocalRepositoriesView: View {
             HStack(alignment: .top, spacing: 14) {
                 repoList
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                repoDetails
+                ScrollView { repoDetails }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
 
@@ -84,6 +97,10 @@ struct LocalRepositoriesView: View {
             }
         } message: {
             Text("此別名只影響本機清單顯示。")
+        }
+        .padding(20)
+        .onAppear {
+            if !isIsolatedUIValidation { catalog.scanInitiallyIfNeeded() }
         }
         .accessibilityIdentifier("planloop.local-repo-page")
     }
@@ -177,6 +194,16 @@ struct LocalRepositoriesView: View {
     private var repoDetails: some View {
         VStack(alignment: .leading, spacing: 14) {
             if let item = catalog.selected {
+                let configuredRoot = store.configuration.roots.first {
+                    URL(fileURLWithPath: $0.path).standardizedFileURL.path == item.path
+                }
+                let current = store.identityLifecycleService.currentAuthority
+                let connected = configuredRoot.map { root in
+                    current?.repositoryBindings.contains { $0.root.path == root.path } == true
+                } ?? false
+                let active = connected && current?.repositoryBindings.contains {
+                    $0.root.path == configuredRoot?.path && $0.repositoryId == current?.repositoryId
+                } == true
                 HStack(spacing: 12) {
                     Image(systemName: "folder.fill")
                         .font(.title2)
@@ -201,9 +228,18 @@ struct LocalRepositoriesView: View {
                     .accessibilityIdentifier("local-repo.edit-alias")
                 }
                 .controlSize(.large)
+                .disabled(isIsolatedUIValidation)
 
                 VStack(spacing: 0) {
                     detailRow("本機路徑", value: displayPath(item.path), icon: "folder")
+                    Divider()
+                    detailRow("本機遠端來源", value: catalog.inspections[item.id]?.remoteIdentity ?? "尚未確認", icon: "link")
+                    Divider()
+                    detailRow("已登記來源", value: configuredRoot?.normalizedRemoteIdentity ?? "尚未登記", icon: "checkmark.shield")
+                    Divider()
+                    detailRow("預設分支", value: configuredRoot?.defaultBranch ?? "尚未取得", icon: "arrow.triangle.branch")
+                    Divider()
+                    detailRow("Cloud 繫結", value: active ? "目前工作" : connected ? "已驗證位置" : configuredRoot == nil ? "本機清單" : "尚未讀回", icon: "lock.shield")
                     Divider()
                     detailRow("Alias", value: item.displayAlias, icon: "tag")
                     Divider()
@@ -226,6 +262,7 @@ struct LocalRepositoriesView: View {
                         Button("從清單移除", role: .destructive) { catalog.remove(item.id) }
                     }
                 }
+                .disabled(isIsolatedUIValidation)
                 Text("只管理此 Mac 的清單；Cloud 權限與既有綁定不會因此改變。")
                     .font(.caption)
                     .foregroundStyle(.secondary)

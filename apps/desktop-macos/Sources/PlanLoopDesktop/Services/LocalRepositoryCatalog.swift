@@ -49,10 +49,11 @@ struct LocalRepositoryInspection: Equatable, Sendable {
     let status: LocalRepositoryStatus
     let worktreeCount: Int?
     let verifiedAt: Date?
+    var remoteIdentity: String? = nil
 }
 
 enum LocalRepositoryInspector {
-    /// Only probes the selected repository's registered worktree metadata.
+    /// Probes only the repository's registered worktrees and local origin.
     /// Never opens worktree contents or runs `git status`.
     static func inspect(
         path: String,
@@ -78,32 +79,41 @@ enum LocalRepositoryInspector {
             try? FileManager.default.removeItem(at: errorURL)
         }
 
-        let process = Process()
-        process.executableURL = gitExecutableURL
-        process.arguments = ["-C", path, "worktree", "list", "--porcelain", "-z"]
-        process.environment = [
-            "PATH": "/usr/bin:/bin",
-            "GIT_OPTIONAL_LOCKS": "0",
-            "GIT_TERMINAL_PROMPT": "0",
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "LC_ALL": "C",
-        ]
-        process.standardOutput = output
-        process.standardError = errors
-        do { try process.run() } catch {
-            return LocalRepositoryInspection(status: .pending, worktreeCount: nil, verifiedAt: nil)
+        let deadline = Date().addingTimeInterval(max(0.1, timeout))
+        func run(_ arguments: [String]) -> Int32? {
+            guard Date() < deadline else { return nil }
+            let process = Process()
+            process.executableURL = gitExecutableURL
+            process.arguments = ["-C", path] + arguments
+            process.environment = [
+                "PATH": "/usr/bin:/bin", "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0",
+                "GIT_CONFIG_NOSYSTEM": "1", "LC_ALL": "C",
+            ]
+            process.standardOutput = output
+            process.standardError = errors
+            do {
+                try output.truncate(atOffset: 0)
+                try output.seek(toOffset: 0)
+                try errors.truncate(atOffset: 0)
+                try errors.seek(toOffset: 0)
+                try process.run()
+            } catch { return nil }
+
+            while process.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.02) }
+            if process.isRunning {
+                process.terminate()
+                let exitDeadline = Date().addingTimeInterval(0.1)
+                while process.isRunning && Date() < exitDeadline { Thread.sleep(forTimeInterval: 0.01) }
+                if process.isRunning { _ = Darwin.kill(process.processIdentifier, SIGKILL) }
+                return nil
+            }
+            return process.terminationStatus
         }
 
-        let deadline = Date().addingTimeInterval(max(0.1, timeout))
-        while process.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.02) }
-        if process.isRunning {
-            process.terminate()
-            let exitDeadline = Date().addingTimeInterval(0.1)
-            while process.isRunning && Date() < exitDeadline { Thread.sleep(forTimeInterval: 0.01) }
-            if process.isRunning { _ = Darwin.kill(process.processIdentifier, SIGKILL) }
+        guard let status = run(["worktree", "list", "--porcelain", "-z"]) else {
             return LocalRepositoryInspection(status: .pending, worktreeCount: nil, verifiedAt: nil)
         }
-        guard process.terminationStatus == 0 else {
+        guard status == 0 else {
             let errorReader = try? FileHandle(forReadingFrom: errorURL)
             let errorBytes = (try? errorReader?.read(upToCount: 8_192)) ?? Data()
             try? errorReader?.close()
@@ -119,7 +129,16 @@ enum LocalRepositoryInspector {
               let count = worktreeCount(from: data) else {
             return LocalRepositoryInspection(status: .pending, worktreeCount: nil, verifiedAt: nil)
         }
-        return LocalRepositoryInspection(status: .verified, worktreeCount: count, verifiedAt: Date())
+        var remoteIdentity: String?
+        if run(["config", "--local", "--no-includes", "--get", "remote.origin.url"]) == 0,
+           let reader = try? FileHandle(forReadingFrom: outputURL) {
+            defer { try? reader.close() }
+            if let bytes = try? reader.read(upToCount: 1_024), bytes.count < 1_024,
+               let value = String(data: bytes, encoding: .utf8) {
+                remoteIdentity = DesktopStore.normalizeRemoteIdentity(value)
+            }
+        }
+        return LocalRepositoryInspection(status: .verified, worktreeCount: count, verifiedAt: Date(), remoteIdentity: remoteIdentity)
     }
 
     static func worktreeCount(from data: Data) -> Int? {

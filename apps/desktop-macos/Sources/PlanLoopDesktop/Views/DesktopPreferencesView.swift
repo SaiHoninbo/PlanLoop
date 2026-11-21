@@ -12,14 +12,10 @@ extension DesktopAppearance {
 
 struct DesktopPreferencesView: View {
     @ObservedObject private var preferences: DesktopPreferences
-    @ObservedObject private var localRepositories: LocalRepositoryCatalog
-    @State private var localConnectionExpanded = false
     let hudEnabled: Bool
     let hudPosition: DesktopHUDPosition
     let onSetHUDEnabled: (Bool) -> Void
     let onSetHUDPosition: (DesktopHUDPosition) -> Void
-    let onOpenCloud: () -> Void
-    let versionText: String
 
     init(
         preferences: DesktopPreferences,
@@ -27,18 +23,12 @@ struct DesktopPreferencesView: View {
         hudPosition: DesktopHUDPosition,
         onSetHUDEnabled: @escaping (Bool) -> Void,
         onSetHUDPosition: @escaping (DesktopHUDPosition) -> Void,
-        onOpenCloud: @escaping () -> Void,
-        localRepositories: LocalRepositoryCatalog,
-        versionText: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "未提供",
     ) {
         _preferences = ObservedObject(wrappedValue: preferences)
-        _localRepositories = ObservedObject(wrappedValue: localRepositories)
         self.hudEnabled = hudEnabled
         self.hudPosition = hudPosition
         self.onSetHUDEnabled = onSetHUDEnabled
         self.onSetHUDPosition = onSetHUDPosition
-        self.onOpenCloud = onOpenCloud
-        self.versionText = versionText
     }
 
     var body: some View {
@@ -138,41 +128,6 @@ struct DesktopPreferencesView: View {
                     }
                 }
 
-                DesktopPreferenceCard(icon: "externaldrive", title: "本機連線", subtitle: "Local Connection") {
-                    DisclosureGroup("本機目錄", isExpanded: $localConnectionExpanded) {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("目錄僅供本機顯示，雲端綁定及權限不會因此改變。")
-                                .font(.caption).foregroundStyle(.secondary)
-                            if localRepositories.items.isEmpty {
-                                Text("尚未選擇本機目錄").font(.callout).foregroundStyle(.secondary)
-                            } else {
-                                ForEach(localRepositories.items) { item in
-                                    HStack {
-                                        Text(item.displayAlias).font(.callout.weight(.medium))
-                                        Text(item.path).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                                        Spacer()
-                                        Text(localRepositories.status(for: item).title)
-                                            .font(.caption).foregroundStyle(.secondary)
-                                    }
-                                }
-                            }
-                            HStack {
-                                Button("選擇目錄") { localRepositories.addFolders() }
-                                Button("重新檢查") { localRepositories.rescan() }
-                                    .disabled(localRepositories.isScanning || localRepositories.items.isEmpty)
-                            }
-                            if !localRepositories.notice.isEmpty {
-                                Text(localRepositories.notice).font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
-                        .padding(.top, 8)
-                    }
-                    .accessibilityIdentifier("planloop.settings.local-connection")
-                    .onChange(of: localConnectionExpanded) { _, expanded in
-                        if expanded { localRepositories.scanInitiallyIfNeeded() }
-                    }
-                }
-
                 DesktopPreferenceCard(icon: "power", title: "啟動行為", subtitle: "Launch Behavior") {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
@@ -217,41 +172,6 @@ struct DesktopPreferencesView: View {
                         )
                     }
                 }
-
-                Divider().padding(.top, 5)
-                HStack(alignment: .center, spacing: 14) {
-                    Image(systemName: "info.circle")
-                        .font(.title3)
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 8) {
-                            Text("版本資訊").font(.headline)
-                            Text("Version").foregroundStyle(.secondary)
-                        }
-                        Text("PlanLoop v\(versionText)")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 12)
-                    Button(action: onOpenCloud) {
-                        HStack(spacing: 10) {
-                            Image(systemName: "cloud")
-                                .font(.title3)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("開啟 PlanLoop Cloud").fontWeight(.semibold)
-                                Text("管理帳號、權限與組織")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer(minLength: 12)
-                            Image(systemName: "arrow.up.right.square")
-                        }
-                        .padding(.vertical, 6)
-                        .frame(minWidth: 240, alignment: .leading)
-                    }
-                    .buttonStyle(.bordered)
-                    .accessibilityIdentifier("planloop.settings.open-cloud")
-                }
-                .padding(.horizontal, 5)
             }
             .padding(22)
             .frame(maxWidth: .infinity, alignment: .leading)
