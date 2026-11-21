@@ -271,6 +271,9 @@ final class DesktopStore: ObservableObject {
         self.identityLifecycleService.readBoundProviderGoal = { cloudGoalId, providerGoalId in
             try await goalRuntime.readActiveCodexGoal(cloudGoalId: cloudGoalId, providerGoalId: providerGoalId)
         }
+        self.identityLifecycleService.readUnstartedWriterProof = { job, observation in
+            try await goalRuntime.readUnstartedWriterProof(job: job, observation: observation)
+        }
         self.identityLifecycleService.onHeartbeat = { [weak self] in
             self?.resumeApprovedFirstWorkIfNeeded()
             self?.scheduleAutomaticExecutionJobPoll()
@@ -1569,7 +1572,8 @@ final class DesktopStore: ObservableObject {
             executionAdmissionStatus = "已重送同一份 Cloud lease，等待 Companion 確認；沒有建立新執行 Run。"
             return true
         }
-        let existingOwner = activeCompanionOwnerBinding
+        let isRecovery = suppliedJob?.isUnstartedRecoveryCandidate == true
+        let existingOwner = isRecovery ? nil : activeCompanionOwnerBinding
         guard !isRequestingExecutionAdmission,
               let authority = identityLifecycleService.currentAuthority,
               existingOwner.map({ $0.expiresAt > Date() }) ?? (automatic && suppliedJob != nil),
@@ -1628,9 +1632,10 @@ final class DesktopStore: ObservableObject {
                 executionAdmissionStatus = "准入結果回來時 Repo、Cloud authority 或 Companion 已改變；權限沒有送入子程序。"
                 return false
             }
-            let ownerBinding = existingOwner ?? activeCompanionOwnerBinding ?? claimedJob.flatMap {
+            let derivedOwner = claimedJob.flatMap {
                 DesktopCompanionOwnerBinding(authority: authority, admitted: readback, job: $0)
             }
+            let ownerBinding = isRecovery ? derivedOwner : existingOwner ?? activeCompanionOwnerBinding ?? derivedOwner
             guard let ownerBinding,
                   existingOwner != nil || (
                     ownerBinding.writerLeaseId == readback.writerLease.leaseId &&
@@ -1647,7 +1652,7 @@ final class DesktopStore: ObservableObject {
                 return false
             }
 
-            if existingOwner == nil && activeCompanionOwnerBinding == nil {
+            if isRecovery || (existingOwner == nil && activeCompanionOwnerBinding == nil) {
                 recordCompanionOwnerBindingDelivery(ownerBinding, succeeded: runtimeService.bindCompanionOwner(ownerBinding))
             }
             guard activeCompanionOwnerBinding == ownerBinding,
@@ -1672,7 +1677,7 @@ final class DesktopStore: ObservableObject {
             executionAdmissionStatus = "Cloud 已簽發本次 lease；等待 construction-only Companion 嚴格解析獨立 execution.admission.binding。"
             return true
         } catch {
-            if automatic, let job = suppliedJob,
+            if automatic, let job = suppliedJob, job.isInitialClaim,
                job.successorRootIntentId == nil, job.intentId == configuration.projectRef,
                identityLifecycleService.currentAuthority == authority, automaticClaimedJob == job,
                let rejection = error as? CloudDeviceClientError,
@@ -2905,16 +2910,18 @@ final class DesktopStore: ObservableObject {
         defer { automaticExecutionDispatchInProgress = false }
 
         if let pending = pendingCompanionExecutionAdmission {
-            guard pending.engineeringExecutionJobId == automaticExecutionJobId,
-                  automaticExecutionJobId != nil,
-                  let expiry = Self.parseExecutionAdmissionExpiry(pending.writerLease.expiresAt),
-                  expiry > Date(),
-                  activeCompanionOwnerBinding?.bindingId == pending.ownerBindingId,
-                  runtimeService.isCompanionRunning else { return }
-            // Re-send the same token-free binding. Never claim another Job or
-            // create another admission while this handoff awaits Companion.
-            _ = runtimeService.bindCompanionExecutionAdmission(pending)
-            return
+            if let expiry = Self.parseExecutionAdmissionExpiry(pending.writerLease.expiresAt), expiry > Date() {
+                guard pending.engineeringExecutionJobId == automaticExecutionJobId,
+                      automaticExecutionJobId != nil,
+                      activeCompanionOwnerBinding?.bindingId == pending.ownerBindingId,
+                      runtimeService.isCompanionRunning else { return }
+                // Re-send only the same token-free binding during acknowledgement.
+                _ = runtimeService.bindCompanionExecutionAdmission(pending)
+                return
+            }
+            pendingCompanionExecutionAdmission = nil
+            identityLifecycleService.confirmExecutionAdmissionDelivery(requestId: pending.requestId)
+            if automaticClaimedJob?.jobId == pending.engineeringExecutionJobId { automaticClaimedJob = nil }
         }
 
         if let admission = acceptedExecutionAdmission {
@@ -2945,13 +2952,13 @@ final class DesktopStore: ObservableObject {
               acceptedExecutionAdmission == nil,
               trustedExecutionIntent == nil,
               !(writerLeaseCustodyReadback?.resolutionStatus == .active
-                    && writerLeaseCustodyReadback?.writerAuthority == .active),
+                    && writerLeaseCustodyReadback?.writerAuthority == .active
+                    && writerLeaseCustodyReadback?.lease.map { $0.expiresAtDate > Date() } == true),
               let authority = identityLifecycleService.currentAuthority,
               authority.repositoryId != nil, authority.goalId != nil, authority.goalVersionId != nil, authority.goalRepoBindingId != nil,
               authority.projectRef == configuration.projectRef else { return }
-        if let ownerBinding {
-            guard ownerBinding.expiresAt > Date(),
-                  DesktopAutomaticExecutionDispatchPolicy.matchesAuthority(authority, ownerBinding: ownerBinding, intentId: configuration.projectRef) else { return }
+        if let ownerBinding, ownerBinding.expiresAt > Date() {
+            guard DesktopAutomaticExecutionDispatchPolicy.matchesAuthority(authority, ownerBinding: ownerBinding, intentId: configuration.projectRef) else { return }
         }
 
         do {
@@ -2959,9 +2966,10 @@ final class DesktopStore: ObservableObject {
             if let retained = automaticClaimedJob {
                 claimed = retained
             } else {
-                claimed = try await identityLifecycleService.claimPendingEngineeringExecutionJob()
+                claimed = try await identityLifecycleService.claimPendingEngineeringExecutionJob(includeUnstartedRecovery: true)
             }
             guard let job = claimed,
+                  ownerBinding == nil || (ownerBinding?.expiresAt ?? .distantPast) > Date() || job.isUnstartedRecoveryCandidate,
                   DesktopAutomaticExecutionDispatchPolicy.matches(
                     job: job,
                     authority: authority,

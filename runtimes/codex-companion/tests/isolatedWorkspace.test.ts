@@ -6,8 +6,50 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { GitIsolatedWorkspaceProvider, type GitCommandRunner } from "../src/index.js";
+import { randomUUID } from "node:crypto";
+import { unstartedExecutionRunObservationDigestV1 } from "@planloop/shared-contracts";
+import { FileExecutionRunRecoveryStoreV1 } from "../src/executionRunRecoveryStore.js";
+import { managedRunWorktreeBranch } from "../src/isolatedWorkspace.js";
+import { observeUnstartedRun } from "../src/unstartedRunObservation.js";
 
 const execFile = promisify(nodeExecFile);
+
+test("Companion proves an unstarted Run and rejects local changes, a live writer, or a retained Run branch", async () => {
+  const root = await mkdtemp(join(tmpdir(), "planloop-unstarted-test-"));
+  const repository = join(root, "repo");
+  const home = join(root, "managed-home");
+  await Promise.all([mkdir(repository), mkdir(home)]);
+  const runGit = (...args: string[]) => execFile("git", args, { cwd: repository });
+  try {
+    await runGit("init", "-b", "main");
+    await writeFile(join(repository, "README.md"), "fixture\n");
+    await runGit("add", "README.md");
+    await runGit("-c", "user.name=PlanLoop Test", "-c", "user.email=planloop@example.invalid", "commit", "-m", "fixture");
+    const head = (await runGit("rev-parse", "HEAD")).stdout.trim();
+    const proof = { jobId: randomUUID(), executionRunId: randomUUID(), predecessorLeaseId: randomUUID(), goalId: randomUUID(), head };
+    assert.deepEqual(await observeUnstartedRun(proof, repository, home), {
+      companionObservationDigest: unstartedExecutionRunObservationDigestV1(proof),
+    });
+    const store = new FileExecutionRunRecoveryStoreV1(join(home, "planloop-execution-recovery-v1"));
+    const unlock = await store.acquireWriterLock(proof.executionRunId);
+    try {
+      await assert.rejects(observeUnstartedRun(proof, repository, home), /WRITER_LOCK_HELD_BY_LIVE_PROCESS/);
+    } finally {
+      await unlock();
+    }
+    await writeFile(join(repository, "README.md"), "unexpected change\n");
+    await assert.rejects(observeUnstartedRun(proof, repository, home), /COMPANION_UNSTARTED_RUN_WORKSPACE_UNPROVEN/);
+    await writeFile(join(repository, "README.md"), "fixture\n");
+    const branch = managedRunWorktreeBranch(proof.executionRunId);
+    const provider = new GitIsolatedWorkspaceProvider(repository, root);
+    const workspace = await provider.createNamed(head, branch);
+    assert.equal((await runGit("symbolic-ref", "--short", "HEAD")).stdout.trim(), "main");
+    assert.equal(await provider.readBranch(workspace.path), branch);
+    await assert.rejects(observeUnstartedRun(proof, repository, home), /COMPANION_UNSTARTED_RUN_WORKSPACE_UNPROVEN/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 test("Git isolated workspace provider verifies baseline and never uses canonical cwd as worktree", async () => {
   const calls: Array<{ args: readonly string[]; cwd?: string }> = [];

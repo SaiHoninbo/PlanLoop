@@ -1,17 +1,20 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { Prisma, PrismaClient } from "@prisma/client";
 import {
-  canonicalGoalVersionBytes, computeWriterLeaseDigest, createGoalContinuationSuccessorIntentV3,
+  canonicalGoalVersionBytes, computePayloadDigest, computeWriterLeaseDigest, createGoalContinuationSuccessorIntentV3,
   createGoalContinuationSuccessorLineageV1, engineeringIntentDigest, engineeringIntentToGoalContractPayloadV2,
-  goalContinuationSuccessorAuthorizationDigestV1, parseEngineeringIntentV3,
+  canonicalExecutionAdmissionObservationV1Bytes, goalContinuationSuccessorAuthorizationDigestV1, parseEngineeringIntent,
+  parseEngineeringIntentV3, unstartedExecutionRunObservationDigestV1, type ExecutionAdmissionObservationV1ProofPayload,
 } from "@planloop/shared-contracts";
 import { buildCloudApp } from "../src/app.js";
+import { admitExecutionAndIssueWriterLease, readUnstartedWriterRecoveryCandidate } from "../src/executionAdmissionService.js";
+import { persistEngineeringExecutionTerminalResult } from "../src/engineeringExecutionJobService.js";
 import { InMemoryProviderCandidateStore, type ValidatedCloudIdentity } from "../src/providerBinding.js";
 import { PrismaControlPlaneStore } from "../src/stores/prismaControlPlaneStore.js";
 import { PrismaDesktopConcurrencyStore } from "../src/stores/prismaDesktopConcurrencyStore.js";
 import { PrismaDeviceStore } from "../src/stores/prismaDeviceStore.js";
-import { InMemoryWriterLeaseCustodyStore, PrismaWriterLeaseCustodyStore, issueWriterLeaseWithinLockedTransaction,
+import { InMemoryWriterLeaseCustodyStore, PrismaWriterLeaseCustodyStore, issueWriterLeaseWithinLockedTransaction, readWriterLeaseCustody,
   recordWriterLeaseTerminal, releaseWriterLease } from "../src/writerLeaseRecoveryService.js";
 import { canonicalizeExecutionPlanPayload, executionPlanDigest, executionScopeDigest } from "../src/executionScopeApprovalService.js";
 import { createPrismaFixture } from "./helpers/prismaFixtures.js";
@@ -37,7 +40,7 @@ function client(): PrismaClient {
   return prisma;
 }
 
-async function createFixture(prisma: PrismaClient) {
+async function createFixture(prisma: PrismaClient, elapsedMs = 0) {
   const identity = await createPrismaFixture(prisma);
   const deviceId = randomUUID();
   const repositoryId = randomUUID();
@@ -54,18 +57,25 @@ async function createFixture(prisma: PrismaClient) {
   const requestId = randomUUID();
   const requestDigest = "c".repeat(64);
   const expectedHead = "a".repeat(40);
-  const paths = ["apps/cloud/src"];
-  const started = Date.now();
+  const paths = ["components/planloop-mcp/tests/engineeringIntentMcpAdapter.test.ts"];
+  const started = Date.now() - elapsedMs;
+  const keys = generateKeyPairSync("ed25519");
+  const pathDigest = sha256(bindingId);
+  const statusDigest = "b".repeat(64);
 
   await prisma.device.create({ data: {
     id: deviceId, organizationId: identity.organizationId, workspaceId: identity.workspaceId,
-    membershipId: identity.membershipId, publicKeyPem: "disposable-recovery-test", publicKeyHash: sha256(deviceId),
-    status: "ACTIVE", desktopLeaseExpiresAt: new Date(started + 120_000),
+    membershipId: identity.membershipId, publicKeyPem: keys.publicKey.export({ format: "pem", type: "spki" }).toString(), publicKeyHash: sha256(deviceId),
+    status: "ACTIVE", desktopLeaseExpiresAt: new Date(Date.now() + 120_000),
   } });
   await prisma.logicalRepository.create({ data: {
     id: repositoryId, organizationId: identity.organizationId, workspaceId: identity.workspaceId,
     logicalKey: `recovery-${repositoryId}`, displayName: "Disposable Recovery Fixture",
     normalizedRemoteIdentity: `https://example.test/${repositoryId}`, defaultBranch: "main", status: "ACTIVE",
+  } });
+  await prisma.deviceRepositoryLocation.create({ data: {
+    organizationId: identity.organizationId, workspaceId: identity.workspaceId, membershipId: identity.membershipId,
+    deviceId, repositoryId, canonicalRepoPathHash: pathDigest, locationRevision: 1, observedAt: new Date(started),
   } });
   await prisma.controlSession.create({ data: {
     id: sessionId, organizationId: identity.organizationId, workspaceId: identity.workspaceId,
@@ -85,7 +95,7 @@ async function createFixture(prisma: PrismaClient) {
     id: bindingId, organizationId: identity.organizationId, workspaceId: identity.workspaceId,
     sessionId, goalId, goalVersionId, goalVersion: 1, legacyActiveGoalRef: `goal-${goalId}`,
     repositoryId, canonicalRemoteIdentity: `https://example.test/${repositoryId}`, branch: "main",
-    inheritedHead: expectedHead, inheritedStatusDigest: "b".repeat(64), authorityRevision: 2,
+    inheritedHead: expectedHead, inheritedStatusDigest: statusDigest, authorityRevision: 2,
     boundByUserId: identity.userId,
   } });
   await prisma.controlSession.update({ where: { id: sessionId }, data: {
@@ -101,15 +111,25 @@ async function createFixture(prisma: PrismaClient) {
   await prisma.executionScopeApprovalVersion.create({ data: {
     id: scopeId, organizationId: identity.organizationId, workspaceId: identity.workspaceId, goalId, goalVersionId,
     repositoryBindingId: bindingId, planVersionId, planPayload: plan.payload as Prisma.InputJsonValue,
-    planDigest, scopeVersion: 1, allowedRelativePaths: paths, scopeDigest, status: "ACTIVE", approvedByUserId: identity.userId,
+    planDigest, scopeVersion: 1, allowedRelativePaths: paths, scopeDigest, status: "ACTIVE", approvedByUserId: identity.userId, approvedAt: new Date(started),
   } });
   await prisma.engineeringIntent.create({ data: {
     id: intentId, organizationId: identity.organizationId, workspaceId: identity.workspaceId,
     currentRevision: 1, currentState: "INTENT_READY", goalId, createdByUserId: identity.userId,
   } });
+  const payload = parseEngineeringIntent({
+    kind: "planloop.engineering-intent", version: 1, intentId, state: "INTENT_READY", originalHumanIntentReference: "fixture",
+    problem: "Test immutable recovery bindings.", desiredOutcome: "Resume one original Run.", currentReality: "A fixture lease exists.",
+    targetCapability: "Source mutation", engineeringDelta: "Update the selected test file.", requestedPaths: paths,
+    nonGoals: [], assumptions: [], unresolvedMaterialDecisions: [], engineeringQuestions: [], acceptance: [{
+      criterionId: "recovery", description: "Preserve the original Run.", required: true,
+      verification: { verifierId: "fixture", verifierVersion: "1", verifierPolicyVersion: "1", typedParameters: {}, expectedResult: { outcome: "PASS" }, freeFormCommand: false },
+    }], revisionIdentity: { revisionId, revisionNumber: 1, reason: "HUMAN_REQUIREMENT_CHANGED" },
+  });
   await prisma.engineeringIntentRevision.create({ data: {
     id: revisionId, intentId, organizationId: identity.organizationId, workspaceId: identity.workspaceId,
-    revisionNumber: 1, payload: {}, payloadDigest: sha256("{}"), reason: "HUMAN_REQUIREMENT_CHANGED", recordedByUserId: identity.userId,
+    revisionNumber: 1, payload: payload as unknown as Prisma.InputJsonValue, payloadDigest: engineeringIntentDigest(payload),
+    reason: "HUMAN_REQUIREMENT_CHANGED", recordedByUserId: identity.userId,
   } });
   const custody = new PrismaWriterLeaseCustodyStore(prisma);
   const custodyScope = { organizationId: identity.organizationId, workspaceId: identity.workspaceId,
@@ -127,7 +147,8 @@ async function createFixture(prisma: PrismaClient) {
     repositoryObservationBranch: "main", writerLeaseId: issued.lease.leaseId,
     claimedAt: new Date(started), startedAt: new Date(started),
   } });
-  return { identity, jobId, runId, requestId, intentId, sessionId, bindingId, custodyScope };
+  return { identity, jobId, runId, requestId, intentId, sessionId, bindingId, custodyScope, goalId, goalVersionId,
+    deviceId, repositoryId, revisionId, pathDigest, statusDigest, expectedHead, issuedLease: issued.lease, keys };
 }
 
 /** Full, synthetic successor lineage persisted to a disposable PostgreSQL. */
@@ -271,6 +292,93 @@ async function createSuccessorFixture(prisma: PrismaClient) {
 
 describe.skipIf(!databaseUrl)("PostgreSQL recovery readback persistence", () => {
   afterAll(async () => { await Promise.all(clients.map(prisma => prisma.$disconnect())); });
+
+  it("replaces an expired, never-dispatched root lease exactly once while preserving the original Run and old receipt", async () => {
+    const prisma = client();
+    const f = await createFixture(prisma, 180_000);
+    const scope = f.custodyScope;
+    const original = await prisma.engineeringExecutionJob.findUniqueOrThrow({ where: { id: f.jobId } });
+    const recovery = { jobId: f.jobId, executionRunId: f.runId, predecessorLeaseId: f.issuedLease.leaseId };
+    const makeRequest = (overrides: Partial<ExecutionAdmissionObservationV1ProofPayload> = {}) => {
+      const facts: ExecutionAdmissionObservationV1ProofPayload = {
+        organizationId: scope.organizationId, workspaceId: scope.workspaceId, sessionId: f.sessionId, deviceId: f.deviceId,
+        intentId: f.intentId, repositoryId: f.repositoryId, goalId: f.goalId, goalVersionId: f.goalVersionId,
+        repositoryBindingId: f.bindingId, branch: "main", head: f.expectedHead, statusDigest: f.statusDigest,
+        worktreeIdentity: { pathDigest: f.pathDigest, device: "1", inode: "2", locationRevision: 1 },
+        requestId: randomUUID(), nonce: randomUUID(), issuedAt: new Date().toISOString(),
+        unstartedRecovery: { ...recovery, companionObservationDigest: unstartedExecutionRunObservationDigestV1({ ...recovery, goalId: f.goalId, head: f.expectedHead }) },
+        ...overrides,
+      };
+      return { requestVersion: 1, purpose: "EXECUTION_ADMISSION", facts,
+        signature: sign(null, canonicalExecutionAdmissionObservationV1Bytes(facts), f.keys.privateKey).toString("base64url") };
+    };
+    const request = makeRequest();
+    const store = new PrismaWriterLeaseCustodyStore(prisma);
+    const lookup = { organizationId: scope.organizationId, workspaceId: scope.workspaceId, userId: f.identity.userId, deviceId: f.deviceId, sessionId: f.sessionId };
+    const admit = (body: typeof request, db: PrismaClient = prisma) => admitExecutionAndIssueWriterLease({
+      prisma: db, writerLeaseCustody: new PrismaWriterLeaseCustodyStore(db), organizationId: scope.organizationId,
+      actorUserId: f.identity.userId, request: body,
+    });
+    await expect(admit(request)).rejects.toMatchObject({ code: "EXECUTION_SOURCE_WRITE_NOT_ALLOWED" });
+    await expect(readUnstartedWriterRecoveryCandidate(prisma, store, lookup)).resolves.toBeNull();
+    await new PrismaControlPlaneStore(prisma).replaceWorkspaceCapabilityPolicy({
+      organizationId: scope.organizationId, workspaceId: scope.workspaceId, actorUserId: f.identity.userId,
+      expectedRevision: 0, overrides: [{ capabilityId: "LOCAL_SOURCE_WRITE", effect: "ALLOW" }],
+    });
+    await expect(admit(makeRequest({ statusDigest: "d".repeat(64) }))).rejects.toMatchObject({ code: "RECOVERY_CURRENT_AUTHORITY_MISMATCH" });
+    await expect(admit(makeRequest({ unstartedRecovery: { ...request.facts.unstartedRecovery!, companionObservationDigest: "e".repeat(64) } })))
+      .rejects.toMatchObject({ code: "RECOVERY_COMPANION_OBSERVATION_INVALID" });
+    await expect(readUnstartedWriterRecoveryCandidate(prisma, store, lookup)).resolves.toMatchObject({
+      id: f.jobId, executionRunId: f.runId, unstartedRecoveryLeaseId: f.issuedLease.leaseId, requestedPaths: f.issuedLease.allowedRelativePaths,
+    });
+    await expect(store.listEvents(scope)).resolves.toHaveLength(1);
+    await expect(prisma.engineeringExecutionJob.update({ where: { id: f.jobId }, data: { writerLeaseId: randomUUID() } })).rejects.toThrow();
+    const [first, second] = await Promise.all([admit(request), admit(request, client())]);
+    expect([first.reused, second.reused].sort()).toEqual([false, true]);
+    expect(first.writerLease).toEqual(second.writerLease);
+    expect(first.executionRunId).toBe(f.runId);
+    expect(first.executionJobId).toBe(f.jobId);
+    expect(first.writerLease.leaseId).not.toBe(f.issuedLease.leaseId);
+    expect(first.writerLease.epoch).toBeGreaterThan(f.issuedLease.epoch);
+    expect(first.writerLease.fencingToken).toBeGreaterThan(f.issuedLease.fencingToken);
+    expect(first.writerLease.allowedRelativePaths).toEqual(f.issuedLease.allowedRelativePaths);
+    const events = await store.listEvents(scope);
+    expect(events.map(event => event.action)).toEqual(["WRITER_LEASE_ISSUED", "WRITER_LEASE_FENCED", "WRITER_LEASE_ISSUED"]);
+    expect(events[0].admission?.requestId).toBe(f.requestId);
+    expect(events[1].lease).toEqual(f.issuedLease);
+    expect(events[2].replacement).toMatchObject({ jobId: f.jobId, predecessorLeaseId: f.issuedLease.leaseId, fenceRecoveryId: events[1].recovery?.recoveryId });
+    await expect(admit(makeRequest())).rejects.toMatchObject({ code: "RECOVERY_WRITER_LEASE_ALREADY_REPLACED" });
+    await expect(readWriterLeaseCustody(store, scope)).resolves.toMatchObject({ resolutionStatus: "ACTIVE", lease: first.writerLease });
+    await expect(readUnstartedWriterRecoveryCandidate(prisma, store, lookup)).resolves.toBeNull();
+    await expect(prisma.engineeringExecutionJob.findUniqueOrThrow({ where: { id: f.jobId } })).resolves.toMatchObject({
+      intentRevisionId: original.intentRevisionId, executionRunId: original.executionRunId, startedAt: original.startedAt,
+      repositoryObservationHead: original.repositoryObservationHead, repositoryObservationBranch: original.repositoryObservationBranch,
+      writerLeaseId: first.writerLease.leaseId, repositoryObservationId: request.facts.requestId,
+    });
+    const changedPaths = [...first.writerLease.allowedRelativePaths];
+    const terminal = {
+      ...scope, actorUserId: f.identity.userId, executionStatus: "completed" as const, canonicalHead: f.expectedHead,
+      changedPathsDigest: computePayloadDigest({ changedPaths }), terminalProofDigest: "f".repeat(64),
+      candidateContentDigest: "1".repeat(64), testSummary: "isolated test fixture passed", buildSummary: null,
+    };
+    const terminalWithLease = (lease: typeof first.writerLease) => ({
+      ...terminal, leaseId: lease.leaseId, expectedEpoch: lease.epoch, expectedFencingToken: lease.fencingToken,
+      expectedLeaseDigest: computeWriterLeaseDigest(lease),
+    });
+    await expect(recordWriterLeaseTerminal(store, terminalWithLease(f.issuedLease))).rejects.toMatchObject({ code: "WRITER_LEASE_ALREADY_FENCED" });
+    await expect(recordWriterLeaseTerminal(store, terminalWithLease(first.writerLease))).resolves.toMatchObject({ lease: first.writerLease });
+    await expect(persistEngineeringExecutionTerminalResult({ prisma, writerLeaseCustody: store, result: {
+      ...scope, jobId: f.jobId, executionRunId: f.runId, writerLeaseId: first.writerLease.leaseId, deviceId: f.deviceId,
+      status: "COMPLETED", finalHead: f.expectedHead, changedPaths, changedPathsDigest: terminal.changedPathsDigest,
+      terminalProofDigest: terminal.terminalProofDigest, candidateContentDigest: terminal.candidateContentDigest,
+      testSummary: terminal.testSummary, buildSummary: null, failureReason: null,
+    } })).resolves.toMatchObject({
+      status: "COMPLETED", terminalResult: {
+        executionRunId: f.runId, candidateContentDigest: terminal.candidateContentDigest,
+        evidenceReference: `writer-lease-release:${first.writerLease.leaseId}:${terminal.terminalProofDigest}`,
+      },
+    });
+  });
 
   it("uses persisted Prisma rows and audit custody across client restart, rejecting drift and duplicate authority", async () => {
     const writer = client();

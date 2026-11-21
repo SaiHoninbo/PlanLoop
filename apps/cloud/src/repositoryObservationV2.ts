@@ -7,6 +7,7 @@ import {
   GOAL_GIT_CUSTODY_OBSERVATION_V1_PURPOSE,
   type EngineeringWorkStatusObservationV2ProofPayload,
   type GoalGitCustodyObservationV1Facts,
+  type UnstartedExecutionAdmissionObservationV1,
 } from "@planloop/shared-contracts";
 import { CloudDomainError } from "./errors.js";
 import type { DeviceStore } from "./deviceService.js";
@@ -45,6 +46,7 @@ export interface RepositoryObservationV2Facts {
   requestId: string;
   nonce: string;
   issuedAt: string;
+  unstartedRecovery?: UnstartedExecutionAdmissionObservationV1;
 }
 
 export interface RepositoryObservationWorktreeIdentity {
@@ -112,6 +114,7 @@ export const EXECUTION_ADMISSION_OBSERVATION_V1_PROFILE: RepositoryObservationV2
     requestId: facts.requestId,
     nonce: facts.nonce,
     issuedAt: facts.issuedAt,
+    ...(facts.unstartedRecovery ? { unstartedRecovery: facts.unstartedRecovery } : {}),
   }),
 };
 

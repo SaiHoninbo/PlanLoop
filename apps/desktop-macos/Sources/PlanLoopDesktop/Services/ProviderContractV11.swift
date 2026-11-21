@@ -165,8 +165,14 @@ enum ProviderContractV11 {
         requestId: String,
         nonce: String,
         issuedAt: String,
+        unstartedRecovery: DesktopUnstartedWriterRecoveryProof? = nil,
     ) -> Data {
-        canonicalBytes(header: "PLANLOOP_EXECUTION_ADMISSION_OBSERVATION_V1", fields: [
+        let recoveryFields: [(String, String)] = unstartedRecovery.map {
+            [("job_id", $0.jobId), ("execution_run_id", $0.executionRunId),
+             ("predecessor_lease_id", $0.predecessorLeaseId), ("companion_observation_digest", $0.companionObservationDigest)]
+        } ?? []
+        return canonicalBytes(header: unstartedRecovery == nil
+            ? "PLANLOOP_EXECUTION_ADMISSION_OBSERVATION_V1" : "PLANLOOP_UNSTARTED_EXECUTION_ADMISSION_V1", fields: [
             ("request_version", "1"),
             ("purpose", "EXECUTION_ADMISSION"),
             ("organization_id", organizationId),
@@ -188,6 +194,7 @@ enum ProviderContractV11 {
             ("request_id", requestId),
             ("nonce", nonce),
             ("issued_at", issuedAt),
+        ] + recoveryFields + [
             ("http_method", "POST"),
             ("request_path", "/v1/execution-admissions"),
         ])

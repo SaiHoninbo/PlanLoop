@@ -65,12 +65,28 @@ struct EngineeringExecutionJobClaim: Decodable, Equatable, Sendable {
     /// Present only when Cloud verified a successor's lineage against the
     /// session-bound root before it claimed the Job.
     let successorRootIntentId: String?
+    var unstartedRecoveryLeaseId: String? = nil
+
+    var isInitialClaim: Bool { status == "CLAIMED" && executionRunId == nil && unstartedRecoveryLeaseId == nil }
+
+    var isUnstartedRecoveryCandidate: Bool {
+        status == "RUNNING" && successorRootIntentId == nil
+            && executionRunId.flatMap(UUID.init(uuidString:)) != nil
+            && unstartedRecoveryLeaseId.flatMap(UUID.init(uuidString:)) != nil
+    }
 
     func matchesBoundRootIntent(_ rootIntentId: String) -> Bool {
         guard !rootIntentId.isEmpty, !intentId.isEmpty else { return false }
         if intentId == rootIntentId { return successorRootIntentId == nil }
         return successorRootIntentId == rootIntentId
     }
+}
+
+struct DesktopUnstartedWriterRecoveryProof: Encodable, Equatable, Sendable {
+    let jobId: String
+    let executionRunId: String
+    let predecessorLeaseId: String
+    let companionObservationDigest: String
 }
 
 struct EngineeringExecutionJobResultReadback: Decodable, Equatable, Sendable {

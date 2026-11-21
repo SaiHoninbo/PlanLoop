@@ -69,7 +69,7 @@ import { readCloudAdministrationOverview, setCloudRepositoryMembershipAuthority,
 import { createCloudAdministrationPage } from "./cloudAdministrationConsole.js";
 import { createCloudAccountPage } from "./cloudAccountConsole.js";
 import { canonicalizeApprovedRelativePaths, canonicalizeExecutionPlanPayload, executionPlanDigest, executionScopeDigest, freezeExecutionScope } from "./executionScopeApprovalService.js";
-import { admitExecutionAndIssueWriterLease } from "./executionAdmissionService.js";
+import { admitExecutionAndIssueWriterLease, readUnstartedWriterRecoveryCandidate } from "./executionAdmissionService.js";
 import { claimPendingEngineeringExecutionJob, persistEngineeringExecutionTerminalResult, verifyGoalContinuationSuccessorJobLineageV1 } from "./engineeringExecutionJobService.js";
 import { createGoalContinuationSuccessorForCurrentSession, type GoalContinuationSuccessorDispatchResultV1 } from "./goalContinuationSuccessorDispatchService.js";
 import { buildExecutionRunRecoveryReadback } from "./executionRunRecoveryService.js";
@@ -480,7 +480,7 @@ const engineeringWorkStatusQuerySchema = z.object({
 }).strict();
 const pmBootstrapQuerySchema = z.object({ intentId: engineeringIntentIdSchema, workspaceId: uuid }).strict();
 const genesisAdmissionSchema = z.object({ operationId: uuid, organizationId: uuid, workspaceId: uuid, repositoryId: uuid, sessionId: uuid, deviceId: uuid, membershipId: uuid, goalId: uuid.optional(), goalVersionId: uuid.optional(), goalVersion: z.number().int().positive().optional(), goalContractDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(), goalContractPayload: z.unknown().optional(), goalContractSchemaVersion: z.number().int().positive().optional(), goalRef: z.string().trim().min(1).max(256).optional(), goalRepoBindingId: uuid.optional(), expectedAuthorityRevision: z.number().int().positive(), canonicalRemoteIdentity: z.string().trim().min(1).max(2048), branch: z.string().trim().min(1).max(255), inheritedHead: z.string().trim().min(1).max(256), inheritedStatusDigest: z.string().regex(/^[a-f0-9]{64}$/), providerGoalId: z.string().trim().min(1).max(256).optional(), providerThreadId: z.string().trim().min(1).max(512).optional(), providerThreadBindingId: uuid.optional(), providerAttestationId: uuid.optional(), providerEvidenceDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(), deviceRepositoryLocationId: uuid, deviceRepositoryLocationRevision: z.number().int().positive(), deviceRepositoryPathDigest: z.string().regex(/^[a-f0-9]{64}$/), deviceRepositoryObservedAt: z.string().datetime({ offset: true }), proofRequestId: uuid, proofNonce: z.string().regex(/^[A-Za-z0-9_-]{8,256}$/), proofIssuedAt: z.string().datetime({ offset: true }), linkReadyIntent: z.literal(true).optional(), deviceProofDigest: z.string().regex(/^[a-f0-9]{64}$/), deviceKeySignature: z.string().regex(/^[A-Za-z0-9_-]{80,128}$/).optional(), requestDigest: z.string().regex(/^[a-f0-9]{64}$/).optional() }).strict();
-const engineeringExecutionJobClaimSchema = z.object({ workspaceId: uuid, sessionId: uuid, deviceId: uuid }).strict();
+const engineeringExecutionJobClaimSchema = z.object({ workspaceId: uuid, sessionId: uuid, deviceId: uuid, includeUnstartedRecovery: z.literal(true).optional() }).strict();
 const executionRunRecoveryQuerySchema = z.object({ workspaceId: uuid, sessionId: uuid, executionRunId: uuid }).strict();
 const engineeringExecutionJobTerminalResultSchema = z.object({
   workspaceId: uuid,
@@ -2843,6 +2843,12 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         writerLeaseCustody: dependencies.writerLeaseCustody,
       });
       let successorDispatch: GoalContinuationSuccessorDispatchResultV1 | null = null;
+      if (!job && body.includeUnstartedRecovery && membership.userId && ["workspace_owner", "workspace_admin"].includes(membership.role) && dependencies.writerLeaseCustody) {
+        job = await readUnstartedWriterRecoveryCandidate(
+          dependencies.engineeringIntentPrisma, dependencies.writerLeaseCustody,
+          { organizationId: identity.organizationId, workspaceId: body.workspaceId, sessionId: body.sessionId, deviceId: body.deviceId, userId: membership.userId },
+        );
+      }
       if (!job && membership.userId && dependencies.goalBindingPrisma && dependencies.writerLeaseCustody) {
         successorDispatch = await createGoalContinuationSuccessorForCurrentSession({
           prisma: dependencies.goalBindingPrisma,
@@ -2870,6 +2876,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         jobId: job.id,
         intentId: job.intentId,
         ...(typeof job.successorRootIntentId === "string" ? { successorRootIntentId: job.successorRootIntentId } : {}),
+        ...(typeof job.unstartedRecoveryLeaseId === "string" ? { unstartedRecoveryLeaseId: job.unstartedRecoveryLeaseId } : {}),
         intentRevisionId: job.intentRevisionId,
         goalId: job.goalId,
         goalVersionId: job.goalVersionId,

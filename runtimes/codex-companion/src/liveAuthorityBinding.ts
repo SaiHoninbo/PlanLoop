@@ -121,14 +121,14 @@ export class LiveManagedExecutionAuthorityPort implements ManagedExecutionAuthor
     private readonly now: () => number = () => Date.now(),
   ) {}
 
-  async read(binding: CodexExecutionBinding, workspace: IsolatedWorkspace, expectedBranch: string): Promise<ManagedExecutionAuthorityReadback> {
+  async read(binding: CodexExecutionBinding, workspace: IsolatedWorkspace, expectedBranch: string, expectedWorktreeBranch = expectedBranch): Promise<ManagedExecutionAuthorityReadback> {
     assertBindingIntegrity(binding);
     required(expectedBranch, "expectedBranch");
     if (!workspace || typeof workspace !== "object") deny("isolated workspace evidence is missing.");
     required(workspace.path, "workspace.path");
     required(workspace.canonicalPath, "workspace.canonicalPath");
     if (resolve(workspace.path) === resolve(workspace.canonicalPath)) deny("canonical repository cannot be an execution workspace.");
-    if (workspace.branchRef !== expectedBranch) deny("named Goal branch does not match the admitted branch.");
+    if (workspace.branchRef !== expectedWorktreeBranch) deny("named Goal branch does not match the admitted branch.");
 
     let raw: unknown;
     try {

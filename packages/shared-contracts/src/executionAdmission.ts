@@ -1,4 +1,5 @@
 import { canonicalBytesWithHeader } from "./canonical.js";
+import { computePayloadDigest } from "./executionCompanionBridge.js";
 
 export const EXECUTION_ADMISSION_OBSERVATION_V1_DOMAIN = "PLANLOOP_EXECUTION_ADMISSION_OBSERVATION_V1" as const;
 export const EXECUTION_ADMISSION_OBSERVATION_V1_PURPOSE = "EXECUTION_ADMISSION" as const;
@@ -12,6 +13,9 @@ const EXECUTION_ADMISSION_FACT_KEYS = new Set([
   "requestId", "nonce", "issuedAt",
 ]);
 const EXECUTION_ADMISSION_WORKTREE_KEYS = new Set(["pathDigest", "device", "inode", "locationRevision"]);
+const EXECUTION_ADMISSION_RECOVERY_FACT_KEYS = new Set([...EXECUTION_ADMISSION_FACT_KEYS, "unstartedRecovery"]);
+const EXECUTION_ADMISSION_RECOVERY_KEYS = new Set(["jobId", "executionRunId", "predecessorLeaseId", "companionObservationDigest"]);
+const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u;
 const IDENTIFIER_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/u;
 const NONCE_PATTERN = /^[A-Za-z0-9_-]{8,256}$/u;
 const SHA256_PATTERN = /^[a-f0-9]{64}$/u;
@@ -42,8 +46,18 @@ export function parseExecutionAdmissionRequestV1(value: unknown): ExecutionAdmis
   if (!isRecord(value) || !hasExactKeys(value, EXECUTION_ADMISSION_REQUEST_KEYS)) return rejectAdmissionRequest();
   if (value.requestVersion !== EXECUTION_ADMISSION_OBSERVATION_V1_REQUEST_VERSION || value.purpose !== EXECUTION_ADMISSION_OBSERVATION_V1_PURPOSE) return rejectAdmissionRequest();
   if (typeof value.signature !== "string" || !SIGNATURE_PATTERN.test(value.signature)) return rejectAdmissionRequest();
-  if (!isRecord(value.facts) || !hasExactKeys(value.facts, EXECUTION_ADMISSION_FACT_KEYS)) return rejectAdmissionRequest();
+  if (!isRecord(value.facts)) return rejectAdmissionRequest();
   const facts = value.facts;
+  const hasRecovery = Object.prototype.hasOwnProperty.call(facts, "unstartedRecovery");
+  if (!hasExactKeys(facts, hasRecovery ? EXECUTION_ADMISSION_RECOVERY_FACT_KEYS : EXECUTION_ADMISSION_FACT_KEYS)) return rejectAdmissionRequest();
+  if (hasRecovery) {
+    const recovery = facts.unstartedRecovery;
+    if (!isRecord(recovery) || !hasExactKeys(recovery, EXECUTION_ADMISSION_RECOVERY_KEYS)
+      || [facts.requestId, recovery.jobId, recovery.executionRunId, recovery.predecessorLeaseId].some(id => typeof id !== "string" || !UUID.test(id))
+      || typeof recovery.companionObservationDigest !== "string" || !SHA256_PATTERN.test(recovery.companionObservationDigest)) {
+      return rejectAdmissionRequest();
+    }
+  }
   if (!isRecord(facts.worktreeIdentity) || !hasExactKeys(facts.worktreeIdentity, EXECUTION_ADMISSION_WORKTREE_KEYS)) return rejectAdmissionRequest();
   const worktree = facts.worktreeIdentity;
   const requiredIdentifiers = [
@@ -98,6 +112,26 @@ export interface ExecutionAdmissionObservationV1ProofPayload {
   requestId: string;
   nonce: string;
   issuedAt: string;
+  unstartedRecovery?: UnstartedExecutionAdmissionObservationV1;
+}
+
+export interface UnstartedExecutionAdmissionObservationV1 {
+  jobId: string;
+  executionRunId: string;
+  predecessorLeaseId: string;
+  companionObservationDigest: string;
+}
+
+/** Digest produced only after Companion proves the exact Run has no local execution footprint. */
+export function unstartedExecutionRunObservationDigestV1(
+  identity: Omit<UnstartedExecutionAdmissionObservationV1, "companionObservationDigest"> & { goalId: string; head: string },
+): string {
+  return computePayloadDigest({
+    kind: "planloop.companion.unstarted-run",
+    version: 1,
+    jobId: identity.jobId, executionRunId: identity.executionRunId, predecessorLeaseId: identity.predecessorLeaseId,
+    goalId: identity.goalId, head: identity.head,
+  });
 }
 
 /**
@@ -111,7 +145,8 @@ export function canonicalExecutionAdmissionObservationV1Bytes(
   if (!payload.worktreeIdentity || typeof payload.worktreeIdentity !== "object") {
     throw new Error("EXECUTION_ADMISSION_OBSERVATION_V1_WORKTREE_PROJECTION_REQUIRED");
   }
-  return canonicalBytesWithHeader(EXECUTION_ADMISSION_OBSERVATION_V1_DOMAIN, [
+  const recovery = payload.unstartedRecovery;
+  return canonicalBytesWithHeader(recovery ? "PLANLOOP_UNSTARTED_EXECUTION_ADMISSION_V1" : EXECUTION_ADMISSION_OBSERVATION_V1_DOMAIN, [
     ["request_version", String(EXECUTION_ADMISSION_OBSERVATION_V1_REQUEST_VERSION)],
     ["purpose", EXECUTION_ADMISSION_OBSERVATION_V1_PURPOSE],
     ["organization_id", payload.organizationId],
@@ -133,6 +168,12 @@ export function canonicalExecutionAdmissionObservationV1Bytes(
     ["request_id", payload.requestId],
     ["nonce", payload.nonce],
     ["issued_at", payload.issuedAt],
+    ...(recovery ? [
+      ["job_id", recovery.jobId],
+      ["execution_run_id", recovery.executionRunId],
+      ["predecessor_lease_id", recovery.predecessorLeaseId],
+      ["companion_observation_digest", recovery.companionObservationDigest],
+    ] as [string, string][] : []),
     ["http_method", EXECUTION_ADMISSION_OBSERVATION_V1_METHOD],
     ["request_path", EXECUTION_ADMISSION_OBSERVATION_V1_PATH],
   ]);

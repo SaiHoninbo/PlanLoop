@@ -41,6 +41,8 @@ import { CandidateBytesEscrowSinkV1 } from "./candidateBytesEscrowSinkV1.js";
 import { FileExecutionRunRecoveryStoreV1 } from "./executionRunRecoveryStore.js";
 import { verifyLocalWriterProcessGroupStoppedV1 } from "./localProcessRecoverySafety.js";
 import { runCodexGoalAdoptionCommand } from "./codexGoalAdoption.js";
+import { managedRunWorktreeBranch } from "./isolatedWorkspace.js";
+import { runUnstartedRunObservationCommand } from "./unstartedRunObservation.js";
 
 const MAX_CONSTRUCTION_BOOTSTRAP_FRAME_BYTES = 256 * 1024;
 
@@ -183,6 +185,7 @@ export async function runCompanionProcess(input: CompanionProcessOwnerInput): Pr
       if (typeof branchRef !== "string") throw new Error("EXECUTION_OWNER_V2_BRANCH_READBACK_INVALID");
       const trustedIntent = payload.trustedIntent as ExecutionOwnerV2TrustedIntentProjection;
       const lease = admissionBinding.writerLease;
+      const isolatedBranch = managedRunWorktreeBranch(lease.executionRunId);
       const recoveryRequestedPaths = [...trustedIntent.requestedPaths].sort();
       const recoveryIdentity = admissionBinding.engineeringExecutionJobId ? {
         goalId: admissionBinding.goalId,
@@ -224,7 +227,7 @@ export async function runCompanionProcess(input: CompanionProcessOwnerInput): Pr
           goalVersionId: admissionBinding.goalVersionId,
           repositoryBindingId: admissionBinding.repositoryBindingId,
           expectedBranch: branchRef,
-          branchRef,
+          branchRef: isolatedBranch,
           ...(recoveryIdentity ? { recoveryIdentity } : {}),
           execution: {
             goalVersionId: admissionBinding.goalVersionId,
@@ -565,12 +568,13 @@ async function* remainingLines(iterator: AsyncIterator<string>): AsyncGenerator<
 if (isDirectEntrypoint()) {
   const mode = process.argv[2];
   const adoption = mode === "--prepare-provider-goal" || mode === "--observe-provider-goal" || mode === "--read-active-provider-goal";
+  const unstartedReadback = mode === "--observe-unstarted-run";
   const launch = adoption
     ? runCodexGoalAdoptionCommand(mode)
-    : runBundledCompanionEntrypoint();
+    : unstartedReadback ? runUnstartedRunObservationCommand() : runBundledCompanionEntrypoint();
   launch.catch(error => {
     const message = error instanceof Error
-      ? adoption ? safeProtocolDiagnostic(error) : error.message
+      ? adoption || unstartedReadback ? safeProtocolDiagnostic(error) : error.message
       : "companion bootstrap failed";
     process.stderr.write(`${message.slice(0, 512)}\n`);
     process.exitCode = 1;

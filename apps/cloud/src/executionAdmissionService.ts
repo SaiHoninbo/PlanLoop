@@ -2,10 +2,14 @@ import { createHash, randomUUID } from "node:crypto";
 import { Prisma, type PrismaClient } from "@prisma/client";
 import {
   canonicalExecutionAdmissionObservationV1Bytes,
+  computeWriterLeaseDigest,
+  engineeringIntentDigest,
   goalContinuationSuccessorAuthorizationDigestV1,
   parseExecutionAdmissionRequestV1,
+  parseEngineeringIntentByVersion,
   readGoalContinuationSuccessorAuthorizationFromGoalContractV1,
   readGoalContinuationSuccessorAuthorizationV1,
+  unstartedExecutionRunObservationDigestV1,
   type ExecutionAdmissionRequestV1,
   type WriterLease,
 } from "@planloop/shared-contracts";
@@ -25,8 +29,11 @@ import {
 } from "./repositoryObservationV2.js";
 import {
   issueWriterLeaseWithinLockedTransaction,
+  readWriterLeaseCustody,
+  recoverOrphanedWriterWithinLockedTransaction,
   withWriterLeaseScopeLockInTransaction,
   type WriterLeaseCustodyStore,
+  type WriterLeaseLedgerStore,
 } from "./writerLeaseRecoveryService.js";
 
 const OBSERVATION_CLOCK_WINDOW_MS = 5 * 60_000;
@@ -121,6 +128,213 @@ function assertScopeIntegrity(scope: any, facts: ExecutionAdmissionRequestV1["fa
   ) fail("EXECUTION_ADMISSION_BINDING_MISMATCH", "signed repository observation does not match the approved execution scope", 409);
 }
 
+async function consumeAdmissionObservation(
+  tx: Prisma.TransactionClient, request: ExecutionAdmissionRequestV1, now: number,
+): Promise<void> {
+  const { facts } = request;
+  const issuedAtMs = Date.parse(facts.issuedAt);
+  if (!Number.isFinite(issuedAtMs) || issuedAtMs > now || now - issuedAtMs > OBSERVATION_CLOCK_WINDOW_MS) {
+    fail("STALE_DEVICE_PROOF", "execution admission observation is outside the bounded clock window", 401);
+  }
+  try {
+    await tx.authoritySnapshotNonce.create({
+      data: {
+        id: randomUUID(), deviceId: facts.deviceId, sessionId: facts.sessionId, nonce: facts.nonce,
+        requestId: facts.requestId, runId: facts.requestId, purpose: request.purpose, expectedAuthorityRevision: null,
+        issuedAt: new Date(issuedAtMs), retentionExpiresAt: new Date(now + OBSERVATION_NONCE_RETENTION_MS), consumedAt: new Date(now),
+      },
+    });
+  } catch (error) {
+    if (isUniqueViolation(error)) fail("REPOSITORY_OBSERVATION_PROOF_REPLAY", "execution admission observation nonce was already consumed", 409);
+    throw error;
+  }
+}
+
+async function replaceUnstartedWriterLease(
+  tx: Prisma.TransactionClient,
+  ledger: WriterLeaseLedgerStore,
+  request: ExecutionAdmissionRequestV1,
+  requestDigest: string,
+  actorUserId: string,
+  membershipId: string,
+  now: number,
+): Promise<ExecutionAdmissionResult> {
+  const { facts } = request;
+  const proof = facts.unstartedRecovery;
+  if (!proof || proof.companionObservationDigest !== unstartedExecutionRunObservationDigestV1({ ...proof, goalId: facts.goalId, head: facts.head })) {
+    fail("RECOVERY_COMPANION_OBSERVATION_INVALID", "the signed Companion observation does not match the requested Run and baseline", 403);
+  }
+  const scope = { organizationId: facts.organizationId, workspaceId: facts.workspaceId, repositoryBindingId: facts.repositoryBindingId };
+  await tx.$queryRaw`SELECT "id" FROM "EngineeringExecutionJob" WHERE "id" = ${proof.jobId}::uuid FOR UPDATE`;
+  const job = await tx.engineeringExecutionJob.findUnique({ where: { id: proof.jobId } });
+  if (!job || job.status !== "RUNNING" || job.terminalResult !== null || job.terminalAt !== null
+    || job.executionRunId !== proof.executionRunId || job.organizationId !== facts.organizationId || job.workspaceId !== facts.workspaceId
+    || job.intentId !== facts.intentId || job.repositoryId !== facts.repositoryId || job.repositoryBindingId !== facts.repositoryBindingId
+    || job.goalId !== facts.goalId || job.goalVersionId !== facts.goalVersionId || job.targetDeviceId !== facts.deviceId
+    || job.repositoryObservationBranch !== facts.branch || job.repositoryObservationHead !== facts.head) {
+    fail("RECOVERY_JOB_BINDING_MISMATCH", "the recovery request does not match the original running Job");
+  }
+
+  const events = await ledger.listEvents(scope);
+  const prior = events.find(event => event.replacement?.jobId === job.id);
+  if (prior) {
+    if (prior.admission?.requestId === facts.requestId && prior.admission.requestDigest === requestDigest
+      && prior.actorUserId === actorUserId && prior.replacement?.predecessorLeaseId === proof.predecessorLeaseId
+      && prior.lease.leaseId === job.writerLeaseId) {
+      return {
+        requestId: facts.requestId, executionRunId: proof.executionRunId, executionJobId: job.id,
+        writerLease: prior.lease, scopeApprovalId: prior.admission.scopeApprovalId, scopeDigest: prior.admission.scopeDigest, reused: true,
+      };
+    }
+    fail("RECOVERY_WRITER_LEASE_ALREADY_REPLACED", "this Job already received its one replacement Writer lease");
+  }
+  if (job.writerLeaseId !== proof.predecessorLeaseId) fail("RECOVERY_JOB_BINDING_MISMATCH", "the original Writer lease does not match the Job");
+
+  const oldIssue = events.find(event => event.action === "WRITER_LEASE_ISSUED" && event.lease.leaseId === proof.predecessorLeaseId);
+  const original = oldIssue?.admission;
+  const oldLease = oldIssue?.lease;
+  if (!oldIssue || !oldLease || !original || oldIssue.replacement || oldIssue.actorUserId !== actorUserId
+    || original.sessionId !== facts.sessionId || original.requestId !== job.repositoryObservationId
+    || original.requestDigest !== job.repositoryObservationDigest || facts.requestId === original.requestId
+    || oldLease.executionRunId !== proof.executionRunId || oldLease.ownerId !== facts.deviceId
+    || oldLease.expectedHead !== facts.head || Date.parse(oldLease.expiresAt) > now
+    || events.some(event => event !== oldIssue
+      && (event.lease.executionRunId === proof.executionRunId || event.lease.leaseId === proof.predecessorLeaseId)
+      && (event.action !== "WRITER_LEASE_FENCED" || event.lease.leaseId !== proof.predecessorLeaseId))) {
+    fail("RECOVERY_PREDECESSOR_NOT_UNSTARTED", "the predecessor must be expired with no renewal, terminal work, or prior replacement");
+  }
+
+  const [session, device, binding, location, repository, intent, revision, goal, version, activeScopes, policy] = await Promise.all([
+    tx.controlSession.findUnique({ where: { id: facts.sessionId } }),
+    tx.device.findUnique({ where: { id: facts.deviceId } }),
+    tx.goalRepoBinding.findUnique({ where: { id: facts.repositoryBindingId } }),
+    tx.deviceRepositoryLocation.findUnique({ where: { deviceId_repositoryId: { deviceId: facts.deviceId, repositoryId: facts.repositoryId } } }),
+    tx.logicalRepository.findUnique({ where: { id: facts.repositoryId } }),
+    tx.engineeringIntent.findUnique({ where: { id: facts.intentId } }),
+    tx.engineeringIntentRevision.findUnique({ where: { id: job.intentRevisionId } }),
+    tx.goal.findUnique({ where: { id: facts.goalId } }),
+    tx.goalVersion.findUnique({ where: { id: facts.goalVersionId } }),
+    tx.executionScopeApprovalVersion.findMany({ where: { repositoryBindingId: facts.repositoryBindingId, status: "ACTIVE" }, take: 2 }),
+    tx.workspaceCapabilityPolicy.findUnique({
+      where: { workspaceId_organizationId: { workspaceId: facts.workspaceId, organizationId: facts.organizationId } },
+      include: { overrides: { where: { capabilityId: "LOCAL_SOURCE_WRITE" } } },
+    }),
+  ]);
+  if (!session || session.projectRef !== job.intentId || session.currentGoalRepoBindingId !== job.repositoryBindingId
+    || session.repositoryId !== job.repositoryId || !device?.desktopLeaseExpiresAt || device.desktopLeaseExpiresAt.getTime() <= now
+    || !binding || binding.sessionId !== session.id || binding.authorityRevision !== session.authorityRevision
+    || binding.organizationId !== scope.organizationId || binding.workspaceId !== scope.workspaceId
+    || binding.goalId !== job.goalId || binding.goalVersionId !== job.goalVersionId || binding.repositoryId !== job.repositoryId
+    || binding.branch !== facts.branch || binding.inheritedHead !== facts.head || binding.inheritedStatusDigest !== facts.statusDigest
+    || !location || location.organizationId !== scope.organizationId || location.workspaceId !== scope.workspaceId || location.membershipId !== membershipId
+    || location.canonicalRepoPathHash !== facts.worktreeIdentity.pathDigest || location.locationRevision !== facts.worktreeIdentity.locationRevision
+    || !repository || repository.status !== "ACTIVE" || repository.organizationId !== scope.organizationId || repository.workspaceId !== scope.workspaceId
+    || repository.normalizedRemoteIdentity !== binding.canonicalRemoteIdentity || repository.defaultBranch !== facts.branch
+    || !intent || intent.currentState !== "INTENT_READY" || intent.goalId !== job.goalId
+    || intent.organizationId !== scope.organizationId || intent.workspaceId !== scope.workspaceId
+    || !revision || revision.intentId !== intent.id || revision.revisionNumber !== intent.currentRevision
+    || revision.organizationId !== scope.organizationId || revision.workspaceId !== scope.workspaceId
+    || !goal || goal.status !== "ACTIVE" || goal.runtimeDisposition !== null
+    || goal.organizationId !== scope.organizationId || goal.workspaceId !== scope.workspaceId
+    || !version || version.status !== "ACTIVE" || version.goalId !== job.goalId || version.version !== binding.goalVersion
+    || version.organizationId !== scope.organizationId || version.workspaceId !== scope.workspaceId) {
+    fail("RECOVERY_CURRENT_AUTHORITY_MISMATCH", "the device, repository baseline, Intent revision or Goal no longer matches the original Run");
+  }
+  const payload = parseEngineeringIntentByVersion(revision.payload);
+  if (engineeringIntentDigest(payload) !== revision.payloadDigest || payload.intentId !== job.intentId
+    || payload.revisionIdentity.revisionId !== job.intentRevisionId || payload.revisionIdentity.revisionNumber !== intent.currentRevision
+    || (payload.version === 3 && payload.successorV1)) {
+    fail("RECOVERY_INTENT_REVISION_MISMATCH", "only the unchanged root Intent revision can be recovered");
+  }
+  const approval = activeScopes.length === 1 ? activeScopes[0] : undefined;
+  if (!approval || approval.id !== original.scopeApprovalId || approval.scopeDigest !== original.scopeDigest
+    || approval.scopeDigest !== oldLease.scopeDigest || approval.approvedByUserId !== actorUserId
+    || approval.approvedAt.getTime() > Date.parse(oldLease.issuedAt)
+    || approval.organizationId !== scope.organizationId || approval.workspaceId !== scope.workspaceId
+    || JSON.stringify(approval.allowedRelativePaths) !== JSON.stringify(oldLease.allowedRelativePaths)
+    || approval.allowedRelativePaths.some(path => !payload.requestedPaths?.includes(path))) {
+    fail("RECOVERY_SCOPE_NOT_ACTIVE", "the original approved paths must still be the active scope");
+  }
+  assertScopeIntegrity(approval, facts);
+
+  if (policy?.overrides[0]?.effect !== "ALLOW") {
+    fail("EXECUTION_SOURCE_WRITE_NOT_ALLOWED", "workspace policy must allow source mutation before Writer recovery", 403);
+  }
+  // Older issues did not persist a dispatch receipt. Require positive evidence
+  // that this workspace was default-deny for the entire predecessor lifetime.
+  const firstPolicyAudit = await tx.auditEvent.findFirst({
+    where: { organizationId: scope.organizationId, resourceType: "WORKSPACE_CAPABILITY_POLICY", resourceId: policy.id, action: "WORKSPACE_CAPABILITY_POLICY_UPDATED" },
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+  });
+  const history = firstPolicyAudit?.metadata;
+  if (policy.createdAt.getTime() <= Date.parse(oldLease.expiresAt) || !firstPolicyAudit
+    || firstPolicyAudit.createdAt.getTime() <= Date.parse(oldLease.expiresAt)
+    || !history || typeof history !== "object" || Array.isArray(history) || history.previousRevision !== 0 || history.nextRevision !== 1) {
+    fail("RECOVERY_PREDECESSOR_DISPATCH_UNPROVEN", "Cloud cannot prove the predecessor was denied source mutation for its entire lifetime");
+  }
+
+  const custody = await readWriterLeaseCustody(ledger, scope, now);
+  if (custody.lease?.leaseId !== oldLease.leaseId
+    || (custody.resolutionStatus !== "EXPIRED" && custody.resolutionStatus !== "FENCED")) {
+    fail("RECOVERY_PREDECESSOR_CUSTODY_MISMATCH", "the expired predecessor is not the current custody target");
+  }
+  if (custody.resolutionStatus === "FENCED" && !events.some(event =>
+    event.action === "WRITER_LEASE_FENCED" && event.lease.leaseId === oldLease.leaseId
+      && event.recovery?.recoveryId === custody.recovery?.recoveryId && event.recovery?.canonicalStatusDigest === facts.statusDigest)) {
+    fail("RECOVERY_PREDECESSOR_FENCE_MISMATCH", "the existing predecessor fence has a different repository observation");
+  }
+  await consumeAdmissionObservation(tx, request, now);
+  const fence = custody.resolutionStatus === "FENCED" ? custody.recovery : (await recoverOrphanedWriterWithinLockedTransaction(ledger, {
+    ...scope, actorUserId, now, leaseId: oldLease.leaseId, expectedEpoch: oldLease.epoch,
+    expectedFencingToken: oldLease.fencingToken, expectedLeaseDigest: computeWriterLeaseDigest(oldLease),
+    idempotencyKey: facts.requestId, canonicalHead: facts.head, canonicalStatusDigest: facts.statusDigest,
+    fencedWorktreeDigests: [], overlappingPaths: [],
+  })).recovery;
+  if (!fence) fail("RECOVERY_PREDECESSOR_FENCE_REQUIRED", "a durable fence is required before replacing the predecessor");
+  const issued = await issueWriterLeaseWithinLockedTransaction(ledger, {
+    ...scope, actorUserId, deviceId: facts.deviceId, executionRunId: proof.executionRunId, expectedHead: facts.head,
+    allowedRelativePaths: approval.allowedRelativePaths, scopeApprovalId: approval.id, scopeDigest: approval.scopeDigest,
+    requestId: facts.requestId, requestDigest, sessionId: facts.sessionId, now, leaseTtlMs: ADMISSION_LEASE_TTL_MS,
+    replacement: { jobId: job.id, predecessorLeaseId: oldLease.leaseId, fenceRecoveryId: fence.recoveryId, companionObservationDigest: proof.companionObservationDigest },
+  });
+  if (issued.reused) fail("RECOVERY_ADMISSION_REQUEST_CONFLICT", "the replacement request identity was already used");
+  const updated = await tx.engineeringExecutionJob.updateMany({
+    where: { id: job.id, status: "RUNNING", executionRunId: proof.executionRunId, writerLeaseId: oldLease.leaseId, terminalResult: { equals: Prisma.DbNull } },
+    data: { writerLeaseId: issued.lease.leaseId, repositoryObservationId: facts.requestId, repositoryObservationDigest: requestDigest },
+  });
+  if (updated.count !== 1) fail("RECOVERY_JOB_BINDING_MISMATCH", "the original Job changed before replacement could commit");
+  return {
+    requestId: facts.requestId, executionRunId: proof.executionRunId, executionJobId: job.id, writerLease: issued.lease,
+    scopeApprovalId: approval.id, scopeDigest: approval.scopeDigest, reused: false,
+  };
+}
+
+/** Read-only pull hint. The signed admission transaction rechecks every condition before issuing authority. */
+export async function readUnstartedWriterRecoveryCandidate(
+  prisma: PrismaClient,
+  ledger: WriterLeaseLedgerStore,
+  input: { organizationId: string; workspaceId: string; sessionId: string; deviceId: string; userId: string },
+  now = Date.now(),
+) {
+  const active = await prisma.controlSession.findUnique({ where: { id: input.sessionId } });
+  if (!active?.projectRef || !active.currentGoalRepoBindingId || active.status !== "ACTIVE"
+    || active.organizationId !== input.organizationId || active.workspaceId !== input.workspaceId || active.deviceId !== input.deviceId) return null;
+  const job = await prisma.engineeringExecutionJob.findUnique({ where: { intentId: active.projectRef } });
+  if (!job || job.status !== "RUNNING" || !job.claimedAt || !job.writerLeaseId || !job.executionRunId || !job.repositoryObservationId
+    || job.organizationId !== input.organizationId || job.workspaceId !== input.workspaceId
+    || job.targetDeviceId !== input.deviceId || job.repositoryBindingId !== active.currentGoalRepoBindingId) return null;
+  const predecessor = await ledger.findAdmissionIssue?.({ organizationId: input.organizationId, requestId: job.repositoryObservationId });
+  if (!predecessor?.admission || predecessor.replacement || predecessor.actorUserId !== input.userId
+    || predecessor.admission.sessionId !== input.sessionId || predecessor.lease.leaseId !== job.writerLeaseId
+    || predecessor.lease.executionRunId !== job.executionRunId || Date.parse(predecessor.lease.expiresAt) > now) return null;
+  const workspacePolicy = await prisma.workspaceCapabilityPolicy.findUnique({
+    where: { workspaceId_organizationId: { workspaceId: input.workspaceId, organizationId: input.organizationId } },
+    select: { createdAt: true, overrides: { where: { capabilityId: "LOCAL_SOURCE_WRITE" }, select: { effect: true } } },
+  });
+  if (workspacePolicy?.overrides[0]?.effect !== "ALLOW" || workspacePolicy.createdAt.getTime() <= Date.parse(predecessor.lease.expiresAt)) return null;
+  return { ...job, requestedPaths: predecessor.lease.allowedRelativePaths, unstartedRecoveryLeaseId: predecessor.lease.leaseId };
+}
+
 /**
  * Validates one device-signed, admission-purpose repository observation and
  * creates an executionRunId plus WriterLease in the existing WriterLease
@@ -138,17 +352,22 @@ export async function admitExecutionAndIssueWriterLease(input: AdmitExecutionInp
   const requestDigest = stableRequestDigest(request);
   const requestIdLockKey = `${input.organizationId}:${facts.requestId}`;
 
-  return input.prisma.$transaction(async rawTx => {
+  const transact = () => input.prisma.$transaction(async rawTx => {
     const tx = rawTx as any;
     // Serialize a requestId across bindings so an altered retry cannot evade
     // the prior receipt lookup by changing the request's repository locator.
     // PostgreSQL's lock function returns void, which Prisma cannot decode.
     await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${requestIdLockKey}, 0))::text`;
+    if (facts.unstartedRecovery) {
+      const policyLock = `workspace-capability-policy:${facts.organizationId}:${facts.workspaceId}`;
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${policyLock}))::text`;
+    }
 
     const custodyScope = {
       organizationId: input.organizationId,
       workspaceId: facts.workspaceId,
       repositoryBindingId: facts.repositoryBindingId,
+      ...(facts.unstartedRecovery ? { actorUserId: input.actorUserId } : {}),
     };
     return withWriterLeaseScopeLockInTransaction(rawTx, custodyScope, async ledger => {
       // Continue the established row-lock order after Organization/Workspace:
@@ -201,6 +420,9 @@ export async function admitExecutionAndIssueWriterLease(input: AdmitExecutionInp
         enforceFreshness: false,
         now,
       });
+      if (facts.unstartedRecovery) {
+        return replaceUnstartedWriterLease(rawTx, ledger, request, requestDigest, input.actorUserId, membership.id, now);
+      }
 
       const rootJobRequestedPaths = await assertEngineeringExecutionJobAdmissionEligible(tx, {
         organizationId: input.organizationId,
@@ -247,31 +469,7 @@ export async function admitExecutionAndIssueWriterLease(input: AdmitExecutionInp
         };
       }
 
-      const issuedAtMs = Date.parse(facts.issuedAt);
-      if (!Number.isFinite(issuedAtMs) || issuedAtMs > now || now - issuedAtMs > OBSERVATION_CLOCK_WINDOW_MS) {
-        fail("STALE_DEVICE_PROOF", "execution admission observation is outside the bounded clock window", 401);
-      }
-
-      try {
-        await tx.authoritySnapshotNonce.create({
-          data: {
-            id: randomUUID(),
-            deviceId: facts.deviceId,
-            sessionId: facts.sessionId,
-            nonce: facts.nonce,
-            requestId: facts.requestId,
-            runId: facts.requestId,
-            purpose: request.purpose,
-            expectedAuthorityRevision: null,
-            issuedAt: new Date(issuedAtMs),
-            retentionExpiresAt: new Date(now + OBSERVATION_NONCE_RETENTION_MS),
-            consumedAt: new Date(now),
-          },
-        });
-      } catch (error) {
-        if (isUniqueViolation(error)) fail("REPOSITORY_OBSERVATION_PROOF_REPLAY", "execution admission observation nonce was already consumed", 409);
-        throw error;
-      }
+      await consumeAdmissionObservation(rawTx, request, now);
 
       await tx.$queryRaw`SELECT "id" FROM "EngineeringIntent" WHERE "id" = ${facts.intentId} AND "organizationId" = ${input.organizationId}::uuid AND "workspaceId" = ${facts.workspaceId}::uuid FOR UPDATE`;
       await tx.$queryRaw`SELECT "id" FROM "GoalVersion" WHERE "id" = ${facts.goalVersionId}::uuid AND "organizationId" = ${input.organizationId}::uuid AND "workspaceId" = ${facts.workspaceId}::uuid FOR UPDATE`;
@@ -365,4 +563,14 @@ export async function admitExecutionAndIssueWriterLease(input: AdmitExecutionInp
       };
     });
   }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await transact();
+    } catch (error) {
+      const conflict = error instanceof Prisma.PrismaClientKnownRequestError && (
+        error.code === "P2034" || (error.code === "P2010" && (error.meta?.code === "40001" || error.meta?.code === "40P01"))
+      );
+      if (!facts.unstartedRecovery || !conflict || attempt >= 2) throw error;
+    }
+  }
 }

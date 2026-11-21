@@ -567,6 +567,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
     /// Reads the already-bound provider Goal from the managed local runtime.
     /// Renewal cannot prepare a new Goal or activate a paused one.
     var readBoundProviderGoal: ((String, String) async throws -> DesktopCodexGoalReadback)?
+    var readUnstartedWriterProof: ((EngineeringExecutionJobClaim, EngineeringRepositoryObservation) async throws -> DesktopUnstartedWriterRecoveryProof)?
     /// Fires only after the active device's Cloud heartbeat is confirmed. The
     /// product owner may use this existing lifecycle cadence for bounded work
     /// discovery; this callback does not grant execution authority.
@@ -854,7 +855,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
     /// Pulls one Cloud Job only while this exact Desktop identity session is
     /// active. The returned Job remains data; execution still enters through
     /// the existing fresh-observation and Admission path.
-    func claimPendingEngineeringExecutionJob() async throws -> EngineeringExecutionJobClaim? {
+    func claimPendingEngineeringExecutionJob(includeUnstartedRecovery: Bool = false) async throws -> EngineeringExecutionJobClaim? {
         guard let cloud = activeCloud as? any DesktopEngineeringExecutionJobCloudAPI else { return nil }
         guard let credential = activeCredential,
               let configuration = activeLifecycleConfiguration,
@@ -862,12 +863,20 @@ final class DesktopIdentityLifecycleService: ObservableObject {
               credential.isReusable() else {
             throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
         }
-        let job = try await cloud.claimPendingEngineeringExecutionJob(
-            accessToken: credential.tokens.accessToken,
-            workspaceId: configuration.workspaceId,
-            sessionId: authority.sessionId,
-            deviceId: authority.deviceId,
-        )
+        let job: EngineeringExecutionJobClaim?
+        if includeUnstartedRecovery, let recoveryCloud = cloud as? CloudDeviceClient {
+            job = try await recoveryCloud.claimEngineeringExecutionJob(
+                accessToken: credential.tokens.accessToken, workspaceId: configuration.workspaceId,
+                sessionId: authority.sessionId, deviceId: authority.deviceId, includeUnstartedRecovery: true,
+            )
+        } else {
+            job = try await cloud.claimPendingEngineeringExecutionJob(
+                accessToken: credential.tokens.accessToken,
+                workspaceId: configuration.workspaceId,
+                sessionId: authority.sessionId,
+                deviceId: authority.deviceId,
+            )
+        }
         guard activeAuthority == authority,
               activeCredential?.tokens.accessToken == credential.tokens.accessToken,
               activeLifecycleConfiguration?.workspaceId == configuration.workspaceId else {
@@ -890,6 +899,14 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         let fractional = ISO8601DateFormatter()
         fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return fractional.date(from: value) ?? ISO8601DateFormatter().date(from: value)
+    }
+
+    private func recoveryLeaseMatches(_ result: ExecutionAdmissionCloudReadback, job: EngineeringExecutionJobClaim?) -> Bool {
+        guard let job, job.isUnstartedRecoveryCandidate else { return true }
+        return result.executionRunId == job.executionRunId
+            && result.writerLease.executionRunId == job.executionRunId
+            && result.writerLease.leaseId != job.unstartedRecoveryLeaseId
+            && result.writerLease.allowedRelativePaths == job.requestedPaths
     }
 
     /// Signs a fresh Desktop-owned repository observation and asks Cloud to
@@ -971,6 +988,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                       activeLifecycleConfiguration?.workspaceId == authority.workspaceId,
                       result.requestId == pending.preparedRequest.requestId,
                       (claimedJob == nil || result.engineeringExecutionJobId == claimedJob?.jobId),
+                      recoveryLeaseMatches(result, job: claimedJob),
                       result.writerLease.ownerId == authority.deviceId,
                       result.writerLease.repositoryBindingId == goalRepoBindingId,
                       result.writerLease.expectedHead == pending.preparedRequest.expectedHead,
@@ -1017,7 +1035,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
               workStatus.repository.currentBranch == currentBranch,
               workStatus.repository.currentHead?.lowercased() == currentHead.lowercased(),
               workStatus.repository.currentStatusDigest == currentStatusDigest,
-              let v2Context = engineeringWorkStatusV2Context(
+              var v2Context = engineeringWorkStatusV2Context(
                 authority: authority,
                 localObservation: localObservation,
                 previousReadback: workStatus,
@@ -1025,6 +1043,15 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
         }
 
+        if let claimedJob, claimedJob.isUnstartedRecoveryCandidate {
+            guard let readUnstartedWriterProof else { throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable }
+            let proof = try await readUnstartedWriterProof(claimedJob, localObservation)
+            guard proof.jobId == claimedJob.jobId, proof.executionRunId == claimedJob.executionRunId,
+                  proof.predecessorLeaseId == claimedJob.unstartedRecoveryLeaseId else {
+                throw DesktopIdentityLifecycleError.responseBindingMismatch
+            }
+            v2Context.unstartedRecovery = proof
+        }
         let prepared = try await cloud.prepareExecutionAdmission(
             organizationId: authority.organizationId,
             workspaceId: authority.workspaceId,
@@ -1056,6 +1083,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                   activeLifecycleConfiguration?.workspaceId == authority.workspaceId,
                   result.requestId == prepared.requestId,
                   (claimedJob == nil || result.engineeringExecutionJobId == claimedJob?.jobId),
+                  recoveryLeaseMatches(result, job: claimedJob),
                   result.writerLease.ownerId == authority.deviceId,
                   result.writerLease.repositoryBindingId == goalRepoBindingId,
                   result.writerLease.expectedHead == currentHead,
