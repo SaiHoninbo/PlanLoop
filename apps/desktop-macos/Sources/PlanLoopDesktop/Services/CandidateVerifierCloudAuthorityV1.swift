@@ -72,6 +72,7 @@ struct CandidateVerifierCloudAuthorityV1: Decodable, Equatable, Sendable {
     let writerLeaseId: String
     let writerEpoch: Int
     let writerFencingToken: Int
+    let allowedRelativePaths: [String]
     let terminalProofDigest: String
     let changedPathsDigest: String
     let candidateContentDigest: String
@@ -124,6 +125,7 @@ struct CandidateVerifierCloudAuthorityV1: Decodable, Equatable, Sendable {
             && canonicalRemoteIdentity == other.canonicalRemoteIdentity && branch == other.branch
             && baselineCommit == other.baselineCommit && jobId == other.jobId && executionRunId == other.executionRunId
             && writerLeaseId == other.writerLeaseId && writerEpoch == other.writerEpoch && writerFencingToken == other.writerFencingToken
+            && allowedRelativePaths == other.allowedRelativePaths
             && terminalProofDigest == other.terminalProofDigest && changedPathsDigest == other.changedPathsDigest
             && candidateContentDigest == other.candidateContentDigest && contractDigest == other.contractDigest
             && contractSchemaVersion == other.contractSchemaVersion

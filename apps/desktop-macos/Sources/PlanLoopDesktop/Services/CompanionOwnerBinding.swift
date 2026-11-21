@@ -88,7 +88,7 @@ struct DesktopCompanionOwnerBinding: Equatable, Sendable {
               lease.contractVersion == 1, lease.messageType == "writer.lease",
               lease.ownerId == authority.deviceId, lease.repositoryBindingId == job.repositoryBindingId,
               lease.executionRunId == admitted.executionRunId, lease.scopeDigest == admitted.scopeDigest,
-              DesktopTrustedExecutionPathSelection.canonicalSubset(job.requestedPaths, of: lease.allowedRelativePaths) == job.requestedPaths,
+              DesktopAutomaticExecutionDispatchPolicy.executionPaths(for: job, leasePaths: lease.allowedRelativePaths) != nil,
               Self.isHeadDigest(lease.expectedHead), lease.epoch > 0, lease.fencingToken > 0,
               let leaseExpiry = Self.parse(lease.expiresAt), leaseExpiry > now else { return nil }
         self.bindingId = Self.identifier(sessionId: authority.sessionId, authorityRevision: authority.authorityRevision)

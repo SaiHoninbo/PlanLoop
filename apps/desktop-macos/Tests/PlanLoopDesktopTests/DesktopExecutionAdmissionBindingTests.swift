@@ -177,6 +177,41 @@ struct DesktopExecutionAdmissionBindingTests {
     }
 
     @Test
+    func firstJobDispatchUsesOnlyThePathsInTheAuthoritativeLease() throws {
+        let approval = ["Tests/FeatureTests.swift"]
+        let requested = ["Sources/Feature.swift"] + approval
+        let authority = Self.authorityForTrustedIntent()
+        let job = EngineeringExecutionJobClaim(
+            jobId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            intentId: "intent-1",
+            intentRevisionId: "intent-revision-1",
+            goalId: try #require(authority.goalId),
+            goalVersionId: try #require(authority.goalVersionId),
+            repositoryId: try #require(authority.repositoryId),
+            repositoryBindingId: try #require(authority.goalRepoBindingId),
+            deviceId: authority.deviceId,
+            executionRunId: nil,
+            requestedPaths: requested,
+            status: "CLAIMED",
+            createdAt: "2026-09-30T00:00:00Z",
+            claimedAt: "2026-09-30T00:00:01Z",
+            successorRootIntentId: nil,
+        )
+        let now = Date()
+        let receipt = try Self.admissionReadback(
+            now: now, leaseRepositoryBindingId: job.repositoryBindingId, leaseOwnerId: job.deviceId,
+            engineeringExecutionJobId: job.jobId, allowedRelativePaths: approval,
+        )
+        #expect(DesktopCompanionOwnerBinding(authority: authority, admitted: receipt, job: job, now: now) != nil)
+        #expect(DesktopAutomaticExecutionDispatchPolicy.executionPaths(for: job, leasePaths: approval) == approval)
+        #expect(DesktopAutomaticExecutionDispatchPolicy.executionPaths(for: job, leasePaths: requested) == requested)
+        for paths in [[], ["Tests/Other.swift"], approval + ["Sources"], ["Tests/FeatureTests.swift/nested.swift"]] {
+            #expect(DesktopAutomaticExecutionDispatchPolicy.executionPaths(for: job, leasePaths: paths) == nil)
+        }
+        #expect(job.requestedPaths == requested)
+    }
+
+    @Test
     func automaticDispatchRequiresOneExactClaimedJobBeforeItsFirstRun() throws {
         let now = Date()
         let authority = Self.authorityForTrustedIntent()
@@ -205,7 +240,7 @@ struct DesktopExecutionAdmissionBindingTests {
 
         let receipt = try Self.admissionReadback(
             now: now, leaseRepositoryBindingId: job.repositoryBindingId, leaseOwnerId: job.deviceId,
-            engineeringExecutionJobId: job.jobId,
+            engineeringExecutionJobId: job.jobId, allowedRelativePaths: job.requestedPaths,
         )
         let firstOwner = try #require(DesktopCompanionOwnerBinding(authority: authority, admitted: receipt, job: job, now: now))
         #expect(firstOwner.writerLeaseId == receipt.writerLease.leaseId)
@@ -454,6 +489,7 @@ struct DesktopExecutionAdmissionBindingTests {
         leaseRepositoryBindingId: String = "repository-binding-1",
         leaseOwnerId: String = "device-1",
         engineeringExecutionJobId: String? = nil,
+        allowedRelativePaths: [String] = ["Sources/Feature.swift", "Tests/FeatureTests.swift"],
     ) throws -> ExecutionAdmissionCloudReadback {
         let timestamp = ISO8601DateFormatter()
         timestamp.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -476,7 +512,7 @@ struct DesktopExecutionAdmissionBindingTests {
                 "executionRunId": runId,
                 "scopeDigest": String(repeating: "d", count: 64),
                 "expectedHead": String(repeating: "c", count: 40),
-                "allowedRelativePaths": ["Sources/Feature.swift", "Tests/FeatureTests.swift"],
+                "allowedRelativePaths": allowedRelativePaths,
                 "issuedAt": timestamp.string(from: now.addingTimeInterval(-1)),
                 "expiresAt": timestamp.string(from: now.addingTimeInterval(600)),
                 "renewBy": timestamp.string(from: now.addingTimeInterval(300)),

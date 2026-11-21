@@ -261,10 +261,11 @@ export async function freezeExecutionScope(
         invalid("EXECUTION_SCOPE_JOB_NOT_CURRENT", "the initial scope must apply to the current claimed Job", 409);
       }
       const payload = parseEngineeringIntentByVersion(job.intentRevision.payload);
+      const requestedPaths = new Set(canonicalizeApprovedRelativePaths(payload.requestedPaths ?? []));
       if (payload.intentId !== job.intentId || payload.revisionIdentity.revisionId !== job.intentRevisionId
           || engineeringIntentDigest(payload) !== job.intentRevision.payloadDigest
-          || JSON.stringify(canonicalizeApprovedRelativePaths(payload.requestedPaths ?? [])) !== JSON.stringify(allowedRelativePaths)) {
-        invalid("EXECUTION_SCOPE_JOB_PATHS_MISMATCH", "approved paths must match the immutable Job revision", 409);
+          || allowedRelativePaths.some(path => !requestedPaths.has(path))) {
+        invalid("EXECUTION_SCOPE_JOB_PATHS_MISMATCH", "approved paths must be selected from the immutable Job revision", 409);
       }
       const plan = parseExecutionPlanV2(normalizedPlan.payload);
       if (plan.operationClass !== "SOURCE_MUTATION" || plan.successorExecutionV1 !== undefined || admitExecutionRequest({

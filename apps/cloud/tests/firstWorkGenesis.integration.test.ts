@@ -147,7 +147,9 @@ describe.skipIf(!databaseUrl)("first work through the Cloud API and PostgreSQL",
         publicKeyHash: sha256(deviceId),
         status: "ACTIVE",
       } });
-      const requestedPaths = ["components/planloop-mcp/src/pm/engineeringIntentMcp.ts"];
+      const approvedPaths = ["components/planloop-mcp/tests/engineeringIntentMcpAdapter.test.ts"];
+      const unapprovedPath = "components/planloop-mcp/src/pm/engineeringIntentMcp.ts";
+      const requestedPaths = [unapprovedPath, ...approvedPaths];
       const draft = parseEngineeringIntent({
         kind: "planloop.engineering-intent", version: 1, intentId, state: "INTENT_DRAFT",
         originalHumanIntentReference: `fixture-${intentId}`, problem: "Connect the first authored work to its approved Goal.",
@@ -335,32 +337,51 @@ describe.skipIf(!databaseUrl)("first work through the Cloud API and PostgreSQL",
       const approvalPath = `/v1/goals/${admitted.goalId}/execution-scope-approvals`;
       const ownerReview = {
         workspaceId, goalVersionId: admitted.goalVersionId, repositoryBindingId: adopted.goalRepoBindingId,
-        firstExecutionJobId: claim.job.jobId, allowedRelativePaths: requestedPaths,
+        firstExecutionJobId: claim.job.jobId, allowedRelativePaths: approvedPaths,
         planPayload: {
           schema: "planloop.execution-plan", version: 2, operationClass: "SOURCE_MUTATION",
           action: "Update the approved isolated fixture to exercise the first Writer run",
         },
       };
+      await expect(post(approvalPath, {
+        ...ownerReview, allowedRelativePaths: [...approvedPaths, "components/planloop-mcp/tests"],
+      }, 409)).resolves.toEqual({ error: "EXECUTION_SCOPE_JOB_PATHS_MISMATCH" });
       const [approval, replayedApproval] = await Promise.all([
         post<{ id: string; scopeDigest: string }>(approvalPath, ownerReview),
         post<{ id: string; scopeDigest: string }>(approvalPath, ownerReview),
       ]);
       expect(replayedApproval).toEqual(approval);
+      expect(approval).toMatchObject({ allowedRelativePaths: approvedPaths });
       await expect(prisma.executionScopeApprovalVersion.count({ where: { repositoryBindingId: adopted.goalRepoBindingId } })).resolves.toBe(1);
       const execution = await post<{ executionRunId: string; scopeApprovalId: string; writerLease: { leaseId: string } }>("/v1/execution-admissions", request);
       expect(execution).toMatchObject({ engineeringExecutionJobId: claim.job.jobId, scopeApprovalId: approval.id, scopeDigest: approval.scopeDigest,
-        writerLease: { ownerId: deviceId, repositoryBindingId: adopted.goalRepoBindingId, allowedRelativePaths: requestedPaths, expectedHead: facts.head, epoch: 1, fencingToken: 1 },
+        writerLease: { ownerId: deviceId, repositoryBindingId: adopted.goalRepoBindingId, allowedRelativePaths: approvedPaths, expectedHead: facts.head, epoch: 1, fencingToken: 1 },
       });
       await expect(post("/v1/execution-admissions", request, 200)).resolves.toEqual({ ...execution, reused: true });
-      const trusted = await post<{ directiveIntent: unknown }>(`/v1/execution-admissions/${facts.requestId}/trusted-intent`, { requestedPaths }, 200);
+      const directivePath = `/v1/execution-admissions/${facts.requestId}/trusted-intent`;
+      await expect(post(directivePath, { requestedPaths }, 409)).resolves.toEqual({ error: "EXECUTION_SCOPE_EXPANSION_REQUIRED" });
+      const trusted = await post<{ directiveIntent: unknown }>(directivePath, { requestedPaths: approvedPaths }, 200);
       expect(trusted.directiveIntent).toMatchObject({
-        action: ownerReview.planPayload.action, operationClass: "SOURCE_MUTATION", requestedPaths,
+        action: ownerReview.planPayload.action, operationClass: "SOURCE_MUTATION",
+        requestedPaths: approvedPaths, approvedRelativePaths: approvedPaths, scopeDigest: approval.scopeDigest,
         writerLeaseId: execution.writerLease.leaseId, executionRunId: execution.executionRunId,
         repositoryBindingId: adopted.goalRepoBindingId,
       });
       await expect(prisma.engineeringExecutionJob.findUniqueOrThrow({ where: { id: claim.job.jobId } })).resolves.toMatchObject({
-        status: "RUNNING", executionRunId: execution.executionRunId, writerLeaseId: execution.writerLease.leaseId,
+        status: "RUNNING", intentRevisionId: ready.revisionIdentity.revisionId, goalId: admitted.goalId,
+        goalVersionId: admitted.goalVersionId, repositoryBindingId: adopted.goalRepoBindingId,
+        executionRunId: execution.executionRunId, writerLeaseId: execution.writerLease.leaseId,
       });
+      await expect(prisma.engineeringIntent.findUniqueOrThrow({ where: { id: intentId } })).resolves.toMatchObject({
+        goalId: admitted.goalId, currentRevision: ready.revisionIdentity.revisionNumber,
+      });
+      await expect(prisma.engineeringIntentRevision.findUniqueOrThrow({
+        where: { id: ready.revisionIdentity.revisionId },
+      })).resolves.toMatchObject({ payloadDigest: engineeringIntentDigest(ready), payload: ready });
+      await expect(prisma.goalVersion.findUniqueOrThrow({ where: { id: admitted.goalVersionId } }))
+        .resolves.toMatchObject({ contractDigest: stored.contractDigest });
+      await expect(prisma.goalRepoBinding.findUniqueOrThrow({ where: { id: adopted.goalRepoBindingId } }))
+        .resolves.toMatchObject({ inheritedHead: signed.inheritedHead });
 
     } finally {
       await cloud.close();

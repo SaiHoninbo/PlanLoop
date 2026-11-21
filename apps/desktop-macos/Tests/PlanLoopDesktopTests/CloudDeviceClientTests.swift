@@ -701,6 +701,7 @@ struct CloudDeviceClientTests {
 
         let claimed = try #require(job)
         let workspaceId = "22222222-2222-4222-8222-222222222222"
+        let approvedPaths = [try #require(paths.last)]
         TraceURLProtocol.reset(statusCode: 201, payload: try JSONSerialization.data(withJSONObject: [
             "id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
             "organizationId": "11111111-1111-4111-8111-111111111111",
@@ -710,13 +711,14 @@ struct CloudDeviceClientTests {
             "repositoryBindingId": claimed.repositoryBindingId,
             "scopeDigest": String(repeating: "a", count: 64),
             "status": "ACTIVE",
-            "allowedRelativePaths": paths,
+            "allowedRelativePaths": approvedPaths,
         ]))
-        let approvedAction = "Repair the login flow within the reviewed files"
+        let approvedAction = "Update the selected regression test"
         let approval = try await client.approveInitialExecutionScope(
-            accessToken: accessToken, workspaceId: workspaceId, job: claimed, action: approvedAction,
+            accessToken: accessToken, workspaceId: workspaceId, job: claimed,
+            allowedRelativePaths: approvedPaths, action: approvedAction,
         )
-        #expect(approval.allowedRelativePaths == paths)
+        #expect(approval.allowedRelativePaths == approvedPaths)
         let approvalRequest = try #require(TraceURLProtocol.lastRequest)
         #expect(approvalRequest.httpMethod == "POST")
         #expect(approvalRequest.url?.path == "/v1/goals/\(claimed.goalId)/execution-scope-approvals")
@@ -728,7 +730,7 @@ struct CloudDeviceClientTests {
         ]))
         #expect(approvalObject["firstExecutionJobId"] as? String == claimed.jobId)
         #expect(approvalObject["repositoryBindingId"] as? String == claimed.repositoryBindingId)
-        #expect(approvalObject["allowedRelativePaths"] as? [String] == paths)
+        #expect(approvalObject["allowedRelativePaths"] as? [String] == approvedPaths)
         let approvedPlan = try #require(approvalObject["planPayload"] as? [String: Any])
         #expect(Set(approvedPlan.keys) == Set(["schema", "version", "operationClass", "action"]))
         #expect(approvedPlan["version"] as? Int == 2)
@@ -2321,6 +2323,7 @@ struct CloudDeviceClientTests {
         let collector = LockedTraceCollector()
         let result = try await traceClient(collector: collector).fetchCandidateVerifierAuthority(capability: capability, jobId: jobId, executionRunId: runId)
         #expect(result.jobId == jobId && result.executionRunId == runId)
+        #expect(result.allowedRelativePaths == ["Tests/FeatureTests.swift"])
         let request = try #require(TraceURLProtocol.lastRequest)
         #expect(request.httpMethod == "GET")
         #expect(request.httpBody == nil && request.httpBodyStream == nil)
@@ -2381,6 +2384,7 @@ struct CloudDeviceClientTests {
          "goalId": "33333333-3333-4333-8333-333333333333", "goalVersionId": "44444444-4444-4444-8444-444444444444", "repositoryId": "77777777-7777-4777-8777-777777777777", "repositoryBindingId": "55555555-5555-4555-8555-555555555555", "authorityRevision": 4,
          "canonicalRemoteIdentity": "https://github.com/example/planloop.git", "branch": "main", "baselineCommit": String(repeating: "f", count: 40),
          "jobId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "executionRunId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "writerLeaseId": "fixture-lease", "writerEpoch": 2, "writerFencingToken": 3,
+         "allowedRelativePaths": ["Tests/FeatureTests.swift"],
          "terminalProofDigest": String(repeating: "a", count: 64), "changedPathsDigest": String(repeating: "b", count: 64), "candidateContentDigest": String(repeating: "c", count: 64), "contractDigest": String(repeating: "d", count: 64), "contractSchemaVersion": 1, "verificationCriteria": []]
     }
 

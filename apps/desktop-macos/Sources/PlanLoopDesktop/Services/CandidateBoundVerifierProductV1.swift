@@ -472,7 +472,8 @@ final class CandidateBoundVerifierProductV1 {
             }
             let candidate = try CandidateVerifierEscrowProjectionV1.project(
                 baselineCommit: authority.baselineCommit, patch: patch, files: files,
-                candidateDigest: metadata.candidateContentDigest, repository: repository, under: scratchRoot,
+                candidateDigest: metadata.candidateContentDigest, allowedRelativePaths: authority.allowedRelativePaths,
+                repository: repository, under: scratchRoot,
             )
             var results: [CandidateBoundVerifierProductResultV1] = []
             var pendingReuse: [(criterion: GoalAcceptanceCriterion, evidence: CandidateVerifierReusableCandidateIntegrityEvidenceV1, runtimeIdentity: CandidateIntegrityRuntimeIdentityV1)] = []
@@ -603,8 +604,12 @@ final class CandidateBoundVerifierProductV1 {
 enum CandidateVerifierEscrowProjectionV1 {
     static func project(
         baselineCommit: String, patch: Data, files: [(path: String, bytes: Data)],
-        candidateDigest: String, repository: RepoRoot, under scratchRoot: URL,
+        candidateDigest: String, allowedRelativePaths: [String], repository: RepoRoot, under scratchRoot: URL,
     ) throws -> CandidateVerifierMaterialInputV1 {
+        guard !allowedRelativePaths.isEmpty,
+              allowedRelativePaths.allSatisfy(DesktopTrustedExecutionPathSelection.isCanonicalRelativePath) else {
+            throw CandidateBoundVerifierProductV1Error.mutationProjectionRejected
+        }
         let root = scratchRoot.resolvingSymlinksInPath().appendingPathComponent("verifier-index-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: root) }
@@ -621,6 +626,13 @@ enum CandidateVerifierEscrowProjectionV1 {
               files.filter({ deleted.contains($0.path) }).allSatisfy({ $0.bytes.isEmpty }) else {
             throw CandidateBoundVerifierProductV1Error.mutationProjectionRejected
         }
+        // A deleted tracked file cannot serve as a directory prefix after the
+        // patch replaces it with a directory.
+        guard allPaths.allSatisfy({ path in
+            allowedRelativePaths.contains { allowed in
+                path == allowed || (!deleted.contains(allowed) && path.hasPrefix(allowed + "/"))
+            }
+        }) else { throw CandidateBoundVerifierProductV1Error.mutationProjectionRejected }
         return CandidateVerifierMaterialInputV1(
             baselineCommit: baselineCommit, binaryPatch: patch,
             files: files.map { CandidateVerifierEntryV1(path: $0.path, bytes: $0.bytes, kind: deleted.contains($0.path) ? .deletedFile : .regularFile) },
