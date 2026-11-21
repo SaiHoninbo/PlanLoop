@@ -238,20 +238,18 @@ final class PlanLoopRuntimeService: ObservableObject {
         onErrorOutput: (@MainActor @Sendable (String) -> Void)? = nil,
         onExit: (@MainActor @Sendable (Int32) -> Void)? = nil,
     ) -> Bool {
-        guard companionProcess.isRunning == false,
-              locator.missingCompanionResources().isEmpty,
-              let nodeURL = locator.nodeURL,
-              let entrypointURL = locator.companionEntrypointURL,
-              let runtimeDirectory = locator.runtimeDirectory else {
+        guard companionProcess.isRunning == false, let paths = locator.companionLaunchPaths else {
             return false
         }
-        let workspaceRoot: URL
-        let codexHomeRoot: URL
-        let candidateBytesRoot: URL
+        let directories: (workspace: URL, workspacePath: String, codexHomePath: String)
+        let candidateBytesPath: String
         do {
-            workspaceRoot = try companionWorkspaceRoot.prepare()
-            codexHomeRoot = try companionWorkspaceRoot.prepareCodexHome()
-            candidateBytesRoot = try companionWorkspaceRoot.prepareCandidateBytesRoot()
+            directories = try prepareCompanionDirectories()
+            let candidateBytesRoot = try companionWorkspaceRoot.prepareCandidateBytesRoot()
+            guard let canonicalPath = BundleRuntimeLocator.canonicalFilesystemPath(candidateBytesRoot.path) else {
+                throw ManagedCompanionWorkspaceRootError.insecurePath
+            }
+            candidateBytesPath = canonicalPath
         } catch {
             fail("Desktop 管理的 Companion workspace／Codex home／candidate bytes store 無法安全初始化：\(error.localizedDescription)")
             return false
@@ -262,17 +260,17 @@ final class PlanLoopRuntimeService: ObservableObject {
                 // through the bundled Node runtime; executing the .js file as
                 // a native binary would fail before the bridge can remain
                 // construction-only and fail closed.
-                executableURL: nodeURL,
-                arguments: [entrypointURL.path],
+                executableURL: paths.node,
+                arguments: [paths.entrypoint],
                 environment: Self.companionChildEnvironment(
-                    codexHomeDirectory: codexHomeRoot.path,
+                    codexHomeDirectory: directories.codexHomePath,
                     canonicalRepositoryPath: canonicalRepositoryPath,
-                    isolatedWorkspaceRoot: workspaceRoot.path,
-                    runtimeDirectory: runtimeDirectory.path,
-                    candidateBytesRoot: candidateBytesRoot.path,
+                    isolatedWorkspaceRoot: directories.workspacePath,
+                    runtimeDirectory: paths.runtime,
+                    candidateBytesRoot: candidateBytesPath,
                     ownerCapabilitySocketPath: (ownerCapabilitySocketPath ?? OwnerCapabilitySocketAdapter.defaultSocketPath()).path,
                 ),
-                currentDirectoryURL: workspaceRoot,
+                currentDirectoryURL: directories.workspace,
                 onMessage: onMessage,
                 onErrorOutput: onErrorOutput,
                 onExit: onExit,
@@ -383,18 +381,25 @@ final class PlanLoopRuntimeService: ObservableObject {
         _ mode: String,
         input: Input,
     ) async throws -> Result {
-        guard locator.missingCompanionResources().isEmpty,
-              let node = locator.nodeURL, let entrypoint = locator.companionEntrypointURL,
-              let runtime = locator.runtimeDirectory else { throw DesktopCodexGoalAdoptionError.runtimeUnavailable }
-        let workspaces = try companionWorkspaceRoot.prepare().resolvingSymlinksInPath()
-        let codexHome = try companionWorkspaceRoot.prepareCodexHome().resolvingSymlinksInPath()
+        guard let paths = locator.companionLaunchPaths else { throw DesktopCodexGoalAdoptionError.runtimeUnavailable }
+        let directories = try prepareCompanionDirectories()
         return try await DesktopCodexGoalAdoptionCommand.run(
-            node: node, entrypoint: entrypoint, mode: mode, workingDirectory: workspaces,
+            node: paths.node, entrypointPath: paths.entrypoint, mode: mode, workingDirectory: directories.workspace,
             environment: Self.companionChildEnvironment(
-                codexHomeDirectory: codexHome.path, isolatedWorkspaceRoot: workspaces.path, runtimeDirectory: runtime.path,
+                codexHomeDirectory: directories.codexHomePath, isolatedWorkspaceRoot: directories.workspacePath, runtimeDirectory: paths.runtime,
             ),
             input: JSONEncoder().encode(input),
         )
+    }
+
+    private func prepareCompanionDirectories() throws -> (workspace: URL, workspacePath: String, codexHomePath: String) {
+        let workspace = try companionWorkspaceRoot.prepare()
+        let codexHome = try companionWorkspaceRoot.prepareCodexHome()
+        guard let workspacePath = BundleRuntimeLocator.canonicalFilesystemPath(workspace.path),
+              let codexHomePath = BundleRuntimeLocator.canonicalFilesystemPath(codexHome.path) else {
+            throw ManagedCompanionWorkspaceRootError.insecurePath
+        }
+        return (workspace: workspace, workspacePath: workspacePath, codexHomePath: codexHomePath)
     }
 
     private static func companionControlPlaneHello(now: Date = Date()) -> [String: Any] {

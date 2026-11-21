@@ -46,7 +46,7 @@ enum DesktopCodexGoalAdoptionError: LocalizedError {
 enum DesktopCodexGoalAdoptionCommand {
     static func run<Reply: Decodable & Sendable>(
         node: URL,
-        entrypoint: URL,
+        entrypointPath: String,
         mode: String,
         workingDirectory: URL,
         environment: [String: String],
@@ -73,7 +73,7 @@ enum DesktopCodexGoalAdoptionCommand {
                     let process = Process()
                     let finished = DispatchSemaphore(value: 0)
                     process.executableURL = node
-                    process.arguments = [entrypoint.path, mode]
+                    process.arguments = [entrypointPath, mode]
                     process.currentDirectoryURL = workingDirectory
                     process.environment = environment
                     process.standardInput = stdin
