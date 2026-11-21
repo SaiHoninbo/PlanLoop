@@ -12,6 +12,7 @@ import { buildCloudApp } from "../src/app.js";
 import { admitExecutionAndIssueWriterLease, readUnstartedWriterRecoveryCandidate } from "../src/executionAdmissionService.js";
 import { persistEngineeringExecutionTerminalResult } from "../src/engineeringExecutionJobService.js";
 import { readMaterialAuthorization } from "../src/materialAuthorizationService.js";
+import { projectTrustedExecutionIntent } from "../src/trustedExecutionIntentProjection.js";
 import { projectUnstartedWriterRecoveryCapability } from "../src/unstartedWriterRecoveryAuthorization.js";
 import { InMemoryProviderCandidateStore, type ValidatedCloudIdentity } from "../src/providerBinding.js";
 import { PrismaControlPlaneStore } from "../src/stores/prismaControlPlaneStore.js";
@@ -43,7 +44,7 @@ function client(): PrismaClient {
   return prisma;
 }
 
-async function createFixture(prisma: PrismaClient, elapsedMs = 0) {
+async function createFixture(prisma: PrismaClient, elapsedMs = 0, typedRootGoal = false) {
   const identity = await createPrismaFixture(prisma);
   const deviceId = randomUUID();
   const repositoryId = randomUUID();
@@ -65,6 +66,17 @@ async function createFixture(prisma: PrismaClient, elapsedMs = 0) {
   const keys = generateKeyPairSync("ed25519");
   const pathDigest = sha256(bindingId);
   const statusDigest = "b".repeat(64);
+
+  const payload = parseEngineeringIntent({
+    kind: "planloop.engineering-intent", version: 1, intentId, state: "INTENT_READY", originalHumanIntentReference: "fixture",
+    problem: "Test immutable recovery bindings.", desiredOutcome: "Resume one original Run.", currentReality: "A fixture lease exists.",
+    targetCapability: "Source mutation", engineeringDelta: "Update the selected test file.", requestedPaths: paths,
+    nonGoals: [], assumptions: [], unresolvedMaterialDecisions: [], engineeringQuestions: [], acceptance: [{
+      criterionId: "recovery", description: "Preserve the original Run.", required: true,
+      verification: { verifierId: "fixture", verifierVersion: "1", verifierPolicyVersion: "1", typedParameters: {}, expectedResult: { outcome: "PASS" }, freeFormCommand: false },
+    }], revisionIdentity: { revisionId, revisionNumber: 1, reason: "HUMAN_REQUIREMENT_CHANGED" },
+  });
+  const goalContract = typedRootGoal ? engineeringIntentToGoalContractPayloadV2(payload) : null;
 
   await prisma.device.create({ data: {
     id: deviceId, organizationId: identity.organizationId, workspaceId: identity.workspaceId,
@@ -95,8 +107,9 @@ async function createFixture(prisma: PrismaClient, elapsedMs = 0) {
   } });
   await prisma.goalVersion.create({ data: {
     id: goalVersionId, organizationId: identity.organizationId, workspaceId: identity.workspaceId,
-    goalId, version: 1, status: "ACTIVE", contractPayload: {}, contractDigest: sha256("{}"),
-    contractSchemaVersion: 1, createdByUserId: identity.userId,
+    goalId, version: 1, status: "ACTIVE", contractPayload: (goalContract ?? {}) as unknown as Prisma.InputJsonValue,
+    contractDigest: goalContract ? createHash("sha256").update(canonicalGoalVersionBytes(goalContract, 2)).digest("hex") : sha256("{}"),
+    contractSchemaVersion: goalContract ? 2 : 1, createdByUserId: identity.userId,
   } });
   await prisma.goalRepoBinding.create({ data: {
     id: bindingId, organizationId: identity.organizationId, workspaceId: identity.workspaceId,
@@ -127,15 +140,6 @@ async function createFixture(prisma: PrismaClient, elapsedMs = 0) {
     id: intentId, organizationId: identity.organizationId, workspaceId: identity.workspaceId,
     currentRevision: 1, currentState: "INTENT_READY", goalId, createdByUserId: identity.userId,
   } });
-  const payload = parseEngineeringIntent({
-    kind: "planloop.engineering-intent", version: 1, intentId, state: "INTENT_READY", originalHumanIntentReference: "fixture",
-    problem: "Test immutable recovery bindings.", desiredOutcome: "Resume one original Run.", currentReality: "A fixture lease exists.",
-    targetCapability: "Source mutation", engineeringDelta: "Update the selected test file.", requestedPaths: paths,
-    nonGoals: [], assumptions: [], unresolvedMaterialDecisions: [], engineeringQuestions: [], acceptance: [{
-      criterionId: "recovery", description: "Preserve the original Run.", required: true,
-      verification: { verifierId: "fixture", verifierVersion: "1", verifierPolicyVersion: "1", typedParameters: {}, expectedResult: { outcome: "PASS" }, freeFormCommand: false },
-    }], revisionIdentity: { revisionId, revisionNumber: 1, reason: "HUMAN_REQUIREMENT_CHANGED" },
-  });
   await prisma.engineeringIntentRevision.create({ data: {
     id: revisionId, intentId, organizationId: identity.organizationId, workspaceId: identity.workspaceId,
     revisionNumber: 1, payload: payload as unknown as Prisma.InputJsonValue, payloadDigest: engineeringIntentDigest(payload),
@@ -305,7 +309,7 @@ describe.skipIf(!databaseUrl)("PostgreSQL recovery readback persistence", () => 
 
   it("replaces an expired, never-dispatched root lease exactly once while preserving the original Run and old receipt", async () => {
     const prisma = client();
-    const f = await createFixture(prisma, 180_000);
+    const f = await createFixture(prisma, 180_000, true);
     const scope = f.custodyScope;
     const original = await prisma.engineeringExecutionJob.findUniqueOrThrow({ where: { id: f.jobId } });
     const recovery = { jobId: f.jobId, executionRunId: f.runId, predecessorLeaseId: f.issuedLease.leaseId };
@@ -430,6 +434,12 @@ describe.skipIf(!databaseUrl)("PostgreSQL recovery readback persistence", () => 
     expect(trustedIntent.statusCode, trustedIntent.body).toBe(200);
     const trustedPayload = trustedIntent.json();
     expect(trustedPayload.directiveIntent).toMatchObject({ executionRunId: f.runId, writerLeaseId: first.writerLease.leaseId });
+    const projection = await projectTrustedExecutionIntent({
+      prisma, writerLeaseCustody: store, organizationId: scope.organizationId, actorUserId: f.identity.userId,
+      admissionRequestId: request.facts.requestId, requestedPaths: first.writerLease.allowedRelativePaths,
+    });
+    expect(projection.directiveIntent?.continuationAuthority?.goalVersionId).toBe(f.goalVersionId);
+    expect(trustedPayload.directiveIntent).not.toHaveProperty("continuationAuthority");
     expect(hasEffectiveCapabilityV2(trustedPayload.capabilityPolicyV2, "LOCAL_SOURCE_WRITE")).toBe(true);
     expect((await readIntent(["other.ts"])).json()).toEqual({ error: "EXECUTION_SCOPE_EXPANSION_REQUIRED" });
     const nestedPath = first.writerLease.allowedRelativePaths[0] + "/outside.test.ts";
