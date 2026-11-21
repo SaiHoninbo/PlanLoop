@@ -497,7 +497,16 @@ export class CloudflareManagedTransportBootstrapProvider implements ManagedTrans
   }
 
   private assertConfigurationScope(configuration: unknown, route: CloudflareManagedTransportRoute): void {
-    if (!isRecord(configuration) || Object.entries(configuration).some(([key, value]) => key !== "ingress" && (!isRecord(value) || Object.keys(value).length !== 0))) {
+    if (!isRecord(configuration) || Object.entries(configuration).some(([key, value]) => {
+      if (key === "ingress") return false;
+      if (!isRecord(value)) return true;
+      const fields = Object.keys(value);
+      // Cloudflare adds this disabled default to the readback of our own ingress.
+      if (key === "warp-routing" && fields.length === 1 && fields[0] === "enabled") {
+        return value.enabled !== false;
+      }
+      return fields.length !== 0;
+    })) {
       throw providerError("CLOUDFLARE_TUNNEL_CONFIGURATION_MISMATCH", "tunnel has configuration outside this endpoint scope");
     }
     const ingress = configuration.ingress ?? [];
