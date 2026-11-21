@@ -3464,14 +3464,22 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         || projection.directiveIntent.repositoryBindingId !== issue.repositoryBindingId) {
         throw new CloudDomainError("EXECUTION_CAPABILITY_POLICY_BINDING_MISMATCH", "fresh capability policy does not match the execution admission owner context", 409);
       }
-      // Recovery resumes the original root Writer with the strict V2 Desktop
-      // EXECUTE wire shape. The continuation seed belongs to the Goal planner.
-      const { continuationAuthority: _continuationAuthority, ...writerDirective } = projection.directiveIntent;
+      let directiveIntent = projection.directiveIntent;
+      if (issue.replacement) {
+        // The deployed Desktop EXECUTE decoder accepts the default admission
+        // wire shape. A non-default material gate cannot cross that boundary.
+        const { continuationAuthority: _planner, executionRequest, ...writerDirective } = directiveIntent;
+        const { materialGate, ...desktopRequest } = executionRequest;
+        if (materialGate !== "NONE") {
+          throw new CloudDomainError("RECOVERY_MATERIAL_GATE_UNSUPPORTED", "the recovered Writer requires a material gate the Desktop cannot represent", 409);
+        }
+        directiveIntent = { ...writerDirective, executionRequest: desktopRequest };
+      }
       return reply.send({
         contractVersion: 1,
         messageType: "trusted.execution.intent",
         requestId,
-        directiveIntent: issue.replacement ? writerDirective : projection.directiveIntent,
+        directiveIntent,
         capabilityPolicyV2,
       });
     } catch (error) {
