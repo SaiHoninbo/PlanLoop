@@ -14,6 +14,11 @@ import {
   type WriterLease,
 } from "@planloop/shared-contracts";
 import { CloudDomainError } from "./errors.js";
+import { consumeMaterialAuthorization } from "./materialAuthorizationService.js";
+import {
+  lockRecoveryWorkspacePolicy, MIN_RECOVERY_LEASE_WINDOW_MS, readActiveUnstartedWriterRecoveryAuthorization,
+  readRecoveryWorkspacePolicyRevision, readUnstartedWriterRecoveryTarget, unstartedWriterRecoveryAuthorizationTarget,
+} from "./unstartedWriterRecoveryAuthorization.js";
 import { assertEngineeringExecutionJobAdmissionEligible, bindEngineeringExecutionJobToAdmission } from "./engineeringExecutionJobService.js";
 import type { DeviceRecord, DeviceStore } from "./deviceService.js";
 import {
@@ -204,7 +209,7 @@ async function replaceUnstartedWriterLease(
     fail("RECOVERY_PREDECESSOR_NOT_UNSTARTED", "the predecessor must be expired with no renewal, terminal work, or prior replacement");
   }
 
-  const [session, device, binding, location, repository, intent, revision, goal, version, activeScopes, policy] = await Promise.all([
+  const [session, device, binding, location, repository, intent, revision, goal, version, activeScopes, policyRevision] = await Promise.all([
     tx.controlSession.findUnique({ where: { id: facts.sessionId } }),
     tx.device.findUnique({ where: { id: facts.deviceId } }),
     tx.goalRepoBinding.findUnique({ where: { id: facts.repositoryBindingId } }),
@@ -215,10 +220,7 @@ async function replaceUnstartedWriterLease(
     tx.goal.findUnique({ where: { id: facts.goalId } }),
     tx.goalVersion.findUnique({ where: { id: facts.goalVersionId } }),
     tx.executionScopeApprovalVersion.findMany({ where: { repositoryBindingId: facts.repositoryBindingId, status: "ACTIVE" }, take: 2 }),
-    tx.workspaceCapabilityPolicy.findUnique({
-      where: { workspaceId_organizationId: { workspaceId: facts.workspaceId, organizationId: facts.organizationId } },
-      include: { overrides: { where: { capabilityId: "LOCAL_SOURCE_WRITE" } } },
-    }),
+    readRecoveryWorkspacePolicyRevision(tx, scope, Date.parse(oldLease.expiresAt)),
   ]);
   if (!session || session.projectRef !== job.intentId || session.currentGoalRepoBindingId !== job.repositoryBindingId
     || session.repositoryId !== job.repositoryId || !device?.desktopLeaseExpiresAt || device.desktopLeaseExpiresAt.getTime() <= now
@@ -257,20 +259,16 @@ async function replaceUnstartedWriterLease(
   }
   assertScopeIntegrity(approval, facts);
 
-  if (policy?.overrides[0]?.effect !== "ALLOW") {
-    fail("EXECUTION_SOURCE_WRITE_NOT_ALLOWED", "workspace policy must allow source mutation before Writer recovery", 403);
+  if (policyRevision === null) {
+    fail("RECOVERY_PREDECESSOR_DISPATCH_UNPROVEN", "the workspace policy cannot prove source mutation was denied for the predecessor");
   }
-  // Older issues did not persist a dispatch receipt. Require positive evidence
-  // that this workspace was default-deny for the entire predecessor lifetime.
-  const firstPolicyAudit = await tx.auditEvent.findFirst({
-    where: { organizationId: scope.organizationId, resourceType: "WORKSPACE_CAPABILITY_POLICY", resourceId: policy.id, action: "WORKSPACE_CAPABILITY_POLICY_UPDATED" },
-    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
-  });
-  const history = firstPolicyAudit?.metadata;
-  if (policy.createdAt.getTime() <= Date.parse(oldLease.expiresAt) || !firstPolicyAudit
-    || firstPolicyAudit.createdAt.getTime() <= Date.parse(oldLease.expiresAt)
-    || !history || typeof history !== "object" || Array.isArray(history) || history.previousRevision !== 0 || history.nextRevision !== 1) {
-    fail("RECOVERY_PREDECESSOR_DISPATCH_UNPROVEN", "Cloud cannot prove the predecessor was denied source mutation for its entire lifetime");
+  const { prefix, ...grantExpectation } = unstartedWriterRecoveryAuthorizationTarget(
+    job, session, actorUserId, oldLease.leaseId, original, policyRevision,
+  );
+  const grant = await readActiveUnstartedWriterRecoveryAuthorization(tx, { prefix, ...grantExpectation }, now);
+  const leaseTtlMs = grant?.expiresAt ? Date.parse(grant.expiresAt) - now : 0;
+  if (!grant || leaseTtlMs < MIN_RECOVERY_LEASE_WINDOW_MS) {
+    fail("RECOVERY_AUTHORIZATION_NOT_ACTIVE", "an exact, unexpired owner authorization is required for Writer recovery", 403);
   }
 
   const custody = await readWriterLeaseCustody(ledger, scope, now);
@@ -284,6 +282,10 @@ async function replaceUnstartedWriterLease(
     fail("RECOVERY_PREDECESSOR_FENCE_MISMATCH", "the existing predecessor fence has a different repository observation");
   }
   await consumeAdmissionObservation(tx, request, now);
+  await consumeMaterialAuthorization(tx, {
+    ...grantExpectation, planDigest: null, approvalRef: grant.approvalRef, actorUserId,
+    consumedBy: facts.deviceId, consumptionRef: facts.requestId, consumedAt: new Date(now),
+  });
   const fence = custody.resolutionStatus === "FENCED" ? custody.recovery : (await recoverOrphanedWriterWithinLockedTransaction(ledger, {
     ...scope, actorUserId, now, leaseId: oldLease.leaseId, expectedEpoch: oldLease.epoch,
     expectedFencingToken: oldLease.fencingToken, expectedLeaseDigest: computeWriterLeaseDigest(oldLease),
@@ -294,7 +296,7 @@ async function replaceUnstartedWriterLease(
   const issued = await issueWriterLeaseWithinLockedTransaction(ledger, {
     ...scope, actorUserId, deviceId: facts.deviceId, executionRunId: proof.executionRunId, expectedHead: facts.head,
     allowedRelativePaths: approval.allowedRelativePaths, scopeApprovalId: approval.id, scopeDigest: approval.scopeDigest,
-    requestId: facts.requestId, requestDigest, sessionId: facts.sessionId, now, leaseTtlMs: ADMISSION_LEASE_TTL_MS,
+    requestId: facts.requestId, requestDigest, sessionId: facts.sessionId, now, leaseTtlMs,
     replacement: { jobId: job.id, predecessorLeaseId: oldLease.leaseId, fenceRecoveryId: fence.recoveryId, companionObservationDigest: proof.companionObservationDigest },
   });
   if (issued.reused) fail("RECOVERY_ADMISSION_REQUEST_CONFLICT", "the replacement request identity was already used");
@@ -316,23 +318,11 @@ export async function readUnstartedWriterRecoveryCandidate(
   input: { organizationId: string; workspaceId: string; sessionId: string; deviceId: string; userId: string },
   now = Date.now(),
 ) {
-  const active = await prisma.controlSession.findUnique({ where: { id: input.sessionId } });
-  if (!active?.projectRef || !active.currentGoalRepoBindingId || active.status !== "ACTIVE"
-    || active.organizationId !== input.organizationId || active.workspaceId !== input.workspaceId || active.deviceId !== input.deviceId) return null;
-  const job = await prisma.engineeringExecutionJob.findUnique({ where: { intentId: active.projectRef } });
-  if (!job || job.status !== "RUNNING" || !job.claimedAt || !job.writerLeaseId || !job.executionRunId || !job.repositoryObservationId
-    || job.organizationId !== input.organizationId || job.workspaceId !== input.workspaceId
-    || job.targetDeviceId !== input.deviceId || job.repositoryBindingId !== active.currentGoalRepoBindingId) return null;
-  const predecessor = await ledger.findAdmissionIssue?.({ organizationId: input.organizationId, requestId: job.repositoryObservationId });
-  if (!predecessor?.admission || predecessor.replacement || predecessor.actorUserId !== input.userId
-    || predecessor.admission.sessionId !== input.sessionId || predecessor.lease.leaseId !== job.writerLeaseId
-    || predecessor.lease.executionRunId !== job.executionRunId || Date.parse(predecessor.lease.expiresAt) > now) return null;
-  const workspacePolicy = await prisma.workspaceCapabilityPolicy.findUnique({
-    where: { workspaceId_organizationId: { workspaceId: input.workspaceId, organizationId: input.organizationId } },
-    select: { createdAt: true, overrides: { where: { capabilityId: "LOCAL_SOURCE_WRITE" }, select: { effect: true } } },
-  });
-  if (workspacePolicy?.overrides[0]?.effect !== "ALLOW" || workspacePolicy.createdAt.getTime() <= Date.parse(predecessor.lease.expiresAt)) return null;
-  return { ...job, requestedPaths: predecessor.lease.allowedRelativePaths, unstartedRecoveryLeaseId: predecessor.lease.leaseId };
+  const candidate = await readUnstartedWriterRecoveryTarget(prisma, ledger, input, now);
+  if (!candidate) return null;
+  const grant = await readActiveUnstartedWriterRecoveryAuthorization(prisma, candidate.target, now);
+  if (!grant?.expiresAt || Date.parse(grant.expiresAt) - now < MIN_RECOVERY_LEASE_WINDOW_MS) return null;
+  return { ...candidate.job, requestedPaths: candidate.approval.allowedRelativePaths, unstartedRecoveryLeaseId: candidate.issue.lease.leaseId };
 }
 
 /**
@@ -358,10 +348,7 @@ export async function admitExecutionAndIssueWriterLease(input: AdmitExecutionInp
     // the prior receipt lookup by changing the request's repository locator.
     // PostgreSQL's lock function returns void, which Prisma cannot decode.
     await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${requestIdLockKey}, 0))::text`;
-    if (facts.unstartedRecovery) {
-      const policyLock = `workspace-capability-policy:${facts.organizationId}:${facts.workspaceId}`;
-      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${policyLock}))::text`;
-    }
+    if (facts.unstartedRecovery) await lockRecoveryWorkspacePolicy(rawTx, facts);
 
     const custodyScope = {
       organizationId: input.organizationId,
@@ -421,7 +408,7 @@ export async function admitExecutionAndIssueWriterLease(input: AdmitExecutionInp
         now,
       });
       if (facts.unstartedRecovery) {
-        return replaceUnstartedWriterLease(rawTx, ledger, request, requestDigest, input.actorUserId, membership.id, now);
+        return replaceUnstartedWriterLease(rawTx, ledger, request, requestDigest, input.actorUserId, membership.id, input.now ?? Date.now());
       }
 
       const rootJobRequestedPaths = await assertEngineeringExecutionJobAdmissionEligible(tx, {

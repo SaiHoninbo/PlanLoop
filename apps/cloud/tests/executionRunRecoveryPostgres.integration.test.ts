@@ -1,8 +1,9 @@
 import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
-import { afterAll, describe, expect, it, vi } from "vitest";
+import { afterAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { Prisma, PrismaClient } from "@prisma/client";
 import {
   canonicalGoalVersionBytes, computePayloadDigest, computeWriterLeaseDigest, createGoalContinuationSuccessorIntentV3,
+  hasEffectiveCapabilityV2,
   createGoalContinuationSuccessorLineageV1, engineeringIntentDigest, engineeringIntentToGoalContractPayloadV2,
   canonicalExecutionAdmissionObservationV1Bytes, goalContinuationSuccessorAuthorizationDigestV1, parseEngineeringIntent,
   parseEngineeringIntentV3, unstartedExecutionRunObservationDigestV1, type ExecutionAdmissionObservationV1ProofPayload,
@@ -10,6 +11,8 @@ import {
 import { buildCloudApp } from "../src/app.js";
 import { admitExecutionAndIssueWriterLease, readUnstartedWriterRecoveryCandidate } from "../src/executionAdmissionService.js";
 import { persistEngineeringExecutionTerminalResult } from "../src/engineeringExecutionJobService.js";
+import { readMaterialAuthorization } from "../src/materialAuthorizationService.js";
+import { projectUnstartedWriterRecoveryCapability } from "../src/unstartedWriterRecoveryAuthorization.js";
 import { InMemoryProviderCandidateStore, type ValidatedCloudIdentity } from "../src/providerBinding.js";
 import { PrismaControlPlaneStore } from "../src/stores/prismaControlPlaneStore.js";
 import { PrismaDesktopConcurrencyStore } from "../src/stores/prismaDesktopConcurrencyStore.js";
@@ -66,12 +69,16 @@ async function createFixture(prisma: PrismaClient, elapsedMs = 0) {
   await prisma.device.create({ data: {
     id: deviceId, organizationId: identity.organizationId, workspaceId: identity.workspaceId,
     membershipId: identity.membershipId, publicKeyPem: keys.publicKey.export({ format: "pem", type: "spki" }).toString(), publicKeyHash: sha256(deviceId),
-    status: "ACTIVE", desktopLeaseExpiresAt: new Date(Date.now() + 120_000),
+    status: "ACTIVE", desktopLeaseExpiresAt: new Date(Date.now() + 600_000),
   } });
   await prisma.logicalRepository.create({ data: {
     id: repositoryId, organizationId: identity.organizationId, workspaceId: identity.workspaceId,
     logicalKey: `recovery-${repositoryId}`, displayName: "Disposable Recovery Fixture",
     normalizedRemoteIdentity: `https://example.test/${repositoryId}`, defaultBranch: "main", status: "ACTIVE",
+  } });
+  await prisma.repositoryAlias.create({ data: {
+    organizationId: identity.organizationId, workspaceId: identity.workspaceId, repositoryId,
+    kind: "CANONICAL", alias: "planloop", normalizedAlias: "planloop",
   } });
   await prisma.deviceRepositoryLocation.create({ data: {
     organizationId: identity.organizationId, workspaceId: identity.workspaceId, membershipId: identity.membershipId,
@@ -102,7 +109,10 @@ async function createFixture(prisma: PrismaClient, elapsedMs = 0) {
     currentGoalRepoBindingId: bindingId, currentGoalRepoBindingOrganizationId: identity.organizationId,
     currentGoalRepoBindingWorkspaceId: identity.workspaceId, authorityRevision: 2,
   } });
-  const plan = canonicalizeExecutionPlanPayload({ steps: [{ id: "verify", command: "fixture" }] });
+  const plan = canonicalizeExecutionPlanPayload({
+    schema: "planloop.execution-plan", version: 2, operationClass: "SOURCE_MUTATION",
+    action: "Implement the approved regression test",
+  });
   const planDigest = executionPlanDigest(plan.bytes);
   const scopeDigest = executionScopeDigest({
     organizationId: identity.organizationId, workspaceId: identity.workspaceId, goalId, goalVersionId,
@@ -147,7 +157,7 @@ async function createFixture(prisma: PrismaClient, elapsedMs = 0) {
     repositoryObservationBranch: "main", writerLeaseId: issued.lease.leaseId,
     claimedAt: new Date(started), startedAt: new Date(started),
   } });
-  return { identity, jobId, runId, requestId, intentId, sessionId, bindingId, custodyScope, goalId, goalVersionId,
+  return { identity, jobId, runId, requestId, intentId, sessionId, bindingId, custodyScope, goalId, goalVersionId, scopeId,
     deviceId, repositoryId, revisionId, pathDigest, statusDigest, expectedHead, issuedLease: issued.lease, keys };
 }
 
@@ -319,12 +329,64 @@ describe.skipIf(!databaseUrl)("PostgreSQL recovery readback persistence", () => 
       prisma: db, writerLeaseCustody: new PrismaWriterLeaseCustodyStore(db), organizationId: scope.organizationId,
       actorUserId: f.identity.userId, request: body,
     });
-    await expect(admit(request)).rejects.toMatchObject({ code: "EXECUTION_SOURCE_WRITE_NOT_ALLOWED" });
-    await expect(readUnstartedWriterRecoveryCandidate(prisma, store, lookup)).resolves.toBeNull();
-    await new PrismaControlPlaneStore(prisma).replaceWorkspaceCapabilityPolicy({
-      organizationId: scope.organizationId, workspaceId: scope.workspaceId, actorUserId: f.identity.userId,
-      expectedRevision: 0, overrides: [{ capabilityId: "LOCAL_SOURCE_WRITE", effect: "ALLOW" }],
+    const policyStore = new PrismaControlPlaneStore(prisma);
+    const app = buildCloudApp({
+      nativeHumanAuth: createNativeApiTestRuntime(f.identity.organizationId, { userId: f.identity.userId, membershipId: f.identity.membershipId }),
+      providerStore: new InMemoryProviderCandidateStore([]), deviceStore: new PrismaDeviceStore(prisma),
+      controlPlaneStore: policyStore, goalBindingPrisma: prisma, engineeringIntentPrisma: prisma, writerLeaseCustody: store,
+      resolveMembership: async (validated, workspaceId) => ({
+        membershipActive: validated.organizationId === scope.organizationId && workspaceId === scope.workspaceId,
+        userId: f.identity.userId, membershipId: f.identity.membershipId, role: "workspace_owner",
+      }),
     });
+    onTestFinished(() => app.close());
+    const token = await issueNativeApiTestBearer(scope.organizationId, f.identity.userId, { membershipId: f.identity.membershipId });
+    const headers = { authorization: `Bearer ${token}` };
+    const authorizeUrl = `/v1/engineering-execution-jobs/${f.jobId}/unstarted-writer-recovery-authorization`;
+    const authorizationBody = {
+      workspaceId: scope.workspaceId, sessionId: f.sessionId, deviceId: f.deviceId, repositoryBindingId: f.bindingId,
+      executionRunId: f.runId, predecessorLeaseId: f.issuedLease.leaseId, scopeApprovalId: f.scopeId,
+      scopeDigest: f.issuedLease.scopeDigest, expectedHead: f.expectedHead,
+      allowedRelativePaths: [...f.issuedLease.allowedRelativePaths], expectedPolicyRevision: 0,
+      expiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
+    };
+    const authorize = (payload = authorizationBody, authenticated = true) =>
+      app.inject({ method: "POST", url: authorizeUrl, headers: authenticated ? headers : {}, payload });
+    const basePolicy = await policyStore.readWorkspaceCapabilityPolicy(scope.organizationId, scope.workspaceId);
+    expect(basePolicy).toMatchObject({ revision: 0, overrides: [] });
+    const reviewUrl = `/v1/admin/sessions/${f.sessionId}/unstarted-writer-recovery?workspaceId=${scope.workspaceId}&deviceId=${f.deviceId}`;
+    expect((await app.inject({ method: "GET", url: reviewUrl })).statusCode).toBe(401);
+    const preview = await app.inject({ method: "GET", url: reviewUrl, headers });
+    expect(preview.statusCode, preview.body).toBe(200);
+    const review = preview.json().review;
+    expect(review).toMatchObject({
+      jobId: f.jobId, intentId: f.intentId, goalId: f.goalId, activeAuthorizationExpiresAt: null,
+      approval: { ...authorizationBody, expiresAt: expect.any(String) },
+    });
+    expect(Date.parse(review.approval.expiresAt) - Date.now()).toBeLessThanOrEqual(15 * 60_000);
+    await expect(prisma.auditEvent.count({ where: { organizationId: scope.organizationId, resourceType: "MATERIAL_AUTHORIZATION" } }))
+      .resolves.toBe(0);
+    await expect(admit(request)).rejects.toMatchObject({ code: "RECOVERY_AUTHORIZATION_NOT_ACTIVE" });
+    await expect(readUnstartedWriterRecoveryCandidate(prisma, store, lookup)).resolves.toBeNull();
+    expect((await authorize(authorizationBody, false)).statusCode).toBe(401);
+    expect((await authorize({ ...authorizationBody, allowedRelativePaths: ["other.ts"] })).json())
+      .toEqual({ error: "RECOVERY_AUTHORIZATION_SCOPE_MISMATCH" });
+    expect((await authorize({ ...authorizationBody, executionRunId: randomUUID() })).json())
+      .toEqual({ error: "RECOVERY_AUTHORIZATION_SCOPE_MISMATCH" });
+    expect((await authorize({ ...authorizationBody, expiresAt: new Date(Date.now() + 16 * 60_000).toISOString() })).json())
+      .toEqual({ error: "RECOVERY_AUTHORIZATION_EXPIRY_INVALID" });
+    const approved = await authorize();
+    expect(approved.statusCode, approved.body).toBe(200);
+    expect(approved.headers["cache-control"]).toBe("no-store");
+    const grant = approved.json();
+    expect(grant).toMatchObject({ status: "ACTIVE", replayPolicy: "SINGLE_USE", expiresAt: authorizationBody.expiresAt });
+    expect((await authorize()).json()).toEqual(grant);
+    const current = await app.inject({ method: "GET", url: reviewUrl, headers });
+    expect(current.json().review.activeAuthorizationExpiresAt).toBe(grant.expiresAt);
+    expect((await authorize({ ...authorizationBody, expiresAt: new Date(Date.now() + 6 * 60_000).toISOString() })).json())
+      .toEqual({ error: "RECOVERY_AUTHORIZATION_ALREADY_ACTIVE" });
+    await expect(readUnstartedWriterRecoveryCandidate(prisma, store, lookup, Date.parse(grant.expiresAt))).resolves.toBeNull();
+    await expect(policyStore.readWorkspaceCapabilityPolicy(scope.organizationId, scope.workspaceId)).resolves.toEqual(basePolicy);
     await expect(admit(makeRequest({ statusDigest: "d".repeat(64) }))).rejects.toMatchObject({ code: "RECOVERY_CURRENT_AUTHORITY_MISMATCH" });
     await expect(admit(makeRequest({ unstartedRecovery: { ...request.facts.unstartedRecovery!, companionObservationDigest: "e".repeat(64) } })))
       .rejects.toMatchObject({ code: "RECOVERY_COMPANION_OBSERVATION_INVALID" });
@@ -342,6 +404,10 @@ describe.skipIf(!databaseUrl)("PostgreSQL recovery readback persistence", () => 
     expect(first.writerLease.epoch).toBeGreaterThan(f.issuedLease.epoch);
     expect(first.writerLease.fencingToken).toBeGreaterThan(f.issuedLease.fencingToken);
     expect(first.writerLease.allowedRelativePaths).toEqual(f.issuedLease.allowedRelativePaths);
+    expect(first.writerLease.expiresAt).toBe(authorizationBody.expiresAt);
+    await expect(readMaterialAuthorization(prisma, scope.organizationId, grant.approvalRef)).resolves.toMatchObject({
+      status: "CONSUMED", consumedBy: f.deviceId, consumptionRef: request.facts.requestId,
+    });
     const events = await store.listEvents(scope);
     expect(events.map(event => event.action)).toEqual(["WRITER_LEASE_ISSUED", "WRITER_LEASE_FENCED", "WRITER_LEASE_ISSUED"]);
     expect(events[0].admission?.requestId).toBe(f.requestId);
@@ -355,6 +421,26 @@ describe.skipIf(!databaseUrl)("PostgreSQL recovery readback persistence", () => 
       repositoryObservationHead: original.repositoryObservationHead, repositoryObservationBranch: original.repositoryObservationBranch,
       writerLeaseId: first.writerLease.leaseId, repositoryObservationId: request.facts.requestId,
     });
+    const trustedIntentUrl = `/v1/execution-admissions/${request.facts.requestId}/trusted-intent`;
+    const readIntent = (requestedPaths = [...first.writerLease.allowedRelativePaths]) =>
+      app.inject({ method: "POST", url: trustedIntentUrl, headers, payload: { requestedPaths } });
+    const workspaceSnapshot = await policyStore.readCapabilityPolicyV2ForSession(f.sessionId, Date.now());
+    expect(hasEffectiveCapabilityV2(workspaceSnapshot, "LOCAL_SOURCE_WRITE")).toBe(false);
+    const trustedIntent = await readIntent();
+    expect(trustedIntent.statusCode, trustedIntent.body).toBe(200);
+    const trustedPayload = trustedIntent.json();
+    expect(trustedPayload.directiveIntent).toMatchObject({ executionRunId: f.runId, writerLeaseId: first.writerLease.leaseId });
+    expect(hasEffectiveCapabilityV2(trustedPayload.capabilityPolicyV2, "LOCAL_SOURCE_WRITE")).toBe(true);
+    expect((await readIntent(["other.ts"])).json()).toEqual({ error: "EXECUTION_SCOPE_EXPANSION_REQUIRED" });
+    const nestedPath = first.writerLease.allowedRelativePaths[0] + "/outside.test.ts";
+    expect((await readIntent([nestedPath])).json()).toEqual({ error: "EXECUTION_SCOPE_EXPANSION_REQUIRED" });
+    const expiresAt = Date.parse(first.writerLease.expiresAt);
+    const laterSnapshot = await policyStore.readCapabilityPolicyV2ForSession(f.sessionId, expiresAt - 1_000);
+    const boundedSnapshot = await projectUnstartedWriterRecoveryCapability(prisma, events[2]!, laterSnapshot, expiresAt - 1_000);
+    expect(hasEffectiveCapabilityV2(boundedSnapshot, "LOCAL_SOURCE_WRITE", expiresAt - 1)).toBe(true);
+    expect(hasEffectiveCapabilityV2(boundedSnapshot, "LOCAL_SOURCE_WRITE", expiresAt)).toBe(false);
+    await expect(projectUnstartedWriterRecoveryCapability(prisma, events[2]!, laterSnapshot, expiresAt))
+      .rejects.toMatchObject({ code: "RECOVERY_AUTHORIZATION_NOT_ACTIVE" });
     const changedPaths = [...first.writerLease.allowedRelativePaths];
     const terminal = {
       ...scope, actorUserId: f.identity.userId, executionStatus: "completed" as const, canonicalHead: f.expectedHead,
@@ -367,6 +453,7 @@ describe.skipIf(!databaseUrl)("PostgreSQL recovery readback persistence", () => 
     });
     await expect(recordWriterLeaseTerminal(store, terminalWithLease(f.issuedLease))).rejects.toMatchObject({ code: "WRITER_LEASE_ALREADY_FENCED" });
     await expect(recordWriterLeaseTerminal(store, terminalWithLease(first.writerLease))).resolves.toMatchObject({ lease: first.writerLease });
+    expect((await readIntent()).json()).toEqual({ error: "RECOVERY_AUTHORIZATION_NOT_ACTIVE" });
     await expect(persistEngineeringExecutionTerminalResult({ prisma, writerLeaseCustody: store, result: {
       ...scope, jobId: f.jobId, executionRunId: f.runId, writerLeaseId: first.writerLease.leaseId, deviceId: f.deviceId,
       status: "COMPLETED", finalHead: f.expectedHead, changedPaths, changedPathsDigest: terminal.changedPathsDigest,
@@ -378,6 +465,9 @@ describe.skipIf(!databaseUrl)("PostgreSQL recovery readback persistence", () => 
         evidenceReference: `writer-lease-release:${first.writerLease.leaseId}:${terminal.terminalProofDigest}`,
       },
     });
+    expect((await readIntent()).json()).toEqual({ error: "RECOVERY_AUTHORIZATION_NOT_ACTIVE" });
+    expect((await app.inject({ method: "GET", url: reviewUrl, headers })).json()).toEqual({ review: null });
+    await expect(policyStore.readWorkspaceCapabilityPolicy(scope.organizationId, scope.workspaceId)).resolves.toEqual(basePolicy);
   });
 
   it("uses persisted Prisma rows and audit custody across client restart, rejecting drift and duplicate authority", async () => {

@@ -70,6 +70,10 @@ import { createCloudAdministrationPage } from "./cloudAdministrationConsole.js";
 import { createCloudAccountPage } from "./cloudAccountConsole.js";
 import { canonicalizeApprovedRelativePaths, canonicalizeExecutionPlanPayload, executionPlanDigest, executionScopeDigest, freezeExecutionScope } from "./executionScopeApprovalService.js";
 import { admitExecutionAndIssueWriterLease, readUnstartedWriterRecoveryCandidate } from "./executionAdmissionService.js";
+import {
+  issueUnstartedWriterRecoveryAuthorization, projectUnstartedWriterRecoveryCapability, reviewUnstartedWriterRecoveryAuthorization,
+  UNSTARTED_WRITER_RECOVERY_AUTHORIZATION_PREFIX,
+} from "./unstartedWriterRecoveryAuthorization.js";
 import { claimPendingEngineeringExecutionJob, persistEngineeringExecutionTerminalResult, verifyGoalContinuationSuccessorJobLineageV1 } from "./engineeringExecutionJobService.js";
 import { createGoalContinuationSuccessorForCurrentSession, type GoalContinuationSuccessorDispatchResultV1 } from "./goalContinuationSuccessorDispatchService.js";
 import { buildExecutionRunRecoveryReadback } from "./executionRunRecoveryService.js";
@@ -481,6 +485,15 @@ const engineeringWorkStatusQuerySchema = z.object({
 const pmBootstrapQuerySchema = z.object({ intentId: engineeringIntentIdSchema, workspaceId: uuid }).strict();
 const genesisAdmissionSchema = z.object({ operationId: uuid, organizationId: uuid, workspaceId: uuid, repositoryId: uuid, sessionId: uuid, deviceId: uuid, membershipId: uuid, goalId: uuid.optional(), goalVersionId: uuid.optional(), goalVersion: z.number().int().positive().optional(), goalContractDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(), goalContractPayload: z.unknown().optional(), goalContractSchemaVersion: z.number().int().positive().optional(), goalRef: z.string().trim().min(1).max(256).optional(), goalRepoBindingId: uuid.optional(), expectedAuthorityRevision: z.number().int().positive(), canonicalRemoteIdentity: z.string().trim().min(1).max(2048), branch: z.string().trim().min(1).max(255), inheritedHead: z.string().trim().min(1).max(256), inheritedStatusDigest: z.string().regex(/^[a-f0-9]{64}$/), providerGoalId: z.string().trim().min(1).max(256).optional(), providerThreadId: z.string().trim().min(1).max(512).optional(), providerThreadBindingId: uuid.optional(), providerAttestationId: uuid.optional(), providerEvidenceDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(), deviceRepositoryLocationId: uuid, deviceRepositoryLocationRevision: z.number().int().positive(), deviceRepositoryPathDigest: z.string().regex(/^[a-f0-9]{64}$/), deviceRepositoryObservedAt: z.string().datetime({ offset: true }), proofRequestId: uuid, proofNonce: z.string().regex(/^[A-Za-z0-9_-]{8,256}$/), proofIssuedAt: z.string().datetime({ offset: true }), linkReadyIntent: z.literal(true).optional(), deviceProofDigest: z.string().regex(/^[a-f0-9]{64}$/), deviceKeySignature: z.string().regex(/^[A-Za-z0-9_-]{80,128}$/).optional(), requestDigest: z.string().regex(/^[a-f0-9]{64}$/).optional() }).strict();
 const engineeringExecutionJobClaimSchema = z.object({ workspaceId: uuid, sessionId: uuid, deviceId: uuid, includeUnstartedRecovery: z.literal(true).optional() }).strict();
+const unstartedWriterRecoveryAuthorizationSchema = z.object({
+  workspaceId: uuid, sessionId: uuid, deviceId: uuid, repositoryBindingId: uuid,
+  executionRunId: uuid, predecessorLeaseId: uuid, scopeApprovalId: uuid,
+  scopeDigest: z.string().regex(/^[a-f0-9]{64}$/),
+  expectedHead: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/),
+  allowedRelativePaths: z.array(z.string().min(1).max(512)).min(1).max(MAX_REQUESTED_PATHS),
+  expectedPolicyRevision: z.number().int().min(0),
+  expiresAt: z.string().datetime({ offset: true }).transform(value => new Date(value)),
+}).strict();
 const executionRunRecoveryQuerySchema = z.object({ workspaceId: uuid, sessionId: uuid, executionRunId: uuid }).strict();
 const engineeringExecutionJobTerminalResultSchema = z.object({
   workspaceId: uuid,
@@ -2496,6 +2509,9 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       }
       const params = materialAuthorizationPathSchema.parse(request.params);
       const body = materialAuthorizationConsumeSchema.parse(request.body);
+      if (params.approvalRef.startsWith(UNSTARTED_WRITER_RECOVERY_AUTHORIZATION_PREFIX)) {
+        throw new CloudDomainError("MATERIAL_AUTHORIZATION_OPERATION_REJECTED", "the signed Writer recovery admission must consume this authorization", 403);
+      }
       const capability = await introspectReadonlyCapability(capabilityBearer(request), dependencies.controlPlaneStore);
       if (!capability.scope.includes("readonly_filesystem")) throw new CloudDomainError("CAPABILITY_SCOPE_INVALID", "readonly filesystem capability scope is required", 403);
       if (capability.workspaceId !== body.workspaceId || capability.sessionId !== body.sessionId || capability.deviceId !== body.deviceId || capability.authorityRevision !== body.authorityRevision) throw new CloudDomainError("CAPABILITY_STALE", "capability is not scoped to the requested control session", 401);
@@ -2777,6 +2793,51 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.code(201).send(result);
     } catch (error) {
       const domain = asCloudError(error, "EXECUTION_SCOPE_APPROVAL_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.get<{ Params: { sessionId: string } }>("/v1/admin/sessions/:sessionId/unstarted-writer-recovery", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.goalBindingPrisma || !dependencies.writerLeaseCustody) {
+        throw new CloudDomainError("RUNTIME_NOT_READY", "Writer recovery persistence is not configured", 503);
+      }
+      const { sessionId } = z.object({ sessionId: uuid }).strict().parse(request.params);
+      const { workspaceId, deviceId } = z.object({ workspaceId: uuid, deviceId: uuid }).strict().parse(request.query);
+      const identity = await validateHumanBearer(request, dependencies);
+      const membership = await dependencies.resolveMembership(identity, workspaceId);
+      if (!membership.membershipActive || !membership.userId || !["workspace_owner", "workspace_admin"].includes(membership.role)) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      }
+      const review = await reviewUnstartedWriterRecoveryAuthorization(
+        dependencies.goalBindingPrisma, dependencies.writerLeaseCustody,
+        { organizationId: identity.organizationId, workspaceId, sessionId, deviceId, userId: membership.userId },
+      );
+      return reply.send({ review });
+    } catch (error) {
+      const domain = asCloudError(error, "RECOVERY_AUTHORIZATION_REVIEW_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post<{ Params: { jobId: string } }>("/v1/engineering-execution-jobs/:jobId/unstarted-writer-recovery-authorization", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "Writer recovery persistence is not configured", 503);
+      const { jobId } = z.object({ jobId: uuid }).strict().parse(request.params);
+      const body = unstartedWriterRecoveryAuthorizationSchema.parse(request.body);
+      const identity = await validateHumanBearer(request, dependencies);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (!membership.membershipActive || !membership.userId || !["workspace_owner", "workspace_admin"].includes(membership.role)) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      }
+      const grant = await issueUnstartedWriterRecoveryAuthorization(dependencies.goalBindingPrisma, {
+        ...body, jobId, organizationId: identity.organizationId, userId: membership.userId,
+      });
+      return reply.send(grant);
+    } catch (error) {
+      const domain = asCloudError(error, "RECOVERY_AUTHORIZATION_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });
@@ -3367,8 +3428,9 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         || !session.repositoryId) {
         throw new CloudDomainError("EXECUTION_ADMISSION_SESSION_MISMATCH", "the receipt session is no longer the active owner of this repository binding", 409);
       }
-      const capabilityPolicyV2 = parseControlAuthoritySnapshotV2(await controlPlaneStore.readCapabilityPolicyV2ForSession(sessionId, Date.now()));
+      const workspacePolicy = parseControlAuthoritySnapshotV2(await controlPlaneStore.readCapabilityPolicyV2ForSession(sessionId, Date.now()));
       const now = Date.now();
+      const capabilityPolicyV2 = await projectUnstartedWriterRecoveryCapability(dependencies.goalBindingPrisma, issue, workspacePolicy, now);
       const projection = await projectTrustedExecutionIntent({
         prisma: dependencies.goalBindingPrisma,
         ...(dependencies.engineeringIntentPrisma ? { engineeringIntentPrisma: dependencies.engineeringIntentPrisma } : {}),
