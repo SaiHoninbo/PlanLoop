@@ -164,7 +164,16 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
         CodexUsageHUDActionRouter.perform(action, processID: application.processIdentifier) { [weak self] succeeded in
             guard let self else { return }
             self.composerActionInProgress = false
-            self.composerActionStatus = succeeded ? "已執行「\(action.title)」" : "無法對目前的 Codex 輸入框執行「\(action.title)」"
+            guard succeeded else {
+                self.composerActionStatus = "無法對目前的 Codex 輸入框執行「\(action.title)」"
+                return
+            }
+            switch action {
+            case .pasteAndSubmit, .continueExecution:
+                self.composerActionStatus = "已送出「\(action.title)」至 Codex。"
+            case .paste, .fixUntilDone, .fullVerification:
+                self.composerActionStatus = "已貼到 Codex 輸入框，可先檢查再送出。"
+            }
         }
     }
 
