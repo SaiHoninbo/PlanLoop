@@ -1615,23 +1615,6 @@ final class DesktopStore: ObservableObject {
             )
             if pendingInitialExecutionScope == claimedJob { pendingInitialExecutionScope = nil }
             let readback = admissionReceipt.cloudReadback
-            let after = try currentFreshExecutionAdmissionObservation()
-            guard identityLifecycleService.currentAuthority == authority,
-                  runtimeService.isCompanionRunning,
-                  claimedJob == nil || readback.engineeringExecutionJobId == claimedJob?.jobId,
-                  before.root.path == after.root.path,
-                  before.root.normalizedRemoteIdentity == after.root.normalizedRemoteIdentity,
-                  before.root.filesystemDeviceId == after.root.filesystemDeviceId,
-                  before.root.filesystemInode == after.root.filesystemInode,
-                  before.currentBranch == after.currentBranch,
-                  let beforeHead = before.currentHead,
-                  let afterHead = after.currentHead,
-                  beforeHead.caseInsensitiveCompare(afterHead) == .orderedSame,
-                  before.currentStatusDigest == after.currentStatusDigest,
-                  readback.writerLease.expectedHead.caseInsensitiveCompare(afterHead) == .orderedSame else {
-                executionAdmissionStatus = "准入結果回來時 Repo、Cloud authority 或 Companion 已改變；權限沒有送入子程序。"
-                return false
-            }
             let derivedOwner = claimedJob.flatMap {
                 DesktopCompanionOwnerBinding(authority: authority, admitted: readback, job: $0)
             }
@@ -1652,6 +1635,48 @@ final class DesktopStore: ObservableObject {
                 return false
             }
 
+            let dispatchPaths: [String]?
+            if automatic, let claimedJob {
+                guard let paths = DesktopAutomaticExecutionDispatchPolicy.executionPaths(
+                    for: claimedJob, leasePaths: binding.writerLease.allowedRelativePaths,
+                ) else {
+                    executionAdmissionStatus = "已簽發的 Writer 租約與此工作的執行路徑不符。"
+                    return false
+                }
+                dispatchPaths = paths
+                if isRecovery {
+                    // Keep the exact signed recovery receipt pending until
+                    // the existing Desktop wire contract is usable.
+                    let recoveryIntent = try await identityLifecycleService.fetchTrustedExecutionIntent(
+                        for: ownerBinding, admission: binding, localObservation: before, requestedPaths: paths,
+                    )
+                    guard recoveryIntent.allowsSourceMutation(), ownerBinding.expiresAt > Date() else {
+                        executionAdmissionStatus = "Cloud 尚未提供可派工的單筆寫入權限。"
+                        return false
+                    }
+                }
+            } else {
+                dispatchPaths = nil
+            }
+            let after = try currentFreshExecutionAdmissionObservation()
+            guard identityLifecycleService.currentAuthority == authority,
+                  runtimeService.isCompanionRunning,
+                  ownerBinding.expiresAt > Date(),
+                  !automatic || (automaticClaimedJob == claimedJob && automaticExecutionJobId == claimedJob?.jobId),
+                  claimedJob == nil || readback.engineeringExecutionJobId == claimedJob?.jobId,
+                  before.root.path == after.root.path,
+                  before.root.normalizedRemoteIdentity == after.root.normalizedRemoteIdentity,
+                  before.root.filesystemDeviceId == after.root.filesystemDeviceId,
+                  before.root.filesystemInode == after.root.filesystemInode,
+                  before.currentBranch == after.currentBranch,
+                  let beforeHead = before.currentHead,
+                  let afterHead = after.currentHead,
+                  beforeHead.caseInsensitiveCompare(afterHead) == .orderedSame,
+                  before.currentStatusDigest == after.currentStatusDigest,
+                  readback.writerLease.expectedHead.caseInsensitiveCompare(afterHead) == .orderedSame else {
+                executionAdmissionStatus = "准入結果回來時 Repo、Cloud authority 或 Companion 已改變；權限沒有送入子程序。"
+                return false
+            }
             if isRecovery || (existingOwner == nil && activeCompanionOwnerBinding == nil) {
                 recordCompanionOwnerBindingDelivery(ownerBinding, succeeded: runtimeService.bindCompanionOwner(ownerBinding))
             }
@@ -1660,17 +1685,9 @@ final class DesktopStore: ObservableObject {
                 executionAdmissionStatus = "Cloud admission 未沿用同一個 Execution Job identity；fail closed。"
                 return false
             }
-            if automatic, let claimedJob {
-                guard let paths = DesktopAutomaticExecutionDispatchPolicy.executionPaths(
-                    for: claimedJob, leasePaths: binding.writerLease.allowedRelativePaths,
-                ) else {
-                    executionAdmissionStatus = "已簽發的 Writer 租約與此工作的執行路徑不符。"
-                    return false
-                }
-                automaticExecutionRequestedPaths = paths
-            }
+            if let dispatchPaths { automaticExecutionRequestedPaths = dispatchPaths }
             pendingCompanionExecutionAdmission = binding
-            guard runtimeService.bindCompanionExecutionAdmission(binding) else {
+            guard runtimeService.bindCompanionExecutionAdmission(binding, refreshBridgeCapabilities: isRecovery) else {
                 executionAdmissionStatus = "Companion 尚未確認收到 Cloud lease，會重送同一份准入。"
                 return false
             }
