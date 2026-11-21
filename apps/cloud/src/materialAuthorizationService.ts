@@ -96,7 +96,7 @@ interface AuditEventRow {
   createdAt: Date;
 }
 
-type MaterialAuthorizationPrisma = Pick<PrismaClient, "auditEvent" | "$transaction">;
+type MaterialAuthorizationPrisma = Pick<PrismaClient, "auditEvent"> & Partial<Pick<PrismaClient, "$transaction">>;
 
 function assertId(value: string, name: string): string {
   if (typeof value !== "string" || !ID.test(value)) throw new CloudDomainError("MATERIAL_AUTHORIZATION_INVALID", `${name} is invalid`, 400);

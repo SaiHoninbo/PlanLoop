@@ -487,9 +487,12 @@ export async function projectTrustedExecutionIntent(
   if (requestedPaths.length !== input.requestedPaths.length) {
     fail("TRUSTED_EXECUTION_INTENT_SCOPE_INVALID", "requested execution paths contain duplicate canonical paths", 400);
   }
-  if (requestedPaths.some(path =>
-    !approvedPaths.some(approved => isRelativePathWithinAllowedPath(path, approved))
-    || !lease.allowedRelativePaths.some(allowed => isRelativePathWithinAllowedPath(path, allowed)))) {
+  const requestsUnapprovedPath = issue.replacement
+    ? requestedPaths.some(path => !approvedPaths.includes(path))
+    : requestedPaths.some(path =>
+      !approvedPaths.some(approved => isRelativePathWithinAllowedPath(path, approved))
+      || !lease.allowedRelativePaths.some(allowed => isRelativePathWithinAllowedPath(path, allowed)));
+  if (requestsUnapprovedPath) {
     fail("EXECUTION_SCOPE_EXPANSION_REQUIRED", "requested execution paths exceed the human-approved writer scope", 409);
   }
 
