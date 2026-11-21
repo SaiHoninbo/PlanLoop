@@ -3794,8 +3794,8 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(cloud.heartbeatCount == 0)
     }
 
-    @Test
-    func confirmedFirstWorkRetriesExactRequestsAndAdoptsOnlyOneCodexGoal() async throws {
+    @Test(arguments: [false, true])
+    func confirmedFirstWorkRetriesExactRequestsAndAdoptsOnlyOneCodexGoal(reopenAfterGenesis: Bool) async throws {
         let cloud = MockLifecycleCloudWithProviderAdoption()
         let configuration = Self.configuration()
         let rootURL = try temporaryRepositoryDirectory()
@@ -3835,10 +3835,12 @@ struct DesktopIdentityLifecycleServiceTests {
         )
         var preparations = 0
         var observations = 0
+        var holdPreparation = reopenAfterGenesis
         func attempt() async throws -> ProviderGoalAdoptionResponse {
             try await service.completeConfirmedFirstWork(
                 intent: intent, repositoryRoot: root,
                 prepareGoal: { objective in
+                    if holdPreparation { throw DesktopCodexGoalAdoptionError.commandFailed }
                     preparations += 1
                     return PreparedDesktopCodexGoal(providerGoalId: "00000000-0000-4000-8000-000000000031",
                         providerThreadId: "00000000-0000-4000-8000-000000000032", objective: objective)
@@ -3853,11 +3855,30 @@ struct DesktopIdentityLifecycleServiceTests {
             )
         }
 
-        cloud.genesisError = CloudDeviceClientError.invalidResponse
-        await #expect(throws: CloudDeviceClientError.self) { _ = try await attempt() }
+        if reopenAfterGenesis {
+            await #expect(throws: DesktopCodexGoalAdoptionError.self) { _ = try await attempt() }
+            #expect(preparations == 0)
+            let receipt = try #require(cloud.genesisReceiptForResume)
+            cloud.sessionRepositoryId = receipt.repositoryId
+            cloud.sessionActiveGoalRef = intent.goalRef
+            cloud.sessionAuthorityRevision = receipt.authorityRevision
+            cloud.sessionPendingProviderGenesis = PendingProviderGenesisReadback(
+                receipt: receipt, goalContractPayload: intent.goalContractPayload,
+                inheritedHead: claim.inheritedHead, inheritedStatusDigest: claim.inheritedStatusDigest,
+            )
+            service.stop()
+            service.start(configuration: Self.configuration(roots: [root]))
+            try await waitUntil { service.snapshot.state == .active }
+            #expect(service.currentAuthority?.goalId == receipt.goalId)
+            #expect(cloud.adoptionInputs.isEmpty)
+            holdPreparation = false
+        } else {
+            cloud.genesisError = CloudDeviceClientError.invalidResponse
+            await #expect(throws: CloudDeviceClientError.self) { _ = try await attempt() }
+            #expect(preparations == 0)
+            cloud.genesisError = nil
+        }
         let first = try #require(cloud.lastGenesisInput)
-        #expect(preparations == 0)
-        cloud.genesisError = nil
         cloud.adoptionError = CloudDeviceClientError.invalidResponse
         await #expect(throws: CloudDeviceClientError.self) { _ = try await attempt() }
         #expect(cloud.lastGenesisInput?.operationId == first.operationId)
@@ -3869,7 +3890,8 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(cloud.adoptionInputs.count == 2)
         #expect(cloud.adoptionInputs.last?.attestationRequestId == originalProof.attestationRequestId)
         #expect(cloud.adoptionInputs.last?.providerEvidenceDigest == originalProof.providerEvidenceDigest)
-        #expect(cloud.genesisCallCount == 2)
+        #expect(cloud.genesisCallCount == (reopenAfterGenesis ? 1 : 2))
+        #expect(cloud.bindingCount == 1)
         #expect(preparations == 1)
         #expect(observations == 1)
         #expect(service.currentAuthority?.activeGoalRef == adopted.providerGoalId)
@@ -5076,6 +5098,9 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
     var endpointRegistrationCount = 0
     var sessionRepositoryId: String?
     var sessionActiveGoalRef: String?
+    var sessionAuthorityRevision = 1
+    var sessionPendingProviderGenesis: PendingProviderGenesisReadback?
+    var genesisReceiptForResume: GenesisAdmissionResponse?
     var leaseAcquireCount = 0
     var leaseReleaseCount = 0
     var leaseReleaseDelayNanoseconds: UInt64 = 0
@@ -5368,7 +5393,11 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
         declarationCallCountAtSessionCreation = declarationCalls.count
         createdSessionDeviceId = deviceId
         if let controlSessionError { throw controlSessionError }
-        return ControlSessionResponse(sessionId: fixtureSessionId, workspaceId: workspaceId, deviceId: deviceId, projectRef: projectRef, repositoryId: sessionRepositoryId, activeGoalRef: sessionActiveGoalRef, authorityRevision: 1, status: "ACTIVE")
+        return ControlSessionResponse(
+            sessionId: fixtureSessionId, workspaceId: workspaceId, deviceId: deviceId, projectRef: projectRef,
+            repositoryId: sessionRepositoryId, activeGoalRef: sessionActiveGoalRef,
+            authorityRevision: sessionAuthorityRevision, status: "ACTIVE", pendingProviderGenesis: sessionPendingProviderGenesis,
+        )
     }
 
     func registerEndpoint(accessToken: String, deviceId: String, endpointIdentity: String) async throws -> EndpointRegistrationResponse {
@@ -5530,7 +5559,7 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
         }
         return DeviceRepositoryBindingResponse(
             authorityVersion: 1,
-            authorityKind: "REPOSITORY_BINDING",
+            authorityKind: "DEVICE_DECLARED_REPOSITORY",
             bindingId: "00000000-0000-4000-8000-000000000010",
             workspaceId: bindingResponseWorkspaceIdOverride ?? input.workspaceId,
             membershipId: input.membershipId,
@@ -5570,10 +5599,15 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
             "createdAt": "2026-09-05T00:00:02.000Z",
         ]
         if input.linkReadyIntent == true { object["goalContractDigest"] = String(repeating: "d", count: 64) }
-        return try JSONDecoder().decode(
+        let response = try JSONDecoder().decode(
             GenesisAdmissionResponse.self,
             from: JSONSerialization.data(withJSONObject: object),
         )
+        if input.linkReadyIntent == true {
+            object["created"] = false
+            genesisReceiptForResume = try JSONDecoder().decode(GenesisAdmissionResponse.self, from: JSONSerialization.data(withJSONObject: object))
+        }
+        return response
     }
 
     func sendHeartbeat(deviceId: String, organizationId: String, issuedAt: String, nonce: String, status: String, runtimeVersion: String) async throws -> HeartbeatResponse {

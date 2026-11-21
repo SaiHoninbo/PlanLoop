@@ -242,7 +242,7 @@ final class PlanLoopRuntimeService: ObservableObject {
               locator.missingCompanionResources().isEmpty,
               let nodeURL = locator.nodeURL,
               let entrypointURL = locator.companionEntrypointURL,
-              let runtimeDirectory = locator.mcpRuntimeDirectory else {
+              let runtimeDirectory = locator.runtimeDirectory else {
             return false
         }
         let workspaceRoot: URL
@@ -385,7 +385,7 @@ final class PlanLoopRuntimeService: ObservableObject {
     ) async throws -> Result {
         guard locator.missingCompanionResources().isEmpty,
               let node = locator.nodeURL, let entrypoint = locator.companionEntrypointURL,
-              let runtime = locator.mcpRuntimeDirectory else { throw DesktopCodexGoalAdoptionError.runtimeUnavailable }
+              let runtime = locator.runtimeDirectory else { throw DesktopCodexGoalAdoptionError.runtimeUnavailable }
         let workspaces = try companionWorkspaceRoot.prepare().resolvingSymlinksInPath()
         let codexHome = try companionWorkspaceRoot.prepareCodexHome().resolvingSymlinksInPath()
         return try await DesktopCodexGoalAdoptionCommand.run(

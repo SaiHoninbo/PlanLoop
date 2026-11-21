@@ -80,7 +80,7 @@ enum GenesisAdmissionCarrierError: LocalizedError, Equatable {
         case .invalidQuery: return "Genesis deep-link query 必須只有一份 intent"
         case .malformedPayload: return "Genesis intent payload 無法解析"
         case .unsupportedIntent: return "Genesis intent 版本或 kind 不受支援"
-        case .expired: return "Genesis intent 已過期"
+        case .expired: return "工程目標確認卡已過期。請從原工作重新開啟確認卡。"
         case .lifetimeInvalid: return "Genesis intent 有效期無效"
         case .oversized: return "Genesis intent 超過 bounded carrier 大小"
         case let .unknownField(field): return "Genesis intent 含未知欄位：\(field)"

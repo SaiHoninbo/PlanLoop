@@ -1,6 +1,7 @@
 import { createHash, createPublicKey, randomUUID, verify as verifySignature } from "node:crypto";
 import type { PrismaClient } from "@prisma/client";
 import { canonicalGoalVersionBytes, ENGINEERING_INTENT_KIND, parseGoalContractPayloadByVersion, predecessorAnchorFromVerificationPolicy } from "@planloop/shared-contracts";
+import type { ControlSessionRecord } from "./controlPlaneService.js";
 import { linkEngineeringIntentGoalInTransaction } from "./engineeringIntentService.js";
 import { CloudDomainError } from "./errors.js";
 
@@ -309,6 +310,54 @@ function mapReadback(bootstrap: any, audit: any, created: boolean, linkReadyInte
     auditDigest: audit.auditDigest,
     createdAt: new Date(bootstrap.createdAt).toISOString(),
   };
+}
+
+/** Reads the unfinished provider handoff of this exact authenticated session. */
+export async function readPendingProviderGenesis(prisma: PrismaClient, actorUserId: string, session: ControlSessionRecord) {
+  const { projectRef, repositoryId, membershipId, currentGoalRepoBindingId } = session;
+  if (!projectRef || session.activeGoalRef !== projectRef || !repositoryId || !membershipId || !currentGoalRepoBindingId) return undefined;
+  return prisma.$transaction(async tx => {
+    const bootstrap = await tx.genesisBootstrap.findFirst({
+      where: {
+        organizationId: session.organizationId, workspaceId: session.workspaceId, repositoryId,
+        sessionId: session.id, deviceId: session.deviceId, membershipId, actorUserId,
+        goalRepoBindingId: currentGoalRepoBindingId, authorityRevision: session.authorityRevision,
+        sessionActiveGoalRef: projectRef, providerGoalId: null, providerThreadId: null, status: "ACTIVE",
+        session: { status: "ACTIVE", activeGoalRef: projectRef, authorityRevision: session.authorityRevision, currentGoalRepoBindingId },
+        goal: { status: "ACTIVE", codexGoalId: null, planloopGoalRef: projectRef },
+        goalVersionRecord: { status: "ACTIVE", contractSchemaVersion: 2 },
+      },
+      include: { auditEvent: true, goalVersionRecord: true },
+    });
+    if (!bootstrap) return undefined;
+    const payload = parseGoalContractPayloadByVersion(bootstrap.goalVersionRecord.contractPayload, 2);
+    const { source, intentId, intentRevisionId } = payload.verificationPolicy;
+    if (source !== ENGINEERING_INTENT_KIND || intentId !== projectRef || typeof intentRevisionId !== "string") return undefined;
+    const intent = await tx.engineeringIntent.findUnique({
+      where: { id: projectRef }, select: { organizationId: true, workspaceId: true, goalId: true, currentState: true, currentRevision: true },
+    });
+    const revision = await tx.engineeringIntentRevision.findUnique({
+      where: { id: intentRevisionId }, select: { intentId: true, organizationId: true, workspaceId: true, revisionNumber: true },
+    });
+    if (!intent || intent.organizationId !== bootstrap.organizationId || intent.workspaceId !== bootstrap.workspaceId ||
+        intent.goalId !== bootstrap.goalId || intent.currentState !== "INTENT_READY" || !revision ||
+        revision.intentId !== projectRef || revision.organizationId !== bootstrap.organizationId ||
+        revision.workspaceId !== bootstrap.workspaceId || revision.revisionNumber !== intent.currentRevision) return undefined;
+    const audit = bootstrap.auditEvent;
+    const payloadHash = payloadDigest(bootstrap);
+    if (!audit || audit.action !== "GENESIS_ADMITTED" || audit.requestDigest !== bootstrap.requestDigest ||
+        audit.payloadDigest !== payloadHash || resultDigest(bootstrap, payloadHash) !== bootstrap.resultDigest ||
+        auditDigest(bootstrap, payloadHash, auditMetadata(bootstrap)) !== audit.auditDigest ||
+        createHash("sha256").update(canonicalGoalVersionBytes(payload, 2)).digest("hex") !== bootstrap.goalContractDigest) {
+      fail("GENESIS_INTEGRITY_FAILURE", "persisted Genesis authority could not be verified");
+    }
+    return {
+      receipt: mapReadback(bootstrap, audit, false, true),
+      goalContractPayload: payload,
+      inheritedHead: bootstrap.inheritedHead,
+      inheritedStatusDigest: bootstrap.inheritedStatusDigest,
+    };
+  }, { isolationLevel: "RepeatableRead" });
 }
 
 async function replayIfExact(tx: Tx, actorUserId: string, request: GenesisAdmissionRequest, digestValue: string, existingGuard: any | null): Promise<GenesisAdmissionReadback | null> {

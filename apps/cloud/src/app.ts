@@ -2,7 +2,7 @@ import Fastify, { type FastifyInstance } from "fastify";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { CloudDomainError } from "./errors.js";
-import { admitGenesis } from "./genesisService.js";
+import { admitGenesis, readPendingProviderGenesis } from "./genesisService.js";
 import type { PrismaClient } from "@prisma/client";
 import { bindGoalRepository, createGoalVersion, getAuthoritativeGoalRepoBindingReadback, getCurrentGoalRepositoryBinding, transitionGoalVersion } from "./goalBindingService.js";
 import { readCandidateVerifierAuthorityInTransaction } from "./candidateVerifierAuthorityService.js";
@@ -2053,7 +2053,10 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         session.repositoryId && session.activeGoalRef
         ? await dependencies.controlPlaneStore.readCapabilityPolicyV2ForSession(session.id, Date.now())
         : undefined;
-      return reply.code(201).send({ sessionId: session.id, workspaceId: session.workspaceId, deviceId: session.deviceId, projectRef: session.projectRef, repositoryId: session.repositoryId, activeGoalRef: session.activeGoalRef, authorityRevision: session.authorityRevision, status: session.status, ...(capabilityPolicyV2 ? { capabilityPolicyV2 } : {}) });
+      const pendingProviderGenesis = dependencies.goalBindingPrisma && ["workspace_owner", "workspace_admin"].includes(membership.role)
+        ? await readPendingProviderGenesis(dependencies.goalBindingPrisma, membership.userId, session)
+        : undefined;
+      return reply.header("cache-control", "no-store").code(201).send({ sessionId: session.id, workspaceId: session.workspaceId, deviceId: session.deviceId, projectRef: session.projectRef, repositoryId: session.repositoryId, activeGoalRef: session.activeGoalRef, authorityRevision: session.authorityRevision, status: session.status, ...(capabilityPolicyV2 ? { capabilityPolicyV2 } : {}), ...(pendingProviderGenesis ? { pendingProviderGenesis } : {}) });
     } catch (error) {
       const domain = asCloudError(error, "CONTROL_SESSION_CREATE_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });

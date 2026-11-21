@@ -209,6 +209,18 @@ describe.skipIf(!databaseUrl)("first work through the Cloud API and PostgreSQL",
       await expect(post(capabilityPath, { ttlSeconds: 120 }, 409)).resolves.toEqual({ error: "FRESH_PROVIDER_ACTIVE_READBACK_REQUIRED" });
       const stored = await prisma.goalVersion.findUniqueOrThrow({ where: { id: admitted.goalVersionId } });
       expect(admitted.goalContractDigest).toBe(stored.contractDigest);
+      const resumed = await post("/v1/control-sessions", { workspaceId, deviceId, projectRef: intentId });
+      expect(resumed).toMatchObject({
+        sessionId: session.sessionId, activeGoalRef: intentId, authorityRevision: admitted.authorityRevision,
+        pendingProviderGenesis: {
+          receipt: { created: false, genesisId: admitted.genesisId, goalId: admitted.goalId,
+            goalVersionId: admitted.goalVersionId, goalContractDigest: admitted.goalContractDigest,
+            goalRepoBindingId: admitted.goalRepoBindingId, authorityRevision: admitted.authorityRevision },
+          goalContractPayload: stored.contractPayload,
+          inheritedHead: signed.inheritedHead, inheritedStatusDigest: signed.inheritedStatusDigest,
+        },
+      });
+      await expect(prisma.genesisBootstrap.count({ where: { sessionId: session.sessionId } })).resolves.toBe(1);
       const inspection = await prisma.goalRepoBinding.findUniqueOrThrow({ where: { id: admitted.goalRepoBindingId } });
       while (Date.now() <= inspection.boundAt.getTime() + 5) await new Promise(resolve => setTimeout(resolve, 5));
       const objective = parseGoalContractPayloadV2(stored.contractPayload).objective;
@@ -235,6 +247,7 @@ describe.skipIf(!databaseUrl)("first work through the Cloud API and PostgreSQL",
         },
       };
       const adopted = await post<{ goalRepoBindingId: string; capabilityPolicyV2: unknown }>("/v1/provider-goals/adoption", adoptionRequest);
+      expect(await post("/v1/control-sessions", { workspaceId, deviceId, projectRef: intentId })).not.toHaveProperty("pendingProviderGenesis");
       expect(adopted.goalRepoBindingId).not.toBe(admitted.goalRepoBindingId);
       expect(adopted.capabilityPolicyV2).toMatchObject({
         sessionId: session.sessionId, workspaceId, deviceId, repositoryId,

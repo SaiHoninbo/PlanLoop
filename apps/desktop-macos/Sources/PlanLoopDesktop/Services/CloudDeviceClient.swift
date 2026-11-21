@@ -1009,6 +1009,7 @@ struct ControlSessionResponse: Decodable {
     let authorityRevision: Int
     let status: String
     let capabilityPolicyV2: CapabilityPolicyV2Snapshot?
+    let pendingProviderGenesis: PendingProviderGenesisReadback?
 
     init(
         sessionId: String,
@@ -1020,6 +1021,7 @@ struct ControlSessionResponse: Decodable {
         authorityRevision: Int,
         status: String,
         capabilityPolicyV2: CapabilityPolicyV2Snapshot? = nil,
+        pendingProviderGenesis: PendingProviderGenesisReadback? = nil,
     ) {
         self.sessionId = sessionId
         self.workspaceId = workspaceId
@@ -1030,10 +1032,11 @@ struct ControlSessionResponse: Decodable {
         self.authorityRevision = authorityRevision
         self.status = status
         self.capabilityPolicyV2 = capabilityPolicyV2
+        self.pendingProviderGenesis = pendingProviderGenesis
     }
 
     private enum CodingKeys: String, CodingKey {
-        case sessionId, workspaceId, deviceId, projectRef, repositoryId, activeGoalRef, authorityRevision, status, capabilityPolicyV2
+        case sessionId, workspaceId, deviceId, projectRef, repositoryId, activeGoalRef, authorityRevision, status, capabilityPolicyV2, pendingProviderGenesis
     }
 
     init(from decoder: Decoder) throws {
@@ -1047,7 +1050,15 @@ struct ControlSessionResponse: Decodable {
         authorityRevision = try container.decode(Int.self, forKey: .authorityRevision)
         status = try container.decode(String.self, forKey: .status)
         capabilityPolicyV2 = try container.decodeIfPresent(CapabilityPolicyV2Snapshot.self, forKey: .capabilityPolicyV2)
+        pendingProviderGenesis = try container.decodeIfPresent(PendingProviderGenesisReadback.self, forKey: .pendingProviderGenesis)
     }
+}
+
+struct PendingProviderGenesisReadback: Decodable, Equatable, Sendable {
+    let receipt: GenesisAdmissionResponse
+    let goalContractPayload: GenesisGoalContractPayload
+    let inheritedHead: String
+    let inheritedStatusDigest: String
 }
 
 private struct ManagedTransportBootstrapRequestBody: Encodable {
@@ -1518,6 +1529,8 @@ struct DeviceRepositoryDiscoveryResponse: Decodable {
 }
 
 struct DeviceRepositoryBindingResponse: Decodable {
+    static let declaredAuthorityKind = "DEVICE_DECLARED_REPOSITORY"
+
     let authorityVersion: Int
     let authorityKind: String
     let bindingId: String
@@ -3695,7 +3708,7 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
         input: RepositoryBindingBody,
     ) -> Bool {
         guard response.authorityVersion == 1,
-              response.authorityKind == "REPOSITORY_BINDING",
+              response.authorityKind == DeviceRepositoryBindingResponse.declaredAuthorityKind,
               UUID(uuidString: response.bindingId) != nil,
               response.workspaceId == input.workspaceId,
               response.membershipId == input.membershipId,

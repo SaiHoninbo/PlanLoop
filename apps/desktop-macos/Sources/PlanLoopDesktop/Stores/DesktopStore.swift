@@ -133,6 +133,7 @@ final class DesktopStore: ObservableObject {
     private var pendingCandidateVerifierContexts = CandidateVerifierPendingContextsV1()
     @Published private(set) var pendingGenesisAdmission: PendingGenesisAdmission? = nil
     @Published private(set) var isConfirmingGenesisAdmission = false
+    @Published private(set) var genesisAdmissionFeedback: String?
     @Published private(set) var pendingMaterialOperation: PendingMaterialOperationEvent? = nil
     @Published private(set) var materialApprovalState: MaterialApprovalUIState = .idle
     @Published private(set) var materialAuthorizationReadback: MaterialAuthorizationReadback? = nil
@@ -901,10 +902,10 @@ final class DesktopStore: ObservableObject {
                 throw GenesisAdmissionCarrierError.repositoryClaimMismatch("inheritedHead")
             }
             pendingGenesisAdmission = pending
-            notice = "已收到 Genesis intent；請確認後由 Desktop 重新取得 status/location evidence。"
+            genesisAdmissionFeedback = nil
         } catch {
             pendingGenesisAdmission = nil
-            notice = "Genesis handoff 已 fail closed：\(error.localizedDescription)"
+            genesisAdmissionFeedback = error.localizedDescription
         }
         refreshProductReadiness()
     }
@@ -912,7 +913,7 @@ final class DesktopStore: ObservableObject {
     func cancelPendingGenesisAdmission() {
         guard !isConfirmingGenesisAdmission else { return }
         pendingGenesisAdmission = nil
-        notice = "已取消 Genesis handoff；未呼叫 Cloud。"
+        genesisAdmissionFeedback = nil
         refreshProductReadiness()
     }
 
@@ -921,14 +922,14 @@ final class DesktopStore: ObservableObject {
     func confirmPendingGenesisAdmission() {
         guard !isConfirmingGenesisAdmission else { return }
         guard let pending = pendingGenesisAdmission else {
-            notice = "沒有待確認的 Genesis intent。"
+            genesisAdmissionFeedback = "沒有待確認的工程目標。"
             return
         }
 
         guard let configuredRoot = configuration.roots.first(where: {
             $0.alias == pending.intent.repositoryClaim.repositoryAlias
         }) else {
-            notice = "Genesis confirmation 已 fail closed：找不到已設定的 Repo。"
+            genesisAdmissionFeedback = "找不到已設定的 Repo。請恢復原工作繫結後再試。"
             refreshProductReadiness()
             return
         }
@@ -954,7 +955,7 @@ final class DesktopStore: ObservableObject {
             guard freshRoot.observedStatusDigest != nil else {
                 throw RepositoryIdentityError.gitCommandFailed("status digest")
             }
-            notice = "Repo evidence 已重新確認；等待 Cloud authority 與可重用 credential，未接受任何 intent 權威欄位。"
+            genesisAdmissionFeedback = nil
             let lifecycle = identityLifecycleService
             isConfirmingGenesisAdmission = true
             Task { [weak self] in
@@ -968,12 +969,12 @@ final class DesktopStore: ObservableObject {
                             prepareGoal: { try await runtime.prepareCodexGoal(objective: $0) },
                             observeGoal: { try await runtime.observeCodexGoal($0) },
                         )
-                        self.notice = "Codex Goal 已取得 Cloud 授權，工作已加入工程佇列。"
+                        self.genesisAdmissionFeedback = "Codex Goal 已取得 Cloud 授權，工作已加入工程佇列。"
                         self.refreshEngineeringWorkStatus()
                         self.scheduleAutomaticExecutionJobPoll()
                     } else {
                         let response = try await lifecycle.admitInitialGenesis(intent: pending.intent, repositoryRoot: freshRoot)
-                        self.notice = response.created
+                        self.genesisAdmissionFeedback = response.created
                             ? "已建立 Cloud 工程目標。"
                             : "Cloud 已讀回原本的工程目標。"
                     }
@@ -982,12 +983,12 @@ final class DesktopStore: ObservableObject {
                 } catch {
                     // Keep the pending intent visible so a failed or stale
                     // authority cannot be mistaken for successful admission.
-                    self.notice = "Genesis admission 已 fail closed：\(error.localizedDescription)"
+                    self.genesisAdmissionFeedback = error.localizedDescription
                     self.refreshProductReadiness()
                 }
             }
         } catch {
-            notice = "Genesis confirmation 已 fail closed：\(error.localizedDescription)"
+            genesisAdmissionFeedback = error.localizedDescription
         }
         refreshProductReadiness()
     }
