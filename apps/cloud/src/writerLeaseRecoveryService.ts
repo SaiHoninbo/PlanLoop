@@ -28,6 +28,7 @@ export const WRITER_LEASE_LEDGER_ACTIONS = [
 ] as const;
 export type WriterLeaseLedgerAction = typeof WRITER_LEASE_LEDGER_ACTIONS[number];
 export const WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS = "WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS";
+export const UNSTARTED_WRITER_RECOVERY_AUTHORIZATION_PREFIX = "unstarted-writer-recovery:";
 const WRITER_LEASE_LEDGER_KEYS = new Set(["schemaVersion", "action", "organizationId", "workspaceId", "repositoryBindingId", "lease", "occurredAt", "actorUserId", "currentEpoch", "currentFencingToken", "recovery", "terminal"]);
 const WRITER_LEASE_LEDGER_V2_KEYS = new Set([...WRITER_LEASE_LEDGER_KEYS, "admission"]);
 const WRITER_LEASE_LEDGER_V3_KEYS = WRITER_LEASE_LEDGER_V2_KEYS;
@@ -35,7 +36,9 @@ const WRITER_LEASE_LEDGER_V4_KEYS = WRITER_LEASE_LEDGER_V2_KEYS;
 const WRITER_LEASE_LEDGER_V5_KEYS = WRITER_LEASE_LEDGER_V2_KEYS;
 const WRITER_LEASE_LEDGER_V6_KEYS = WRITER_LEASE_LEDGER_V2_KEYS;
 const WRITER_LEASE_LEDGER_V7_KEYS = new Set([...WRITER_LEASE_LEDGER_KEYS, "integrationProof"]);
-const WRITER_LEASE_LEDGER_V8_KEYS = new Set([...WRITER_LEASE_LEDGER_V3_KEYS, "replacement"]);
+const WRITER_LEASE_REPLACEMENT_KEYS = new Set([...WRITER_LEASE_LEDGER_V3_KEYS, "replacement"]);
+const FIRST_REPLACEMENT_KEYS = new Set(["jobId", "predecessorLeaseId", "fenceRecoveryId", "companionObservationDigest"]);
+const SECOND_REPLACEMENT_KEYS = new Set([...FIRST_REPLACEMENT_KEYS, "recoveryStage", "authorizationRef"]);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
 const WRITER_LEASE_RECOVERY_KEYS = new Set(["recoveryId", "idempotencyKey", "requestDigest", "reason", "canonicalHead", "canonicalStatusDigest", "fencedWorktreeDigests", "overlappingPaths"]);
 const WRITER_LEASE_TERMINAL_KEYS = new Set(["terminalProofDigest", "canonicalHead", "changedPathsDigest", "terminalAt"]);
@@ -87,12 +90,12 @@ export interface WriterLeaseLedgerEvent {
   replacement?: UnstartedWriterLeaseReplacement;
 }
 
-export interface UnstartedWriterLeaseReplacement {
+export type UnstartedWriterLeaseReplacement = {
   jobId: string;
   predecessorLeaseId: string;
   fenceRecoveryId: string;
   companionObservationDigest: string;
-}
+} & ({ recoveryStage?: undefined; authorizationRef?: undefined } | { recoveryStage: 2; authorizationRef: string });
 
 export interface WriterLeaseIntegrationProofRequest {
   organizationId: string;
@@ -178,7 +181,8 @@ function scopeKey(scope: WriterLeaseCustodyScope): string {
   return `${scope.organizationId}:${scope.workspaceId}:${scope.repositoryBindingId}`;
 }
 
-function eventSchemaVersion(event: WriterLeaseLedgerEvent): 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 {
+function eventSchemaVersion(event: WriterLeaseLedgerEvent): 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 {
+  if (event.replacement?.recoveryStage === 2) return 9;
   if (event.replacement !== undefined) return 8;
   if (event.integrationProof !== undefined) return 7;
   if (event.terminal?.candidateContentDigest !== undefined) return 6;
@@ -248,8 +252,8 @@ function strictTimestamp(value: unknown, field: string): string {
 function parseLedgerEvent(value: unknown): WriterLeaseLedgerEvent {
   if (!isRecord(value)) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease ledger event is invalid", 500);
   const schemaVersion = value.schemaVersion;
-  const allowedKeys = schemaVersion === 8
-    ? WRITER_LEASE_LEDGER_V8_KEYS
+  const allowedKeys = schemaVersion === 8 || schemaVersion === 9
+    ? WRITER_LEASE_REPLACEMENT_KEYS
     : schemaVersion === 7
     ? WRITER_LEASE_LEDGER_V7_KEYS
     : schemaVersion === 6
@@ -270,7 +274,7 @@ function parseLedgerEvent(value: unknown): WriterLeaseLedgerEvent {
   } else if (schemaVersion === 2 || schemaVersion === 3) {
     const v2RequiredKeys = new Set([...WRITER_LEASE_LEDGER_KEYS, "admission"]);
     if (!hasExactKeys(value, v2RequiredKeys)) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease ledger V2 event has missing field", 500);
-  } else if (schemaVersion === 7 || schemaVersion === 8) {
+  } else if (schemaVersion === 7 || schemaVersion === 8 || schemaVersion === 9) {
     if (!hasExactKeys(value, allowedKeys)) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease ledger event has missing field", 500);
   } else if (schemaVersion === 4 || schemaVersion === 5 || schemaVersion === 6) {
     const keysWithAdmission = new Set([...WRITER_LEASE_LEDGER_KEYS, "admission"]);
@@ -340,7 +344,7 @@ function parseLedgerEvent(value: unknown): WriterLeaseLedgerEvent {
   if ((action === "WRITER_LEASE_RELEASED" || action === "WRITER_LEASE_TERMINAL_RECORDED") && terminal === null) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "a terminal writer lease event requires terminal metadata", 500);
   if (action !== "WRITER_LEASE_RELEASED" && action !== "WRITER_LEASE_TERMINAL_RECORDED" && terminal !== null) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "only a terminal writer lease event may carry terminal metadata", 500);
   let admission: WriterLeaseAdmissionReceipt | undefined;
-  if (schemaVersion === 2 || schemaVersion === 3 || schemaVersion === 8 || ((schemaVersion === 4 || schemaVersion === 5 || schemaVersion === 6 || schemaVersion === 7) && Object.prototype.hasOwnProperty.call(value, "admission"))) {
+  if (schemaVersion === 2 || schemaVersion === 3 || schemaVersion === 8 || schemaVersion === 9 || ((schemaVersion === 4 || schemaVersion === 5 || schemaVersion === 6 || schemaVersion === 7) && Object.prototype.hasOwnProperty.call(value, "admission"))) {
     const valueAdmission = value.admission;
     const admissionHasSession = schemaVersion !== 2;
     const admissionKeys = admissionHasSession
@@ -412,20 +416,25 @@ function parseLedgerEvent(value: unknown): WriterLeaseLedgerEvent {
   }
   if (action === "WRITER_LEASE_RELEASED" && schemaVersion === 7 && !integrationProof) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "V7 release has no integration custody proof", 500);
   let replacement: UnstartedWriterLeaseReplacement | undefined;
-  if (schemaVersion === 8) {
+  if (schemaVersion === 8 || schemaVersion === 9) {
     const raw = value.replacement;
     if (action !== "WRITER_LEASE_ISSUED" || !admission || !isRecord(raw)
-      || !hasExactKeys(raw, new Set(["jobId", "predecessorLeaseId", "fenceRecoveryId", "companionObservationDigest"]))
+      || !hasExactKeys(raw, schemaVersion === 9 ? SECOND_REPLACEMENT_KEYS : FIRST_REPLACEMENT_KEYS)
       || typeof raw.jobId !== "string" || !UUID.test(raw.jobId)
       || typeof raw.predecessorLeaseId !== "string" || !UUID.test(raw.predecessorLeaseId) || raw.predecessorLeaseId === lease.leaseId
       || typeof raw.fenceRecoveryId !== "string" || !UUID.test(raw.fenceRecoveryId)
-      || typeof raw.companionObservationDigest !== "string" || !/^[a-f0-9]{64}$/u.test(raw.companionObservationDigest)) {
+      || typeof raw.companionObservationDigest !== "string" || !/^[a-f0-9]{64}$/u.test(raw.companionObservationDigest)
+      || (schemaVersion === 9 && (
+        lease.allowedRelativePaths.length !== 1 || raw.recoveryStage !== 2 || typeof raw.authorizationRef !== "string"
+        || raw.authorizationRef !== `${UNSTARTED_WRITER_RECOVERY_AUTHORIZATION_PREFIX}${raw.jobId}:${raw.predecessorLeaseId}:${Date.parse(lease.expiresAt)}`
+      ))) {
       throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "replacement issue requires exact recovery evidence", 500);
     }
-    replacement = {
+    const base = {
       jobId: raw.jobId, predecessorLeaseId: raw.predecessorLeaseId, fenceRecoveryId: raw.fenceRecoveryId,
       companionObservationDigest: raw.companionObservationDigest,
     };
+    replacement = schemaVersion === 9 ? { ...base, recoveryStage: 2, authorizationRef: raw.authorizationRef as string } : base;
   }
   return {
     action: action as WriterLeaseLedgerAction,
@@ -482,7 +491,8 @@ interface LeaseState {
   issuedOccurredAt: string;
   issuedActorUserId: string | null;
   admission?: WriterLeaseAdmissionReceipt;
-  replacesPredecessor: boolean;
+  replacement?: UnstartedWriterLeaseReplacement;
+  renewed?: true;
 }
 
 interface ReplayState {
@@ -524,8 +534,12 @@ function replay(events: readonly WriterLeaseLedgerEvent[], now: number): ReplayS
     }
     if (event.replacement) {
       const predecessor = leases.get(event.replacement.predecessorLeaseId);
+      const validPredecessorStage = event.replacement.recoveryStage === 2
+        ? predecessor?.replacement?.jobId === event.replacement.jobId
+          && predecessor.replacement.recoveryStage === undefined && !predecessor.renewed
+        : predecessor?.replacement === undefined;
       if (existing || !predecessor || predecessor.lastAction !== "WRITER_LEASE_FENCED" || !predecessor.fenced
-        || predecessor.replacesPredecessor || replacedLeaseIds.has(predecessor.lease.leaseId) || predecessor.terminal
+        || !validPredecessorStage || replacedLeaseIds.has(predecessor.lease.leaseId) || predecessor.terminal
         || predecessor.recovery?.recoveryId !== event.replacement.fenceRecoveryId
         || predecessor.recovery.reason !== "LEASE_EXPIRED_AND_FENCED"
         || !predecessor.recoveryOccurredAt || Date.parse(predecessor.recoveryOccurredAt) < Date.parse(predecessor.lease.expiresAt)
@@ -587,9 +601,12 @@ function replay(events: readonly WriterLeaseLedgerEvent[], now: number): ReplayS
     const state: LeaseState = existing ?? {
       lease: event.lease, fenced: false, lastAction: event.action, terminalReason: null, terminal: null,
       recovery: null, recoveryOccurredAt: null, issuedOccurredAt: event.occurredAt,
-      issuedActorUserId: event.actorUserId, admission: event.admission, replacesPredecessor: Boolean(event.replacement),
+      issuedActorUserId: event.actorUserId, admission: event.admission, replacement: event.replacement,
     };
-    if (event.action === "WRITER_LEASE_RENEWED") state.lease = event.lease;
+    if (event.action === "WRITER_LEASE_RENEWED") {
+      state.lease = event.lease;
+      state.renewed = true;
+    }
     state.lastAction = event.action;
     if (event.recovery) {
       state.recovery = event.recovery;
@@ -1450,7 +1467,7 @@ class PrismaWriterLeaseLedgerStore implements WriterLeaseLedgerStore {
     if (!row) return null;
     if (
       !isRecord(row.metadata)
-      || (row.metadata.schemaVersion !== 2 && row.metadata.schemaVersion !== 3 && row.metadata.schemaVersion !== 8)
+      || (row.metadata.schemaVersion !== 2 && row.metadata.schemaVersion !== 3 && row.metadata.schemaVersion !== 8 && row.metadata.schemaVersion !== 9)
       || row.organizationId !== input.organizationId
       || row.resourceType !== "WRITER_LEASE"
       || typeof row.resourceId !== "string"

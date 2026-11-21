@@ -8,12 +8,13 @@ import {
   readMaterialAuthorization, type MaterialAuthorizationGrant,
 } from "./materialAuthorizationService.js";
 import {
-  withWriterLeaseScopeLockInTransaction, type WriterLeaseAdmissionReceipt, type WriterLeaseCustodyStore,
-  type WriterLeaseLedgerEvent,
+  UNSTARTED_WRITER_RECOVERY_AUTHORIZATION_PREFIX, withWriterLeaseScopeLockInTransaction,
+  type WriterLeaseAdmissionReceipt, type WriterLeaseCustodyStore, type WriterLeaseLedgerEvent,
 } from "./writerLeaseRecoveryService.js";
 
-export const UNSTARTED_WRITER_RECOVERY_AUTHORIZATION_PREFIX = "unstarted-writer-recovery:";
+export { UNSTARTED_WRITER_RECOVERY_AUTHORIZATION_PREFIX };
 const RECOVERY_OPERATION = "NEW_CAPABILITY_AUTHORITY";
+const SECOND_STAGE_RECOVERY_OPERATION = "WRITER_RECOVERY_STAGE_2";
 export const MIN_RECOVERY_LEASE_WINDOW_MS = 60_000;
 const MAX_RECOVERY_AUTHORIZATION_WINDOW_MS = 15 * 60_000;
 
@@ -36,6 +37,7 @@ interface RecoveryAuthorizationInput extends RecoveryOwner {
   allowedRelativePaths: readonly string[];
   expectedPolicyRevision: number;
   expiresAt: Date;
+  recoveryStage?: 1 | 2;
 }
 
 export async function lockRecoveryWorkspacePolicy(
@@ -46,7 +48,7 @@ export async function lockRecoveryWorkspacePolicy(
   await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${key}))::text`;
 }
 
-/** The permanent workspace policy must have denied source writes for the whole predecessor lifetime. */
+/** The workspace-wide source-write policy must have denied writes throughout the predecessor lifetime. */
 export async function readRecoveryWorkspacePolicyRevision(
   db: Prisma.TransactionClient,
   scope: Pick<RecoveryOwner, "organizationId" | "workspaceId">,
@@ -79,9 +81,11 @@ export function unstartedWriterRecoveryAuthorizationTarget(
   predecessorLeaseId: string,
   admission: WriterLeaseAdmissionReceipt,
   policyRevision: number,
+  recoveryStage: 1 | 2 = 1,
 ) {
   const targetDigest = createHash("sha256").update(JSON.stringify({
     purpose: "UNSTARTED_WRITER_RECOVERY",
+    ...(recoveryStage === 2 ? { recoveryStage, organizationId: job.organizationId, authorityRevision: session.authorityRevision } : {}),
     actorUserId,
     workspaceId: job.workspaceId,
     goalId: job.goalId,
@@ -103,7 +107,7 @@ export function unstartedWriterRecoveryAuthorizationTarget(
     prefix: `${UNSTARTED_WRITER_RECOVERY_AUTHORIZATION_PREFIX}${job.id}:${predecessorLeaseId}:`,
     organizationId: job.organizationId,
     goalId: job.goalId,
-    operation: RECOVERY_OPERATION,
+    operation: recoveryStage === 2 ? SECOND_STAGE_RECOVERY_OPERATION : RECOVERY_OPERATION,
     scopeDigest: admission.scopeDigest,
     targetDigest,
     authorityRevision: session.authorityRevision,
@@ -140,11 +144,94 @@ export async function readActiveUnstartedWriterRecoveryAuthorization(
   return grant.status === "ACTIVE" && matchesRecoveryGrant(grant, target, now) ? grant : null;
 }
 
+/** Only an explicitly selected first replacement can enter the second stage. The
+ * signed device observation still has to prove the same Run has not started. */
+export async function isSecondStageWriterRecoveryEligible(
+  db: Prisma.TransactionClient,
+  input: {
+    job: EngineeringExecutionJob;
+    session: ControlSession;
+    actorUserId: string;
+    issue: WriterLeaseLedgerEvent;
+    events: readonly WriterLeaseLedgerEvent[];
+    policyRevision: number;
+    allowedTargetDigest?: string | null;
+    target: RecoveryTarget;
+    now: number;
+  },
+): Promise<boolean> {
+  const { job, session, actorUserId, issue, events, policyRevision, target, now } = input;
+  if (!input.allowedTargetDigest || input.allowedTargetDigest !== target.targetDigest || !issue.replacement
+    || issue.replacement.recoveryStage !== undefined || issue.replacement.jobId !== job.id || !issue.admission
+    || issue.lease.allowedRelativePaths.length !== 1 || Date.parse(issue.lease.expiresAt) > now) return false;
+
+  const [rootIssue, rootFence, firstReplacement, previousFence, unexpected] =
+    events.filter(event => event.lease.executionRunId === job.executionRunId);
+  if (!rootIssue || rootIssue.action !== "WRITER_LEASE_ISSUED" || rootIssue.replacement || !rootIssue.admission
+    || rootIssue.lease.leaseId !== issue.replacement.predecessorLeaseId || rootIssue.actorUserId !== actorUserId
+    || rootIssue.admission.scopeApprovalId !== issue.admission.scopeApprovalId
+    || rootIssue.admission.scopeDigest !== issue.admission.scopeDigest || rootIssue.admission.sessionId !== session.id
+    || !rootFence || rootFence.action !== "WRITER_LEASE_FENCED" || rootFence.lease.leaseId !== rootIssue.lease.leaseId
+    || rootFence.recovery?.recoveryId !== issue.replacement.fenceRecoveryId
+    || !firstReplacement || firstReplacement.action !== "WRITER_LEASE_ISSUED"
+    || firstReplacement.lease.leaseId !== issue.lease.leaseId
+    || (previousFence && (previousFence.action !== "WRITER_LEASE_FENCED" || previousFence.lease.leaseId !== issue.lease.leaseId))
+    || unexpected) return false;
+
+  const priorTarget = unstartedWriterRecoveryAuthorizationTarget(job, session, actorUserId, rootIssue.lease.leaseId, rootIssue.admission, policyRevision);
+  const issuedAt = Date.parse(issue.lease.issuedAt);
+  const priorGrant = await readMaterialAuthorization(
+    db, job.organizationId, priorTarget.prefix + Date.parse(issue.lease.expiresAt), new Date(now),
+  ).catch(error => {
+    if (error instanceof CloudDomainError && error.code === "MATERIAL_AUTHORIZATION_NOT_FOUND") return null;
+    throw error;
+  });
+  if (!priorGrant || priorGrant.status !== "CONSUMED" || !matchesRecoveryGrant(priorGrant, priorTarget, issuedAt)
+    || priorGrant.expiresAt !== issue.lease.expiresAt || priorGrant.consumedAt !== issue.lease.issuedAt
+    || priorGrant.consumptionRef !== issue.admission.requestId || priorGrant.consumedBy !== job.targetDeviceId) return false;
+
+  const [evidence, otherJob, activeLeases] = await Promise.all([
+    db.evidenceItem.findFirst({
+      where: { organizationId: job.organizationId, workspaceId: job.workspaceId, goalId: job.goalId,
+        OR: [
+          { scope: { path: ["jobId"], equals: job.id } },
+          { scope: { path: ["executionRunId"], equals: issue.lease.executionRunId } },
+        ],
+      },
+      select: { id: true },
+    }),
+    db.engineeringExecutionJob.findFirst({
+      where: { organizationId: job.organizationId, workspaceId: job.workspaceId, id: { not: job.id },
+        status: { in: ["PENDING", "CLAIMED", "RUNNING"] },
+      },
+      select: { id: true },
+    }),
+    db.$queryRaw<{ id: string }[]>`
+      SELECT event.id FROM "AuditEvent" event
+      WHERE event."organizationId" = ${job.organizationId}::uuid AND event."resourceType" = 'WRITER_LEASE'
+        AND event.metadata->>'workspaceId' = ${job.workspaceId}
+        AND event.action IN ('WRITER_LEASE_ISSUED','WRITER_LEASE_RENEWED')
+        AND (event.metadata->'lease'->>'expiresAt')::timestamptz > ${new Date(now)}::timestamptz
+        AND NOT EXISTS (
+          SELECT 1 FROM "AuditEvent" closed
+          WHERE closed."organizationId" = event."organizationId" AND closed."resourceId" = event."resourceId"
+            AND closed."resourceType" = 'WRITER_LEASE' AND closed.metadata->>'workspaceId' = ${job.workspaceId}
+            AND closed.metadata->'lease'->>'leaseId' = event.metadata->'lease'->>'leaseId'
+            AND closed.action IN ('WRITER_LEASE_FENCED','WRITER_LEASE_RELEASED')
+            AND closed."createdAt" > event."createdAt"
+        )
+      LIMIT 1
+    `,
+  ]);
+  return evidence === null && otherJob === null && activeLeases.length === 0;
+}
+
 export async function readUnstartedWriterRecoveryTarget(
   db: Prisma.TransactionClient,
   ledger: WriterLeaseCustodyStore,
   owner: RecoveryOwner,
   now: number,
+  allowedSecondStageTargetDigest?: string | null,
 ) {
   const session = await db.controlSession.findUnique({ where: { id: owner.sessionId } });
   if (!session?.projectRef || !session.currentGoalRepoBindingId || session.status !== "ACTIVE"
@@ -155,12 +242,15 @@ export async function readUnstartedWriterRecoveryTarget(
     || job.organizationId !== owner.organizationId || job.workspaceId !== owner.workspaceId || job.targetDeviceId !== owner.deviceId
     || job.repositoryBindingId !== session.currentGoalRepoBindingId || job.repositoryId !== session.repositoryId) return null;
   const issue = await ledger.findAdmissionIssue?.({ organizationId: owner.organizationId, requestId: job.repositoryObservationId });
-  if (!issue?.admission || issue.replacement || issue.actorUserId !== owner.userId
+  if (!issue?.admission || issue.replacement?.recoveryStage === 2 || issue.actorUserId !== owner.userId
     || issue.workspaceId !== job.workspaceId || issue.repositoryBindingId !== job.repositoryBindingId
     || issue.admission.requestDigest !== job.repositoryObservationDigest || issue.admission.sessionId !== owner.sessionId
     || issue.lease.leaseId !== job.writerLeaseId || issue.lease.executionRunId !== job.executionRunId
     || issue.lease.ownerId !== job.targetDeviceId || issue.lease.expectedHead !== job.repositoryObservationHead
     || Date.parse(issue.lease.expiresAt) > now) return null;
+
+  const recoveryStage = issue.replacement ? 2 : 1;
+  if (recoveryStage === 2 && !allowedSecondStageTargetDigest) return null;
 
   const [approval, policyRevision] = await Promise.all([
     db.executionScopeApprovalVersion.findUnique({ where: { id: issue.admission.scopeApprovalId } }),
@@ -173,10 +263,17 @@ export async function readUnstartedWriterRecoveryTarget(
     || approval.scopeDigest !== issue.admission.scopeDigest || approval.scopeDigest !== issue.lease.scopeDigest
     || JSON.stringify(approval.allowedRelativePaths) !== JSON.stringify(issue.lease.allowedRelativePaths)) return null;
 
-  return {
-    job, issue, approval, policyRevision,
-    target: unstartedWriterRecoveryAuthorizationTarget(job, session, owner.userId, issue.lease.leaseId, issue.admission, policyRevision),
-  };
+  const target = unstartedWriterRecoveryAuthorizationTarget(
+    job, session, owner.userId, issue.lease.leaseId, issue.admission, policyRevision, recoveryStage,
+  );
+  if (recoveryStage === 2) {
+    const events = await ledger.listEvents(job);
+    if (!await isSecondStageWriterRecoveryEligible(db, {
+      job, session, actorUserId: owner.userId, issue, events, policyRevision,
+      target, allowedTargetDigest: allowedSecondStageTargetDigest, now,
+    })) return null;
+  }
+  return { job, issue, approval, policyRevision, recoveryStage, target };
 }
 
 export async function reviewUnstartedWriterRecoveryAuthorization(
@@ -184,8 +281,9 @@ export async function reviewUnstartedWriterRecoveryAuthorization(
   ledger: WriterLeaseCustodyStore,
   owner: RecoveryOwner,
   now = Date.now(),
+  allowedSecondStageTargetDigest?: string | null,
 ) {
-  const candidate = await readUnstartedWriterRecoveryTarget(db, ledger, owner, now);
+  const candidate = await readUnstartedWriterRecoveryTarget(db, ledger, owner, now, allowedSecondStageTargetDigest);
   if (!candidate) return null;
   const { job, issue, approval, policyRevision } = candidate;
   const active = await readActiveUnstartedWriterRecoveryAuthorization(db, candidate.target, now);
@@ -194,6 +292,7 @@ export async function reviewUnstartedWriterRecoveryAuthorization(
     goalId: job.goalId,
     intentId: job.intentId,
     activeAuthorizationExpiresAt: active?.expiresAt ?? null,
+    ...(candidate.recoveryStage === 2 ? { recoveryStage: 2 as const } : {}),
     approval: {
       workspaceId: owner.workspaceId,
       sessionId: owner.sessionId,
@@ -206,12 +305,17 @@ export async function reviewUnstartedWriterRecoveryAuthorization(
       expectedHead: issue.lease.expectedHead,
       allowedRelativePaths: approval.allowedRelativePaths,
       expectedPolicyRevision: policyRevision,
+      ...(candidate.recoveryStage === 2 ? { recoveryStage: 2 as const } : {}),
       expiresAt: new Date(now + MAX_RECOVERY_AUTHORIZATION_WINDOW_MS).toISOString(),
     },
   };
 }
 
-export async function issueUnstartedWriterRecoveryAuthorization(prisma: PrismaClient, input: RecoveryAuthorizationInput) {
+export async function issueUnstartedWriterRecoveryAuthorization(
+  prisma: PrismaClient,
+  input: RecoveryAuthorizationInput,
+  allowedSecondStageTargetDigest?: string | null,
+) {
   return prisma.$transaction(async tx => {
     await lockRecoveryWorkspacePolicy(tx, input);
     return withWriterLeaseScopeLockInTransaction(tx, { ...input, actorUserId: input.userId }, async ledger => {
@@ -221,9 +325,10 @@ export async function issueUnstartedWriterRecoveryAuthorization(prisma: PrismaCl
         || expiresAt > now + MAX_RECOVERY_AUTHORIZATION_WINDOW_MS) {
         throw new CloudDomainError("RECOVERY_AUTHORIZATION_EXPIRY_INVALID", "recovery must expire within the bounded Writer lease window", 400);
       }
-      const candidate = await readUnstartedWriterRecoveryTarget(tx, ledger, input, now);
+      const candidate = await readUnstartedWriterRecoveryTarget(tx, ledger, input, now, allowedSecondStageTargetDigest);
       const paths = canonicalizeApprovedRelativePaths(input.allowedRelativePaths);
-      if (!candidate || candidate.job.id !== input.jobId || candidate.job.executionRunId !== input.executionRunId
+      const recoveryStage = input.recoveryStage ?? 1;
+      if (!candidate || candidate.recoveryStage !== recoveryStage || candidate.job.id !== input.jobId || candidate.job.executionRunId !== input.executionRunId
         || candidate.job.repositoryBindingId !== input.repositoryBindingId || candidate.issue.lease.leaseId !== input.predecessorLeaseId
         || candidate.approval.id !== input.scopeApprovalId || candidate.approval.scopeDigest !== input.scopeDigest
         || candidate.job.repositoryObservationHead !== input.expectedHead || candidate.policyRevision !== input.expectedPolicyRevision
@@ -288,11 +393,14 @@ export async function projectUnstartedWriterRecoveryCapability(
     || session.deviceId !== job.targetDeviceId || session.repositoryId !== job.repositoryId || session.activeGoalRef !== base.activeGoalRef
     || approval.scopeDigest !== admission.scopeDigest || approval.scopeDigest !== lease.scopeDigest) throw reject();
 
-  const target = unstartedWriterRecoveryAuthorizationTarget(job, session, actorUserId, replacement.predecessorLeaseId, admission, policyRevision);
+  const recoveryStage = replacement.recoveryStage ?? 1;
+  const target = unstartedWriterRecoveryAuthorizationTarget(job, session, actorUserId, replacement.predecessorLeaseId, admission, policyRevision, recoveryStage);
   const leaseExpiresAt = Date.parse(lease.expiresAt);
   const expiresAt = Math.min(leaseExpiresAt, Date.parse(base.expiresAt));
   if (expiresAt <= now) throw reject();
-  const grant = await readMaterialAuthorization(db, target.organizationId, target.prefix + leaseExpiresAt, new Date(now));
+  const authorizationRef = target.prefix + leaseExpiresAt;
+  if (recoveryStage === 2 && replacement.authorizationRef !== authorizationRef) throw reject();
+  const grant = await readMaterialAuthorization(db, target.organizationId, authorizationRef, new Date(now));
   if (!matchesRecoveryGrant(grant, target, now) || grant.status !== "CONSUMED" || grant.expiresAt !== lease.expiresAt
     || grant.consumedBy !== lease.ownerId || grant.consumptionRef !== admission.requestId
     || Date.parse(grant.approvedAt) > Date.parse(lease.issuedAt)) throw reject();

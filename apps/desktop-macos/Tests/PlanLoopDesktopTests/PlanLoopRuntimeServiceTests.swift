@@ -43,6 +43,8 @@ struct PlanLoopRuntimeServiceTests {
             .appendingPathComponent("PlanLoopCompanionWorkingDirectory-\(UUID().uuidString).txt")
         let environmentReadback = FileManager.default.temporaryDirectory
             .appendingPathComponent("PlanLoopCompanionEnvironment-\(UUID().uuidString).txt")
+        let bridgeReadback = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopCompanionBridge-\(UUID().uuidString).jsonl")
 
         try FileManager.default.createDirectory(at: companion, withIntermediateDirectories: true)
         try Data("{}".utf8).write(to: fixture.appendingPathComponent("Contents/Info.plist"))
@@ -53,7 +55,7 @@ struct PlanLoopRuntimeServiceTests {
         pwd > '\(workingDirectoryReadback.path)'
         printf '%s\\n' "$HOME" "$CODEX_HOME" "${CLOUD_ACCESS_TOKEN-unset}" "$1" "$PLANLOOP_RUNTIME_DIRECTORY" > '\(environmentReadback.path)'
         printf '%s\\n' '{"contractVersion":1,"messageType":"capability.hello"}'
-        cat >/dev/null
+        cat > '\(bridgeReadback.path)'
         """
         try script.write(to: node, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: node.path)
@@ -69,6 +71,7 @@ struct PlanLoopRuntimeServiceTests {
             try? FileManager.default.removeItem(at: appSupport)
             try? FileManager.default.removeItem(at: workingDirectoryReadback)
             try? FileManager.default.removeItem(at: environmentReadback)
+            try? FileManager.default.removeItem(at: bridgeReadback)
         }
 
         #expect(service.startCompanion())
@@ -92,6 +95,47 @@ struct PlanLoopRuntimeServiceTests {
         let entrypointPath = try #require(BundleRuntimeLocator.canonicalFilesystemPath(companion.appendingPathComponent("companionProcess.js").path))
         let runtimePath = try #require(BundleRuntimeLocator.canonicalFilesystemPath(runtime.path))
         #expect(childEnvironment == [codexHomePath, codexHomePath, "unset", entrypointPath, runtimePath])
+
+        let now = Date()
+        let authority = DesktopExecutionAdmissionBindingTests.authorityForTrustedIntent()
+        let jobId = "12121212-1212-4212-8212-121212121212"
+        let path = "Tests/FeatureTests.swift"
+        let receipt = try DesktopExecutionAdmissionBindingTests.admissionReadback(
+            now: now, leaseRepositoryBindingId: try #require(authority.goalRepoBindingId),
+            leaseOwnerId: authority.deviceId, engineeringExecutionJobId: jobId, allowedRelativePaths: [path],
+        )
+        let timestamp = ISO8601DateFormatter().string(from: now)
+        let job = EngineeringExecutionJobClaim(
+            jobId: jobId, intentId: try #require(authority.projectRef), intentRevisionId: "revision-2",
+            goalId: try #require(authority.goalId), goalVersionId: try #require(authority.goalVersionId),
+            repositoryId: try #require(authority.repositoryId), repositoryBindingId: try #require(authority.goalRepoBindingId),
+            deviceId: authority.deviceId, executionRunId: receipt.executionRunId, requestedPaths: [path],
+            status: "RUNNING", createdAt: timestamp, claimedAt: timestamp, successorRootIntentId: nil,
+            unstartedRecoveryLeaseId: "13131313-1313-4313-8313-131313131313",
+        )
+        let owner = try #require(DesktopCompanionOwnerBinding(authority: authority, admitted: receipt, job: job, now: now))
+        let admission = try #require(DesktopExecutionAdmissionBinding(ownerBinding: owner, readback: receipt, now: now))
+        #expect(service.bindCompanionOwner(owner))
+        #expect(service.bindCompanionExecutionAdmission(admission, refreshBridgeCapabilities: true))
+
+        var lines: [Substring] = []
+        for _ in 0..<100 {
+            let data = try? String(contentsOf: bridgeReadback, encoding: .utf8)
+            lines = data?.split(whereSeparator: \.isNewline) ?? []
+            if lines.count == 4 { break }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+        let frames = try lines.map { line in
+            try #require(JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any])
+        }
+        #expect(frames.compactMap { $0["messageType"] as? String } == [
+            "capability.hello", "owner.binding", "capability.hello", "execution.admission.binding",
+        ])
+        let admissionFrame = try #require(frames.last)
+        let leaseFrame = try #require(admissionFrame["writerLease"] as? [String: Any])
+        #expect(admissionFrame["requestId"] as? String == receipt.requestId)
+        #expect(leaseFrame["leaseId"] as? String == receipt.writerLease.leaseId)
+        #expect(leaseFrame["expiresAt"] as? String == receipt.writerLease.expiresAt)
 
         service.stop()
         let entrypoint = companion.appendingPathComponent("companionProcess.js")

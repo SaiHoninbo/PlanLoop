@@ -332,9 +332,15 @@ final class PlanLoopRuntimeService: ObservableObject {
     /// Sends a fresh per-run Cloud admission result separately from the
     /// long-lived owner identity binding. Startup never calls this method.
     @discardableResult
-    func bindCompanionExecutionAdmission(_ binding: DesktopExecutionAdmissionBinding) -> Bool {
+    func bindCompanionExecutionAdmission(
+        _ binding: DesktopExecutionAdmissionBinding,
+        refreshBridgeCapabilities: Bool = false,
+    ) -> Bool {
         guard companionProcess.isRunning else { return false }
         do {
+            if refreshBridgeCapabilities {
+                try companionProcess.writeEnvelope(Self.companionControlPlaneHello())
+            }
             try companionProcess.writeEnvelope(binding.bridgeEnvelope)
             return true
         } catch {

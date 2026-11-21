@@ -3,6 +3,8 @@ import { computeWriterLeaseDigest } from "@planloop/shared-contracts";
 import {
   InMemoryWriterLeaseCustodyStore,
   PrismaWriterLeaseCustodyStore,
+  UNSTARTED_WRITER_RECOVERY_AUTHORIZATION_PREFIX,
+  type UnstartedWriterLeaseReplacement,
   issueWriterLeaseWithinLockedTransaction,
   recoverOrphanedWriter,
   recordWriterLease,
@@ -450,6 +452,59 @@ describe("Writer lease orphan recovery authority", () => {
     await expect(store.appendEvent({ action: "WRITER_LEASE_ISSUED", organizationId, workspaceId, repositoryBindingId, lease: successor, occurredAt: "2026-08-28T00:00:02.000Z", actorUserId: null, currentEpoch: 5, currentFencingToken: 9, recovery: null })).rejects.toMatchObject({ code: "WRITER_LEASE_SUCCESSOR_OUT_OF_SCOPE" });
     const retry = await recoverOrphanedWriter(store, { ...request, now: Date.parse("2026-08-28T00:00:03.000Z") });
     expect(retry).toEqual({ ...first, status: "ALREADY_APPLIED" });
+  });
+
+  it("allows one bounded second-stage replacement and rejects a third stage", async () => {
+    const store = new InMemoryWriterLeaseCustodyStore();
+    const actorUserId = "55555555-5555-4555-8555-555555555555";
+    const runId = "99999999-9999-4999-8999-999999999999";
+    const stageOneRequestId = "stage-one-request-0809";
+    const stageTwoRequestId = "stage-two-request-0809";
+    const stageOneTime = Date.parse("2026-08-28T02:00:01.000Z");
+    const stageTwoTime = Date.parse("2026-08-28T02:01:02.000Z");
+    const jobId = "44444444-4444-4444-8444-444444444444";
+    const issue = (requestId: string, now: number, replacement?: UnstartedWriterLeaseReplacement) =>
+      store.withScopeLock!({ organizationId, workspaceId, repositoryBindingId, actorUserId }, locked => issueWriterLeaseWithinLockedTransaction(locked, {
+        organizationId, workspaceId, repositoryBindingId, actorUserId, deviceId: "66666666-6666-4666-8666-666666666666",
+        executionRunId: runId, expectedHead: lease.expectedHead, allowedRelativePaths: ["apps/cloud/src/app.ts"],
+        scopeApprovalId: "77777777-7777-4777-8777-777777777777", scopeDigest: lease.scopeDigest,
+        requestId, requestDigest: requestId === stageOneRequestId ? "1".repeat(64) : "2".repeat(64),
+        sessionId: "88888888-8888-4888-8888-888888888888", now, leaseTtlMs: 60_000, replacement,
+      }));
+    const original = await issue("root-request-0809", Date.parse("2026-08-27T00:00:00.000Z"));
+    const fence = async (current: typeof original.lease, now: number, idempotencyKey: string) => recoverOrphanedWriter(store, {
+      organizationId, workspaceId, repositoryBindingId, actorUserId, leaseId: current.leaseId,
+      expectedEpoch: current.epoch, expectedFencingToken: current.fencingToken,
+      expectedLeaseDigest: computeWriterLeaseDigest(current), canonicalHead: current.expectedHead,
+      canonicalStatusDigest: baseRequest.canonicalStatusDigest, fencedWorktreeDigests: [], overlappingPaths: [],
+      idempotencyKey, now,
+    });
+    const firstFence = await fence(original.lease, Date.parse(original.lease.expiresAt), "stage-one-fence-0809");
+    const first = await issue(stageOneRequestId, stageOneTime, {
+      jobId, predecessorLeaseId: original.lease.leaseId,
+      fenceRecoveryId: firstFence.recovery.recoveryId, companionObservationDigest: "a".repeat(64),
+    });
+    const secondFence = await fence(first.lease, Date.parse(first.lease.expiresAt), "stage-two-fence-0809");
+    const second = await issue(stageTwoRequestId, stageTwoTime, {
+      jobId, predecessorLeaseId: first.lease.leaseId, fenceRecoveryId: secondFence.recovery.recoveryId,
+      companionObservationDigest: "b".repeat(64), recoveryStage: 2,
+      authorizationRef: `${UNSTARTED_WRITER_RECOVERY_AUTHORIZATION_PREFIX}${jobId}:${first.lease.leaseId}:${stageTwoTime + 60_000}`,
+    });
+    expect(second.lease.executionRunId).toBe(runId);
+    expect(second.lease.epoch).toBeGreaterThan(first.lease.epoch);
+    const events = await store.listEvents({ organizationId, workspaceId, repositoryBindingId });
+    expect(events.map(event => event.action)).toEqual([
+      "WRITER_LEASE_ISSUED", "WRITER_LEASE_FENCED", "WRITER_LEASE_ISSUED", "WRITER_LEASE_FENCED", "WRITER_LEASE_ISSUED",
+    ]);
+    expect(events[2].replacement?.recoveryStage).toBeUndefined();
+    expect(events[4].replacement?.recoveryStage).toBe(2);
+    const secondExpiry = Date.parse(second.lease.expiresAt);
+    const finalFence = await fence(second.lease, secondExpiry, "stage-three-fence-0809");
+    await expect(issue("stage-three-request-0809", secondExpiry + 1, {
+      jobId, predecessorLeaseId: second.lease.leaseId, fenceRecoveryId: finalFence.recovery.recoveryId,
+      companionObservationDigest: "c".repeat(64), recoveryStage: 2,
+      authorizationRef: `${UNSTARTED_WRITER_RECOVERY_AUTHORIZATION_PREFIX}${jobId}:${second.lease.leaseId}:${secondExpiry + 60_001}`,
+    })).rejects.toMatchObject({ code: "WRITER_LEASE_SUCCESSOR_OUT_OF_SCOPE" });
   });
 
   it("an old reader that filters an unknown orphan event still sees the fence and rejects a successor", async () => {

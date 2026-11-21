@@ -2849,6 +2849,70 @@ struct DesktopIdentityLifecycleServiceTests {
     }
 
     @Test
+    func recoveredAdmissionKeepsExactReceiptWhenTrustedIntentReadFails() async throws {
+        let cloud = MockLifecycleCloudWithExecutionJobs()
+        let (service, rootURL) = try await startGenesisAuthorizedLifecycle(cloud: cloud, includeFilesystemIdentity: true)
+        defer {
+            service.stop()
+            try? FileManager.default.removeItem(at: rootURL)
+        }
+
+        let authority = try #require(service.currentAuthority)
+        let repository = try #require(authority.repositoryBindings.first)
+        let now = Date()
+        let jobId = "12121212-1212-4212-8212-121212121212"
+        let predecessorLeaseId = "13131313-1313-4313-8313-131313131313"
+        let paths = ["Tests/FeatureTests.swift"]
+        let baseline = String(repeating: "b", count: 40)
+        let receipt = try DesktopExecutionAdmissionBindingTests.admissionReadback(
+            now: now, leaseRepositoryBindingId: try #require(authority.goalRepoBindingId),
+            leaseOwnerId: authority.deviceId, engineeringExecutionJobId: jobId, allowedRelativePaths: paths,
+            expectedHead: baseline,
+        )
+        let timestamp = ISO8601DateFormatter().string(from: now)
+        let job = EngineeringExecutionJobClaim(
+            jobId: jobId, intentId: try #require(authority.projectRef), intentRevisionId: "intent-revision-1",
+            goalId: try #require(authority.goalId), goalVersionId: try #require(authority.goalVersionId),
+            repositoryId: try #require(authority.repositoryId), repositoryBindingId: receipt.writerLease.repositoryBindingId,
+            deviceId: authority.deviceId, executionRunId: receipt.executionRunId, requestedPaths: paths,
+            status: "RUNNING", createdAt: timestamp, claimedAt: timestamp, successorRootIntentId: nil,
+            unstartedRecoveryLeaseId: predecessorLeaseId,
+        )
+        let observation = EngineeringRepositoryObservation(
+            root: repository.root, currentBranch: "main", currentHead: baseline,
+            currentStatusDigest: String(repeating: "a", count: 64), status: .fresh, reason: "test observation",
+        )
+        service.readUnstartedWriterProof = { requested, local in
+            #expect(requested == job)
+            #expect(local == observation)
+            return DesktopUnstartedWriterRecoveryProof(
+                jobId: jobId, executionRunId: receipt.executionRunId, predecessorLeaseId: predecessorLeaseId,
+                companionObservationDigest: String(repeating: "e", count: 64),
+            )
+        }
+        cloud.engineeringWorkStatusReadback = makeEngineeringWorkStatusReadback(authority: authority, now: now)
+        cloud.allowAdmissionPrepare = true
+        cloud.submittedAdmissionReadback = receipt
+
+        let initial = try await service.admitCurrentExecution(for: nil, localObservation: observation, claimedJob: job)
+        let owner = try #require(DesktopCompanionOwnerBinding(authority: authority, admitted: initial.cloudReadback, job: job))
+        let admission = try #require(DesktopExecutionAdmissionBinding(ownerBinding: owner, readback: initial.cloudReadback))
+        await #expect(throws: CloudDeviceClientError.self) {
+            _ = try await service.fetchTrustedExecutionIntent(
+                for: owner, admission: admission, localObservation: observation, requestedPaths: paths,
+            )
+        }
+
+        let retried = try await service.admitCurrentExecution(for: nil, localObservation: observation, claimedJob: job)
+        #expect(retried == initial)
+        #expect(cloud.trustedIntentRequestIds == [receipt.requestId])
+        #expect(cloud.trustedIntentRequestedPaths == [paths])
+        #expect(cloud.preparedAdmissionIntentIds == [job.intentId])
+        #expect(cloud.submittedAdmissionBodies.count == 2)
+        #expect(cloud.submittedAdmissionBodies.first == cloud.submittedAdmissionBodies.last)
+    }
+
+    @Test
     func cloudVerifiedSuccessorClaimMustMatchTheActiveRoot() async throws {
         let cloud = MockLifecycleCloudWithExecutionJobs()
         let configuration = Self.configuration()
@@ -5812,12 +5876,15 @@ private final class MockLifecycleCloudWithManagedTransportBootstrap: MockLifecyc
 
 private enum MockAdmissionError: Error { case stoppedBeforeSubmit }
 
-private final class MockLifecycleCloudWithExecutionJobs: MockLifecycleCloud, DesktopEngineeringExecutionJobCloudAPI, DesktopExecutionAdmissionCloudAPI, @unchecked Sendable {
+private final class MockLifecycleCloudWithExecutionJobs: MockLifecycleCloud, DesktopEngineeringExecutionJobCloudAPI, DesktopExecutionAdmissionCloudAPI, DesktopTrustedExecutionIntentCloudAPI, @unchecked Sendable {
     var engineeringJobClaimRequestCount = 0
     var engineeringJobClaim: EngineeringExecutionJobClaim?
     var preparedAdmissionIntentIds: [String] = []
     var allowAdmissionPrepare = false
     var submittedAdmissionBodies: [Data] = []
+    var submittedAdmissionReadback: ExecutionAdmissionCloudReadback?
+    var trustedIntentRequestIds: [String] = []
+    var trustedIntentRequestedPaths: [[String]] = []
     var writerLeaseReleaseReadback: DesktopWriterLeaseCustodyReadback?
     var writerLeaseReleaseError: Error?
     var writerLeaseReleaseGoalId: String?
@@ -5931,7 +5998,16 @@ private final class MockLifecycleCloudWithExecutionJobs: MockLifecycleCloud, Des
         accessToken: String, preparedRequest: PreparedExecutionAdmissionRequest,
     ) async throws -> ExecutionAdmissionCloudReadback {
         submittedAdmissionBodies.append(preparedRequest.encodedBody)
+        if let submittedAdmissionReadback { return submittedAdmissionReadback }
         throw URLError(.timedOut)
+    }
+
+    func fetchTrustedExecutionIntent(
+        accessToken: String, requestId: String, requestedPaths: [String],
+    ) async throws -> DesktopTrustedExecutionIntentReadback {
+        trustedIntentRequestIds.append(requestId)
+        trustedIntentRequestedPaths.append(requestedPaths)
+        throw CloudDeviceClientError.invalidResponse
     }
 
     func persistEngineeringExecutionJobResult(

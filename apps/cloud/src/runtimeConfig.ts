@@ -37,6 +37,7 @@ export interface CloudRuntimeConfig {
   humanAuthMode: "NATIVE_ONLY";
   bootstrapOauth: BootstrapOauthConfig | null;
   managedTransportBootstrap: ManagedTransportBootstrapConfig | null;
+  secondStageWriterRecoveryTargetDigest?: string;
 }
 
 export interface ManagedTransportBootstrapConfig {
@@ -435,6 +436,9 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): CloudRu
   if (platformBootstrap?.firstUser && nativeHumanAuth && platformBootstrap.firstUser.organizationId !== nativeHumanAuth.config.organizationId) {
     throw new Error("PLANLOOP_FIRST_USER_BOOTSTRAP_ORGANIZATION_ID must match the native human auth organization");
   }
+  const secondStageTarget = env.PLANLOOP_WRITER_SECOND_STAGE_RECOVERY_TARGET_SHA256;
+  const secondStageWriterRecoveryTargetDigest = secondStageTarget === undefined ? undefined
+    : assertSha256Hex(secondStageTarget, "PLANLOOP_WRITER_SECOND_STAGE_RECOVERY_TARGET_SHA256");
   const candidateRuntime = env.PLANLOOP_CANDIDATE_INTEGRITY_APPROVED_RUNTIME_V1;
   if (candidateRuntime && Buffer.byteLength(candidateRuntime, "utf8") > 4096) throw new Error("candidate integrity approved runtime exceeds its bound");
   return {
@@ -457,5 +461,6 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): CloudRu
     humanAuthMode,
     bootstrapOauth: loadBootstrapOauthConfig(env, platformBootstrap),
     managedTransportBootstrap: loadManagedTransportBootstrapConfig(env),
+    ...(secondStageWriterRecoveryTargetDigest ? { secondStageWriterRecoveryTargetDigest } : {}),
   };
 }

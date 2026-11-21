@@ -36,6 +36,15 @@ describe("cloud runtime configuration", () => {
     expect(() => loadRuntimeConfig({ NODE_ENV: "test", PLANLOOP_HUMAN_AUTH_MODE: "upstream" })).toThrowError("PLANLOOP_HUMAN_AUTH_MODE");
   });
 
+  it("selects a second-stage Writer recovery only with an exact SHA-256 target", () => {
+    const env = { NODE_ENV: "test" };
+    const target = "a".repeat(64);
+    expect(loadRuntimeConfig(env).secondStageWriterRecoveryTargetDigest).toBeUndefined();
+    expect(loadRuntimeConfig({ ...env, PLANLOOP_WRITER_SECOND_STAGE_RECOVERY_TARGET_SHA256: target }).secondStageWriterRecoveryTargetDigest)
+      .toBe(target);
+    expect(() => loadRuntimeConfig({ ...env, PLANLOOP_WRITER_SECOND_STAGE_RECOVERY_TARGET_SHA256: "*" })).toThrowError("SHA-256 hex digest");
+  });
+
   it("loads native Human Auth without placing the delivery secret in runtime config and wires durable dependencies", () => {
     const env = {
       NODE_ENV: "staging",
