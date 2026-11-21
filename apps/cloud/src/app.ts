@@ -3458,11 +3458,14 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         || projection.directiveIntent.repositoryBindingId !== issue.repositoryBindingId) {
         throw new CloudDomainError("EXECUTION_CAPABILITY_POLICY_BINDING_MISMATCH", "fresh capability policy does not match the execution admission owner context", 409);
       }
+      // Recovery resumes the original root Writer with the strict V2 Desktop
+      // EXECUTE wire shape. The continuation seed belongs to the Goal planner.
+      const { continuationAuthority: _continuationAuthority, ...writerDirective } = projection.directiveIntent;
       return reply.send({
         contractVersion: 1,
         messageType: "trusted.execution.intent",
         requestId,
-        directiveIntent: projection.directiveIntent,
+        directiveIntent: issue.replacement ? writerDirective : projection.directiveIntent,
         capabilityPolicyV2,
       });
     } catch (error) {
