@@ -99,6 +99,14 @@ struct DesktopOverviewView: View {
                     .accessibilityIdentifier("planloop.overview.genesis")
                 }
 
+                if let feedback = store.genesisAdmissionFeedback {
+                    Text(feedback)
+                        .font(.callout)
+                        .foregroundStyle(DesktopPalette.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("planloop.overview.genesis.feedback")
+                }
+
                 if let job = store.pendingInitialExecutionScope {
                     DesktopCard {
                         VStack(alignment: .leading, spacing: 8) {

@@ -4,6 +4,7 @@ import Darwin
 
 struct BundleRuntimeLocator {
     static let codexBinaryRelativePath = "codex/bin/codex"
+    private static let companionEntrypointRelativePath = "codex-companion/dist/src/companionProcess.js"
     static let codexRuntimeVersion = "0.157.1"
     static let codexRuntimeSourceReleaseURL = "https://github.com/openai/codex/releases/download/rust-v0.157.1/codex-aarch64-apple-darwin.tar.gz"
 
@@ -56,14 +57,30 @@ struct BundleRuntimeLocator {
         )
     }
 
-    /// Source-materialized Companion artifact.  It is intentionally separate
-    /// from MCP readiness; 8888 being healthy does not authorize execution.
-    var companionRuntimeDirectory: URL? {
-        runtimeDirectory?.appendingPathComponent("codex-companion", isDirectory: true)
+    var companionEntrypointURL: URL? {
+        runtimeDirectory?.appendingPathComponent(Self.companionEntrypointRelativePath, isDirectory: false)
     }
 
-    var companionEntrypointURL: URL? {
-        companionRuntimeDirectory?.appendingPathComponent("dist/src/companionProcess.js", isDirectory: false)
+    /// Pass physical paths to Node. Its ES module URL resolves macOS aliases
+    /// such as /tmp even when the command-line argument has kept the alias.
+    var companionLaunchPaths: (node: URL, entrypoint: String, runtime: String)? {
+        guard let resources = bundle.resourceURL,
+              let runtime = runtimeDirectory,
+              let entrypoint = companionEntrypointURL,
+              let node = nodeURL,
+              let resourcesPath = Self.canonicalFilesystemPath(resources.path),
+              let runtimePath = Self.canonicalFilesystemPath(runtime.path),
+              let entrypointPath = Self.canonicalFilesystemPath(entrypoint.path),
+              let nodePath = Self.canonicalFilesystemPath(node.path),
+              runtimePath == resourcesPath + "/Runtime",
+              entrypointPath == runtimePath + "/" + Self.companionEntrypointRelativePath,
+              nodePath == runtimePath + "/node",
+              let entrypointInfo = fileInfoWithoutFollowingLinks(atPath: entrypointPath),
+              entrypointInfo.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
+              let nodeInfo = fileInfoWithoutFollowingLinks(atPath: nodePath),
+              nodeInfo.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
+              FileManager.default.isExecutableFile(atPath: nodePath) else { return nil }
+        return (node: URL(fileURLWithPath: nodePath), entrypoint: entrypointPath, runtime: runtimePath)
     }
 
     /// Returns Codex only when the fixed PlanLoop-managed bundle location and

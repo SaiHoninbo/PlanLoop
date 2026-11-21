@@ -36,7 +36,7 @@ const databaseUrl = process.env.TEST_DATABASE_URL;
 const bundledRuntime = process.env.TEST_M2C_BUNDLED_CODEX_RUNTIME;
 const sha256 = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex");
 
-async function observeBundledCodexGoal(runtime: string, objective: string): Promise<ProviderGoalReadback> {
+async function observeBundledCodexGoal(runtime: string, objective: string, cloudGoalId: string): Promise<ProviderGoalReadback> {
   const scratch = await mkdtemp(join(await realpath(tmpdir()), "planloop-pg-provider-"));
   const managedHome = join(scratch, "codex-home");
   const workspaces = join(scratch, "workspaces");
@@ -53,10 +53,16 @@ async function observeBundledCodexGoal(runtime: string, objective: string): Prom
         input: JSON.stringify(input), encoding: "utf8", timeout: 20_000, maxBuffer: 65_536,
       });
     }
-    const preparedResult = command("--prepare-provider-goal", { objective });
+    const preparedResult = command("--prepare-provider-goal", { objective, cloudGoalId });
     expect(preparedResult.status, preparedResult.stderr).toBe(0);
     const prepared = JSON.parse(preparedResult.stdout) as Pick<ProviderGoalReadback, "providerGoalId" | "providerThreadId" | "objective">;
     expect(prepared.providerGoalId).not.toBe(prepared.providerThreadId);
+    const prepareAgain = command("--prepare-provider-goal", { objective, cloudGoalId });
+    expect(prepareAgain.status, prepareAgain.stderr).toBe(0);
+    expect(JSON.parse(prepareAgain.stdout)).toEqual(prepared);
+    const differentObjective = command("--prepare-provider-goal", { objective: objective + " Changed.", cloudGoalId });
+    expect(differentObjective.status).toBe(1);
+    expect(differentObjective.stderr.trim()).toBe("CODEX_GOAL_READBACK_MISMATCH");
     const mismatched = command("--observe-provider-goal", { ...prepared, providerGoalId: randomUUID() });
     expect(mismatched.status).toBe(1);
     expect(mismatched.stderr.trim()).toBe("CODEX_GOAL_IDENTITY_MISMATCH");
@@ -67,6 +73,9 @@ async function observeBundledCodexGoal(runtime: string, objective: string): Prom
     const replay = command("--observe-provider-goal", prepared);
     expect(replay.status, replay.stderr).toBe(0);
     expect(JSON.parse(replay.stdout)).toMatchObject({ ...prepared, observedState: "ACTIVE" });
+    const recoverAfterActivation = command("--prepare-provider-goal", { objective, cloudGoalId });
+    expect(recoverAfterActivation.status, recoverAfterActivation.stderr).toBe(0);
+    expect(JSON.parse(recoverAfterActivation.stdout)).toEqual(prepared);
     return readback;
   } finally {
     await rm(scratch, { recursive: true, force: true });
@@ -209,11 +218,25 @@ describe.skipIf(!databaseUrl)("first work through the Cloud API and PostgreSQL",
       await expect(post(capabilityPath, { ttlSeconds: 120 }, 409)).resolves.toEqual({ error: "FRESH_PROVIDER_ACTIVE_READBACK_REQUIRED" });
       const stored = await prisma.goalVersion.findUniqueOrThrow({ where: { id: admitted.goalVersionId } });
       expect(admitted.goalContractDigest).toBe(stored.contractDigest);
+      const resumed = await post("/v1/control-sessions", { workspaceId, deviceId, projectRef: intentId });
+      expect(resumed).toMatchObject({
+        sessionId: session.sessionId, activeGoalRef: intentId, authorityRevision: admitted.authorityRevision,
+        pendingProviderGenesis: {
+          receipt: { created: false, genesisId: admitted.genesisId, goalId: admitted.goalId,
+            goalVersionId: admitted.goalVersionId, goalContractDigest: admitted.goalContractDigest,
+            goalRepoBindingId: admitted.goalRepoBindingId, authorityRevision: admitted.authorityRevision },
+          goalContractPayload: stored.contractPayload,
+          canonicalRemoteIdentity: signed.canonicalRemoteIdentity, branch: signed.branch,
+          inheritedHead: signed.inheritedHead, inheritedStatusDigest: signed.inheritedStatusDigest,
+        },
+      });
+      expect(resumed).not.toHaveProperty("adoptedGoalBinding");
+      await expect(prisma.genesisBootstrap.count({ where: { sessionId: session.sessionId } })).resolves.toBe(1);
       const inspection = await prisma.goalRepoBinding.findUniqueOrThrow({ where: { id: admitted.goalRepoBindingId } });
       while (Date.now() <= inspection.boundAt.getTime() + 5) await new Promise(resolve => setTimeout(resolve, 5));
       const objective = parseGoalContractPayloadV2(stored.contractPayload).objective;
       const observed = bundledRuntime
-        ? await observeBundledCodexGoal(bundledRuntime, objective)
+        ? await observeBundledCodexGoal(bundledRuntime, objective, admitted.goalId)
         : {
           providerGoalId: `local-provider-${randomUUID()}`, providerThreadId: `local-thread-${randomUUID()}`,
           objective, observedState: "ACTIVE" as const, observedAt: new Date().toISOString(),
@@ -235,6 +258,15 @@ describe.skipIf(!databaseUrl)("first work through the Cloud API and PostgreSQL",
         },
       };
       const adopted = await post<{ goalRepoBindingId: string; capabilityPolicyV2: unknown }>("/v1/provider-goals/adoption", adoptionRequest);
+      const reconnected = await post("/v1/control-sessions", { workspaceId, deviceId, projectRef: intentId });
+      expect(reconnected).not.toHaveProperty("pendingProviderGenesis");
+      expect(reconnected).toMatchObject({
+        adoptedGoalBinding: {
+          organizationId, workspaceId, sessionId: session.sessionId, repositoryId, authorityRevision: admitted.authorityRevision + 1,
+          codexGoalId: observed.providerGoalId, goalId: admitted.goalId, goalVersionId: admitted.goalVersionId,
+          goalRepoBindingId: adopted.goalRepoBindingId,
+        },
+      });
       expect(adopted.goalRepoBindingId).not.toBe(admitted.goalRepoBindingId);
       expect(adopted.capabilityPolicyV2).toMatchObject({
         sessionId: session.sessionId, workspaceId, deviceId, repositoryId,

@@ -2,7 +2,7 @@ import Fastify, { type FastifyInstance } from "fastify";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { CloudDomainError } from "./errors.js";
-import { admitGenesis } from "./genesisService.js";
+import { admitGenesis, readPendingProviderGenesis } from "./genesisService.js";
 import type { PrismaClient } from "@prisma/client";
 import { bindGoalRepository, createGoalVersion, getAuthoritativeGoalRepoBindingReadback, getCurrentGoalRepositoryBinding, transitionGoalVersion } from "./goalBindingService.js";
 import { readCandidateVerifierAuthorityInTransaction } from "./candidateVerifierAuthorityService.js";
@@ -2053,7 +2053,32 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         session.repositoryId && session.activeGoalRef
         ? await dependencies.controlPlaneStore.readCapabilityPolicyV2ForSession(session.id, Date.now())
         : undefined;
-      return reply.code(201).send({ sessionId: session.id, workspaceId: session.workspaceId, deviceId: session.deviceId, projectRef: session.projectRef, repositoryId: session.repositoryId, activeGoalRef: session.activeGoalRef, authorityRevision: session.authorityRevision, status: session.status, ...(capabilityPolicyV2 ? { capabilityPolicyV2 } : {}) });
+      const goalBindingPrisma = ["workspace_owner", "workspace_admin"].includes(membership.role)
+        ? dependencies.goalBindingPrisma
+        : undefined;
+      const pendingProviderGenesis = goalBindingPrisma
+        ? await readPendingProviderGenesis(goalBindingPrisma, membership.userId, session)
+        : undefined;
+      const adoptedGoalBinding = goalBindingPrisma && session.currentGoalRepoBindingId && session.activeGoalRef && session.activeGoalRef !== session.projectRef
+        ? await getAuthoritativeGoalRepoBindingReadback(goalBindingPrisma, session.id, 2).then(({ goal, goalVersion, binding }) => {
+          if (binding.bindingId !== session.currentGoalRepoBindingId || binding.authorityRevision !== session.authorityRevision) return undefined;
+          return {
+            organizationId: goal.organizationId, workspaceId: goal.workspaceId, sessionId: binding.sessionId,
+            repositoryId: binding.repositoryId, authorityRevision: binding.authorityRevision, codexGoalId: goal.codexGoalId,
+            goalId: goal.goalId, goalVersionId: goalVersion.goalVersionId, goalRepoBindingId: binding.bindingId,
+          };
+        }).catch(error => {
+          if (error instanceof CloudDomainError && [404, 409].includes(error.httpStatus)) return undefined;
+          throw error;
+        })
+        : undefined;
+      return reply.header("cache-control", "no-store").code(201).send({
+        sessionId: session.id, workspaceId: session.workspaceId, deviceId: session.deviceId, projectRef: session.projectRef,
+        repositoryId: session.repositoryId, activeGoalRef: session.activeGoalRef, authorityRevision: session.authorityRevision, status: session.status,
+        ...(capabilityPolicyV2 ? { capabilityPolicyV2 } : {}),
+        ...(pendingProviderGenesis ? { pendingProviderGenesis } : {}),
+        ...(adoptedGoalBinding ? { adoptedGoalBinding } : {}),
+      });
     } catch (error) {
       const domain = asCloudError(error, "CONTROL_SESSION_CREATE_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });

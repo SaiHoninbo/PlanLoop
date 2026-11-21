@@ -39,6 +39,25 @@ struct GenesisAdmissionCarrierTests {
     }
 
     @Test
+    @MainActor
+    func expiredHandoffShowsFeedbackInOverview() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("PlanLoopGenesisFeedback-\(UUID().uuidString)")
+        let store = DesktopStore(
+            tunnelService: CloudflareTunnelService(tokenFileStore: EphemeralTokenFileStore(applicationSupportDirectory: directory)),
+            identityLifecycleService: DesktopIdentityLifecycleService(lifecycleTraceFileChannel: nil),
+            configurationURL: directory.appendingPathComponent("configuration.json"),
+        )
+        let expired = makeIntent(expiresAt: "2026-09-05T00:00:30.000Z")
+        let encoded = try GenesisAdmissionIntentCanonicalizer.base64URL(for: expired)
+        let url = try #require(URL(string: "planloop://genesis/admit?intent=\(encoded)"))
+
+        store.receiveGenesisDeepLink(url)
+
+        #expect(store.pendingGenesisAdmission == nil)
+        #expect(store.genesisAdmissionFeedback == GenesisAdmissionCarrierError.expired.localizedDescription)
+    }
+
+    @Test
     func duplicateSameDigestIsIdempotentButChangedDigestConflicts() throws {
         let receiver = GenesisAdmissionDeepLinkReceiver(now: { Date("2026-09-05T00:01:00.000Z") })
         let first = makeIntent()

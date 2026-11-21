@@ -59,7 +59,7 @@ struct LegacyDesktopRemovalTests {
     }
 
     @Test
-    func threeProductTabsAndFloatingHudArePartOfTheMenuBarSurface() throws {
+    func repositoryIsTheSecondProductTabAndHudRemainsAMenuBarSurface() throws {
         let packageRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -67,11 +67,10 @@ struct LegacyDesktopRemovalTests {
         let controllerURL = packageRoot.appendingPathComponent("Sources/PlanLoopDesktop/Services/PlanLoopFloatingHUDController.swift")
         let controller = try String(contentsOf: controllerURL, encoding: .utf8)
 
-        #expect(DesktopMenuTab.allCases.map(\.title) == ["概覽", "帳號", "設定"])
+        #expect(DesktopMenuTab.allCases.map(\.title) == ["概覽", "儲存庫", "帳號", "設定"])
         #expect(controller.contains("isFloatingPanel = true"))
         #expect(controller.contains("hud.execution"))
         #expect(controller.contains(".contextMenu"))
-        #expect(!controller.contains("CodexUsageHUDActionRouter"))
         #expect(!controller.contains("chatGPTReadbackHistory"))
     }
 }

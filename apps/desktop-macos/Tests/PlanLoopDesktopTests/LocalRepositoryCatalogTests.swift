@@ -35,20 +35,28 @@ struct LocalRepositoryCatalogTests {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
 
-        let git = Process()
-        git.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-        git.arguments = ["init", "--quiet", directory.path]
-        git.environment = ["PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1"]
-        git.standardOutput = FileHandle.nullDevice
-        git.standardError = FileHandle.nullDevice
-        try git.run()
-        git.waitUntilExit()
-        #expect(git.terminationStatus == 0)
+        func git(_ arguments: [String]) throws {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+            process.arguments = ["-C", directory.path] + arguments
+            process.environment = ["PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1"]
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            try process.run()
+            process.waitUntilExit()
+            #expect(process.terminationStatus == 0)
+        }
+        try git(["init", "--quiet"])
+        try git(["remote", "add", "origin", "https://example.invalid/company/planloop.git"])
 
         let result = LocalRepositoryInspector.inspect(path: directory.path)
         #expect(result.status == .verified)
         #expect(result.worktreeCount == 1)
         #expect(result.verifiedAt != nil)
+        #expect(result.remoteIdentity == "https://example.invalid/company/planloop")
+
+        try git(["remote", "set-url", "origin", "https://user:example@example.invalid/company/planloop.git"])
+        #expect(LocalRepositoryInspector.inspect(path: directory.path).remoteIdentity == nil)
 
         let absent = LocalRepositoryInspector.inspect(path: directory.appendingPathComponent("absent").path)
         #expect(absent.status == .pathUnavailable)

@@ -612,15 +612,17 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
         XCTAssertEqual(PlanLoopHUDEvidence<String>.notProven.displayText, "Not proven")
     }
 
-    func testHUDDoesNotRouteInputOrExecutionToCodex() throws {
+    func testHUDRoutesOnlyExplicitComposerActionsToTheExactForegroundCodexProcess() throws {
         let sourceURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .appendingPathComponent("Sources/PlanLoopDesktop/Services/PlanLoopFloatingHUDController.swift")
         let source = try String(contentsOf: sourceURL, encoding: .utf8)
-        XCTAssertFalse(source.contains("CodexUsageHUDActionRouter"))
-        XCTAssertFalse(source.contains("CodexUsageHUDAction"))
+        XCTAssertTrue(source.contains("guard canUseComposerActions, let application = NSWorkspace.shared.frontmostApplication"))
+        XCTAssertTrue(source.contains("CodexUsageHUDActionRouter.perform(action, processID: application.processIdentifier)"))
+        XCTAssertTrue(source.contains("AXIsProcessTrusted()"))
+        XCTAssertFalse(source.contains("commitAndPush"))
         XCTAssertFalse(source.contains("CGEvent"))
         XCTAssertTrue(source.contains("dismissTrackedSession(id: session.id)"))
         XCTAssertTrue(source.contains("NSPasteboard.general.setString(title"))

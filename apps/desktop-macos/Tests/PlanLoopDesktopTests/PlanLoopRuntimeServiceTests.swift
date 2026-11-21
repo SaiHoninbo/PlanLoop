@@ -33,7 +33,7 @@ struct PlanLoopRuntimeServiceTests {
     @Test
     @MainActor
     func launchesConstructionOnlyCompanionFromDesktopManagedWorkspaceRoot() throws {
-        let fixture = FileManager.default.temporaryDirectory
+        let fixture = URL(fileURLWithPath: "/tmp", isDirectory: true)
             .appendingPathComponent("PlanLoopCompanionLifecycleFixture-\(UUID().uuidString).bundle", isDirectory: true)
         let runtime = fixture.appendingPathComponent("Contents/Resources/Runtime", isDirectory: true)
         let companion = runtime.appendingPathComponent("codex-companion/dist/src", isDirectory: true)
@@ -48,7 +48,13 @@ struct PlanLoopRuntimeServiceTests {
         try Data("{}".utf8).write(to: fixture.appendingPathComponent("Contents/Info.plist"))
         try Data().write(to: companion.appendingPathComponent("companionProcess.js"))
         let node = runtime.appendingPathComponent("node")
-        let script = "#!/bin/sh\npwd > '\(workingDirectoryReadback.path)'\nprintf '%s\\n' \"$HOME\" \"$CODEX_HOME\" \"${CLOUD_ACCESS_TOKEN-unset}\" > '\(environmentReadback.path)'\nprintf '%s\\n' '{\"contractVersion\":1,\"messageType\":\"capability.hello\"}'\ncat >/dev/null\n"
+        let script = """
+        #!/bin/sh
+        pwd > '\(workingDirectoryReadback.path)'
+        printf '%s\\n' "$HOME" "$CODEX_HOME" "${CLOUD_ACCESS_TOKEN-unset}" "$1" "$PLANLOOP_RUNTIME_DIRECTORY" > '\(environmentReadback.path)'
+        printf '%s\\n' '{"contractVersion":1,"messageType":"capability.hello"}'
+        cat >/dev/null
+        """
         try script.write(to: node, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: node.path)
 
@@ -57,7 +63,6 @@ struct PlanLoopRuntimeServiceTests {
             bundle: try #require(Bundle(url: fixture)),
             companionWorkspaceRoot: workspaceRoot,
         )
-        let codexHome = try #require(workspaceRoot.codexHomeURL).standardizedFileURL.path
         defer {
             service.stop()
             try? FileManager.default.removeItem(at: fixture)
@@ -82,7 +87,18 @@ struct PlanLoopRuntimeServiceTests {
         let childEnvironment = try String(contentsOf: environmentReadback, encoding: .utf8)
             .split(whereSeparator: \.isNewline)
             .map(String.init)
-        #expect(childEnvironment == [codexHome, codexHome, "unset"])
+        let codexHomeURL = try #require(workspaceRoot.codexHomeURL)
+        let codexHomePath = try #require(BundleRuntimeLocator.canonicalFilesystemPath(codexHomeURL.path))
+        let entrypointPath = try #require(BundleRuntimeLocator.canonicalFilesystemPath(companion.appendingPathComponent("companionProcess.js").path))
+        let runtimePath = try #require(BundleRuntimeLocator.canonicalFilesystemPath(runtime.path))
+        #expect(childEnvironment == [codexHomePath, codexHomePath, "unset", entrypointPath, runtimePath])
+
+        service.stop()
+        let entrypoint = companion.appendingPathComponent("companionProcess.js")
+        let alternateEntrypoint = runtime.appendingPathComponent("alternate-entrypoint.js")
+        try FileManager.default.moveItem(at: entrypoint, to: alternateEntrypoint)
+        try FileManager.default.createSymbolicLink(at: entrypoint, withDestinationURL: alternateEntrypoint)
+        #expect(!service.startCompanion())
     }
 
     @Test

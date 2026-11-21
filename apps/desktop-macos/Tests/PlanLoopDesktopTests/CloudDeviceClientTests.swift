@@ -2991,9 +2991,12 @@ struct CloudDeviceClientTests {
         #expect(RepositoryBindingURLProtocol.lastRequest?.value(forHTTPHeaderField: "Authorization") == "Bearer access-token")
     }
 
-    @Test
-    func repositoryBindingRejectsStaleAuthorityRevision() async throws {
-        RepositoryBindingURLProtocol.reset(statusCode: 201, workspaceId: "00000000-0000-0000-0000-000000000003", authorityRevision: 9)
+    @Test(arguments: [("DEVICE_DECLARED_REPOSITORY", 9), ("REPOSITORY_BINDING", 8)])
+    func repositoryBindingRejectsWrongKindOrAuthorityRevision(authorityKind: String, returnedRevision: Int) async throws {
+        RepositoryBindingURLProtocol.reset(
+            statusCode: 201, workspaceId: "00000000-0000-0000-0000-000000000003",
+            authorityRevision: returnedRevision, authorityKind: authorityKind,
+        )
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [RepositoryBindingURLProtocol.self]
         let client = CloudDeviceClient(baseURL: URL(string: "https://cloud.example")!, session: URLSession(configuration: configuration), identity: AsyncCloudIdentity())
@@ -3010,7 +3013,7 @@ struct CloudDeviceClientTests {
         )
         do {
             _ = try await client.bindDeclaredRepository(accessToken: "access-token", input: input)
-            Issue.record("repository binding unexpectedly accepted a stale authority revision")
+            Issue.record("repository binding accepted a mismatched authority")
         } catch let error as CloudDeviceClientError {
             guard case .invalidResponse = error else {
                 Issue.record("unexpected repository binding error: \(error.localizedDescription)")
@@ -3409,17 +3412,19 @@ private final class RepositoryBindingURLProtocol: URLProtocol {
     nonisolated(unsafe) private static var storedStatusCode = 201
     nonisolated(unsafe) private static var storedWorkspaceId = "00000000-0000-0000-0000-000000000003"
     nonisolated(unsafe) private static var storedAuthorityRevision = 8
+    nonisolated(unsafe) private static var storedAuthorityKind = "DEVICE_DECLARED_REPOSITORY"
     nonisolated(unsafe) private static var storedRequestCount = 0
     nonisolated(unsafe) private static var storedLastRequest: URLRequest?
 
     static var requestCount: Int { lock.lock(); defer { lock.unlock() }; return storedRequestCount }
     static var lastRequest: URLRequest? { lock.lock(); defer { lock.unlock() }; return storedLastRequest }
 
-    static func reset(statusCode: Int, workspaceId: String, authorityRevision: Int) {
+    static func reset(statusCode: Int, workspaceId: String, authorityRevision: Int, authorityKind: String = "DEVICE_DECLARED_REPOSITORY") {
         lock.lock()
         storedStatusCode = statusCode
         storedWorkspaceId = workspaceId
         storedAuthorityRevision = authorityRevision
+        storedAuthorityKind = authorityKind
         storedRequestCount = 0
         storedLastRequest = nil
         lock.unlock()
@@ -3435,12 +3440,13 @@ private final class RepositoryBindingURLProtocol: URLProtocol {
         let statusCode = Self.storedStatusCode
         let workspaceId = Self.storedWorkspaceId
         let authorityRevision = Self.storedAuthorityRevision
+        let authorityKind = Self.storedAuthorityKind
         Self.lock.unlock()
         guard let url = request.url, let response = HTTPURLResponse(url: url, statusCode: statusCode, httpVersion: nil, headerFields: ["Content-Type": "application/json"]) else {
             client?.urlProtocol(self, didFailWithError: CloudDeviceClientError.invalidResponse)
             return
         }
-        let payload = Data("{\"authorityVersion\":1,\"authorityKind\":\"REPOSITORY_BINDING\",\"bindingId\":\"00000000-0000-4000-8000-000000000010\",\"workspaceId\":\"\(workspaceId)\",\"membershipId\":\"00000000-0000-0000-0000-000000000004\",\"deviceId\":\"00000000-0000-0000-0000-000000000001\",\"repositoryId\":\"00000000-0000-4000-8000-000000000006\",\"canonicalAlias\":\"planloop\",\"locationRevision\":3,\"registryRevision\":7,\"authorityRevision\":\(authorityRevision),\"issuedAt\":\"2026-09-05T00:00:00.000Z\",\"expiresAt\":\"2099-09-05T00:05:00.000Z\"}".utf8)
+        let payload = Data("{\"authorityVersion\":1,\"authorityKind\":\"\(authorityKind)\",\"bindingId\":\"00000000-0000-4000-8000-000000000010\",\"workspaceId\":\"\(workspaceId)\",\"membershipId\":\"00000000-0000-0000-0000-000000000004\",\"deviceId\":\"00000000-0000-0000-0000-000000000001\",\"repositoryId\":\"00000000-0000-4000-8000-000000000006\",\"canonicalAlias\":\"planloop\",\"locationRevision\":3,\"registryRevision\":7,\"authorityRevision\":\(authorityRevision),\"issuedAt\":\"2026-09-05T00:00:00.000Z\",\"expiresAt\":\"2099-09-05T00:05:00.000Z\"}".utf8)
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: payload)
         client?.urlProtocolDidFinishLoading(self)
