@@ -3,6 +3,7 @@ import type { PrismaClient } from "@prisma/client";
 import { CloudDomainError } from "./errors.js";
 import {
   isManagedTransportBootstrapHostname,
+  isManagedTransportBootstrapToken,
   MANAGED_TRANSPORT_PROVIDER_TOKEN_LIFETIME_SEMANTICS,
   type ManagedTransportBootstrapBinding,
   type ManagedTransportBootstrapProvider,
@@ -15,7 +16,6 @@ const CLOUDFLARE_PROVIDER_BINDING_RESOURCE = "MANAGED_TRANSPORT_PROVIDER_BINDING
 const CLOUDFLARE_PROVIDER_TYPE = "cloudflare" as const;
 const MAX_ENDPOINT_IDENTITY_LENGTH = 512;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const OPAQUE_TOKEN = /^[A-Za-z0-9_-]{32,512}$/;
 
 export type CloudflareManagedTransportBindingState = "PROVISIONING" | "ACTIVE" | "RETIRED";
 
@@ -304,7 +304,7 @@ export class CloudflareApiClient implements CloudflareTunnelApi {
   async getTunnelToken(tunnelId: string): Promise<string> {
     if (!UUID.test(tunnelId)) throw providerError("CLOUDFLARE_PROVIDER_BINDING_INVALID", "tunnel id is invalid");
     const token = await this.request<unknown>("GET", this.accountPath(`/cfd_tunnel/${encodeURIComponent(tunnelId)}/token`));
-    if (typeof token !== "string" || !OPAQUE_TOKEN.test(token)) throw providerError("CLOUDFLARE_RESPONSE_INVALID", "Cloudflare returned an invalid tunnel token");
+    if (!isManagedTransportBootstrapToken(token)) throw providerError("CLOUDFLARE_RESPONSE_INVALID", "Cloudflare returned an invalid tunnel token");
     return token;
   }
 
@@ -564,7 +564,7 @@ export class CloudflareManagedTransportBootstrapProvider implements ManagedTrans
     const binding = await this.bindingStore.find(input);
     if (!binding || binding.state !== "ACTIVE") throw providerError("CLOUDFLARE_PROVIDER_BINDING_NOT_FOUND", "active Cloudflare provider binding is required");
     const token = await this.api.rotateTunnelToken(binding.tunnelId);
-    if (!OPAQUE_TOKEN.test(token)) throw providerError("CLOUDFLARE_RESPONSE_INVALID", "Cloudflare returned an invalid rotated token");
+    if (!isManagedTransportBootstrapToken(token)) throw providerError("CLOUDFLARE_RESPONSE_INVALID", "Cloudflare returned an invalid rotated token");
     return { tunnelId: binding.tunnelId, publicHostname: binding.publicHostname, token, providerTokenLifetime: MANAGED_TRANSPORT_PROVIDER_TOKEN_LIFETIME_SEMANTICS, reason };
   }
 

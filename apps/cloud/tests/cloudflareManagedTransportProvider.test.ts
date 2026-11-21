@@ -279,6 +279,7 @@ describe("Cloudflare managed transport provider", () => {
     const connectorId = "00000000-0000-4000-8000-000000000478";
     const tunnelName = deriveCloudflareManagedTransportRoute(bindingA, "mcp.example.test").tunnelName;
     const requests: Array<{ url: string; method: string; body: string | undefined; authorization: string | null }> = [];
+    const tunnelToken = Buffer.alloc(34, 0xfb).toString("base64");
     const fetchImpl = vi.fn(async (input: string | URL, init?: RequestInit) => {
       const url = String(input);
       const method = init?.method ?? "GET";
@@ -291,7 +292,7 @@ describe("Cloudflare managed transport provider", () => {
       if (method === "PATCH" && url.endsWith(`/cfd_tunnel/${tunnelId}`)) return apiResponse({ id: tunnelId, config_src: "cloudflare", status: "healthy" });
       if (method === "PUT" && url.endsWith(`/cfd_tunnel/${tunnelId}/configurations`)) return apiResponse({});
       if (method === "GET" && url.endsWith(`/cfd_tunnel/${tunnelId}/configurations`)) return apiResponse({ tunnel_id: tunnelId, config: { ingress: [{ hostname: "pl-test.mcp.example.test", service: "http://127.0.0.1:8888" }, { service: "http_status:404" }] } });
-      if (method === "GET" && url.endsWith(`/cfd_tunnel/${tunnelId}/token`)) return apiResponse("f".repeat(48));
+      if (method === "GET" && url.endsWith(`/cfd_tunnel/${tunnelId}/token`)) return apiResponse(tunnelToken);
       if (method === "GET" && url.includes("/dns_records?")) return apiResponse([]);
       if (method === "POST" && url.endsWith("/dns_records")) return apiResponse({ id: "dns-1", type: "CNAME", name: "pl-test.mcp.example.test", content: `${tunnelId}.cfargotunnel.com`, proxied: true });
       if (method === "PUT" && url.endsWith("/dns_records/dns-1")) return apiResponse({ id: "dns-1", type: "CNAME", name: "pl-test.mcp.example.test", content: `${tunnelId}.cfargotunnel.com`, proxied: true });
@@ -306,7 +307,7 @@ describe("Cloudflare managed transport provider", () => {
     await client.getTunnel(tunnel.id);
     await expect(client.getTunnelConfiguration(tunnel.id)).resolves.toMatchObject({ ingress: [{ hostname: "pl-test.mcp.example.test" }, { service: "http_status:404" }] });
     await client.updateTunnelConfiguration(tunnel.id, { ingress: [{ hostname: "pl-test.mcp.example.test", service: "http://127.0.0.1:8888" }] });
-    await client.getTunnelToken(tunnel.id);
+    await expect(client.getTunnelToken(tunnel.id)).resolves.toBe(tunnelToken);
     await client.listDnsRecords("pl-test.mcp.example.test");
     await client.createDnsCnameRecord({ hostname: "pl-test.mcp.example.test", target: `${tunnel.id}.cfargotunnel.com`, proxied: true });
     await client.updateDnsCnameRecord("dns-1", { hostname: "pl-test.mcp.example.test", target: `${tunnel.id}.cfargotunnel.com`, proxied: true });
@@ -314,7 +315,7 @@ describe("Cloudflare managed transport provider", () => {
     await client.getConnector(tunnel.id, connectorId);
     await client.deleteConnections(tunnel.id, connectorId);
     const rotatedToken = await client.rotateTunnelToken(tunnel.id);
-    expect(rotatedToken).toBe("f".repeat(48));
+    expect(rotatedToken).toBe(tunnelToken);
     expect(requests.map(request => `${request.method} ${new URL(request.url).pathname}`)).toEqual([
       "GET /accounts/account-1/cfd_tunnel",
       "POST /accounts/account-1/cfd_tunnel",

@@ -67,6 +67,35 @@ struct DesktopStoreTests {
     }
 
     @Test
+    func showsConfiguredRepositoryAtStartupAndUsesItsPhysicalPathForFreshAdmission() throws {
+        let repository = try makeRepository(
+            remote: "https://github.com/SaiHoninbo/PlanLoop.git",
+            in: URL(fileURLWithPath: "/private/tmp", isDirectory: true),
+        )
+        let configurationURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopDesktopStartup-\(UUID().uuidString).json")
+        defer {
+            try? FileManager.default.removeItem(at: repository)
+            try? FileManager.default.removeItem(at: configurationURL)
+        }
+        var configuration = DesktopConfiguration.cleanInstallBootstrap()
+        configuration.roots = [RepoRoot(alias: "planloop", path: repository.path)]
+        try JSONEncoder().encode(configuration).write(to: configurationURL)
+
+        let store = DesktopStore(configurationURL: configurationURL)
+
+        #expect(store.engineeringWorkStatus.repository.status == .partial)
+        #expect(store.engineeringWorkStatus.branch.status == .notProven)
+        #expect(store.engineeringWorkStatus.worktree.value == repository.path)
+        #expect(!store.engineeringWorkStatus.executionAuthority)
+
+        let observation = try store.currentFreshExecutionAdmissionObservation()
+        #expect(observation.root.path == repository.path)
+        #expect(observation.currentBranch == "main")
+        #expect(observation.status == .fresh)
+    }
+
+    @Test
     func inheritedStatusDigestIsRawByteStableAcrossCleanDirtyAndUnicodeStates() throws {
         let repository = try makeRepository(remote: "https://github.com/SaiHoninbo/PlanLoop.git")
         defer { try? FileManager.default.removeItem(at: repository) }
@@ -340,8 +369,8 @@ struct DesktopStoreTests {
         }
     }
 
-    private func makeRepository(remote: String?) throws -> URL {
-        let repository = FileManager.default.temporaryDirectory
+    private func makeRepository(remote: String?, in parent: URL = FileManager.default.temporaryDirectory) throws -> URL {
+        let repository = parent
             .appendingPathComponent("PlanLoopDesktopStore-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: repository, withIntermediateDirectories: true)
         try runGit(["init", "-b", "main", repository.path], in: repository.deletingLastPathComponent())
