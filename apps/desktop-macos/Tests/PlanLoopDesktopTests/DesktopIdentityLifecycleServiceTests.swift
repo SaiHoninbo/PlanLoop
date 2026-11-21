@@ -3917,6 +3917,20 @@ struct DesktopIdentityLifecycleServiceTests {
             goalRepoBindingId: adopted.goalRepoBindingId,
         )
         service.stop()
+        let priorIssueCount = cloud.readonlyCapabilityIssueCount
+        cloud.readonlyCapabilityIssueFailures = [priorIssueCount + 1]
+        cloud.readonlyCapabilityIssueError = .rejectedWithCode(409, "FRESH_PROVIDER_ACTIVE_READBACK_REQUIRED")
+        cloud.renewedAttestation = adopted.attestation.attestation
+        service.readBoundProviderGoal = { goalId, providerGoalId in
+            #expect(goalId == adopted.goalId)
+            #expect(providerGoalId == adopted.providerGoalId)
+            return DesktopCodexGoalReadback(
+                providerGoalId: providerGoalId, providerThreadId: adopted.providerThreadId,
+                objective: originalProof.providerObjective, observedState: "ACTIVE",
+                observedAt: ISO8601DateFormatter().string(from: Date()),
+                providerEvidenceDigest: String(repeating: "f", count: 64),
+            )
+        }
         service.start(configuration: Self.configuration(roots: [root]))
         try await waitUntil { service.snapshot.state == .active }
         #expect(service.currentAuthority?.goalId == adopted.goalId)
@@ -3924,6 +3938,9 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(service.currentAuthority?.goalRepoBindingId == adopted.goalRepoBindingId)
         #expect(service.approvedFirstWorkGoalID == nil)
         #expect(cloud.adoptionInputs.count == 2)
+        #expect(cloud.renewalCount == 1)
+        #expect(cloud.readonlyCapabilityIssueCount == priorIssueCount + 2)
+        #expect(service.currentReadonlyCapabilityGrant()?.sessionId == current.sessionId)
     }
 
     @Test
@@ -5162,6 +5179,7 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
     var readonlyCapabilityExpiryOffsets: [TimeInterval] = []
     var readonlyCapabilityTokenOverrides: [String] = []
     var readonlyCapabilityIssueFailures: Set<Int> = []
+    var readonlyCapabilityIssueError: CloudDeviceClientError = .invalidResponse
     var readonlyCapabilityIssueDelaysNanoseconds: [Int: UInt64] = [:]
     var readonlyCapabilityIssueCompletedCount = 0
     var engineeringWorkStatusReadback: EngineeringWorkStatusCloudReadback?
@@ -5226,7 +5244,7 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
     ) async throws -> DesktopReadonlyCapabilityGrant {
         readonlyCapabilityIssueCount += 1
         if readonlyCapabilityIssueFailures.contains(readonlyCapabilityIssueCount) {
-            throw CloudDeviceClientError.invalidResponse
+            throw readonlyCapabilityIssueError
         }
         if let delay = readonlyCapabilityIssueDelaysNanoseconds[readonlyCapabilityIssueCount] {
             try await Task.sleep(nanoseconds: delay)
@@ -5697,9 +5715,23 @@ private final class MockLifecycleCandidateVerifierCloud: MockLifecycleCloud, Des
     }
 }
 
-private final class MockLifecycleCloudWithProviderAdoption: MockLifecycleCloud, DesktopProviderGoalAdoptionCloudAPI, @unchecked Sendable {
+private final class MockLifecycleCloudWithProviderAdoption: MockLifecycleCloud, DesktopProviderGoalAdoptionCloudAPI, DesktopProviderGoalAttestationCloudAPI, @unchecked Sendable {
     var adoptionError: Error?
     var adoptionInputs: [InitialProviderGoalAdoptionInput] = []
+    var renewedAttestation: ProviderGoalBindingAttestationWire?
+    var renewalCount = 0
+
+    func attestBoundProviderGoal(accessToken: String, workspaceId: String, sessionId: String, deviceId: String,
+                                 readback: DesktopCodexGoalReadback) async throws -> ProviderGoalBindingAttestationWire {
+        renewalCount += 1
+        let attestation = try #require(renewedAttestation)
+        #expect(attestation.workspaceId == workspaceId)
+        #expect(attestation.sessionId == sessionId)
+        #expect(attestation.deviceId == deviceId)
+        #expect(readback.matchesActiveProviderGoal(attestation.providerGoalId))
+        #expect(readback.providerThreadId == attestation.providerThreadId)
+        return attestation
+    }
 
     func adoptInitialProviderGoal(accessToken: String, input: InitialProviderGoalAdoptionInput) async throws -> ProviderGoalAdoptionResponse {
         adoptionInputs.append(input)

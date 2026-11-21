@@ -14,6 +14,10 @@ interface CodexGoalMetadata {
   objective: string;
 }
 
+interface ObservedCodexGoal extends CodexGoalMetadata {
+  status: "paused" | "active";
+}
+
 function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("CODEX_GOAL_READBACK_INVALID");
   return value as Record<string, unknown>;
@@ -54,19 +58,23 @@ async function readUnstartedGoal(
   codexHome: string,
   workspaceRoot: string,
   threadId: string,
-  objective: string,
-): Promise<CodexGoalMetadata & { status: "paused" | "active" }> {
+  expectedObjective?: string,
+  expectedWorkspace?: string,
+): Promise<ObservedCodexGoal> {
   const { goal: returned } = await server.request("thread/goal/get", { threadId });
   const goal = object(returned);
   const status = goal.status;
-  if (goal.threadId !== threadId || goal.objective !== objective || (status !== "paused" && status !== "active")
+  const objective = objectiveText(goal.objective);
+  if (goal.threadId !== threadId || (expectedObjective !== undefined && objective !== expectedObjective)
+    || (status !== "paused" && status !== "active")
     || goal.tokensUsed !== 0 || goal.timeUsedSeconds !== 0) throw new Error("CODEX_GOAL_READBACK_MISMATCH");
   const thread = object((await server.request("thread/read", { threadId, includeTurns: true })).thread);
   if (thread.id !== threadId || !Array.isArray(thread.turns) || thread.turns.length !== 0) {
     throw new Error("CODEX_GOAL_EXECUTION_ALREADY_OBSERVED");
   }
   const workspace = await privateDirectory(typeof thread.cwd === "string" ? thread.cwd : undefined);
-  if (dirname(workspace) !== workspaceRoot || !basename(workspace).startsWith(METADATA_WORKSPACE_PREFIX)) {
+  if (dirname(workspace) !== workspaceRoot || !basename(workspace).startsWith(METADATA_WORKSPACE_PREFIX)
+    || (expectedWorkspace !== undefined && workspace !== expectedWorkspace)) {
     throw new Error("CODEX_GOAL_METADATA_WORKSPACE_MISMATCH");
   }
   // 0.157.1's public App Server readback does not include the Goal ID.
@@ -95,6 +103,19 @@ async function readUnstartedGoal(
   }
 }
 
+async function findMetadataThread(server: CodexAppServerTransport, workspace: string): Promise<string> {
+  // The bundled app-server records its current sessions as "vscode".
+  const existing = await server.request("thread/list", {
+    cwd: workspace, limit: 2, sourceKinds: ["vscode", "appServer"], useStateDbOnly: true,
+  });
+  if (!Array.isArray(existing.data) || existing.data.length !== 1 || existing.nextCursor != null) {
+    throw new Error("CODEX_GOAL_METADATA_THREAD_NOT_UNIQUE");
+  }
+  const thread = object(existing.data[0]);
+  if (thread.cwd !== workspace) throw new Error("CODEX_GOAL_METADATA_WORKSPACE_MISMATCH");
+  return uuid(thread.id);
+}
+
 async function prepareCodexGoalForAdoption(
   objective: string,
   codexHomePath: string,
@@ -106,17 +127,10 @@ async function prepareCodexGoalForAdoption(
   try {
     if (!workspace.created) {
       await requireUnloaded(server);
-      // The bundled app-server records its current sessions as "vscode".
-      const existing = await server.request("thread/list", {
-        cwd: workspace.path, limit: 2, sourceKinds: ["vscode", "appServer"], useStateDbOnly: true,
-      });
-      if (!Array.isArray(existing.data) || existing.data.length !== 1 || existing.nextCursor != null) {
-        throw new Error("CODEX_GOAL_METADATA_THREAD_NOT_UNIQUE");
-      }
-      const thread = object(existing.data[0]);
-      if (thread.cwd !== workspace.path) throw new Error("CODEX_GOAL_METADATA_WORKSPACE_MISMATCH");
-      const threadId = uuid(thread.id);
-      const { status: _status, ...observed } = await readUnstartedGoal(server, codexHomePath, dirname(workspace.path), threadId, objective);
+      const threadId = await findMetadataThread(server, workspace.path);
+      const { status: _status, ...observed } = await readUnstartedGoal(
+        server, codexHomePath, dirname(workspace.path), threadId, objective, workspace.path,
+      );
       return observed;
     }
     const { thread } = await server.request("thread/start", {
@@ -124,12 +138,18 @@ async function prepareCodexGoalForAdoption(
     });
     const threadId = uuid(object(thread).id);
     await server.request("thread/goal/set", { threadId, objective, status: "paused" });
-    const observed = await readUnstartedGoal(server, codexHomePath, dirname(workspace.path), threadId, objective);
+    const observed = await readUnstartedGoal(server, codexHomePath, dirname(workspace.path), threadId, objective, workspace.path);
     if (observed.status !== "paused") throw new Error("CODEX_GOAL_PAUSE_NOT_PROVEN");
     return { providerGoalId: observed.providerGoalId, providerThreadId: threadId, objective };
   } finally {
     await server.shutdown();
   }
+}
+
+function activeGoalReadback({ status, ...metadata }: ObservedCodexGoal): ProviderGoalReadback {
+  if (status !== "active") throw new Error("CODEX_PROVIDER_GOAL_NOT_ACTIVE");
+  const result = { ...metadata, observedState: "ACTIVE" as const, observedAt: new Date().toISOString() };
+  return { ...result, providerEvidenceDigest: digestProviderGoalReadback(result) };
 }
 
 async function goalMetadataWorkspace(workspaceRoot: string, cloudGoalId: unknown) {
@@ -166,15 +186,39 @@ async function observeCodexGoalForAdoption(
     const current = await readUnstartedGoal(server, codexHomePath, workspaceRoot, providerThreadId, objective);
     await requireUnloaded(server);
     if (current.status !== "active" || current.providerGoalId !== providerGoalId) throw new Error("CODEX_GOAL_ACTIVATION_NOT_PROVEN");
-    const result = { providerGoalId, providerThreadId, objective, observedState: "ACTIVE" as const, observedAt: new Date().toISOString() };
-    return { ...result, providerEvidenceDigest: digestProviderGoalReadback(result) };
+    return activeGoalReadback(current);
+  } finally {
+    await server.shutdown();
+  }
+}
+
+async function readActiveCodexGoal(
+  cloudGoalId: string,
+  providerGoalId: string,
+  codexHomePath: string,
+  workspaceRoot: string,
+  newServer: (cwd: string) => CodexAppServerProcess,
+): Promise<ProviderGoalReadback> {
+  // Renewal must observe the existing metadata without creating a workspace,
+  // starting a thread, or changing a paused Goal.
+  const workspace = await privateDirectory(join(workspaceRoot, METADATA_WORKSPACE_PREFIX + cloudGoalId));
+  const server = newServer(workspace);
+  await server.start(async () => { await server.readLocalExecutorProcessIdentity(); });
+  try {
+    await requireUnloaded(server);
+    const threadId = await findMetadataThread(server, workspace);
+    const current = await readUnstartedGoal(server, codexHomePath, workspaceRoot, threadId, undefined, workspace);
+    if (current.providerGoalId !== providerGoalId) throw new Error("CODEX_GOAL_IDENTITY_MISMATCH");
+    return activeGoalReadback(current);
   } finally {
     await server.shutdown();
   }
 }
 
 /** One-shot Companion command. It accepts only local Goal metadata over stdin. */
-export async function runCodexGoalAdoptionCommand(mode: "--prepare-provider-goal" | "--observe-provider-goal"): Promise<void> {
+export async function runCodexGoalAdoptionCommand(
+  mode: "--prepare-provider-goal" | "--observe-provider-goal" | "--read-active-provider-goal",
+): Promise<void> {
   const codexHomePath = await privateDirectory(process.env.CODEX_HOME);
   const workspaceRoot = await privateDirectory(process.env.PLANLOOP_ISOLATED_WORKSPACE_ROOT);
   const runtimeDirectory = process.env.PLANLOOP_RUNTIME_DIRECTORY;
@@ -188,18 +232,31 @@ export async function runCodexGoalAdoptionCommand(mode: "--prepare-provider-goal
     chunks.push(chunk);
   }
   const input = object(JSON.parse(Buffer.concat(chunks).toString("utf8")));
-  const objective = objectiveText(input.objective);
-  const expectedKeys = mode === "--prepare-provider-goal"
-    ? ("cloudGoalId" in input ? ["cloudGoalId", "objective"] : ["objective"])
-    : ["objective", "providerGoalId", "providerThreadId"];
-  if (Object.keys(input).sort().join(",") !== expectedKeys.join(",")) throw new Error("CODEX_GOAL_REQUEST_INVALID");
   const newServer = (directory: string) => new CodexAppServerProcess({
     binaryPath, cwd: directory, env: managedCodexAppServerEnvironment(codexHomePath),
   });
-  const result = mode === "--prepare-provider-goal"
-    ? await prepareCodexGoalForAdoption(objective, codexHomePath, await goalMetadataWorkspace(workspaceRoot, input.cloudGoalId), newServer)
-    : await observeCodexGoalForAdoption({
-      objective, providerGoalId: uuid(input.providerGoalId), providerThreadId: uuid(input.providerThreadId),
-    }, codexHomePath, workspaceRoot, newServer);
+  const keys = Object.keys(input).sort().join(",");
+  let result: CodexGoalMetadata | ProviderGoalReadback;
+  switch (mode) {
+    case "--prepare-provider-goal": {
+      if (keys !== "cloudGoalId,objective" && keys !== "objective") throw new Error("CODEX_GOAL_REQUEST_INVALID");
+      const objective = objectiveText(input.objective);
+      const workspace = await goalMetadataWorkspace(workspaceRoot, input.cloudGoalId);
+      result = await prepareCodexGoalForAdoption(objective, codexHomePath, workspace, newServer);
+      break;
+    }
+    case "--observe-provider-goal":
+      if (keys !== "objective,providerGoalId,providerThreadId") throw new Error("CODEX_GOAL_REQUEST_INVALID");
+      result = await observeCodexGoalForAdoption({
+        objective: objectiveText(input.objective), providerGoalId: uuid(input.providerGoalId), providerThreadId: uuid(input.providerThreadId),
+      }, codexHomePath, workspaceRoot, newServer);
+      break;
+    case "--read-active-provider-goal":
+      if (keys !== "cloudGoalId,providerGoalId") throw new Error("CODEX_GOAL_REQUEST_INVALID");
+      result = await readActiveCodexGoal(
+        uuid(input.cloudGoalId), uuid(input.providerGoalId), codexHomePath, workspaceRoot, newServer,
+      );
+      break;
+  }
   process.stdout.write(`${JSON.stringify(result)}\n`);
 }

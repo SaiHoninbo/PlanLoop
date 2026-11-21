@@ -93,6 +93,16 @@ protocol DesktopProviderGoalAdoptionCloudAPI: Sendable {
     ) async throws -> ProviderGoalAdoptionResponse
 }
 
+protocol DesktopProviderGoalAttestationCloudAPI: Sendable {
+    func attestBoundProviderGoal(
+        accessToken: String,
+        workspaceId: String,
+        sessionId: String,
+        deviceId: String,
+        readback: DesktopCodexGoalReadback,
+    ) async throws -> ProviderGoalBindingAttestationWire
+}
+
 /// Optional, explicit transport for zero-to-one Genesis admission. Keeping it
 /// separate from the baseline lifecycle prevents ordinary startup/login from
 /// ever creating a Goal as a side effect.
@@ -234,6 +244,7 @@ extension CloudDeviceClient: DesktopIdentityCloudAPI {}
 extension CloudDeviceClient: DesktopManagedTransportBootstrapCloudAPI {}
 extension CloudDeviceClient: DesktopDeviceRegistrationReadbackCloudAPI {}
 extension CloudDeviceClient: DesktopProviderGoalAdoptionCloudAPI {}
+extension CloudDeviceClient: DesktopProviderGoalAttestationCloudAPI {}
 extension CloudDeviceClient: DesktopGenesisAdmissionCloudAPI {}
 extension CloudDeviceClient: DesktopRepositoryBindingCloudAPI {}
 extension CloudDeviceClient: DesktopLeaseCloudAPI {}
@@ -553,6 +564,9 @@ final class DesktopIdentityLifecycleService: ObservableObject {
     /// becomes available. The credential and capability token stay in this
     /// lifecycle service; consumers may only retry their existing startup seam.
     var onReadonlyCapabilityGrantAvailable: (() -> Void)?
+    /// Reads the already-bound provider Goal from the managed local runtime.
+    /// Renewal cannot prepare a new Goal or activate a paused one.
+    var readBoundProviderGoal: ((String, String) async throws -> DesktopCodexGoalReadback)?
     /// Fires only after the active device's Cloud heartbeat is confirmed. The
     /// product owner may use this existing lifecycle cadence for bounded work
     /// discovery; this callback does not grant execution authority.
@@ -4341,12 +4355,24 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             return
         }
 
-        do {
-            let grant = try await issuer.issueReadonlyCapability(
+        func issueGrant() async throws -> DesktopReadonlyCapabilityGrant {
+            try await issuer.issueReadonlyCapability(
                 accessToken: credential.tokens.accessToken,
                 sessionId: authority.sessionId,
                 ttlSeconds: nil,
             )
+        }
+
+        do {
+            let grant: DesktopReadonlyCapabilityGrant
+            do {
+                grant = try await issueGrant()
+            } catch let error as CloudDeviceClientError where error.cloudErrorCode == "FRESH_PROVIDER_ACTIVE_READBACK_REQUIRED" {
+                try await renewBoundProviderAttestation(authority: authority, accessToken: accessToken)
+                try Task.checkCancellation()
+                guard activeAuthority == authority, activeCredential?.tokens.accessToken == accessToken else { return }
+                grant = try await issueGrant()
+            }
             let stillCurrentCredential = activeCredential?.tokens.accessToken == credential.tokens.accessToken
             guard activeAuthority == authority,
                   stillCurrentCredential,
@@ -4368,6 +4394,32 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             // Capability issuance is a sibling product plane. Cloud identity
             // remains active, while owner-capability callbacks stay closed.
             trace("readonlyCapability.unavailable", detail: "errorType=\(String(reflecting: type(of: error)))")
+        }
+    }
+
+    private func renewBoundProviderAttestation(authority: DesktopIdentityAuthority, accessToken: String) async throws {
+        guard let goalId = authority.goalId, UUID(uuidString: goalId) != nil,
+              let providerGoalId = authority.activeGoalRef, UUID(uuidString: providerGoalId) != nil,
+              let projectRef = authority.projectRef, projectRef != providerGoalId,
+              let bindingId = authority.goalRepoBindingId, let versionId = authority.goalVersionId,
+              let repositoryId = authority.repositoryId, let readBoundProviderGoal,
+              let cloud = activeCloud as? any DesktopProviderGoalAttestationCloudAPI else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+        let readback = try await readBoundProviderGoal(goalId, providerGoalId)
+        try Task.checkCancellation()
+        guard activeAuthority == authority, activeCredential?.tokens.accessToken == accessToken,
+              activeCredential?.isReusable() == true, readback.matchesActiveProviderGoal(providerGoalId) else {
+            throw DesktopIdentityLifecycleError.responseBindingMismatch
+        }
+        let attestation = try await cloud.attestBoundProviderGoal(
+            accessToken: accessToken, workspaceId: authority.workspaceId, sessionId: authority.sessionId,
+            deviceId: authority.deviceId, readback: readback,
+        )
+        guard attestation.organizationId == authority.organizationId, attestation.membershipId == authority.membershipId,
+              attestation.goalId == goalId, attestation.goalRepoBindingId == bindingId, attestation.goalVersionId == versionId,
+              attestation.repositoryId == repositoryId, attestation.authorityRevision == authority.authorityRevision else {
+            throw DesktopIdentityLifecycleError.responseBindingMismatch
         }
     }
 

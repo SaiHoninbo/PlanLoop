@@ -377,6 +377,14 @@ final class PlanLoopRuntimeService: ObservableObject {
         return readback
     }
 
+    func readActiveCodexGoal(cloudGoalId: String, providerGoalId: String) async throws -> DesktopCodexGoalReadback {
+        let readback: DesktopCodexGoalReadback = try await runCodexGoalCommand(
+            "--read-active-provider-goal", input: ["cloudGoalId": cloudGoalId, "providerGoalId": providerGoalId],
+        )
+        guard readback.matchesActiveProviderGoal(providerGoalId) else { throw DesktopCodexGoalAdoptionError.invalidReadback }
+        return readback
+    }
+
     private func runCodexGoalCommand<Input: Encodable, Result: Decodable & Sendable>(
         _ mode: String,
         input: Input,

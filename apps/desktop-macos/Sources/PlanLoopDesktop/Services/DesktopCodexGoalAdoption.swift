@@ -20,6 +20,14 @@ struct DesktopCodexGoalReadback: Decodable, Equatable, Sendable {
     let observedAt: String
     let providerEvidenceDigest: String
 
+    func matchesActiveProviderGoal(_ expectedGoalId: String) -> Bool {
+        guard let goal = UUID(uuidString: providerGoalId),
+              let thread = UUID(uuidString: providerThreadId) else { return false }
+        return providerGoalId == expectedGoalId && goal != thread && observedState == "ACTIVE" &&
+            !objective.isEmpty && objective.utf16.count <= 4_096 &&
+            providerEvidenceDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil
+    }
+
     func matches(_ prepared: PreparedDesktopCodexGoal) -> Bool {
         providerGoalId == prepared.providerGoalId && providerThreadId == prepared.providerThreadId &&
         objective == prepared.objective && observedState == "ACTIVE" &&

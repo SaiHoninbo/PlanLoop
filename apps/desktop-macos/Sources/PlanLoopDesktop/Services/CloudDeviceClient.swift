@@ -1687,6 +1687,7 @@ private enum CloudRequestOperation {
     case candidateIntegrityEvidence
     case repositoryBinding
     case providerGoalAdoption
+    case providerGoalAttestation
     case genesisAdmission
     case engineeringWorkStatus
     case freshSessionWorkContextDiscovery
@@ -1727,6 +1728,7 @@ private enum CloudRequestOperation {
         case .candidateIntegrityEvidence: return "candidateIntegrityEvidence"
         case .repositoryBinding: return "repositoryBinding"
         case .providerGoalAdoption: return "providerGoalAdoption"
+        case .providerGoalAttestation: return "providerGoalAttestation"
         case .genesisAdmission: return "genesisAdmission"
         case .engineeringWorkStatus: return "engineeringWorkStatus"
         case .freshSessionWorkContextDiscovery: return "freshSessionWorkContextDiscovery"
@@ -1769,6 +1771,7 @@ private enum CloudRequestOperation {
         case .candidateIntegrityEvidence: return "/v1/goals/:goalId/candidate-integrity-evidence"
         case .repositoryBinding: return "/v1/repositories/bind"
         case .providerGoalAdoption: return "/v1/provider-goals/adoption"
+        case .providerGoalAttestation: return "/v1/provider-goal-binding-attestations"
         case .genesisAdmission: return "/v1/genesis"
         case .engineeringWorkStatus: return "/v1/engineering-work-status"
         case .freshSessionWorkContextDiscovery: return "/v1/fresh-session-work-context"
@@ -3775,32 +3778,14 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
             observedAt: input.providerObservedAt,
             providerEvidenceDigest: input.providerEvidenceDigest,
         )
-        let unsignedAttestation = ProviderGoalBindingAttestationRequestBody(
-            attestationRequestVersion: 1,
+        let attestation = try signedProviderGoalAttestation(
             workspaceId: input.workspaceId,
             sessionId: input.sessionId,
             deviceId: input.deviceId,
             requestId: input.attestationRequestId,
             issuedAt: input.attestationIssuedAt,
             nonce: input.attestationNonce,
-            httpMethod: "POST",
-            requestPath: "/v1/provider-goal-binding-attestations",
             providerReadback: providerReadback,
-            deviceKeySignature: nil,
-        )
-        let signature = try identity.sign(providerGoalBindingAttestationCanonicalBytes(unsignedAttestation))
-        let attestation = ProviderGoalBindingAttestationRequestBody(
-            attestationRequestVersion: unsignedAttestation.attestationRequestVersion,
-            workspaceId: unsignedAttestation.workspaceId,
-            sessionId: unsignedAttestation.sessionId,
-            deviceId: unsignedAttestation.deviceId,
-            requestId: unsignedAttestation.requestId,
-            issuedAt: unsignedAttestation.issuedAt,
-            nonce: unsignedAttestation.nonce,
-            httpMethod: unsignedAttestation.httpMethod,
-            requestPath: unsignedAttestation.requestPath,
-            providerReadback: unsignedAttestation.providerReadback,
-            deviceKeySignature: signature,
         )
         let body = GenericProviderGoalAdoptionBody(
             organizationId: input.organizationId,
@@ -3833,6 +3818,73 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
             throw CloudDeviceClientError.invalidResponse
         }
         return response
+    }
+
+    func attestBoundProviderGoal(
+        accessToken: String,
+        workspaceId: String,
+        sessionId: String,
+        deviceId: String,
+        readback: DesktopCodexGoalReadback,
+    ) async throws -> ProviderGoalBindingAttestationWire {
+        guard !accessToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              [workspaceId, sessionId, deviceId].allSatisfy({ UUID(uuidString: $0) != nil }),
+              readback.matchesActiveProviderGoal(readback.providerGoalId),
+              parseGenesisTimestamp(readback.observedAt) != nil else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        let timestamp = ISO8601DateFormatter()
+        timestamp.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let body = try signedProviderGoalAttestation(
+            workspaceId: workspaceId, sessionId: sessionId, deviceId: deviceId,
+            requestId: UUID().uuidString.lowercased(), issuedAt: timestamp.string(from: Date()),
+            nonce: UUID().uuidString.lowercased(),
+            providerReadback: ProviderGoalReadbackBody(
+                providerGoalId: readback.providerGoalId, providerThreadId: readback.providerThreadId,
+                objective: readback.objective, observedState: readback.observedState, observedAt: readback.observedAt,
+                providerEvidenceDigest: readback.providerEvidenceDigest,
+            ),
+        )
+        var request = bearerRequest(path: "v1/provider-goal-binding-attestations", accessToken: accessToken)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(body)
+        let response: ProviderGoalBindingAttestationReadbackWire = try await execute(request, operation: .providerGoalAttestation)
+        let attestation = response.attestation
+        guard response.classification == "VALID", response.continueSameGoal,
+              attestation.workspaceId == workspaceId, attestation.sessionId == sessionId, attestation.deviceId == deviceId,
+              attestation.proofRequestId == body.requestId, attestation.proofIssuedAt == body.issuedAt,
+              attestation.providerGoalId == readback.providerGoalId, attestation.providerThreadId == readback.providerThreadId,
+              attestation.objective == readback.objective, attestation.observedState == readback.observedState,
+              attestation.observedAt == readback.observedAt, attestation.providerEvidenceDigest == readback.providerEvidenceDigest,
+              let expiresAt = parseGenesisTimestamp(attestation.expiresAt), expiresAt > Date() else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        return attestation
+    }
+
+    private func signedProviderGoalAttestation(
+        workspaceId: String,
+        sessionId: String,
+        deviceId: String,
+        requestId: String,
+        issuedAt: String,
+        nonce: String,
+        providerReadback: ProviderGoalReadbackBody,
+    ) throws -> ProviderGoalBindingAttestationRequestBody {
+        let unsigned = ProviderGoalBindingAttestationRequestBody(
+            attestationRequestVersion: 1, workspaceId: workspaceId, sessionId: sessionId, deviceId: deviceId,
+            requestId: requestId, issuedAt: issuedAt, nonce: nonce, httpMethod: "POST",
+            requestPath: "/v1/provider-goal-binding-attestations", providerReadback: providerReadback, deviceKeySignature: nil,
+        )
+        let signature = try identity.sign(providerGoalBindingAttestationCanonicalBytes(unsigned))
+        return ProviderGoalBindingAttestationRequestBody(
+            attestationRequestVersion: unsigned.attestationRequestVersion,
+            workspaceId: unsigned.workspaceId, sessionId: unsigned.sessionId, deviceId: unsigned.deviceId,
+            requestId: unsigned.requestId, issuedAt: unsigned.issuedAt, nonce: unsigned.nonce,
+            httpMethod: unsigned.httpMethod, requestPath: unsigned.requestPath,
+            providerReadback: unsigned.providerReadback, deviceKeySignature: signature,
+        )
     }
 
     /// Explicit zero-to-one Genesis admission. This operation is intentionally

@@ -1,6 +1,6 @@
 import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -57,6 +57,13 @@ async function observeBundledCodexGoal(runtime: string, objective: string, cloud
     expect(preparedResult.status, preparedResult.stderr).toBe(0);
     const prepared = JSON.parse(preparedResult.stdout) as Pick<ProviderGoalReadback, "providerGoalId" | "providerThreadId" | "objective">;
     expect(prepared.providerGoalId).not.toBe(prepared.providerThreadId);
+    const activeReadRequest = { cloudGoalId, providerGoalId: prepared.providerGoalId };
+    const pausedRead = command("--read-active-provider-goal", activeReadRequest);
+    expect(pausedRead.status).toBe(1);
+    expect(pausedRead.stderr.trim()).toBe("CODEX_PROVIDER_GOAL_NOT_ACTIVE");
+    const unknownCloudGoal = command("--read-active-provider-goal", { ...activeReadRequest, cloudGoalId: randomUUID() });
+    expect(unknownCloudGoal.status).toBe(1);
+    expect(await readdir(workspaces)).toEqual([`provider-goal-metadata-${cloudGoalId}`]);
     const prepareAgain = command("--prepare-provider-goal", { objective, cloudGoalId });
     expect(prepareAgain.status, prepareAgain.stderr).toBe(0);
     expect(JSON.parse(prepareAgain.stdout)).toEqual(prepared);
@@ -70,6 +77,15 @@ async function observeBundledCodexGoal(runtime: string, objective: string, cloud
     expect(adopted.status, adopted.stderr).toBe(0);
     const readback = JSON.parse(adopted.stdout) as ProviderGoalReadback;
     expect(readback).toMatchObject({ ...prepared, observedState: "ACTIVE" });
+    const renewed = command("--read-active-provider-goal", activeReadRequest);
+    expect(renewed.status, renewed.stderr).toBe(0);
+    const renewalReadback = JSON.parse(renewed.stdout) as ProviderGoalReadback;
+    expect(renewalReadback).toMatchObject({ ...prepared, observedState: "ACTIVE" });
+    expect(renewalReadback.providerEvidenceDigest).toBe(digestProviderGoalReadback(renewalReadback));
+    expect(renewalReadback.providerEvidenceDigest).not.toBe(readback.providerEvidenceDigest);
+    const wrongGoal = command("--read-active-provider-goal", { ...activeReadRequest, providerGoalId: randomUUID() });
+    expect(wrongGoal.status).toBe(1);
+    expect(wrongGoal.stderr.trim()).toBe("CODEX_GOAL_IDENTITY_MISMATCH");
     const replay = command("--observe-provider-goal", prepared);
     expect(replay.status, replay.stderr).toBe(0);
     expect(JSON.parse(replay.stdout)).toMatchObject({ ...prepared, observedState: "ACTIVE" });

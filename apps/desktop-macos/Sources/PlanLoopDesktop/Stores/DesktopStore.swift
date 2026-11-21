@@ -267,6 +267,10 @@ final class DesktopStore: ObservableObject {
         self.identityLifecycleService.onReadonlyCapabilityGrantAvailable = { [weak self] in
             self?.startOwnerCapabilitySocketIfReady()
         }
+        let goalRuntime = self.runtimeService
+        self.identityLifecycleService.readBoundProviderGoal = { cloudGoalId, providerGoalId in
+            try await goalRuntime.readActiveCodexGoal(cloudGoalId: cloudGoalId, providerGoalId: providerGoalId)
+        }
         self.identityLifecycleService.onHeartbeat = { [weak self] in
             self?.resumeApprovedFirstWorkIfNeeded()
             self?.scheduleAutomaticExecutionJobPoll()

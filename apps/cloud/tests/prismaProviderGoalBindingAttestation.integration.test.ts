@@ -13,7 +13,7 @@ const databaseUrl = process.env.TEST_DATABASE_URL;
 let prisma: PrismaClient | null = null;
 const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
 
-async function setup() {
+async function setup(bindingTime?: number) {
   const client = prisma!;
   const fixture = await createPrismaFixture(client);
   const repositoryId = randomUUID();
@@ -51,7 +51,18 @@ async function setup() {
   await client.goal.create({ data: { id: goalId, organizationId: fixture.organizationId, workspaceId: fixture.workspaceId, codexGoalId: providerGoalId, status: "ACTIVE", createdByUserId: fixture.userId } });
   const version = await createGoalVersion(client, { goalId, workspaceId: fixture.workspaceId, actorUserId: fixture.userId, version: 1, contractSchemaVersion: 1, contractPayload: { objective, acceptanceCriteria: [{ criterionId: "attestation", description: "provider Goal binding is attested", required: true, verification: { verifierId: "provider-attestation", verifierVersion: "1", verifierPolicyVersion: "1", typedParameters: {}, expectedResult: {}, freeFormCommand: false } }], constraints: [], nonGoals: [], stopConditions: [], verificationPolicy: {} } });
   await transitionGoalVersion(client, { goalVersionId: version.id, workspaceId: fixture.workspaceId, actorUserId: fixture.userId, toStatus: "ACTIVE", changeReason: "activate attestation objective", diffDigest: sha256("activate"), evidenceValidityImpact: "none", planInvalidationAssessment: "none" });
-  const binding = await bindGoalRepository(client, fixture.userId, { workspaceId: fixture.workspaceId, sessionId, goalId, goalVersionId: version.id, expectedAuthorityRevision: 1, repositoryId, canonicalRemoteIdentity: "https://github.com/saihoninbo/planloop", branch: "main", inheritedHead: sha256("head"), inheritedStatusDigest: sha256("status") });
+  // Give the expiry test a historical binding while PostgreSQL keeps its
+  // real clock and enforces its ordinary timestamp constraints.
+  const bindingClient = bindingTime === undefined ? client : client.$extends({
+    query: {
+      goalRepoBinding: {
+        create({ args, query }) {
+          return query({ ...args, data: { ...args.data, boundAt: new Date(bindingTime) } });
+        },
+      },
+    },
+  }) as unknown as PrismaClient;
+  const binding = await bindGoalRepository(bindingClient, fixture.userId, { workspaceId: fixture.workspaceId, sessionId, goalId, goalVersionId: version.id, expectedAuthorityRevision: 1, repositoryId, canonicalRemoteIdentity: "https://github.com/saihoninbo/planloop", branch: "main", inheritedHead: sha256("head"), inheritedStatusDigest: sha256("status") });
   return { fixture, repositoryId, deviceId, sessionId, goalId, objective, providerGoalId, providerThreadId: `thread-${randomUUID()}`, binding, deviceKeys };
 }
 
@@ -184,12 +195,12 @@ describe.skipIf(!databaseUrl)("Prisma provider Goal binding attestation durabili
     await expect(prisma!.auditEvent.count({ where: { organizationId: state.fixture.organizationId, action: "PROVIDER_GOAL_BINDING_ATTESTED" } })).resolves.toBe(1);
   });
 
-  it("classifies an expired known evidence replay as requiring fresh ACTIVE readback", async () => {
-    const state = await setup();
-    const now = Date.now();
+  it("requires fresh ACTIVE evidence after expiry and restores readonly issuance for the same binding", async () => {
+    const now = Date.now() - 11 * 60_000;
+    const state = await setup(now);
     const firstRequest = request(state, now);
-    await attestProviderGoalBinding(prisma!, state.fixture.userId, firstRequest, now);
-    const replayAt = now + 11 * 60_000;
+    const first = await attestProviderGoalBinding(prisma!, state.fixture.userId, firstRequest, now);
+    const replayAt = Date.now();
     await prisma!.device.update({ where: { id: state.deviceId }, data: { desktopLeaseExpiresAt: new Date(replayAt + 60_000) } });
     const freshProof = request(state, replayAt);
     const { deviceKeySignature: _signature, providerReadback: _newReadback, ...proofFields } = freshProof;
@@ -197,5 +208,23 @@ describe.skipIf(!databaseUrl)("Prisma provider Goal binding attestation durabili
     await expect(attestProviderGoalBinding(prisma!, state.fixture.userId, expiredReplay, replayAt)).rejects.toMatchObject({ code: "FRESH_PROVIDER_ACTIVE_READBACK_REQUIRED" });
     await expect(prisma!.providerGoalBindingAttestation.count({ where: { goalId: state.goalId } })).resolves.toBe(1);
     await expect(prisma!.providerGoalBindingAttestationNonce.count({ where: { deviceId: state.deviceId } })).resolves.toBe(1);
+
+    const store = new PrismaControlPlaneStore(prisma!);
+    await expect(issueReadonlyCapability(state.sessionId, { ttlSeconds: 60 }, store, replayAt))
+      .rejects.toMatchObject({ code: "FRESH_PROVIDER_ACTIVE_READBACK_REQUIRED" });
+
+    const renewed = await attestProviderGoalBinding(prisma!, state.fixture.userId, freshProof, replayAt);
+    expect(renewed.readback.classification).toBe("VALID");
+    expect(renewed.readback.attestation).toMatchObject({
+      goalId: state.goalId,
+      goalRepoBindingId: first.readback.attestation.goalRepoBindingId,
+      providerThreadBindingId: first.readback.attestation.providerThreadBindingId,
+      authorityRevision: first.readback.attestation.authorityRevision,
+    });
+    const grant = await issueReadonlyCapability(state.sessionId, { ttlSeconds: 60 }, store, replayAt);
+    await expect(introspectReadonlyCapability(grant.token, store, replayAt)).resolves.toMatchObject({
+      sessionId: state.sessionId, repositoryId: state.repositoryId,
+    });
+    await expect(prisma!.providerThreadBinding.count({ where: { goalId: state.goalId } })).resolves.toBe(1);
   });
 });
