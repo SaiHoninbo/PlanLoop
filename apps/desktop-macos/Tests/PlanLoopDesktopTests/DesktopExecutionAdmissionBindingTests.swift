@@ -490,6 +490,7 @@ struct DesktopExecutionAdmissionBindingTests {
         leaseOwnerId: String = "device-1",
         engineeringExecutionJobId: String? = nil,
         allowedRelativePaths: [String] = ["Sources/Feature.swift", "Tests/FeatureTests.swift"],
+        expectedHead: String = String(repeating: "c", count: 40),
     ) throws -> ExecutionAdmissionCloudReadback {
         let timestamp = ISO8601DateFormatter()
         timestamp.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -511,7 +512,7 @@ struct DesktopExecutionAdmissionBindingTests {
                 "repositoryBindingId": leaseRepositoryBindingId,
                 "executionRunId": runId,
                 "scopeDigest": String(repeating: "d", count: 64),
-                "expectedHead": String(repeating: "c", count: 40),
+                "expectedHead": expectedHead,
                 "allowedRelativePaths": allowedRelativePaths,
                 "issuedAt": timestamp.string(from: now.addingTimeInterval(-1)),
                 "expiresAt": timestamp.string(from: now.addingTimeInterval(600)),
