@@ -442,6 +442,8 @@ describe.skipIf(!databaseUrl)("PostgreSQL recovery readback persistence", () => 
     });
     expect(projection.directiveIntent?.continuationAuthority?.goalVersionId).toBe(f.goalVersionId);
     expect(trustedPayload.directiveIntent).not.toHaveProperty("continuationAuthority");
+    expect(projection.directiveIntent?.executionRequest.materialGate).toBe("NONE");
+    expect(Object.keys(trustedPayload.directiveIntent.executionRequest).sort()).toEqual(["action", "authority", "goal", "scope", "source"]);
     expect(hasEffectiveCapabilityV2(trustedPayload.capabilityPolicyV2, "LOCAL_SOURCE_WRITE")).toBe(true);
     expect((await readIntent(["other.ts"])).json()).toEqual({ error: "EXECUTION_SCOPE_EXPANSION_REQUIRED" });
     const nestedPath = first.writerLease.allowedRelativePaths[0] + "/outside.test.ts";
@@ -667,6 +669,8 @@ describe.skipIf(!databaseUrl)("PostgreSQL recovery readback persistence", () => 
           app.inject({ method: "POST", url: `/v1/execution-admissions/${requestId}/trusted-intent`, headers, payload: { requestedPaths } });
         const liveIntent = await readIntent(secondRequest.facts.requestId);
         expect(liveIntent.statusCode, liveIntent.body).toBe(200);
+        expect(Object.keys(liveIntent.json().directiveIntent.executionRequest).sort())
+          .toEqual(["action", "authority", "goal", "scope", "source"]);
         expect(liveIntent.json().directiveIntent).toMatchObject({
           executionRunId: f.runId, writerLeaseId: second.writerLease.leaseId, expectedHead: f.expectedHead,
           requestedPaths: first.writerLease.allowedRelativePaths,
