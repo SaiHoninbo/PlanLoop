@@ -122,14 +122,24 @@ describe("Cloudflare managed transport provider", () => {
     expect(JSON.stringify(api.calls)).not.toContain("test-api-token");
   });
 
-  it("reuses a bound tunnel and rejects a pre-existing DNS mismatch", async () => {
+  it("reuses a bound tunnel with Cloudflare's disabled WARP routing and rejects a pre-existing DNS mismatch", async () => {
     const api = fakeCloudflareApi();
     const store = new InMemoryCloudflareManagedTransportBindingStore();
     const provider = new CloudflareManagedTransportBootstrapProvider({ accountId: "account-1", zoneId: "zone-1", apiToken: "test-api-token", managedBaseDomain: "mcp.example.test", api, bindingStore: store });
     const context = { tunnelHostname: "legacy.example.test", ttlSeconds: 90, now: Date.parse("2026-09-15T00:00:00.000Z") };
-    await provider.issue(bindingA, context);
-    await provider.issue(bindingA, context);
+    vi.mocked(api.getTunnelToken).mockRejectedValueOnce(new Error("temporary token read failure"));
+    await expect(provider.issue(bindingA, context)).rejects.toThrow("temporary token read failure");
+    const route = deriveCloudflareManagedTransportRoute(bindingA, "mcp.example.test");
+    vi.mocked(api.getTunnelConfiguration).mockResolvedValueOnce({
+      ingress: [{ hostname: route.publicHostname, service: route.target }, { service: "http_status:404" }],
+      "warp-routing": { enabled: false },
+    });
+    const existing = await store.find(bindingA);
+    expect(existing).toMatchObject({ state: "PROVISIONING" });
+    await expect(provider.issue(bindingA, context)).resolves.toMatchObject({ tunnelHostname: route.publicHostname });
     expect(api.createTunnel).toHaveBeenCalledTimes(1);
+    expect(api.createDnsCnameRecord).toHaveBeenCalledTimes(1);
+    await expect(store.find(bindingA)).resolves.toEqual({ ...existing, state: "ACTIVE" });
 
     const mismatched: CloudflareTunnelApi = { ...api, listDnsRecords: vi.fn(async () => [{ id: "dns-1", type: "CNAME", name: deriveCloudflareManagedTransportRoute(bindingB, "mcp.example.test").publicHostname, content: "wrong.cfargotunnel.com", proxied: true }]) };
     const mismatchProvider = new CloudflareManagedTransportBootstrapProvider({ accountId: "account-1", zoneId: "zone-1", apiToken: "test-api-token", managedBaseDomain: "mcp.example.test", api: mismatched, bindingStore: new InMemoryCloudflareManagedTransportBindingStore() });
@@ -168,7 +178,7 @@ describe("Cloudflare managed transport provider", () => {
     await expect(store.find(bindingA)).resolves.toBeNull();
   });
 
-  it.each(["other hostname", "other service", "other ingress", "origin policy", "tunnel policy"])("preserves an existing bound tunnel when its %s is outside scope", async (scenario) => {
+  it.each(["other hostname", "other service", "other ingress", "origin policy", "tunnel policy", "extended disabled WARP policy"])("preserves an existing bound tunnel when its %s is outside scope", async (scenario) => {
     const api = fakeCloudflareApi();
     const store = new InMemoryCloudflareManagedTransportBindingStore();
     const provider = new CloudflareManagedTransportBootstrapProvider({ accountId: "account-1", zoneId: "zone-1", apiToken: "test-api-token", managedBaseDomain: "mcp.example.test", api, bindingStore: store });
@@ -177,8 +187,8 @@ describe("Cloudflare managed transport provider", () => {
     const before = await store.find(bindingA);
     const route = deriveCloudflareManagedTransportRoute(bindingA, "mcp.example.test");
     const rule = { hostname: scenario === "other hostname" ? "other.example.test" : route.publicHostname, service: scenario === "other service" ? "http://127.0.0.1:9000" : route.target };
-    const configuration = scenario === "tunnel policy"
-      ? { ingress: [rule, { service: "http_status:404" }], "warp-routing": { enabled: true } }
+    const configuration = scenario === "tunnel policy" || scenario === "extended disabled WARP policy"
+      ? { ingress: [rule, { service: "http_status:404" }], "warp-routing": scenario === "tunnel policy" ? { enabled: true } : { enabled: false, extraSetting: true } }
       : { ingress: scenario === "other ingress" ? [rule, { hostname: "other.example.test", service: route.target }, { service: "http_status:404" }] : [{ ...rule, ...(scenario === "origin policy" ? { originRequest: { noTLSVerify: true } } : {}) }, { service: "http_status:404" }] };
     api.getTunnelConfiguration = vi.fn(async () => configuration);
     api.calls.length = 0;
