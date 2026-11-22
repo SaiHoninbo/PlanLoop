@@ -14,7 +14,7 @@ enum PlanLoopHUDComposerAction: String, CaseIterable {
         switch self {
         case .paste: .paste
         case .pasteAndSubmit: .pasteAndSubmit
-        case .continueExecution: .continueExecution
+        case .continueExecution: nil
         case .fixUntilDone: .fixUntilDone
         case .fullVerification: .fullVerification
         case .commitAndPush: nil
@@ -22,11 +22,19 @@ enum PlanLoopHUDComposerAction: String, CaseIterable {
     }
 
     var title: String {
-        coreAction?.title ?? "提交並推送"
+        switch self {
+        case .continueExecution: "繼續執行"
+        case .commitAndPush: "提交並推送"
+        default: coreAction?.title ?? rawValue
+        }
     }
 
     var systemImage: String {
-        coreAction?.systemImage ?? "arrow.up.circle.fill"
+        switch self {
+        case .continueExecution: "arrow.clockwise"
+        case .commitAndPush: "arrow.up.circle.fill"
+        default: coreAction?.systemImage ?? "arrow.up.circle.fill"
+        }
     }
 
     var submits: Bool {
@@ -46,6 +54,7 @@ enum PlanLoopHUDComposerAction: String, CaseIterable {
     static let commitAndPushPrompt = """
         請檢查目前 Repo、分支、working tree、diff、驗證狀態與敏感內容風險。若變更安全、驗證充分，且符合此工作線的授權，建立適當的 commit。推送前須取得此工作線要求的明確授權，且只推送到既有 upstream。若 Repo、分支、遠端或範圍不符，或涉及秘密外洩或破壞性 Git 操作，請停止並回報。
         """
+    static let continuePrompt = "go on"
 }
 
 @MainActor
@@ -70,12 +79,44 @@ struct PlanLoopHUDComposerRouter {
         processID: pid_t,
         completion: @escaping (Bool) -> Void
     ) {
-        if let coreAction = action.coreAction {
-            route(coreAction, processID, completion)
+        if action == .continueExecution {
+            performTemporaryText(
+                PlanLoopHUDComposerAction.continuePrompt,
+                through: .pasteAndSubmit,
+                processID: processID,
+                // Match the donor's short plain-text clipboard settle before
+                // restoring the user's pasteboard after Cmd+V and Return.
+                settle: 0.03,
+                completion: completion,
+            )
             return
         }
-        // The pinned Core exposes the guarded paste-only route. Keep a copy
-        // of every clipboard representation, including images and rich text.
+        if action == .commitAndPush {
+            performTemporaryText(
+                PlanLoopHUDComposerAction.commitAndPushPrompt,
+                through: .paste,
+                processID: processID,
+                settle: 0.18,
+                completion: completion,
+            )
+            return
+        }
+        guard let coreAction = action.coreAction else {
+            completion(false)
+            return
+        }
+        route(coreAction, processID, completion)
+    }
+
+    private func performTemporaryText(
+        _ text: String,
+        through coreAction: CodexUsageHUDAction,
+        processID: pid_t,
+        settle: TimeInterval,
+        completion: @escaping (Bool) -> Void
+    ) {
+        // Keep the user's clipboard contents and every representation while
+        // seeding a guarded Core paste operation with known text.
         let originalChangeCount = pasteboard.changeCount
         var originalItems: [NSPasteboardItem] = []
         for item in pasteboard.pasteboardItems ?? [] {
@@ -94,7 +135,7 @@ struct PlanLoopHUDComposerRouter {
         }
 
         let clearedChangeCount = pasteboard.clearContents()
-        guard pasteboard.setString(PlanLoopHUDComposerAction.commitAndPushPrompt, forType: .string) else {
+        guard pasteboard.setString(text, forType: .string) else {
             if pasteboard.changeCount == clearedChangeCount, !originalItems.isEmpty {
                 _ = pasteboard.writeObjects(originalItems)
             }
@@ -103,12 +144,10 @@ struct PlanLoopHUDComposerRouter {
         }
 
         let preparedChangeCount = pasteboard.changeCount
-        route(.paste, processID) { succeeded in
-            // Core reports the key dispatch. Give Codex time to consume the
-            // clipboard before restoring it, and preserve any newer copy.
-            DispatchQueue.main.asyncAfter(deadline: .now() + (succeeded ? 0.18 : 0)) {
+        route(coreAction, processID) { succeeded in
+            DispatchQueue.main.asyncAfter(deadline: .now() + (succeeded ? settle : 0)) {
                 guard pasteboard.changeCount == preparedChangeCount,
-                      pasteboard.string(forType: .string) == PlanLoopHUDComposerAction.commitAndPushPrompt else {
+                      pasteboard.string(forType: .string) == text else {
                     completion(false)
                     return
                 }

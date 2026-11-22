@@ -27,6 +27,10 @@ final class PlanLoopHUDComposerTests: XCTestCase {
                 XCTAssertEqual(board.string(forType: .string), PlanLoopHUDComposerAction.commitAndPushPrompt)
                 XCTAssertTrue(PlanLoopHUDComposerAction.commitAndPushPrompt.contains("推送前須取得"))
             }
+            if calls.count == 3 {
+                XCTAssertEqual(action, .pasteAndSubmit)
+                XCTAssertEqual(board.string(forType: .string), "go on")
+            }
             complete(true)
         }
         for action in PlanLoopHUDComposerAction.allCases {
@@ -35,7 +39,7 @@ final class PlanLoopHUDComposerTests: XCTestCase {
             }
             XCTAssertTrue(result)
         }
-        XCTAssertEqual(calls, [.paste, .pasteAndSubmit, .continueExecution, .fixUntilDone, .fullVerification, .paste])
+        XCTAssertEqual(calls, [.paste, .pasteAndSubmit, .pasteAndSubmit, .fixUntilDone, .fullVerification, .paste])
         XCTAssertEqual(PlanLoopHUDComposerAction.allCases.filter(\.submits), [.pasteAndSubmit, .continueExecution])
         XCTAssertEqual(board.string(forType: .string), "clipboard fixture")
     }
@@ -49,6 +53,18 @@ final class PlanLoopHUDComposerTests: XCTestCase {
         item.setString("fixture", forType: .string)
         item.setData(html, forType: .html)
         XCTAssertTrue(board.writeObjects([item]))
+        let rejectedContinue = PlanLoopHUDComposerRouter(pasteboard: board) { action, _, complete in
+            XCTAssertEqual(action, .pasteAndSubmit)
+            XCTAssertEqual(board.string(forType: .string), "go on")
+            complete(false)
+        }
+        let continueResult = await withCheckedContinuation { continuation in
+            rejectedContinue.perform(.continueExecution, processID: 314) { continuation.resume(returning: $0) }
+        }
+        XCTAssertFalse(continueResult)
+        XCTAssertEqual(board.string(forType: .string), "fixture")
+        XCTAssertEqual(board.data(forType: .html), html)
+
         let reject = PlanLoopHUDComposerRouter(pasteboard: board) { _, _, complete in complete(false) }
         let rejected = await withCheckedContinuation { continuation in
             reject.perform(.commitAndPush, processID: 314) { continuation.resume(returning: $0) }

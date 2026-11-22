@@ -6,31 +6,38 @@ struct PlanLoopFloatingHUDView: View {
     @ObservedObject var controller: PlanLoopFloatingHUDController
     @ObservedObject var usageProjection: CodexUsageProjectionProvider
     @ObservedObject var quotaSource: DesktopCodexQuotaBridgeClient
+    @ObservedObject var preferences: DesktopPreferences
 
     var body: some View {
-        PlanLoopHUDContent(controller: controller, snapshot: usageProjection.snapshot, quotaState: quotaSource.state) {
+        PlanLoopHUDContent(
+            controller: controller,
+            preferences: preferences,
+            snapshot: usageProjection.snapshot,
+            quotaState: quotaSource.state,
+        ) {
             usageProjection.dismissTrackedSession(id: $0)
         }
     }
 }
 
 struct PlanLoopHUDContent: View {
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var controller: PlanLoopFloatingHUDController
+    @ObservedObject var preferences: DesktopPreferences
     let snapshot: CodexUsageProjectionSnapshot
     let quotaState: DesktopCodexQuotaBridgeClient.State
     let dismissChat: (String) -> Void
 
     @State private var isExpanded = false
 
-    private let purple = Color(red: 0.68, green: 0.45, blue: 0.98)
-    private let hourly = Color(red: 1, green: 0.68, blue: 0.30)
-    private let weekly = Color(red: 0.38, green: 0.66, blue: 1)
-    private var isDark: Bool { colorScheme == .dark }
-    private var tokenTint: Color { isDark ? Color(red: 0.37, green: 0.87, blue: 0.77) : Color(red: 0.02, green: 0.38, blue: 0.33) }
-    private var panelColor: Color { isDark ? Color(red: 0.067, green: 0.075, blue: 0.098) : Color(red: 0.97, green: 0.96, blue: 0.99) }
-    private var tileColor: Color { isDark ? .white.opacity(0.075) : .black.opacity(0.05) }
+    private var theme: PlanLoopHUDTheme { controller.theme }
+    private var isDark: Bool { theme.appearance == .darkAqua }
+    private var purple: Color { theme.border }
+    private var hourly: Color { theme.fiveHour }
+    private var weekly: Color { theme.sevenDay }
+    private var tokenTint: Color { theme.token }
+    private var panelColor: Color { theme.panel }
+    private var tileColor: Color { theme.surface.opacity(isDark ? 0.9 : 0.72) }
     private var factor: CGFloat { controller.layout.factor }
     private var corner: CGFloat { 15 * factor }
 
@@ -79,7 +86,7 @@ struct PlanLoopHUDContent: View {
     private var header: some View {
         HStack(spacing: 6 * factor) {
             Image(systemName: "waveform.path")
-                .foregroundStyle(isDark ? purple : Color.purple)
+                .foregroundStyle(purple)
             Text("PlanLoop HUD")
                 .font(font(12, .semibold))
                 .fixedSize()
@@ -275,7 +282,12 @@ struct PlanLoopHUDContent: View {
         }
         .monospacedDigit()
         .padding(8 * factor)
-        .background(tileColor, in: .rect(cornerRadius: 8 * factor))
+        .background(theme.tokenHero, in: .rect(cornerRadius: 8 * factor))
+        .overlay {
+            RoundedRectangle(cornerRadius: 8 * factor)
+                .stroke(theme.tokenHeroBorder.opacity(0.75), lineWidth: max(0.8, factor))
+                .allowsHitTesting(false)
+        }
         .accessibilityIdentifier("hud.usage.local-summary")
         .help(snapshot.localTokenMetricsLastObservedAt.map { "Ledger 最後觀測 \($0.formatted())" } ?? "本機 Ledger 尚無觀測")
     }
@@ -404,9 +416,15 @@ struct PlanLoopHUDContent: View {
                             .font(font(11, .semibold))
                             .lineLimit(1)
                             .minimumScaleFactor(0.75)
+                            .foregroundStyle(
+                                controller.composerAvailability == .ready ? theme.actionForeground : .secondary
+                            )
                             .frame(maxWidth: .infinity, minHeight: 25 * factor)
                             .padding(.horizontal, 2 * factor)
-                            .background(tileColor, in: .rect(cornerRadius: 6 * factor))
+                            .background(
+                                controller.composerAvailability == .ready ? actionColor(action) : tileColor,
+                                in: .rect(cornerRadius: 6 * factor),
+                            )
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -437,27 +455,101 @@ struct PlanLoopHUDContent: View {
     }
 
     @ViewBuilder private var hudMenu: some View {
-        Button("重新整理額度", action: controller.refreshQuota)
-        Divider()
-        Menu("縮放") {
-            ForEach(PlanLoopHUDScale.allCases, id: \.self) { scale in
-                menuChoice(scale.title, selected: scale == controller.scale) { controller.setScale(scale) }
+        let quota = PlanLoopHUDQuotaPresentation(quotaState, now: Date())
+        Section {
+            Label(quota.account.value?.displayIdentity ?? "Codex 帳號未取得", systemImage: "person.crop.circle")
+            Label(quota.account.value?.plan ?? "方案尚未取得", systemImage: "creditcard")
+            Label("Quota 來源 · \(quota.account.status.title)", systemImage: "arrow.triangle.2.circlepath")
+            Label("版本 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "未提供")", systemImage: "number.circle")
+            Button("重新整理額度", action: controller.refreshQuota)
+            Button("開啟詳細面板", action: controller.openDesktopOverview)
+        }
+        Section {
+            Button("開啟 Codex", action: controller.openCodex)
+            Button("重設 HUD 位置", action: controller.resetPosition)
+            Menu("HUD 尺寸") {
+                ForEach(Array(PlanLoopHUDScale.allCases.enumerated()), id: \.offset) { index, scale in
+                    menuChoice("\(index + 1) · \(scale.title)", selected: controller.scale == scale) {
+                        controller.setScale(scale)
+                    }
+                }
+            }
+            Menu("HUD 色系") {
+                menuChoice("跟隨 Desktop", selected: controller.followsDesktopTheme) {
+                    controller.followDesktopTheme()
+                }
+                ForEach(PlanLoopHUDTheme.allCases) { theme in
+                    menuChoice(theme.title, selected: controller.theme == theme) {
+                        controller.setTheme(theme)
+                    }
+                }
+            }
+            Menu("自動換色") {
+                Button {
+                    controller.setThemeRotation(false)
+                } label: {
+                    Label(
+                        "關閉自動換色",
+                        systemImage: controller.themeRotationEnabled ? "circle" : "checkmark",
+                    )
+                }
+                Divider()
+                ForEach(PlanLoopHUDThemeRotationInterval.allCases) { interval in
+                    menuChoice(
+                        interval.title,
+                        selected: controller.themeRotationEnabled && controller.themeRotationInterval == interval,
+                    ) {
+                        controller.setThemeRotation(true, interval: interval)
+                    }
+                }
+            }
+            Menu("視窗位置") {
+                ForEach(DesktopHUDPosition.allCases, id: \.self) { position in
+                    menuChoice(position.title, selected: position == controller.placement) {
+                        controller.setPlacement(position)
+                    }
+                }
             }
         }
-        Menu("主題") {
-            menuChoice("跟隨 Desktop", selected: controller.appearance == nil) { controller.setHUDTheme(nil) }
-            ForEach(DesktopAppearance.allCases) { appearance in
-                menuChoice(appearance.title, selected: controller.appearance == appearance) { controller.setHUDTheme(appearance) }
+        Section {
+            ForEach(PlanLoopHUDComposerAction.allCases, id: \.self) { action in
+                Button(action.title) { controller.useComposerAction(action) }
+                    .disabled(controller.composerAvailability != .ready)
+                    .help(action.help)
+            }
+            if controller.composerAvailability == .needsAccessibility {
+                Button("輔助使用設定", action: controller.openAccessibilitySettings)
             }
         }
-        Menu("視窗位置") {
-            ForEach(DesktopHUDPosition.allCases, id: \.self) { position in
-                menuChoice(position.title, selected: controller.placement == position) { controller.setPlacement(position) }
+        Section {
+            Button("管理帳號與登入") { controller.openAccountManagement() }
+            Text("額度來源目前提供單一登入帳號")
+                .foregroundStyle(.secondary)
+            Menu("通知與同步") {
+                Button(preferences.notificationsEnabled ? "停用完成通知" : "啟用完成通知") {
+                    controller.toggleNotifications()
+                }
+                .disabled(
+                    preferences.isUpdatingNotifications
+                        || preferences.notificationAuthorization == .unavailable
+                )
+                if let error = preferences.notificationError {
+                    Text(error).foregroundStyle(.secondary)
+                } else {
+                    Text("Quota 每 3 秒由既有 V2 bridge 更新").foregroundStyle(.secondary)
+                    Text("帳號與 Token 同步沿用 Desktop 設定").foregroundStyle(.secondary)
+                }
+                Button("通知與 Desktop 設定") { controller.openDesktopSettings() }
+            }
+            Menu("更新") {
+                Text("更新由 PlanLoop Desktop 安裝流程管理").foregroundStyle(.secondary)
+                Button("開啟 Desktop 詳細面板", action: controller.openDesktopOverview)
             }
         }
-        Button("重設位置", action: controller.resetPosition)
-        if controller.composerAvailability == .needsAccessibility {
-            Button("輔助使用設定", action: controller.openAccessibilitySettings)
+        Section {
+            Button(role: .destructive) { NSApp.terminate(nil) } label: {
+                Label("結束 PlanLoop Desktop", systemImage: "power")
+            }
         }
         Divider()
         Button("隱藏 HUD", action: controller.hideHUD)
@@ -467,6 +559,11 @@ struct PlanLoopHUDContent: View {
         Button(action: action) {
             if selected { Label(title, systemImage: "checkmark") } else { Text(title) }
         }
+    }
+
+    private func actionColor(_ action: PlanLoopHUDComposerAction) -> Color {
+        let index = PlanLoopHUDComposerAction.allCases.firstIndex(of: action) ?? 0
+        return theme.actionColors[index]
     }
 
     private func font(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {

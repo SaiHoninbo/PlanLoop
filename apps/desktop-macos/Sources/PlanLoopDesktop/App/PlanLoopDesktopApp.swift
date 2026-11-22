@@ -46,7 +46,8 @@ struct PlanLoopDesktopApp: App {
         } catch {
             fatalError("The requested local UI validation profile is not safe.")
         }
-        isIsolatedUIValidation = profile != nil
+        let isIsolatedUIValidation = profile != nil
+        self.isIsolatedUIValidation = isIsolatedUIValidation
         let isValidationOnlyBundle = Bundle.main.url(
                 forResource: DesktopUIValidationProfile.validationOnlyMarker,
                 withExtension: "marker",
@@ -108,14 +109,31 @@ struct PlanLoopDesktopApp: App {
             accountQuotaSource: quotaSource,
         )
         _usageProjection = StateObject(wrappedValue: usageProjection)
+        var makeDetailsView: (DesktopMenuTab) -> AnyView = { _ in AnyView(EmptyView()) }
+        let detailsWindow = PlanLoopHUDDesktopDetailsWindow(makeRootView: { tab in makeDetailsView(tab) })
         let hudController = PlanLoopFloatingHUDController(
             usageProjection: usageProjection,
             quotaSource: quotaSource,
+            desktopPreferences: desktopPreferences,
             allowsComposerActions: profile == nil || allowsIsolatedComposerActions,
             defaults: preferences,
             localLedgerURL: profile?.file("token-usage-ledger.json") ?? PlanLoopHUDLedgerTotal.productionURL(),
+            openDesktopDetails: { tab in detailsWindow.show(tab: tab) },
         )
         _hudController = StateObject(wrappedValue: hudController)
+        makeDetailsView = { [weak hudController, isIsolatedUIValidation] tab in
+            guard let hudController else { return AnyView(EmptyView()) }
+            return AnyView(MenuBarView(
+                store: store,
+                hudController: hudController,
+                usageProjection: usageProjection,
+                quotaSource: quotaSource,
+                preferences: desktopPreferences,
+                localRepositories: localRepositories,
+                isIsolatedUIValidation: isIsolatedUIValidation,
+                initialTab: tab,
+            ))
+        }
         switch desktopPreferences.appearance {
         case .system: hudController.setAppearance(nil)
         case .dark: hudController.setAppearance(NSAppearance(named: .darkAqua))

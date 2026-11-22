@@ -15,14 +15,21 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
     private static let trackingPreferenceKey = "planloop.desktop.hud.tracking-enabled"
     private static let placementPreferenceKey = "planloop.desktop.hud.placement"
     private static let scalePreferenceKey = "planloop.desktop.hud.scale"
-    private static let appearancePreferenceKey = "planloop.desktop.hud.appearance"
+    private static let themePreferenceKey = "planloop.desktop.hud.theme"
+    private static let followsDesktopThemePreferenceKey = "planloop.desktop.hud.follows-desktop-theme"
+    private static let themeRotationEnabledPreferenceKey = "planloop.desktop.hud.theme-rotation-enabled"
+    private static let themeRotationIntervalPreferenceKey = "planloop.desktop.hud.theme-rotation-interval"
+    private static let lastThemeRotationPreferenceKey = "planloop.desktop.hud.last-theme-rotation"
     private static let offsetPreferenceKey = "planloop.desktop.hud.offset"
     private static let focusLossGrace: TimeInterval = 1.5
 
     @Published private(set) var trackingEnabled: Bool
     @Published private(set) var placement: DesktopHUDPosition
     @Published private(set) var scale: PlanLoopHUDScale
-    @Published private(set) var appearance: DesktopAppearance?
+    @Published private(set) var theme: PlanLoopHUDTheme
+    @Published private(set) var followsDesktopTheme: Bool
+    @Published private(set) var themeRotationEnabled: Bool
+    @Published private(set) var themeRotationInterval: PlanLoopHUDThemeRotationInterval
     @Published private(set) var layout = PlanLoopHUDLayout.initial
     @Published private(set) var isHUDVisible = false
     @Published private(set) var isCodexFocused = false
@@ -34,11 +41,15 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
 
     private let usageProjection: CodexUsageProjectionProvider
     private let quotaSource: DesktopCodexQuotaBridgeClient
+    private let desktopPreferences: DesktopPreferences
     private let allowsComposerActions: Bool
+    private let openDesktopDetails: (DesktopMenuTab) -> Void
     private let defaults: any DesktopPreferenceStorage
     private let localLedgerURL: URL
     private let composerRouter = PlanLoopHUDComposerRouter()
     private var workspaceObserver: NSObjectProtocol?
+    private var menuTrackingObservers: [NSObjectProtocol] = []
+    private var menuTrackingDepth = 0
     private var ledgerSubscription: AnyCancellable?
     private var ledgerRead: Task<Void, Never>?
     private var geometryTimer: Timer?
@@ -58,22 +69,30 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
     init(
         usageProjection: CodexUsageProjectionProvider,
         quotaSource: DesktopCodexQuotaBridgeClient,
+        desktopPreferences: DesktopPreferences,
         allowsComposerActions: Bool = true,
         defaults: any DesktopPreferenceStorage = UserDefaults.standard,
-        localLedgerURL: URL = PlanLoopHUDLedgerTotal.productionURL()
+        localLedgerURL: URL = PlanLoopHUDLedgerTotal.productionURL(),
+        openDesktopDetails: @escaping (DesktopMenuTab) -> Void = { _ in }
     ) {
         self.usageProjection = usageProjection
         self.quotaSource = quotaSource
+        self.desktopPreferences = desktopPreferences
         self.allowsComposerActions = allowsComposerActions
         self.defaults = defaults
         self.localLedgerURL = localLedgerURL
+        self.openDesktopDetails = openDesktopDetails
         trackingEnabled = defaults.object(forKey: Self.trackingPreferenceKey) as? Bool ?? true
         placement = (defaults.object(forKey: Self.placementPreferenceKey) as? String)
             .flatMap(DesktopHUDPosition.init(rawValue:)) ?? .bottomRight
         scale = (defaults.object(forKey: Self.scalePreferenceKey) as? Int)
             .flatMap(PlanLoopHUDScale.init(rawValue:)) ?? .standard
-        appearance = (defaults.object(forKey: Self.appearancePreferenceKey) as? String)
-            .flatMap(DesktopAppearance.init(rawValue:))
+        theme = (defaults.object(forKey: Self.themePreferenceKey) as? String)
+            .flatMap(PlanLoopHUDTheme.init(rawValue:)) ?? .neonPurple
+        followsDesktopTheme = defaults.object(forKey: Self.followsDesktopThemePreferenceKey) as? Bool ?? true
+        themeRotationEnabled = defaults.object(forKey: Self.themeRotationEnabledPreferenceKey) as? Bool ?? false
+        themeRotationInterval = (defaults.object(forKey: Self.themeRotationIntervalPreferenceKey) as? Int)
+            .flatMap(PlanLoopHUDThemeRotationInterval.init(rawValue:)) ?? .oneHour
         if let offset = defaults.object(forKey: Self.offsetPreferenceKey) as? [Double],
            offset.count == 2, offset.allSatisfy(\.isFinite) {
             panelOffset = CGPoint(x: offset[0], y: offset[1])
@@ -94,8 +113,26 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
                 self?.handleWorkspaceActivation()
             }
         }
+        let menuCenter = NotificationCenter.default
+        menuTrackingObservers = [
+            menuCenter.addObserver(
+                forName: Notification.Name("NSMenuDidBeginTrackingNotification"),
+                object: nil,
+                queue: .main,
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.beginMenuTracking() }
+            },
+            menuCenter.addObserver(
+                forName: Notification.Name("NSMenuDidEndTrackingNotification"),
+                object: nil,
+                queue: .main,
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.endMenuTracking() }
+            },
+        ]
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
+                self?.rotateThemeIfDue()
                 self?.refreshAccessibility()
                 self?.refreshFocusedWindowPosition()
             }
@@ -115,6 +152,11 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
             NSWorkspace.shared.notificationCenter.removeObserver(workspaceObserver)
             self.workspaceObserver = nil
         }
+        for observer in menuTrackingObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        menuTrackingObservers.removeAll()
+        menuTrackingDepth = 0
         geometryTimer?.invalidate()
         geometryTimer = nil
         ledgerSubscription?.cancel()
@@ -165,22 +207,103 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
     }
 
     func setAppearance(_ appearance: NSAppearance?) {
-        desktopAppearance = appearance
-        panel?.appearance = panelAppearance
+        desktopAppearance = appearance ?? NSApp.effectiveAppearance
+        guard followsDesktopTheme else { return }
+        let dark = desktopAppearance?.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        updateTheme(dark ? .neonPurple : .lightSky)
     }
 
-    func setHUDTheme(_ appearance: DesktopAppearance?) {
-        self.appearance = appearance
-        defaults.set(appearance?.rawValue, forKey: Self.appearancePreferenceKey)
-        panel?.appearance = panelAppearance
+    func setTheme(_ theme: PlanLoopHUDTheme) {
+        followsDesktopTheme = false
+        defaults.set(false, forKey: Self.followsDesktopThemePreferenceKey)
+        themeRotationEnabled = false
+        defaults.set(false, forKey: Self.themeRotationEnabledPreferenceKey)
+        updateTheme(theme)
+    }
+
+    func followDesktopTheme() {
+        followsDesktopTheme = true
+        defaults.set(true, forKey: Self.followsDesktopThemePreferenceKey)
+        themeRotationEnabled = false
+        defaults.set(false, forKey: Self.themeRotationEnabledPreferenceKey)
+        setAppearance(desktopAppearance)
+    }
+
+    func setThemeRotation(_ enabled: Bool, interval: PlanLoopHUDThemeRotationInterval? = nil) {
+        if let interval {
+            themeRotationInterval = interval
+            defaults.set(interval.rawValue, forKey: Self.themeRotationIntervalPreferenceKey)
+        }
+        themeRotationEnabled = enabled
+        followsDesktopTheme = false
+        defaults.set(enabled, forKey: Self.themeRotationEnabledPreferenceKey)
+        defaults.set(false, forKey: Self.followsDesktopThemePreferenceKey)
+        defaults.set(Date().timeIntervalSince1970, forKey: Self.lastThemeRotationPreferenceKey)
     }
 
     private var panelAppearance: NSAppearance? {
-        switch appearance {
-        case .none: desktopAppearance
-        case .system: nil
-        case .dark: NSAppearance(named: .darkAqua)
-        case .light: NSAppearance(named: .aqua)
+        NSAppearance(named: theme.appearance)
+    }
+
+    private func updateTheme(_ theme: PlanLoopHUDTheme) {
+        guard self.theme != theme else {
+            panel?.appearance = panelAppearance
+            return
+        }
+        self.theme = theme
+        defaults.set(theme.rawValue, forKey: Self.themePreferenceKey)
+        panel?.appearance = panelAppearance
+    }
+
+    private func rotateThemeIfDue(now: Date = Date()) {
+        guard themeRotationEnabled else { return }
+        let lastRotation = defaults.object(forKey: Self.lastThemeRotationPreferenceKey) as? Double ?? 0
+        guard lastRotation > 0 else {
+            defaults.set(now.timeIntervalSince1970, forKey: Self.lastThemeRotationPreferenceKey)
+            return
+        }
+        let elapsed = max(0, now.timeIntervalSince1970 - lastRotation)
+        let interval = Double(themeRotationInterval.rawValue)
+        guard elapsed >= interval else { return }
+        let steps = max(1, Int(elapsed / interval))
+        var next = theme
+        for _ in 0..<steps { next = next.next }
+        updateTheme(next)
+        defaults.set(now.timeIntervalSince1970, forKey: Self.lastThemeRotationPreferenceKey)
+    }
+
+    func openDesktopOverview() {
+        openDesktopDetails(.overview)
+    }
+
+    func openAccountManagement() {
+        openDesktopDetails(.account)
+    }
+
+    func openDesktopSettings() {
+        openDesktopDetails(.settings)
+    }
+
+    func openCodex() {
+        guard let url = NSWorkspace.shared.urlForApplication(
+            withBundleIdentifier: PlanLoopHUDVisibilityPolicy.nativeCodexBundleIdentifier
+        ) else {
+            composerActionFailed = true
+            composerActionStatus = "找不到原生 Codex App。"
+            return
+        }
+        NSWorkspace.shared.openApplication(at: url, configuration: .init()) { _, error in
+            guard let error else { return }
+            Task { @MainActor [weak self] in
+                self?.composerActionFailed = true
+                self?.composerActionStatus = "無法開啟 Codex：\\(error.localizedDescription)"
+            }
+        }
+    }
+
+    func toggleNotifications() {
+        Task {
+            await desktopPreferences.setNotificationsEnabled(!desktopPreferences.notificationsEnabled)
         }
     }
 
@@ -319,6 +442,7 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
                 controller: self,
                 usageProjection: usageProjection,
                 quotaSource: quotaSource,
+                preferences: desktopPreferences,
             )
         )
         hosting.sizingOptions = []
@@ -338,6 +462,7 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
         )
         isCodexFocused = currentFocus == .codex
         refreshTrackingSummary()
+        guard menuTrackingDepth == 0 else { return }
 
         let decision = PlanLoopHUDVisibilityPolicy.visibilityDecision(
             enabled: trackingEnabled,
@@ -380,7 +505,8 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
                   PlanLoopHUDVisibilityPolicy.shouldApplyScheduledHide(
                     scheduledGeneration: scheduledGeneration,
                     currentGeneration: self.focusLossGeneration,
-                  ) else {
+                  ),
+                  self.menuTrackingDepth == 0 else {
                 return
             }
             let decision = PlanLoopHUDVisibilityPolicy.focusLossDecision(
@@ -442,7 +568,7 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
 
     @discardableResult
     private func positionPanel(_ panel: NSPanel) -> Bool {
-        guard dragStart == nil else { return true }
+        guard dragStart == nil, menuTrackingDepth == 0 else { return true }
         let focusedFrame = currentFocus == .codex ? focusedCodexWindowFrame() : nil
         guard let screen = screenForWindow(focusedFrame) else { return false }
         let visibleFrame = screen.visibleFrame
@@ -470,6 +596,18 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
         }
         if frame != panel.frame { panel.setFrame(frame, display: true) }
         return true
+    }
+
+    private func beginMenuTracking() {
+        menuTrackingDepth += 1
+        focusLossGeneration &+= 1
+    }
+
+    private func endMenuTracking() {
+        menuTrackingDepth = max(0, menuTrackingDepth - 1)
+        guard menuTrackingDepth == 0 else { return }
+        reconcileCurrentFocus()
+        refreshFocusedWindowPosition()
     }
 
     private func refreshAccessibility() {
@@ -575,7 +713,10 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
         }
 
         if manualShowRequested, isHUDVisible {
-            trackingSummary = "手動顯示中"
+            let summary = isCodexFocused && isFollowingCodexWindow
+                ? "手動顯示中 · 跟隨 Codex 視窗"
+                : "手動顯示中"
+            if summary != trackingSummary { trackingSummary = summary }
             return
         }
 
