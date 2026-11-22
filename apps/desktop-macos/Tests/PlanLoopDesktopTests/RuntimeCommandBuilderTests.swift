@@ -26,16 +26,32 @@ struct RuntimeCommandBuilderTests {
     }
 
     @Test
-    func buildsControlledHumanBearerSingleRootArguments() {
-        let builder = RuntimeCommandBuilder(port: DesktopConfiguration.managedMCPPort, host: "127.0.0.1", allowedHost: "mcp.foodiebro.tech")
-        let arguments = builder.managedArguments(
-            root: RepoRoot(alias: "planloop", path: "/Users/test/PlanLoop"),
+    func buildsControlledHumanBearerArgumentsForBoundTransportHost() throws {
+        let publicHost = "pl-device.mcp.example.com"
+        let runtime = ManagedMCPRuntimeConfiguration(
             endpointIdentity: "endpoint_identity_123456",
-            controlPlaneURL: URL(string: "https://planloop.foodiebro.tech")!,
+            endpointIdentityURL: URL(fileURLWithPath: "/tmp/endpoint-identity"),
             mappingsURL: URL(fileURLWithPath: "/tmp/device-repo-mappings.json"),
             approvalsURL: URL(fileURLWithPath: "/tmp/local-root-approvals.json"),
+            descriptorURL: URL(fileURLWithPath: "/tmp/managed-mcp-runtime.json"),
+            rootAlias: "planloop",
+            rootPath: "/Users/test/PlanLoop",
+            port: DesktopConfiguration.managedMCPPort,
+            controlPlaneURL: URL(string: "https://planloop.foodiebro.tech")!,
+            pluginAuthMode: "human_bearer",
+            pluginPublicOrigin: "https://\(publicHost)",
+            pluginOAuthIssuer: "https://accounts.example.com",
+            pluginOAuthScopes: ["openid", "profile"],
         )
+        let arguments = try #require(RuntimeCommandBuilder.managedArguments(
+            root: RepoRoot(alias: "planloop", path: "/Users/test/PlanLoop"),
+            runtime: runtime,
+        ))
 
+        #expect(Array(arguments.prefix(7)) == [
+            "dist/index.js", "--port", "8888", "--host", "127.0.0.1", "--allowed-host", publicHost,
+        ])
+        #expect(arguments.filter { $0 == "--allowed-host" }.count == 1)
         #expect(arguments.contains("--controlled"))
         #expect(!arguments.contains("--cloudflare-access-exchange"))
         #expect(arguments.contains("--endpoint-identity"))

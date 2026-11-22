@@ -4162,6 +4162,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
 
         var endpointIdentity: String?
         var managedRuntime: ManagedMCPRuntimeConfiguration?
+        var transportBootstrap: ManagedTransportBootstrapResponse?
         if let managedRuntimeStore {
             guard session.authorityRevision >= 1 else {
                 throw DesktopIdentityLifecycleError.responseBindingMismatch
@@ -4178,8 +4179,51 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                   registration.revokedAt == nil else {
                 throw DesktopIdentityLifecycleError.responseBindingMismatch
             }
+            var runtimeConfiguration = configuration.configuration
+            // Use the same validated destination for the tunnel and the MCP listener.
+            if let transportCloud = cloud as? any DesktopManagedTransportBootstrapCloudAPI {
+                let binding = ManagedTransportBootstrapBinding(
+                    organizationId: configuration.organizationId,
+                    deviceId: deviceId,
+                    workspaceId: configuration.workspaceId,
+                    membershipId: configuration.membershipId,
+                    sessionId: session.sessionId,
+                    endpointIdentity: identity,
+                )
+                do {
+                    let bootstrap = try await transportCloud.requestManagedTransportBootstrap(
+                        accessToken: accessToken,
+                        deviceId: deviceId,
+                        organizationId: configuration.organizationId,
+                        workspaceId: configuration.workspaceId,
+                        membershipId: configuration.membershipId,
+                        sessionId: session.sessionId,
+                        endpointIdentity: identity,
+                    )
+                    try bootstrap.validate(for: binding)
+                    transportBootstrap = bootstrap
+                    runtimeConfiguration.tunnelHostname = bootstrap.tunnelHostname
+                } catch {
+                    if runtimeLaunchMode.allowsUnavailableManagedTransportBootstrapForExistingTunnel,
+                       let cloudError = error as? CloudDeviceClientError,
+                       cloudError.statusCode == 503,
+                       cloudError.cloudErrorCode == "MANAGED_TRANSPORT_BOOTSTRAP_UNAVAILABLE" {
+                        trace(
+                            "managedTransportBootstrap.unavailable_existing_tunnel_validation",
+                            detail: "device=\(deviceId)",
+                        )
+                    } else if error is ManagedTransportBootstrapError {
+                        throw DesktopIdentityLifecycleError.responseBindingMismatch
+                    } else {
+                        throw error
+                    }
+                }
+                try Task.checkCancellation()
+            } else {
+                trace("managedTransportBootstrap.unavailable", detail: "cloud adapter does not implement managed transport")
+            }
             managedRuntime = try managedRuntimeStore.materialize(
-                configuration: configuration.configuration,
+                configuration: runtimeConfiguration,
                 deviceId: deviceId,
                 workspaceId: configuration.workspaceId,
                 repositoryId: boundRepositoryId,
@@ -4220,57 +4264,12 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             accessToken: accessToken,
             authority: authority,
         )
+        try Task.checkCancellation()
 
-        // Transport bootstrap is requested only after the complete Desktop
-        // authority has been materialized (ACTIVE device, lease, session and
-        // endpoint). The secret stays in this lifecycle owner and is handed
-        // to the existing tunnel adapter through a one-shot callback.
-        if let managedRuntime, let endpointIdentity {
-            if let transportCloud = cloud as? any DesktopManagedTransportBootstrapCloudAPI {
-                let binding = ManagedTransportBootstrapBinding(
-                    organizationId: configuration.organizationId,
-                    deviceId: deviceId,
-                    workspaceId: configuration.workspaceId,
-                    membershipId: configuration.membershipId,
-                    sessionId: session.sessionId,
-                    endpointIdentity: endpointIdentity,
-                )
-                do {
-                    let bootstrap = try await transportCloud.requestManagedTransportBootstrap(
-                        accessToken: accessToken,
-                        deviceId: deviceId,
-                        organizationId: configuration.organizationId,
-                        workspaceId: configuration.workspaceId,
-                        membershipId: configuration.membershipId,
-                        sessionId: session.sessionId,
-                        endpointIdentity: endpointIdentity,
-                    )
-                    try bootstrap.validate(for: binding)
-                    onManagedTransportBootstrapReady?(bootstrap)
-                    trace("managedTransportBootstrap.validated", detail: "device=\(deviceId) endpoint=\(endpointIdentity)")
-                } catch {
-                    if runtimeLaunchMode.allowsUnavailableManagedTransportBootstrapForExistingTunnel,
-                       let cloudError = error as? CloudDeviceClientError,
-                       cloudError.statusCode == 503,
-                       cloudError.cloudErrorCode == "MANAGED_TRANSPORT_BOOTSTRAP_UNAVAILABLE" {
-                        // The M2-C isolation lane may use the existing
-                        // Access-protected 8888 Tunnel. Tolerate only the
-                        // explicit not-configured response; provider or binding
-                        // failures remain fail-closed.
-                        onManagedTransportBootstrapReady?(nil)
-                        trace(
-                            "managedTransportBootstrap.unavailable_existing_tunnel_validation",
-                            detail: "descriptor=\(managedRuntime.descriptorURL.lastPathComponent)",
-                        )
-                    } else if error is ManagedTransportBootstrapError {
-                        throw DesktopIdentityLifecycleError.responseBindingMismatch
-                    } else {
-                        throw error
-                    }
-                }
-            } else {
-                onManagedTransportBootstrapReady?(nil)
-                trace("managedTransportBootstrap.unavailable", detail: "cloud adapter does not implement managed transport")
+        if managedRuntime != nil {
+            onManagedTransportBootstrapReady?(transportBootstrap)
+            if let transportBootstrap {
+                trace("managedTransportBootstrap.validated", detail: "device=\(deviceId) endpoint=\(transportBootstrap.endpointIdentity)")
             }
         }
         snapshot = DesktopIdentityLifecycleSnapshot(

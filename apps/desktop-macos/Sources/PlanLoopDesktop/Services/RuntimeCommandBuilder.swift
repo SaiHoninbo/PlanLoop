@@ -18,25 +18,24 @@ struct RuntimeCommandBuilder {
         return arguments
     }
 
-    func managedArguments(
-        root: RepoRoot,
-        endpointIdentity: String,
-        controlPlaneURL: URL,
-        mappingsURL: URL,
-        approvalsURL: URL,
-        googleAccountBindingURL: URL = URL(fileURLWithPath: "/private/tmp/google-account-binding.json"),
-    ) -> [String] {
-        [
+    static func managedArguments(root: RepoRoot, runtime: ManagedMCPRuntimeConfiguration) -> [String]? {
+        guard let origin = URL(string: runtime.pluginPublicOrigin),
+              origin.scheme == "https",
+              let publicHost = origin.host,
+              !publicHost.isEmpty else {
+            return nil
+        }
+        return [
             "dist/index.js",
-            "--port", String(port),
-            "--host", host,
-            "--allowed-host", allowedHost,
+            "--port", String(runtime.port),
+            "--host", "127.0.0.1",
+            "--allowed-host", publicHost,
             "--controlled",
-            "--endpoint-identity", endpointIdentity,
-            "--control-plane-url", controlPlaneURL.absoluteString,
-            "--device-repo-mappings-file", mappingsURL.path,
-            "--local-root-approvals-file", approvalsURL.path,
-            "--google-account-binding-file", googleAccountBindingURL.path,
+            "--endpoint-identity", runtime.endpointIdentity,
+            "--control-plane-url", runtime.controlPlaneURL.absoluteString,
+            "--device-repo-mappings-file", runtime.mappingsURL.path,
+            "--local-root-approvals-file", runtime.approvalsURL.path,
+            "--google-account-binding-file", runtime.googleAccountBindingURL.path,
             // The managed mapping/approval files provide request-scoped
             // authority. This single bootstrap mapping is still required so
             // the 8888 process has a stable PLANLOOP runtime identity.

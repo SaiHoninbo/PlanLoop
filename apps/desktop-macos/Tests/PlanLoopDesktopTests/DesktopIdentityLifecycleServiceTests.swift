@@ -2782,6 +2782,10 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(managedStore.materializationCount == 1)
         #expect(cloud.managedTransportBootstrapRequestCount == 1)
         #expect(deliveredBootstrap?.endpointIdentity == service.currentAuthority?.endpointIdentity)
+        let hostname = try #require(deliveredBootstrap?.tunnelHostname)
+        let managedRuntime = try #require(service.currentAuthority?.managedRuntime)
+        #expect(hostname != configuration.tunnelHostname)
+        #expect(managedRuntime.pluginPublicOrigin == "https://\(hostname)")
         #expect(service.traceEvents.contains(where: { $0.stage == "managedTransportBootstrap.validated" }))
         #expect(service.currentAuthority?.managedRuntime?.port == DesktopConfiguration.managedMCPPort)
     }
@@ -6524,7 +6528,7 @@ private final class MockManagedRuntimeStore: ManagedMCPRuntimeConfigurationStori
             port: DesktopConfiguration.managedMCPPort,
             controlPlaneURL: URL(string: "https://cloud.example")!,
             pluginAuthMode: "human_bearer",
-            pluginPublicOrigin: "https://mcp.example.com",
+            pluginPublicOrigin: "https://\(configuration.tunnelHostname)",
             pluginOAuthIssuer: provider?.authorizationIssuer ?? "https://accounts.example.com",
             pluginOAuthScopes: provider?.scopes ?? ["openid", "profile"],
         )

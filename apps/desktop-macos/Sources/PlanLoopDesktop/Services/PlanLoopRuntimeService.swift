@@ -129,24 +129,16 @@ final class PlanLoopRuntimeService: ObservableObject {
             return
         }
 
+        guard let arguments = RuntimeCommandBuilder.managedArguments(root: root, runtime: managedRuntime) else {
+            fail("managed MCP runtime 缺少有效的 HTTPS 公開來源")
+            return
+        }
         snapshot = RuntimeSnapshot(state: .starting, message: "正在啟動 controlled readonly MCP runtime…", controlledMode: true, port: managedRuntime.port)
         logs = ""
-        let builder = RuntimeCommandBuilder(
-            port: managedRuntime.port,
-            host: "127.0.0.1",
-            allowedHost: configuration.tunnelHostname,
-        )
         do {
             try process.start(
                 executableURL: nodeURL,
-                arguments: builder.managedArguments(
-                    root: root,
-                    endpointIdentity: managedRuntime.endpointIdentity,
-                    controlPlaneURL: managedRuntime.controlPlaneURL,
-                    mappingsURL: managedRuntime.mappingsURL,
-                    approvalsURL: managedRuntime.approvalsURL,
-                    googleAccountBindingURL: managedRuntime.googleAccountBindingURL,
-                ),
+                arguments: arguments,
                 environment: environmentBuilder.environment(
                     runtimeDirectory: runtimeDirectory,
                     ripgrepURL: ripgrepURL,
