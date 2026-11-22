@@ -7,6 +7,9 @@ import { buildCloudApp } from "../src/app.js";
 import { InMemoryDeviceStore } from "../src/deviceService.js";
 import { InMemoryProviderCandidateStore, type ProviderCandidate } from "../src/providerBinding.js";
 import { createEngineeringIntent } from "../src/engineeringIntentService.js";
+import { deriveSubjectHash } from "../src/subjectIdentity.js";
+import { PrismaMembershipStore } from "../src/stores/prismaMembershipStore.js";
+import { createFreshSessionDiscoveryResolvers } from "../src/freshSessionWorkContextDiscoveryService.js";
 import { createOrReplacePlanLoopPasswordCredential, InMemoryPasswordCredentialLifecycleStore } from "../src/passwordAuthService.js";
 import {
   CHATGPT_PM_CLIENT_ID, CHATGPT_PM_REDIRECT_URI, NATIVE_PM_OAUTH_SCOPE, NATIVE_PM_OFFLINE_SCOPE,
@@ -20,6 +23,7 @@ const actorMembershipId = "44444444-4444-4444-8444-444444444444";
 const otherMembershipId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const originalMcpCloudflareAudience = "4aa93bf0c17b64d838f97585594e91aeca70bd1681ed606cde16dfdf6a04098a";
 const otherCloudflareAudience = "5bb93bf0c17b64d838f97585594e91aeca70bd1681ed606cde16dfdf6a04098b";
+const originalMcpCloudflareIssuer = "https://foodiebrotech.cloudflareaccess.com";
 const secret = createSecretKey(Buffer.from("engineering-intent-api-test-secret-32"));
 const provider: ProviderCandidate = {
   id: "provider-engineering-intent",
@@ -37,7 +41,7 @@ const provider: ProviderCandidate = {
 const cloudflareProvider: ProviderCandidate = {
   ...provider,
   id: "provider-cloudflare-pm",
-  normalizedIssuer: "https://tenant.cloudflareaccess.com/cdn-cgi/access/sso/oidc/cloud-client",
+  normalizedIssuer: originalMcpCloudflareIssuer,
   canonicalAudience: originalMcpCloudflareAudience,
 };
 const otherCloudflareProvider: ProviderCandidate = {
@@ -50,8 +54,8 @@ async function token(): Promise<string> {
   return issueNativeApiTestBearer(provider.organizationId, actorUserId);
 }
 
-async function cloudflareAssertion(audience = cloudflareProvider.canonicalAudience): Promise<string> {
-  return new SignJWT({ sub: actorUserId, type: "app" })
+async function cloudflareAssertion(audience = cloudflareProvider.canonicalAudience, subject = actorUserId, email = "pm-member@example.test"): Promise<string> {
+  return new SignJWT({ sub: subject, type: "app", email })
     .setProtectedHeader({ alg: "HS256" })
     .setIssuer(cloudflareProvider.normalizedIssuer)
     .setAudience(audience)
@@ -476,6 +480,50 @@ describe("Engineering Intent Cloud API", () => {
     const noIdentity = await app.inject({ method: "POST", url: "/v1/engineering-intents", payload: { organizationId, workspaceId, payload: cfPayload, payloadDigest: engineeringIntentDigest(cfPayload as any) } });
     expect(noIdentity.statusCode).toBe(401);
     await app.close();
+  });
+
+  it("requires an existing Cloudflare subject-hash binding to a PlanLoop user", async () => {
+    const subjectHashSecret = "cloudflare-subject-hash-test-secret-32-bytes!";
+    const user = { id: actorUserId, subjectHash: deriveSubjectHash(originalMcpCloudflareIssuer, actorUserId, subjectHashSecret), active: true };
+    const membership = {
+      id: actorMembershipId, userId: actorUserId, workspaceId, role: "workspace_owner", status: "ACTIVE",
+      user: { active: true }, workspace: { active: true, organizationId, organization: { active: true } },
+    };
+    const prisma: any = {
+      user: { findMany: async ({ where }: any) => [user].filter(candidate => where.subjectHash.in.includes(candidate.subjectHash)) },
+      membership: {
+        findFirst: async ({ where }: any) => where.userId === actorUserId && where.workspaceId === workspaceId ? membership : null,
+        findMany: async () => [{ id: actorMembershipId, workspaceId, role: "workspace_owner",
+          workspace: { organizationId, displayName: "Linked workspace", active: true } }],
+      },
+    };
+    const membershipStore = new PrismaMembershipStore(prisma, subjectHashSecret);
+    const freshSession = createFreshSessionDiscoveryResolvers({ prisma, subjectHashSecret });
+    const app = buildCloudApp({
+      nativeHumanAuth: createNativeApiTestRuntime(organizationId),
+      providerStore: new InMemoryProviderCandidateStore([cloudflareProvider, otherCloudflareProvider]),
+      deviceStore: new InMemoryDeviceStore(), engineeringIntentPrisma: persistence(),
+      originalMcpCloudflareAudience,
+      resolveMembership: (identity, targetWorkspaceId) => membershipStore.resolveMembership(identity, targetWorkspaceId),
+      resolveFreshSessionWorkspaces: freshSession.resolveFreshSessionWorkspaces,
+    });
+    try {
+      const linkedPayload = { ...draftPayload(), intentId: "intent-linked-cloudflare-subject-hash" };
+      const linked = await app.inject({ method: "POST", url: "/v1/engineering-intents",
+        headers: { "cf-access-jwt-assertion": await cloudflareAssertion() },
+        payload: { organizationId, workspaceId, payload: linkedPayload, payloadDigest: engineeringIntentDigest(linkedPayload as any) } });
+      expect(linked.statusCode).toBe(201);
+      expect(linked.json()).toMatchObject({ intent: { id: linkedPayload.intentId, revision: 1 } });
+
+      const unlinkedPayload = { ...draftPayload(), intentId: "intent-unlinked-cloudflare-subject-hash" };
+      const unlinked = await app.inject({ method: "POST", url: "/v1/engineering-intents",
+        headers: { "cf-access-jwt-assertion": await cloudflareAssertion(cloudflareProvider.canonicalAudience, "cf-unlinked-subject", "pm-member@example.test") },
+        payload: { organizationId, workspaceId, payload: unlinkedPayload, payloadDigest: engineeringIntentDigest(unlinkedPayload as any) } });
+      expect(unlinked.statusCode).toBe(403);
+      expect(unlinked.json()).toEqual({ error: "MEMBERSHIP_NOT_AUTHORIZED" });
+    } finally {
+      await app.close();
+    }
   });
 
   it("fails closed for original MCP Access assertions until the exact audience is configured", async () => {
