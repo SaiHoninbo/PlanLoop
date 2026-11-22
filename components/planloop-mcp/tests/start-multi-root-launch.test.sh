@@ -22,6 +22,9 @@ printf '{"name":"fixture","scripts":{"build":"true"}}\n' > "$COMPONENT_ROOT/pack
 printf '{"lockfileVersion":3}\n' > "$COMPONENT_ROOT/package-lock.json"
 printf '{"compilerOptions":{}}\n' > "$COMPONENT_ROOT/tsconfig.json"
 printf '%s\n' '{"name":"@planloop/shared-contracts","main":"./dist/index.js"}' > "$DURABLE_SOURCE/package.json"
+mkdir -p "$DURABLE_SOURCE/node_modules/.bin"
+printf '%s\n' '#!/usr/bin/env bash' 'exit 0' > "$DURABLE_SOURCE/node_modules/.bin/tsc"
+chmod +x "$DURABLE_SOURCE/node_modules/.bin/tsc"
 printf '%s\n' 'export const durable = true;' > "$DURABLE_SOURCE/dist/index.js"
 ln -s "$DURABLE_SOURCE" "$COMPONENT_ROOT/node_modules/@planloop/shared-contracts"
 chmod +x "$COMPONENT_ROOT/scripts/"*.sh
@@ -94,6 +97,9 @@ printf '0\n' > "$BUILD_COUNT_FILE"
 cat > "$BIN_DIR/npm" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ "${1:-}" == "--prefix" && "${3:-}" == "run" && "${4:-}" == "build" && "${2:-}" == */packages/shared-contracts ]]; then
+  exit 0
+fi
 [[ "$*" == "run build" ]] || exit 1
 count="$(cat "$MCP_TEST_BUILD_COUNT_FILE")"
 printf '%s\n' "$((count + 1))" > "$MCP_TEST_BUILD_COUNT_FILE"
@@ -143,6 +149,7 @@ grep -Fxq -- "$MAPPINGS_FILE" "$CAPTURE_FILE"
 grep -Fxq -- '--local-root-approvals-file' "$CAPTURE_FILE"
 grep -Fxq -- "$APPROVALS_FILE" "$CAPTURE_FILE"
 grep -Fxq -- "planloop=$PLANLOOP_ROOT" "$CAPTURE_FILE"
+! grep -Fq -- 'MCP_LOCAL_PM_CLOUD_ORIGIN=' "$CAPTURE_FILE"
 
 ROOT_MAP_COUNT="$(grep -Fxc -- '--root-map' "$CAPTURE_FILE")"
 [[ "$ROOT_MAP_COUNT" == "1" ]]
@@ -165,9 +172,11 @@ PLANLOOP_ROOT_FOR_STUB="$PLANLOOP_ROOT" \
 MCP_TEST_COMPONENT_ROOT="$COMPONENT_ROOT" \
 MCP_TEST_BUILD_COUNT_FILE="$BUILD_COUNT_FILE" \
 PLANLOOP_MCP_MODERN_RUNTIME_ENABLED=true \
+MCP_LOCAL_PM_CLOUD_ORIGIN="https://cloud.example.test" \
   PORT=8787 \
   "$COMPONENT_ROOT/scripts/start-multi-root.sh" "planloop=$PLANLOOP_ROOT" >/dev/null
 grep -Fxq -- 'PLANLOOP_MCP_MODERN_RUNTIME_ENABLED=true' "$CAPTURE_FILE"
+grep -Fxq -- 'MCP_LOCAL_PM_CLOUD_ORIGIN=https://cloud.example.test' "$CAPTURE_FILE"
 [[ "$(realpath "$COMPONENT_ROOT/node_modules/@planloop/shared-contracts")" == "$(realpath "$DURABLE_SOURCE")" ]]
 [[ "$(cat "$BUILD_COUNT_FILE")" == "1" ]]
 

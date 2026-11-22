@@ -365,3 +365,101 @@ test("cloud-native PM authenticates before MCP, discovers an empty workspace, an
     assert.deepEqual(projectsTools.map(tool => tool.name), PROJECTS_TOOL_NAMES);
   });
 });
+
+test("the original Cloudflare Managed OAuth /mcp keeps LOCAL_ONLY reads and uses its signed assertion for PM create/readback", async () => {
+  const { generateKeyPairSync, sign } = await import("node:crypto");
+  const { cloudflareAccessAssertionMatches } = await import("../src/cloudflareAccessAuth.js");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-original-cloudflare-mcp-"));
+  const teamDomain = "https://original-planloop.cloudflareaccess.test";
+  const access = { teamDomain, audience: "original-mcp-app", publicOrigin: "https://mcp.foodiebro.tech", oauthScopes: ["openid", "profile"] };
+  const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const segment = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+  const signingInput = segment({ alg: "RS256", kid: "original-mcp" }) + "." + segment({
+    iss: teamDomain, aud: access.audience, sub: "owner@example.test", type: "app",
+    exp: Math.floor(Date.now() / 1000) + 300, nbf: Math.floor(Date.now() / 1000) - 1,
+  });
+  const assertion = signingInput + "." + sign("RSA-SHA256", Buffer.from(signingInput), privateKey).toString("base64url");
+  const jwks = async () => Response.json({ keys: [{ ...publicKey.export({ format: "jwk" }), alg: "RS256", kid: "original-mcp", use: "sig" }] });
+  const cloudOrigin = "https://cloud.integration.example.test";
+  const cloudWorkspaceContext = {
+    authority: "CLOUD_AUTHORITATIVE", source: "CLOUD_CONTROL_PLANE",
+    workspaces: [{ organizationId, workspaceId, membershipId: "00000000-0000-4000-8000-000000000003", role: "member", displayName: "First workspace" }],
+    executionAuthorized: false,
+  };
+  const calls: Array<{ path: string; accessAssertion: string | null; authorization: string | null }> = [];
+  let created = false;
+  let cloudUnavailable = false;
+  try {
+    assert.equal(await cloudflareAccessAssertionMatches({ "cf-access-jwt-assertion": assertion }, access, jwks), true);
+    await fs.writeFile(path.join(root, "README.md"), "same-original-local-repository\n");
+    const fetchCloud: typeof fetch = async (input, init) => {
+      const target = new URL(String(input));
+
+      assert.equal(target.origin, cloudOrigin);
+      const headers = new Headers(init?.headers);
+      calls.push({ path: target.pathname, accessAssertion: headers.get("cf-access-jwt-assertion"), authorization: headers.get("authorization") });
+
+      if (cloudUnavailable) return Response.json({ error: "CLOUD_UNAVAILABLE" }, { status: 503 });
+      if (headers.get("authorization") !== null || headers.get("cf-access-jwt-assertion") !== assertion) return Response.json({ error: "ACCESS_ASSERTION_REQUIRED" }, { status: 401 });
+      if (target.pathname === "/v1/pm/bootstrap" && target.searchParams.has("cloudflareAccess")) {
+        return Response.json(cloudWorkspaceContext);
+      }
+      if (target.pathname === "/v1/engineering-intents" && init?.method === "POST") {
+        const body = JSON.parse(String(init.body));
+        assert.equal(body.organizationId, organizationId);
+        assert.equal(body.workspaceId, workspaceId);
+        assert.equal(body.payloadDigest, engineeringIntentDigest(intent));
+        created = true;
+        return Response.json({ authority: "CLOUD_AUTHORITATIVE" }, { status: 201 });
+      }
+      assert.equal(target.pathname, "/v1/pm/bootstrap");
+      assert.equal(target.searchParams.get("intentId"), intent.intentId);
+      assert.equal(target.searchParams.get("workspaceId"), workspaceId);
+      assert.equal(created, true);
+      return Response.json(bootstrap);
+    };
+    const base = parseConfig(["--root", root, "--port", "8787"]);
+    const config = { ...base, localAuthMode: "cloudflare_access" as const, cloudflareAccessAuth: access };
+    const app = createReadonlyApp(await createPolicyContext(config), {
+      modernRuntimeEnabled: true, localPmCloudOrigin: cloudOrigin, localPmFetchImpl: fetchCloud,
+    });
+    await withListeningApp(app, async baseUrl => {
+      const send = async (method: string, name?: string, args?: object, authenticated = true) => {
+        const response = await fetch(baseUrl + "/mcp", { method: "POST", headers: {
+          ...(authenticated ? { authorization: "Bearer opaque-managed-oauth-access-token", "cf-access-jwt-assertion": assertion } : {}),
+          accept: "application/json", "content-type": "application/json", "mcp-protocol-version": "2026-07-28", "mcp-method": method,
+          ...(name ? { "mcp-name": name } : {}),
+        }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: {
+          ...(name ? { name, arguments: args } : {}), _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {} },
+        } }) });
+        return { status: response.status, body: await response.text() };
+      };
+      const catalog = await send("tools/list");
+      assert.equal(catalog.status, 200, catalog.body);
+      const tools = JSON.parse(catalog.body).result.tools;
+      assert.ok(tools.some((tool: any) => tool.name === "read_file" && tool.annotations.readOnlyHint === true));
+      assert.ok(tools.some((tool: any) => tool.name === "planloop_engineering_intent_create" && tool.annotations.readOnlyHint === false));
+      assert.ok(tools.some((tool: any) => tool.name === "planloop_pm_context_get" && tool.annotations.readOnlyHint === true));
+      assert.equal((await send("tools/list", undefined, undefined, false)).status, 401);
+      cloudUnavailable = true;
+      const cloudCallsBeforeLocalRead = calls.length;
+      const local = await send("tools/call", "read_file", { relative_path: "README.md", source_scope: "LOCAL_ONLY" });
+      assert.equal(local.status, 200, local.body);
+      assert.match(local.body, /same-original-local-repository/);
+      assert.equal(calls.length, cloudCallsBeforeLocalRead);
+      cloudUnavailable = false;
+      const write = await send("tools/call", "planloop_engineering_intent_create", {
+        organizationId, workspaceId, payload: intent, payloadDigest: engineeringIntentDigest(intent),
+      });
+      assert.equal(write.status, 200, write.body);
+      assert.equal(JSON.parse(write.body).result.structuredContent.pm_context.intent.id, intent.intentId);
+      const read = await send("tools/call", "planloop_pm_context_get", { intentId: intent.intentId, workspaceId });
+      assert.equal(read.status, 200, read.body);
+      assert.equal(JSON.parse(read.body).result.structuredContent.intent.payloadDigest, engineeringIntentDigest(intent));
+      assert.ok(calls.every(call => call.accessAssertion === assertion && call.authorization === null));
+      assert.ok(calls.some(call => call.path === "/v1/engineering-intents"));
+    });
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});

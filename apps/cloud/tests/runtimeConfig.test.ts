@@ -21,7 +21,16 @@ describe("cloud runtime configuration", () => {
     expect(config.subjectHashPreviousSecret).toBeNull();
     expect(config.subjectHashRuntimeEnabled).toBe(false);
     expect(config.managedTransportBootstrap).toBeNull();
+    expect(config.originalMcpCloudflareAudience).toBeNull();
     expect(config.humanAuthMode).toBe("NATIVE_ONLY");
+  });
+
+  it("loads only a valid exact original MCP Cloudflare Access audience", () => {
+    const audience = "4aa93bf0c17b64d838f97585594e91aeca70bd1681ed606cde16dfdf6a04098a";
+    expect(loadRuntimeConfig({ NODE_ENV: "test", PLANLOOP_ORIGINAL_MCP_CLOUDFLARE_AUDIENCE: audience }).originalMcpCloudflareAudience)
+      .toBe(audience);
+    expect(() => loadRuntimeConfig({ NODE_ENV: "test", PLANLOOP_ORIGINAL_MCP_CLOUDFLARE_AUDIENCE: "another-app" }))
+      .toThrowError("PLANLOOP_ORIGINAL_MCP_CLOUDFLARE_AUDIENCE must be a SHA-256 hex digest");
   });
 
   it("requires native-only human authentication in every environment", () => {

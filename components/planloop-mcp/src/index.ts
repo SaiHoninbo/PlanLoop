@@ -51,7 +51,9 @@ import { registerGenesisAdmissionIntentTool } from "./tools/genesisAdmissionInte
 import { registerEngineeringWorkStatusTool } from "./tools/engineeringWorkStatus.js";
 import { buildProjectsMcpServer, parseProjectsBearer, PROJECTS_MCP_PATH } from "./projects/projectsMcp.js";
 import { ProjectsCloudClient, ProjectsCloudError } from "./projects/projectsCloudClient.js";
-import { EngineeringIntentCloudClient } from "./pm/engineeringIntentCloudClient.js";
+import { EngineeringIntentCloudClient, EngineeringIntentCloudError } from "./pm/engineeringIntentCloudClient.js";
+import { createCloudflareAccessEngineeringIntentClient } from "./pm/cloudflareAccessEngineeringIntentClient.js";
+import { ENGINEERING_INTENT_TOOL_NAMES, registerEngineeringIntentTools, type EngineeringIntentMcpContext } from "./pm/engineeringIntentMcp.js";
 import { mountEngineeringIntentRoutes } from "./pm/engineeringIntentHttp.js";
 import { resolveEngineeringIntentMcpOAuth, type EngineeringIntentMcpOAuthConfig } from "./pm/engineeringIntentOAuth.js";
 import { createLegacyProtocolAdapter } from "./protocolAdapter.js";
@@ -72,6 +74,7 @@ import {
 import { localAuthTokenMatches } from "./localAuth.js";
 import {
   buildCloudflareResourceMetadata,
+  buildCloudflareResourceMetadataUri,
   buildCloudflareWwwAuthenticate,
   cloudflareAccessAssertionMatches,
 } from "./cloudflareAccessAuth.js";
@@ -256,6 +259,15 @@ function isRepositoryDiscoveryRequest(body: unknown): boolean {
   if (request.method !== "tools/call" || !request.params || typeof request.params !== "object") return false;
   const name = (request.params as { name?: unknown }).name;
   return name === "list_repositories" || name === "resolve_repository";
+}
+
+function parsePmCloudOrigin(raw: string): string {
+  let url: URL;
+  try { url = new URL(raw); } catch { throw new Error("MCP_LOCAL_PM_CLOUD_ORIGIN must be an absolute HTTPS origin"); }
+  if (url.protocol !== "https:" || url.username || url.password || url.pathname !== "/" || url.search || url.hash || url.origin !== raw) {
+    throw new Error("MCP_LOCAL_PM_CLOUD_ORIGIN must be a credential-free canonical HTTPS origin");
+  }
+  return url.origin;
 }
 
 function resolveTransportRepositoryAlias(body: unknown, header: string | string[] | undefined): string | undefined {
@@ -573,7 +585,7 @@ function runtimeObservationForContext(policyContext: RequestPolicyContext): {
   };
 }
 
-function buildMcpServer(policyContext: RequestPolicyContext, controlPlaneClient?: ControlPlaneClient, traceContext?: McpTraceContext): McpServer {
+function buildMcpServer(policyContext: RequestPolicyContext, controlPlaneClient?: ControlPlaneClient, traceContext?: McpTraceContext, localPm?: EngineeringIntentMcpContext): McpServer {
   const server = new McpServer(
     {
       name: SERVER_NAME,
@@ -603,11 +615,12 @@ function buildMcpServer(policyContext: RequestPolicyContext, controlPlaneClient?
   registerEngineeringWorkStatusTool(server, policyContext, controlPlaneClient, traceContext);
   registerPmInteractiveSurface(server);
   applyReadonlyToolContract(server);
+  if (localPm) registerEngineeringIntentTools(server, localPm);
 
   return server;
 }
 
-function buildModernMcpServer(policyContext: RequestPolicyContext, controlPlaneClient?: ControlPlaneClient, traceContext?: McpTraceContext): ModernMcpServer {
+function buildModernMcpServer(policyContext: RequestPolicyContext, controlPlaneClient?: ControlPlaneClient, traceContext?: McpTraceContext, localPm?: EngineeringIntentMcpContext): ModernMcpServer {
   const server = new ModernMcpServer(
     {
       name: SERVER_NAME,
@@ -678,6 +691,7 @@ function buildModernMcpServer(policyContext: RequestPolicyContext, controlPlaneC
     // retain it in the modern lane so parity covers all client-visible fields.
     tool.execution = { taskSupport: "forbidden" };
   }
+  if (localPm) registerEngineeringIntentTools(compatibleServer, localPm);
 
   return server;
 }
@@ -721,6 +735,9 @@ export interface ReadonlyAppDependencies {
   projectsCloudClient?: ProjectsCloudClient;
   engineeringIntentCloudClient?: EngineeringIntentCloudClient;
   engineeringIntentMcpOAuth?: EngineeringIntentMcpOAuthConfig;
+  /** Internal Cloud/fetch overrides for isolated integration tests. Production resolves the configured origin. */
+  localPmCloudOrigin?: string;
+  localPmFetchImpl?: typeof fetch;
   /** Optional request-scoped admission for the independent Cloud/PM lanes. */
   authorizeOperation?: (operation: string) => Promise<boolean> | boolean;
   modernRuntimeEnabled?: boolean;
@@ -790,6 +807,9 @@ export function createReadonlyApp(
   // embedded users) so adding the explicit mode does not silently remove an
   // already-configured bearer guard.
   const localAuthMode = config.localAuthMode ?? (config.localAuthToken ? "bearer" : undefined);
+  const localPmCloudOrigin = config.port === LEGACY_LOCAL_PORT && localAuthMode === "cloudflare_access" && config.cloudflareAccessAuth
+    ? parsePmCloudOrigin(dependencies.localPmCloudOrigin ?? process.env.MCP_LOCAL_PM_CLOUD_ORIGIN ?? "https://planloop-cloud.up.railway.app")
+    : undefined;
   if (config.port === LEGACY_LOCAL_PORT && localAuthMode) {
     app.use(async (req: Request, res: Response, next) => {
       const isResourceMetadata = req.path === "/.well-known/oauth-protected-resource" || req.path === "/.well-known/oauth-protected-resource/mcp";
@@ -809,6 +829,38 @@ export function createReadonlyApp(
         }
         res.status(401).json({ error: "LOCAL_AUTH_REQUIRED" });
         return;
+      }
+      if (localPmCloudOrigin && localAuthMode === "cloudflare_access" && req.method === "POST" && req.path === config.mcpPath) {
+        const mcpMethod = (req.body as { method?: unknown } | undefined)?.method;
+        const toolName = extractToolCallTraceContext(req.body).toolName;
+        const isPmToolCall = typeof toolName === "string"
+          && ENGINEERING_INTENT_TOOL_NAMES.includes(toolName as typeof ENGINEERING_INTENT_TOOL_NAMES[number]);
+        const needsPmWorkspaceContext = mcpMethod === "tools/list" || (mcpMethod === "tools/call" && isPmToolCall);
+        if (!needsPmWorkspaceContext) {
+          next();
+          return;
+        }
+        const rawAssertion = req.headers["cf-access-jwt-assertion"];
+        if (typeof rawAssertion !== "string") {
+          res.status(401).json({ error: "CLOUDFLARE_ACCESS_ASSERTION_REQUIRED" });
+          return;
+        }
+        try {
+          const cloudClient = createCloudflareAccessEngineeringIntentClient(localPmCloudOrigin, rawAssertion, dependencies.localPmFetchImpl ?? fetch);
+          const bearer = "Bearer local-cloudflare-access-request";
+          const workspaceContext = await cloudClient.readWorkspaceContext(bearer, "cloudflareAccess");
+          res.locals.localWorkspacePm = {
+            cloudClient, bearer, workspaceContext,
+            oauthScopes: config.cloudflareAccessAuth!.oauthScopes,
+            resourceMetadataUri: buildCloudflareResourceMetadataUri(config.cloudflareAccessAuth!, config.mcpPath),
+          };
+        } catch (error) {
+          if (isPmToolCall) {
+            const known = error instanceof EngineeringIntentCloudError;
+            res.status(known ? error.httpStatus : 503).json({ error: known ? error.code : "PM_WORKSPACE_CONTEXT_UNAVAILABLE" });
+            return;
+          }
+        }
       }
       next();
     });
@@ -922,6 +974,7 @@ export function createReadonlyApp(
 
   app.post(config.mcpPath, async (req: Request, res: Response) => {
     let requestPolicyContext = policyContext;
+    const localPm = res.locals.localWorkspacePm as EngineeringIntentMcpContext | undefined;
     const requestId = randomUUID();
     const toolCallTrace = extractToolCallTraceContext(req.body);
     const pmBootstrapRequest = extractPmBootstrapRequest(req.body);
@@ -1268,14 +1321,14 @@ export function createReadonlyApp(
 
         const modernHandler = createModernProtocolHandler(
           requestPolicyContext,
-          context => buildModernMcpServer(context, controlPlaneClient, traceContext),
+          context => buildModernMcpServer(context, controlPlaneClient, traceContext, localPm),
         );
         await modernHandler.handle(req, res, req.body);
         return;
       }
 
       enforceFormalCapabilityPolicy(req.body, requestPolicyContext, toolCallTrace.toolName);
-      const server = buildMcpServer(requestPolicyContext, controlPlaneClient, traceContext);
+      const server = buildMcpServer(requestPolicyContext, controlPlaneClient, traceContext, localPm);
       const protocolAdapter = createLegacyProtocolAdapter();
       const protocolHeader = req.headers["mcp-protocol-version"];
       const protocolVersion = Array.isArray(protocolHeader) ? protocolHeader[0] : protocolHeader;

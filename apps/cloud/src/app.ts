@@ -790,6 +790,8 @@ export interface CloudAppDependencies {
   writerLeaseCustody?: WriterLeaseCustodyStore;
   /** Selects the exact candidate in the second-stage recovery contract. Absent by default. */
   secondStageWriterRecoveryTargetDigest?: string;
+  /** Exact Access application audience allowed to reach PM through the original MCP edge. */
+  originalMcpCloudflareAudience?: string | null;
   /** Server-owned provider verifier. Absence fails closed; no provider credentials are accepted by this API. */
   externalDurableEscrowProviderVerifier?: ExternalDurableEscrowProviderVerifier;
   managedTransportBootstrap?: ManagedTransportBootstrapRuntime;
@@ -834,6 +836,35 @@ async function validateHumanOrConnectorBearer(
         || !(error instanceof CloudDomainError) || error.code !== "ACCESS_TOKEN_NOT_AUTHORIZED") throw error;
     return validateNativePmBearer(bearer(request), runtime, scope);
   }
+}
+
+async function validatePmHumanIdentity(
+  request: { headers: { authorization?: unknown; "cf-access-jwt-assertion"?: unknown } },
+  dependencies: Pick<CloudAppDependencies, "nativeHumanAuth" | "providerStore" | "originalMcpCloudflareAudience">,
+): Promise<ValidatedCloudIdentity> {
+  const assertion = request.headers["cf-access-jwt-assertion"];
+  if (assertion !== undefined && request.headers.authorization === undefined && typeof assertion === "string") {
+    return validateOriginalMcpCloudflareIdentity(assertion, dependencies);
+  }
+  return validateHumanOrConnectorBearer(request, dependencies);
+}
+
+async function validateOriginalMcpCloudflareIdentity(
+  assertion: string,
+  dependencies: Pick<CloudAppDependencies, "providerStore" | "originalMcpCloudflareAudience">,
+): Promise<ValidatedCloudIdentity> {
+  const expectedAudience = dependencies.originalMcpCloudflareAudience;
+  if (!expectedAudience) {
+    throw new CloudDomainError("ORIGINAL_MCP_ACCESS_AUDIENCE_NOT_CONFIGURED", "the original MCP Access audience is not configured", 503);
+  }
+  const identity = await validateCloudflareAccessAssertion(assertion, dependencies.providerStore);
+  const claimedAudiences = typeof identity.claims.aud === "string"
+    ? [identity.claims.aud]
+    : Array.isArray(identity.claims.aud) ? identity.claims.aud : [];
+  if (!claimedAudiences.includes(expectedAudience)) {
+    throw new CloudDomainError("ACCESS_ASSERTION_AUDIENCE_INVALID", "Cloudflare Access assertion is not for the original MCP application", 401);
+  }
+  return identity;
 }
 
 function assertCloudAdministrationMutationOrigin(request: { headers: Record<string, unknown>; protocol?: string }): void {
@@ -2589,7 +2620,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     try {
       if (!dependencies.engineeringIntentPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "Engineering Intent persistence is not configured", 503);
       const body = engineeringIntentCreateSchema.parse(request.body);
-      const identity = await validateHumanOrConnectorBearer(request, dependencies);
+      const identity = await validatePmHumanIdentity(request, dependencies);
       if (identity.organizationId !== body.organizationId) throw new CloudDomainError("ORGANIZATION_MISMATCH", "human identity is not in the requested organization", 403);
       const membership = await dependencies.resolveMembership(identity, body.workspaceId);
       if (!membership.membershipActive || !membership.userId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active workspace membership is required", 403);
@@ -2622,9 +2653,12 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       if (!dependencies.engineeringIntentPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "Engineering Intent persistence is not configured", 503);
       const params = { intentId: engineeringIntentIdSchema.parse(request.params.intentId) };
       const body = engineeringIntentRevisionSchema.parse(request.body);
-      const identity = await validateHumanOrConnectorBearer(request, dependencies);
+      const identity = await validatePmHumanIdentity(request, dependencies);
       if (body.proposalDecision && isNativePmIdentity(identity)) {
         throw new CloudDomainError("PM_OAUTH_SCOPE_INSUFFICIENT", "a PM credential cannot approve a proposal decision", 403);
+      }
+      if (body.proposalDecision && request.headers["cf-access-jwt-assertion"] !== undefined && request.headers.authorization === undefined) {
+        throw new CloudDomainError("PM_ACCESS_SCOPE_INSUFFICIENT", "the original MCP Access session cannot approve a proposal decision", 403);
       }
       if (identity.organizationId !== body.organizationId) throw new CloudDomainError("ORGANIZATION_MISMATCH", "human identity is not in the requested organization", 403);
       const membership = await dependencies.resolveMembership(identity, body.workspaceId);
@@ -2642,7 +2676,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       if (!dependencies.engineeringIntentPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "Engineering Intent persistence is not configured", 503);
       const params = { intentId: engineeringIntentIdSchema.parse(request.params.intentId) };
       const query = engineeringIntentReadbackQuerySchema.parse(request.query);
-      const identity = await validateHumanBearer(request, dependencies);
+      const identity = await validatePmHumanIdentity(request, dependencies);
       const membership = await dependencies.resolveMembership(identity, query.workspaceId);
       if (!membership.membershipActive) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active workspace membership is required", 403);
       return reply.send(await readEngineeringIntent(dependencies.engineeringIntentPrisma, params.intentId, identity.organizationId, query.workspaceId));
@@ -2708,17 +2742,20 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       if (!dependencies.engineeringIntentPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "Engineering Intent persistence is not configured", 503);
       const queryless = z.object({}).strict().safeParse(request.query).success;
       const workspaceMcp = z.object({ workspaceMcp: z.literal("true") }).strict().safeParse(request.query).success;
-      if (queryless || workspaceMcp) {
+      const cloudflareAccess = z.object({ cloudflareAccess: z.literal("true") }).strict().safeParse(request.query).success;
+      if (queryless || workspaceMcp || cloudflareAccess) {
         const runtime = dependencies.nativeHumanAuth;
-        if (!runtime || !(workspaceMcp ? runtime.config.workspaceMcpOAuthResource : runtime.config.pmOAuthResource)) {
+        if (!runtime || (!cloudflareAccess && !(workspaceMcp ? runtime.config.workspaceMcpOAuthResource : runtime.config.pmOAuthResource))) {
           throw new CloudDomainError("INVALID_REQUEST", "Intent and workspace are required", 400);
         }
         if (!dependencies.resolveFreshSessionWorkspaces) throw new CloudDomainError("RUNTIME_NOT_READY", "workspace readback is not configured", 503);
-        const identity = await validateNativePmBearer(
-          bearer(request), runtime, workspaceMcp ? WORKSPACE_MCP_OAUTH_SCOPE : NATIVE_PM_OAUTH_SCOPE,
-        );
+        const identity = cloudflareAccess
+          ? await validateOriginalMcpCloudflareIdentity(cloudflareAccessAssertion(request), dependencies)
+          : await validateNativePmBearer(
+            bearer(request), runtime, workspaceMcp ? WORKSPACE_MCP_OAUTH_SCOPE : NATIVE_PM_OAUTH_SCOPE,
+          );
         const resolved = await dependencies.resolveFreshSessionWorkspaces(identity);
-        if (resolved.identityResolution !== "NEW_ONLY" || resolved.userId !== identity.claims.pl_user || resolved.truncated) {
+        if (resolved.identityResolution !== "NEW_ONLY" || (!cloudflareAccess && resolved.userId !== identity.claims.pl_user) || resolved.truncated) {
           throw new CloudDomainError("PM_WORKSPACE_CONTEXT_UNAVAILABLE", "a complete workspace projection is required", 403);
         }
         const workspaces = resolved.workspaces.flatMap(workspace =>
@@ -2736,7 +2773,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         return reply.send({ authority: "CLOUD_AUTHORITATIVE", source: "CLOUD_CONTROL_PLANE", workspaces, executionAuthorized: false });
       }
       const query = pmBootstrapQuerySchema.parse(request.query);
-      const identity = await validateHumanOrConnectorBearer(request, dependencies);
+      const identity = await validatePmHumanIdentity(request, dependencies);
       const membership = await dependencies.resolveMembership(identity, query.workspaceId);
       if (!membership.membershipActive) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active workspace membership is required", 403);
       return reply.send(projectPmBootstrap(await readEngineeringIntent(dependencies.engineeringIntentPrisma, query.intentId, identity.organizationId, query.workspaceId)));
