@@ -556,7 +556,10 @@ struct PlanLoopHUDContent: View {
     }
 
     private func menuChoice(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        Button {
+            controller.recordHUDMenuChoice(title)
+            action()
+        } label: {
             if selected { Label(title, systemImage: "checkmark") } else { Text(title) }
         }
     }

@@ -296,6 +296,10 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
         openDesktopDetails(.settings)
     }
 
+    func recordHUDMenuChoice(_ choice: String) {
+        Self.menuLifecycleLogger.info("menu.choice selected=\(choice, privacy: .public)")
+    }
+
     func openCodex() {
         guard let url = NSWorkspace.shared.urlForApplication(
             withBundleIdentifier: PlanLoopHUDVisibilityPolicy.nativeCodexBundleIdentifier
