@@ -43,6 +43,7 @@ import { verifyLocalWriterProcessGroupStoppedV1 } from "./localProcessRecoverySa
 import { runCodexGoalAdoptionCommand } from "./codexGoalAdoption.js";
 import { managedRunWorktreeBranch } from "./isolatedWorkspace.js";
 import { runUnstartedRunObservationCommand } from "./unstartedRunObservation.js";
+import { runDispatchedRunObservationCommand } from "./dispatchedRunObservation.js";
 
 const MAX_CONSTRUCTION_BOOTSTRAP_FRAME_BYTES = 256 * 1024;
 
@@ -568,13 +569,12 @@ async function* remainingLines(iterator: AsyncIterator<string>): AsyncGenerator<
 if (isDirectEntrypoint()) {
   const mode = process.argv[2];
   const adoption = mode === "--prepare-provider-goal" || mode === "--observe-provider-goal" || mode === "--read-active-provider-goal";
-  const unstartedReadback = mode === "--observe-unstarted-run";
-  const launch = adoption
-    ? runCodexGoalAdoptionCommand(mode)
-    : unstartedReadback ? runUnstartedRunObservationCommand() : runBundledCompanionEntrypoint();
+  const observation = mode === "--observe-unstarted-run" ? runUnstartedRunObservationCommand
+    : mode === "--observe-dispatched-run" ? runDispatchedRunObservationCommand : undefined;
+  const launch = adoption ? runCodexGoalAdoptionCommand(mode) : (observation ?? runBundledCompanionEntrypoint)();
   launch.catch(error => {
     const message = error instanceof Error
-      ? adoption || unstartedReadback ? safeProtocolDiagnostic(error) : error.message
+      ? adoption || observation ? safeProtocolDiagnostic(error) : error.message
       : "companion bootstrap failed";
     process.stderr.write(`${message.slice(0, 512)}\n`);
     process.exitCode = 1;

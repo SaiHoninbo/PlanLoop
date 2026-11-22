@@ -10,7 +10,7 @@ import {
 import { buildCloudApp } from "../src/app.js";
 import { createNativeApiTestRuntime, issueNativeApiTestBearer } from "./helpers/nativeApiAuthFixture.js";
 import { InMemoryProviderCandidateStore, type ProviderCandidate } from "../src/providerBinding.js";
-import { InMemoryWriterLeaseCustodyStore } from "../src/writerLeaseRecoveryService.js";
+import { InMemoryWriterLeaseCustodyStore, recoverOrphanedWriter } from "../src/writerLeaseRecoveryService.js";
 import { computeWriterLeaseDigest } from "@planloop/shared-contracts";
 import { verifyGoalContinuationSuccessorJobLineageV1 } from "../src/engineeringExecutionJobService.js";
 import { CloudDomainError } from "../src/errors.js";
@@ -57,17 +57,20 @@ const paths = ["Sources/Feature.swift", "Tests/FeatureTests.swift"];
 const planPayload = { steps: [{ id: "verify", command: "swift test" }] };
 const planBytes = canonicalizeExecutionPlanPayload(planPayload).bytes;
 const planDigest = executionPlanDigest(planBytes);
-const scopeDigest = executionScopeDigest({
-  organizationId,
-  workspaceId,
-  goalId,
-  goalVersionId,
-  repositoryBindingId,
-  planVersionId,
-  planDigest,
-  scopeVersion: 1,
-  allowedRelativePaths: canonicalizeApprovedRelativePaths(paths),
-});
+function scopeDigestFor(approvedPaths: string[]) {
+  return executionScopeDigest({
+    organizationId,
+    workspaceId,
+    goalId,
+    goalVersionId,
+    repositoryBindingId,
+    planVersionId,
+    planDigest,
+    scopeVersion: 1,
+    allowedRelativePaths: canonicalizeApprovedRelativePaths(approvedPaths),
+  });
+}
+const scopeDigest = scopeDigestFor(paths);
 const head = "a".repeat(40);
 const statusDigest = "b".repeat(64);
 const requestDigest = "c".repeat(64);
@@ -93,14 +96,16 @@ function makeLease(overrides: Record<string, unknown> = {}) {
   };
 }
 
-async function makeFixture(options: { sessionId?: string; jobStatus?: string; leaseOverrides?: Record<string, unknown>; receiptSessionId?: string | null; projectRef?: string; successor?: boolean; transactionSessionDrift?: boolean; transactionJobDrift?: boolean } = {}) {
+async function makeFixture(options: { sessionId?: string; jobStatus?: string; leaseOverrides?: Record<string, unknown>; receiptSessionId?: string | null; projectRef?: string; successor?: boolean; transactionSessionDrift?: boolean; transactionJobDrift?: boolean; approvedPaths?: string[]; role?: string; hasRunEvidence?: boolean } = {}) {
   const currentSessionId = options.sessionId ?? sessionId;
-  const lease = makeLease(options.leaseOverrides);
+  const approvedPaths = options.approvedPaths ?? paths;
+  const approvedScopeDigest = scopeDigestFor(approvedPaths);
+  const lease = makeLease({ allowedRelativePaths: approvedPaths, scopeDigest: approvedScopeDigest, ...options.leaseOverrides });
   const admission = {
     requestId,
     requestDigest,
     scopeApprovalId,
-    scopeDigest,
+    scopeDigest: approvedScopeDigest,
     ...(options.receiptSessionId === null ? {} : { sessionId: options.receiptSessionId ?? currentSessionId }),
   };
   const ledger = new InMemoryWriterLeaseCustodyStore();
@@ -129,10 +134,11 @@ async function makeFixture(options: { sessionId?: string; jobStatus?: string; le
     repositoryBindingId, repositoryId, targetDeviceId: deviceId, executionRunId, status: options.jobStatus ?? "RUNNING",
     repositoryObservationId: requestId, repositoryObservationDigest: requestDigest,
     repositoryObservationHead: head, repositoryObservationBranch: "main", writerLeaseId: leaseId,
+    terminalAt: null, terminalResult: null,
   };
   const scope = {
     id: scopeApprovalId, organizationId, workspaceId, goalId, goalVersionId, repositoryBindingId,
-    planVersionId, planPayload, planDigest, scopeVersion: 1, allowedRelativePaths: paths, scopeDigest,
+    planVersionId, planPayload, planDigest, scopeVersion: 1, allowedRelativePaths: approvedPaths, scopeDigest: approvedScopeDigest,
     status: "ACTIVE", approvedByUserId: userId,
   };
   const persistedIntentRevision = {
@@ -144,7 +150,11 @@ async function makeFixture(options: { sessionId?: string; jobStatus?: string; le
     goalId, goalVersionId, goalVersion: 4, branch: "main", authorityRevision: 7,
   };
   const prisma = {
-    engineeringExecutionJob: { findUnique: async ({ where }: any) => where.id === jobId ? job : null },
+    engineeringExecutionJob: {
+      findUnique: async ({ where }: any) => where.id === jobId ? job : null,
+      findFirst: async () => null,
+    },
+    evidenceItem: { findFirst: async () => options.hasRunEvidence ? { id: "recorded-run-evidence" } : null },
     goalRepoBinding: { findUnique: async () => binding },
     engineeringIntent: { findUnique: async () => ({ id: intentId, organizationId, workspaceId, goalId, currentRevision: 3, currentState: "INTENT_READY" }) },
     engineeringIntentRevision: { findUnique: async () => persistedIntentRevision },
@@ -170,10 +180,10 @@ async function makeFixture(options: { sessionId?: string; jobStatus?: string; le
     engineeringIntentPrisma: prisma as any,
     writerLeaseCustody: ledger,
     desktopConcurrencyStore: { listDevices: async () => [{ deviceId, status: "ACTIVE", leaseActive: true }] } as any,
-    resolveMembership: async () => ({ membershipActive: true, membershipId, userId, role: "workspace_member" }),
+    resolveMembership: async () => ({ membershipActive: true, membershipId, userId, role: options.role ?? "workspace_member" }),
   } as any);
   const token = await issueNativeApiTestBearer(organizationId, userId);
-  return { app, ledger, token, currentSessionId };
+  return { app, ledger, token, currentSessionId, lease };
 }
 
 describe("original RUNNING execution recovery readback API", () => {
@@ -337,5 +347,90 @@ describe("original RUNNING execution recovery readback API", () => {
     });
     expect(response.statusCode).toBe(400);
     await fixture.app.close();
+  });
+});
+
+describe("dispatched execution reconciliation readback", () => {
+  const scope = { organizationId, workspaceId, repositoryBindingId };
+  const readbackPath = `/v1/engineering-execution-jobs/${jobId}/recovery-readback?workspaceId=${workspaceId}&sessionId=${sessionId}&executionRunId=${executionRunId}`;
+  const reconciliationPath = readbackPath + "&mode=dispatched-reconciliation";
+  const approvedRelativePath = "Tests/FeatureTests.swift";
+
+  function expiredLease() {
+    const now = Date.now();
+    return {
+      issuedAt: new Date(now - 180_000).toISOString(),
+      renewBy: new Date(now - 120_000).toISOString(),
+      expiresAt: new Date(now - 60_000).toISOString(),
+    };
+  }
+
+  it("shows the pending fence and then the durable fence while preserving the original Job and lease", async () => {
+    const fixture = await makeFixture({ role: "workspace_owner", approvedPaths: [approvedRelativePath], leaseOverrides: expiredLease() });
+    const headers = { authorization: `Bearer ${fixture.token}` };
+    try {
+      const before = await fixture.ledger.listEvents(scope);
+      const pending = await fixture.app.inject({ method: "GET", url: reconciliationPath, headers });
+      expect(pending.statusCode).toBe(200);
+      expect(pending.json()).toMatchObject({
+        messageType: "execution.run.dispatched-reconciliation.readback",
+        jobId,
+        executionRunId,
+        leaseId,
+        approvedRelativePath,
+        custody: { status: "FENCE_REQUIRED", recoveryId: null, currentEpoch: 1, currentFencingToken: 1 },
+        executionAuthority: false,
+      });
+      expect(pending.json()).not.toHaveProperty("admission");
+      expect(await fixture.ledger.listEvents(scope)).toEqual(before);
+
+      await recoverOrphanedWriter(fixture.ledger, {
+        ...scope,
+        actorUserId: userId,
+        leaseId,
+        expectedEpoch: fixture.lease.epoch,
+        expectedFencingToken: fixture.lease.fencingToken,
+        expectedLeaseDigest: computeWriterLeaseDigest(fixture.lease),
+        canonicalHead: head,
+        canonicalStatusDigest: statusDigest,
+        fencedWorktreeDigests: ["d".repeat(64)],
+        overlappingPaths: [],
+        idempotencyKey: "dispatched-reconciliation-api-test",
+      });
+      const fencedEvents = await fixture.ledger.listEvents(scope);
+      const fenced = await fixture.app.inject({ method: "GET", url: reconciliationPath, headers });
+      expect(fenced.statusCode).toBe(200);
+      expect(fenced.json()).toMatchObject({
+        jobId, executionRunId, leaseId, approvedRelativePath, executionAuthority: false,
+        custody: { status: "FENCED", recoveryId: expect.any(String), currentEpoch: 2, currentFencingToken: 2 },
+      });
+      expect(fenced.json()).not.toHaveProperty("admission");
+      expect(await fixture.ledger.listEvents(scope)).toEqual(fencedEvents);
+      const ordinary = await fixture.app.inject({ method: "GET", url: readbackPath, headers });
+      expect(ordinary.statusCode).toBe(409);
+      expect(ordinary.json()).toEqual({ error: "RECOVERY_LEASE_NOT_ACTIVE" });
+    } finally {
+      await fixture.app.close();
+    }
+  });
+
+  it("requires workspace administration and rejects multiple approved paths or retained run evidence", async () => {
+    for (const entry of [
+      { options: { approvedPaths: [approvedRelativePath] }, status: 403, error: "MEMBERSHIP_NOT_AUTHORIZED" },
+      { options: { role: "workspace_owner" }, status: 409, error: "DISPATCHED_RECONCILIATION_SINGLE_PATH_REQUIRED" },
+      { options: { role: "workspace_owner", approvedPaths: [approvedRelativePath], hasRunEvidence: true }, status: 409, error: "DISPATCHED_RECONCILIATION_CONFLICTING_EVIDENCE" },
+    ]) {
+      const fixture = await makeFixture({ ...entry.options, leaseOverrides: expiredLease() });
+      try {
+        const response = await fixture.app.inject({
+          method: "GET", url: reconciliationPath, headers: { authorization: `Bearer ${fixture.token}` },
+        });
+        expect(response.statusCode).toBe(entry.status);
+        expect(response.json()).toEqual({ error: entry.error });
+        expect(await fixture.ledger.listEvents(scope)).toHaveLength(1);
+      } finally {
+        await fixture.app.close();
+      }
+    }
   });
 });
