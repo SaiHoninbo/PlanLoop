@@ -86,6 +86,23 @@ struct EngineeringWorkStatusCloudProvenance: Decodable, Equatable, Sendable {
     let observedAt: String
 }
 
+struct EngineeringWorkStatusCloudExecutionJob: Decodable, Equatable, Sendable {
+    struct RepositoryObservation: Decodable, Equatable, Sendable {
+        let head: String?
+        let branch: String?
+    }
+
+    let jobId: String
+    let status: String
+    let executionRunId: String?
+    let deviceId: String
+    let repositoryId: String
+    let repositoryBindingId: String
+    let repositoryObservation: RepositoryObservation?
+    let writerLeaseId: String?
+    let terminalAt: String?
+}
+
 struct EngineeringWorkStatusCloudReadback: Decodable, Equatable, Sendable {
     let contractVersion: Int
     let authority: String
@@ -106,6 +123,7 @@ struct EngineeringWorkStatusCloudReadback: Decodable, Equatable, Sendable {
     let executionAuthority: Bool
     let automaticContinuation: Bool
     let contentDigest: String
+    var executionJob: EngineeringWorkStatusCloudExecutionJob? = nil
 }
 
 /// Exact Cloud response bytes are retained only for the Companion owner

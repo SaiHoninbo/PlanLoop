@@ -146,6 +146,75 @@ struct PlanLoopRuntimeServiceTests {
     }
 
     @Test
+    @MainActor
+    func dispatchedRunObservationUsesOnlyTheReviewCommandAndExistingPrivateRoots() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopDispatchedRun-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let fixture = directory.appendingPathComponent("Fixture.bundle", isDirectory: true)
+        let runtime = fixture.appendingPathComponent("Contents/Resources/Runtime", isDirectory: true)
+        let companion = runtime.appendingPathComponent("codex-companion/dist/src", isDirectory: true)
+        try FileManager.default.createDirectory(at: companion, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: fixture.appendingPathComponent("Contents/Info.plist"))
+        try Data().write(to: companion.appendingPathComponent("companionProcess.js"))
+
+        let roots = ManagedCompanionWorkspaceRoot(applicationSupportDirectory: directory)
+        _ = try roots.prepare()
+        _ = try roots.prepareCodexHome()
+        _ = try roots.prepareCandidateBytesRoot()
+        let existing = try roots.existingReconciliationDirectories()
+        let node = runtime.appendingPathComponent("node")
+        let script = """
+        #!/bin/sh
+        set -eu
+        [ "$2" = --observe-dispatched-run ]
+        [ "$PWD" = "\(existing.workspace.path)" ]
+        [ "$CODEX_HOME" = "\(existing.codexHome)" ]
+        [ "$PLANLOOP_CANDIDATE_BYTES_ROOT" = "\(existing.candidateBytes)" ]
+        [ "$PLANLOOP_CANONICAL_REPOSITORY_PATH" = "/private/tmp/planloop-approved-repo" ]
+        [ -z "${CLOUD_ACCESS_TOKEN-}" ] && [ -z "${PLANLOOP_OWNER_CAPABILITY_SOCKET-}" ]
+        exec /bin/cat "\(companion.path)/review-reply.json"
+        """
+        try script.write(to: node, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: node.path)
+
+        let readback = DesktopDispatchedRunReconciliationReadback(
+            contractVersion: 1, messageType: "execution.run.dispatched-reconciliation.readback",
+            observedAt: "2026-11-22T02:00:00.000Z", jobId: "job-1", executionRunId: "run-1",
+            goalId: "goal-1", goalVersionId: "version-1", repositoryId: "repo-1", repositoryBindingId: "binding-1",
+            deviceId: "device-1", sessionId: "session-1", authorityRevision: 4,
+            leaseId: "lease-1", leaseEpoch: 5, leaseFencingToken: 5,
+            approvedRelativePath: "Tests/Original.test.ts", expectedHead: String(repeating: "a", count: 40),
+            scopeDigest: String(repeating: "b", count: 64),
+            custody: .init(status: .fenceRequired, currentEpoch: 5, currentFencingToken: 5, recoveryId: nil),
+            executionAuthority: false,
+        )
+        var reply = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(readback)) as? [String: Any])
+        reply["messageType"] = "execution.run.dispatched-reconciliation.observation"
+        reply["checkpointDigest"] = String(repeating: "c", count: 64)
+        reply["rolloutDigest"] = String(repeating: "d", count: 64)
+        reply["toolAttempts"] = 2
+        reply["localOutcome"] = "NO_SOURCE_CHANGES_OBSERVED"
+        let replyPath = companion.appendingPathComponent("review-reply.json")
+        try JSONSerialization.data(withJSONObject: reply).write(to: replyPath)
+
+        let service = PlanLoopRuntimeService(bundle: try #require(Bundle(url: fixture)), companionWorkspaceRoot: roots)
+        let result = try await service.observeDispatchedRun(readback, canonicalRepositoryPath: "/private/tmp/planloop-approved-repo")
+        #expect(result.executionRunId == readback.executionRunId)
+        #expect(!result.executionAuthority)
+        #expect(!service.isCompanionRunning)
+
+        reply["approvedRelativePath"] = "Tests/Other.test.ts"
+        try JSONSerialization.data(withJSONObject: reply).write(to: replyPath)
+        do {
+            _ = try await service.observeDispatchedRun(readback, canonicalRepositoryPath: "/private/tmp/planloop-approved-repo")
+            Issue.record("Companion response with a different approved path was accepted")
+        } catch DesktopCodexGoalAdoptionError.invalidReadback {
+            #expect(!service.isCompanionRunning)
+        }
+    }
+
+    @Test
     func selectsPlanLoopBootstrapRootFromMultiRootConfiguration() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("PlanLoopDesktopBootstrapFixture-\(UUID().uuidString)", isDirectory: true)

@@ -535,6 +535,63 @@ struct CloudDeviceClientTests {
     }
 
     @Test
+    func dispatchedRunReconciliationReadsTheExactJobWithCloudOwnerCredential() async throws {
+        let workspaceId = "00000000-0000-0000-0000-000000000002"
+        let sessionId = "00000000-0000-0000-0000-000000000003"
+        let jobId = "00000000-0000-0000-0000-000000000004"
+        let runId = "00000000-0000-0000-0000-000000000005"
+        let accessToken = "DISPATCHED_RECONCILIATION_BEARER_CANARY"
+        var payload: [String: Any] = [
+            "contractVersion": 1, "messageType": "execution.run.dispatched-reconciliation.readback",
+            "observedAt": "2026-11-22T02:00:00.000Z",
+            "jobId": jobId, "executionRunId": runId,
+            "goalId": "goal-1", "goalVersionId": "goal-version-1",
+            "repositoryId": "repository-1", "repositoryBindingId": "binding-1",
+            "deviceId": "device-1", "sessionId": sessionId, "authorityRevision": 4,
+            "leaseId": "lease-1", "leaseEpoch": 5, "leaseFencingToken": 5,
+            "approvedRelativePath": "Tests/Original.test.ts",
+            "expectedHead": String(repeating: "a", count: 40),
+            "scopeDigest": String(repeating: "b", count: 64),
+            "custody": ["status": "FENCE_REQUIRED", "currentEpoch": 5, "currentFencingToken": 5, "recoveryId": NSNull()],
+            "executionAuthority": false,
+        ]
+        let collector = LockedTraceCollector()
+        let client = traceClient(collector: collector)
+        TraceURLProtocol.reset(statusCode: 200, payload: try JSONSerialization.data(withJSONObject: payload))
+
+        let result = try await client.fetchDispatchedRunReconciliation(
+            accessToken: accessToken, workspaceId: workspaceId, sessionId: sessionId, jobId: jobId, executionRunId: runId,
+        )
+        #expect(result.executionRunId == runId)
+        #expect(result.custody.status == .fenceRequired)
+        #expect(!result.executionAuthority)
+
+        let request = try #require(TraceURLProtocol.lastRequest)
+        #expect(request.httpMethod == "GET")
+        #expect(request.url?.path == "/v1/engineering-execution-jobs/\(jobId)/recovery-readback")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer \(accessToken)")
+        #expect(request.value(forHTTPHeaderField: "Cache-Control") == "no-store")
+        let url = try #require(request.url)
+        let items = try #require(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems)
+        let query = Dictionary(uniqueKeysWithValues: items.map { ($0.name, $0.value ?? "") })
+        #expect(query == [
+            "workspaceId": workspaceId, "sessionId": sessionId, "executionRunId": runId, "mode": "dispatched-reconciliation",
+        ])
+        #expect(!collector.events.map(\.detail).joined().contains(accessToken))
+
+        payload["executionRunId"] = "00000000-0000-0000-0000-000000000008"
+        TraceURLProtocol.reset(statusCode: 200, payload: try JSONSerialization.data(withJSONObject: payload))
+        do {
+            _ = try await client.fetchDispatchedRunReconciliation(
+                accessToken: accessToken, workspaceId: workspaceId, sessionId: sessionId, jobId: jobId, executionRunId: runId,
+            )
+            Issue.record("readback with a different Run ID was accepted")
+        } catch CloudDeviceClientError.invalidResponse {
+            #expect(TraceURLProtocol.requestCount == 1)
+        }
+    }
+
+    @Test
     func writerLeaseAuthorityRejectsUnknownFieldsAndRedactsBearerFromCloudErrors() async throws {
         let token = String(repeating: "A", count: 40)
         let client = traceClient(collector: LockedTraceCollector())

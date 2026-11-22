@@ -1669,6 +1669,7 @@ private enum CloudRequestOperation {
     case goalGitCustodyPushAuthorityReadback
     case trustedExecutionIntent
     case writerLeaseAuthority
+    case dispatchedRunReconciliation
     case writerLeaseTerminal
     case writerLeaseRelease
     case engineeringExecutionJobClaim
@@ -1710,6 +1711,7 @@ private enum CloudRequestOperation {
         case .goalGitCustodyPushAuthorityReadback: return "goalGitCustodyPushAuthorityReadback"
         case .trustedExecutionIntent: return "trustedExecutionIntent"
         case .writerLeaseAuthority: return "writerLeaseAuthority"
+        case .dispatchedRunReconciliation: return "dispatchedRunReconciliation"
         case .writerLeaseTerminal: return "writerLeaseTerminal"
         case .writerLeaseRelease: return "writerLeaseRelease"
         case .engineeringExecutionJobClaim: return "engineeringExecutionJobClaim"
@@ -1752,6 +1754,7 @@ private enum CloudRequestOperation {
         case .goalGitCustodyPushAuthorityReadback: return "/v1/goals/:goalId/git-custody/push-authority"
         case .trustedExecutionIntent: return "/v1/execution-admissions/:requestId/trusted-intent"
         case .writerLeaseAuthority: return "/v1/writer-leases/authority"
+        case .dispatchedRunReconciliation: return "/v1/engineering-execution-jobs/:jobId/recovery-readback"
         case .writerLeaseTerminal: return "/v1/writer-leases/terminal"
         case .writerLeaseRelease: return "/v1/writer-leases/release"
         case .engineeringExecutionJobClaim: return "/v1/engineering-execution-jobs/claim"
@@ -1852,7 +1855,7 @@ private struct AcceptedCandidateEscrowAuthorityComposeBody: Encodable {
     let idempotencyKey: String
 }
 
-final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadonlyCapabilityIssuanceCloudAPI, DesktopMaterialAuthorizationCloudAPI, DesktopWriterLeaseAuthorityCloudAPI, DesktopEngineeringExecutionJobCloudAPI, DesktopCandidateVerifierCloudAPI, DesktopCandidateIntegrityEvidenceCloudAPI, @unchecked Sendable {
+final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadonlyCapabilityIssuanceCloudAPI, DesktopMaterialAuthorizationCloudAPI, DesktopWriterLeaseAuthorityCloudAPI, DesktopDispatchedRunReconciliationCloudAPI, DesktopEngineeringExecutionJobCloudAPI, DesktopCandidateVerifierCloudAPI, DesktopCandidateIntegrityEvidenceCloudAPI, @unchecked Sendable {
     private static let desktopOAuthRedirectURI = "com.planloop.desktop://oauth/callback"
     private let baseURL: URL
     private let session: URLSession
@@ -2179,6 +2182,44 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
             operation: .writerLeaseAuthority,
             redactingCredential: accessToken,
         )
+    }
+
+    func fetchDispatchedRunReconciliation(
+        accessToken: String,
+        workspaceId: String,
+        sessionId: String,
+        jobId: String,
+        executionRunId: String,
+    ) async throws -> DesktopDispatchedRunReconciliationReadback {
+        guard [workspaceId, sessionId, jobId, executionRunId].allSatisfy({ UUID(uuidString: $0) != nil }),
+              isBoundedOpaqueValue(accessToken, maximumUTF8Length: 4_096),
+              var components = URLComponents(
+                url: baseURL.appendingPathComponent("v1/engineering-execution-jobs/\(jobId)/recovery-readback"),
+                resolvingAgainstBaseURL: false,
+              ) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        components.queryItems = [
+            URLQueryItem(name: "workspaceId", value: workspaceId),
+            URLQueryItem(name: "sessionId", value: sessionId),
+            URLQueryItem(name: "executionRunId", value: executionRunId),
+            URLQueryItem(name: "mode", value: "dispatched-reconciliation"),
+        ]
+        guard let url = components.url else { throw CloudDeviceClientError.invalidResponse }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        let readback: DesktopDispatchedRunReconciliationReadback = try await execute(
+            request,
+            operation: .dispatchedRunReconciliation,
+            redactingCredential: accessToken,
+        )
+        guard readback.isValid, readback.sessionId == sessionId, readback.jobId == jobId,
+              readback.executionRunId == executionRunId else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        return readback
     }
 
     func recordWriterLeaseTerminal(

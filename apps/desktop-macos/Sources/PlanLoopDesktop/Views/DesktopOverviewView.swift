@@ -154,6 +154,19 @@ struct DesktopOverviewView: View {
                     }
                 }
 
+                if store.canReviewDispatchedRun {
+                    HStack(spacing: 12) {
+                        Button(store.isReviewingDispatchedRun ? "核對中…" : "核對原 Run（唯讀）") {
+                            Task { await store.reviewDispatchedRun() }
+                        }
+                        .disabled(store.isReviewingDispatchedRun)
+                        .accessibilityIdentifier("planloop.overview.dispatched-run.review")
+                        if let message = store.dispatchedRunReviewMessage {
+                            Text(message).font(.caption).foregroundStyle(DesktopPalette.muted)
+                        }
+                    }
+                }
+
                 DesktopCard {
                     VStack(alignment: .leading, spacing: 16) {
                         HStack(alignment: .top, spacing: 14) {

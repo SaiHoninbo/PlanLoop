@@ -42,6 +42,26 @@ struct ManagedCompanionWorkspaceRootTests {
     }
 
     @Test
+    func reconciliationRequiresExistingPrivateCandidateStorage() throws {
+        let appSupport = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopReconciliationFixture-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: appSupport) }
+        let store = ManagedCompanionWorkspaceRoot(applicationSupportDirectory: appSupport)
+        let workspace = try store.prepare()
+        let codexHome = try store.prepareCodexHome()
+        let expectedEscrow = try #require(store.candidateBytesURL)
+        #expect(throws: ManagedCompanionWorkspaceRootError.insecurePath) {
+            try store.existingReconciliationDirectories()
+        }
+        #expect(!FileManager.default.fileExists(atPath: expectedEscrow.path))
+        let escrow = try store.prepareCandidateBytesRoot()
+        let retained = try store.existingReconciliationDirectories()
+        #expect(retained.workspace.path == BundleRuntimeLocator.canonicalFilesystemPath(workspace.path))
+        #expect(retained.codexHome == BundleRuntimeLocator.canonicalFilesystemPath(codexHome.path))
+        #expect(retained.candidateBytes == BundleRuntimeLocator.canonicalFilesystemPath(escrow.path))
+    }
+
+    @Test
     func rejectsSymlinkedCodexHome() throws {
         let appSupport = FileManager.default.temporaryDirectory
             .appendingPathComponent("PlanLoopCodexHomeFixture-\(UUID().uuidString)", isDirectory: true)

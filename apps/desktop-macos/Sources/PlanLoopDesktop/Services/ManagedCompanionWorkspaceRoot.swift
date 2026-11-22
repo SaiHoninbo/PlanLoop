@@ -77,6 +77,24 @@ final class ManagedCompanionWorkspaceRoot {
         return try preparePrivateDirectory(candidateBytesURL)
     }
 
+    /// Reconciliation reads existing records from all three managed roots.
+    func existingReconciliationDirectories() throws -> (workspace: URL, codexHome: String, candidateBytes: String) {
+        func validate(_ directory: URL?) throws -> URL {
+            guard let directory,
+                  let attributes = try? fileManager.attributesOfItem(atPath: directory.path),
+                  (attributes[.type] as? FileAttributeType) == .typeDirectory,
+                  !isSymlink(directory), isOwnedByCurrentUser(attributes),
+                  let permissions = attributes[.posixPermissions] as? NSNumber,
+                  permissions.intValue & 0o077 == 0,
+                  let path = BundleRuntimeLocator.canonicalFilesystemPath(directory.path) else {
+                throw ManagedCompanionWorkspaceRootError.insecurePath
+            }
+            return URL(fileURLWithPath: path, isDirectory: true)
+        }
+        _ = try validate(managedCompanionDirectoryURL)
+        return (try validate(rootURL), try validate(codexHomeURL).path, try validate(candidateBytesURL).path)
+    }
+
     private func preparePrivateDirectory(_ directory: URL?) throws -> URL {
         guard let directory,
               directory.isFileURL,

@@ -412,6 +412,29 @@ final class PlanLoopRuntimeService: ObservableObject {
         )
     }
 
+    func observeDispatchedRun(
+        _ readback: DesktopDispatchedRunReconciliationReadback,
+        canonicalRepositoryPath: String,
+    ) async throws -> DesktopDispatchedRunObservation {
+        guard readback.isValid else { throw DesktopCodexGoalAdoptionError.invalidReadback }
+        guard let paths = locator.companionLaunchPaths else { throw DesktopCodexGoalAdoptionError.runtimeUnavailable }
+        let directories = try companionWorkspaceRoot.existingReconciliationDirectories()
+        let observation: DesktopDispatchedRunObservation = try await DesktopCodexGoalAdoptionCommand.run(
+            node: paths.node, entrypointPath: paths.entrypoint, mode: "--observe-dispatched-run",
+            workingDirectory: directories.workspace,
+            environment: Self.companionChildEnvironment(
+                codexHomeDirectory: directories.codexHome,
+                canonicalRepositoryPath: canonicalRepositoryPath,
+                isolatedWorkspaceRoot: directories.workspace.path,
+                runtimeDirectory: paths.runtime,
+                candidateBytesRoot: directories.candidateBytes,
+            ),
+            input: JSONEncoder().encode(readback),
+        )
+        guard observation.matches(readback) else { throw DesktopCodexGoalAdoptionError.invalidReadback }
+        return observation
+    }
+
     private func runCodexGoalCommand<Input: Encodable, Result: Decodable & Sendable>(
         _ mode: String,
         input: Input,
