@@ -1,5 +1,6 @@
 import CodexUsageStatusCore
 import Combine
+import Darwin
 import CoreFoundation
 import Foundation
 
@@ -136,7 +137,18 @@ enum DesktopQuotaV2Presentation {
 @MainActor
 final class DesktopCodexQuotaBridgeClient: ObservableObject, CodexUsageAccountQuotaProjectionSource,
     CodexUsageAccountQuotaProjectionLifecycle {
-    @Published private(set) var snapshotV2: DesktopCodexQuotaV2?
+    enum State: Equatable, Sendable {
+        case checking
+        case received(DesktopCodexQuotaV2)
+        case offline
+        case invalidResponse
+    }
+
+    @Published private(set) var state: State = .checking
+    var snapshotV2: DesktopCodexQuotaV2? {
+        if case let .received(snapshot) = state { return snapshot }
+        return nil
+    }
     private let socketURL: URL
     private var timer: Timer?
     private var inFlight = false
@@ -167,24 +179,31 @@ final class DesktopCodexQuotaBridgeClient: ObservableObject, CodexUsageAccountQu
         guard !stopped, !inFlight else { return }
         inFlight = true
         let socket = socketURL
-        let result = await Task.detached(priority: .utility) { () -> DesktopCodexQuotaV2? in
+        let result = await Task.detached(priority: .utility) { () -> State in
             do {
                 let response = try CodexUsageStatusCore.SecureUnixRequestResponseTransport.roundTrip(
                     request: DesktopCodexQuotaV2Codec.request, to: socket,
                     maximumFrameSize: CodexUsageAccountQuotaBridgeCodec.maximumFrameSize, timeout: 1
                 )
-                return try DesktopCodexQuotaV2Codec.decode(response)
-            } catch { return nil }
+                return .received(try DesktopCodexQuotaV2Codec.decode(response))
+            } catch CodexUsageStatusCore.SecureUnixRequestResponseTransportError.system(let code)
+                where code == ENOENT || code == ECONNREFUSED || code == ECONNRESET {
+                return .offline
+            } catch CodexUsageStatusCore.SecureUnixRequestResponseTransportError.timedOut {
+                return .offline
+            } catch {
+                return .invalidResponse
+            }
         }.value
         inFlight = false
         guard !stopped else { return }
-        snapshotV2 = result
+        if state != result { state = result }
     }
 
     func stop() {
         stopped = true
         timer?.invalidate()
         timer = nil
-        snapshotV2 = nil
+        state = .offline
     }
 }

@@ -138,6 +138,8 @@ struct MenuBarView: View {
                 .padding(.leading, 4)
             Spacer()
             Menu {
+                Button(hudController.isHUDVisible ? "隱藏 HUD" : "顯示 HUD", action: hudController.toggleVisibility)
+                    .disabled(!hudController.trackingEnabled)
                 Button("離開 PlanLoop") { NSApp.terminate(nil) }
             } label: {
                 Image(systemName: "ellipsis")

@@ -99,11 +99,11 @@ struct PlanLoopDesktopApp: App {
         )
         _usageProjection = StateObject(wrappedValue: usageProjection)
         let hudController = PlanLoopFloatingHUDController(
-            store: store,
             usageProjection: usageProjection,
             quotaSource: quotaSource,
             allowsComposerActions: profile == nil,
             defaults: preferences,
+            localLedgerURL: profile?.file("token-usage-ledger.json") ?? PlanLoopHUDLedgerTotal.productionURL(),
         )
         _hudController = StateObject(wrappedValue: hudController)
         switch desktopPreferences.appearance {
@@ -112,9 +112,11 @@ struct PlanLoopDesktopApp: App {
         case .light: hudController.setAppearance(NSAppearance(named: .aqua))
         }
         let sessionNotifications = DesktopSessionNotifications(preferences: desktopPreferences)
+        let showValidationHUD = profile != nil && ProcessInfo.processInfo.arguments.contains("--show-validation-hud")
 
         appDelegate.onDidFinishLaunching = {
             hudController.start()
+            if showValidationHUD { hudController.showHUDManually() }
             sessionNotifications.startObserving(usageProjection)
             store.autoStartIfConfigured()
         }

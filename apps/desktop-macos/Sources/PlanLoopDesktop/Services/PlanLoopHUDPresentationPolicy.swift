@@ -44,7 +44,8 @@ enum PlanLoopHUDWindowSelection {
                 && window.alpha.isFinite && window.alpha > 0
                 && frame.origin.x.isFinite && frame.origin.y.isFinite
                 && frame.width.isFinite && frame.height.isFinite
-                && frame.width >= 400 && frame.height >= 300
+                && frame.width >= PlanLoopHUDLayout.minimumFollowWidth
+                && frame.height >= PlanLoopHUDLayout.minimumFollowHeight
         }?.frame
     }
 }
@@ -62,6 +63,45 @@ enum DesktopHUDPosition: String, CaseIterable, Sendable {
         case .topRight: return "右上角"
         case .topLeft: return "左上角"
         }
+    }
+}
+
+enum PlanLoopHUDScale: Int, CaseIterable {
+    case smallest = 64
+    case extraSmall = 72
+    case small = 80
+    case compact = 90
+    case standard = 100
+    case large = 115
+    case largest = 130
+
+    var factor: CGFloat { CGFloat(rawValue) / 100 }
+    var title: String { "\(rawValue)%" }
+}
+
+struct PlanLoopHUDLayout: Equatable {
+    static let standardWidth: CGFloat = 416
+    static let inset: CGFloat = 18
+    static let minimumFollowWidth = standardWidth * PlanLoopHUDScale.smallest.factor + inset * 2
+    static let minimumFollowHeight: CGFloat = 300
+    static let initial = Self(width: standardWidth, maximumHeight: 640, followsWindow: false)
+
+    let width: CGFloat
+    let maximumHeight: CGFloat
+    let followsWindow: Bool
+
+    var factor: CGFloat { width / Self.standardWidth }
+
+    static func resolve(scale: PlanLoopHUDScale, screen: CGRect, window: CGRect?) -> Self? {
+        let visibleWindow = window?.intersection(screen)
+        let followsWindow = visibleWindow.map {
+            !$0.isNull && $0.width >= minimumFollowWidth && $0.height >= minimumFollowHeight
+        } ?? false
+        let bounds = followsWindow ? (visibleWindow ?? screen) : screen
+        let width = min(standardWidth * scale.factor, bounds.width - inset * 2)
+        let height = bounds.height - inset * 2
+        guard width >= 200, height >= 160 else { return nil }
+        return Self(width: width, maximumHeight: height, followsWindow: followsWindow)
     }
 }
 
@@ -186,6 +226,13 @@ enum PlanLoopHUDGeometryPolicy {
         return CGPoint(x: x, y: y)
     }
 
+    static func clampedOrigin(_ origin: CGPoint, panelSize: CGSize, visibleFrame: CGRect) -> CGPoint {
+        CGPoint(
+            x: min(max(origin.x, visibleFrame.minX), max(visibleFrame.minX, visibleFrame.maxX - panelSize.width)),
+            y: min(max(origin.y, visibleFrame.minY), max(visibleFrame.minY, visibleFrame.maxY - panelSize.height))
+        )
+    }
+
     /// Accessibility window positions use Quartz's top-down coordinates;
     /// AppKit panel positions use the primary screen's bottom-up coordinates.
     static func appKitFrame(quartzFrame: CGRect, primaryScreenFrame: CGRect) -> CGRect? {
@@ -224,6 +271,8 @@ enum PlanLoopHUDEvidence<Value: Equatable & Sendable>: Equatable, Sendable {
 
 struct PlanLoopHUDSessionCardProjection: Equatable, Identifiable, Sendable {
     let id: String
+    let observedAt: Date
+    let completedAt: Date?
     let workspace: PlanLoopHUDEvidence<String>
     let title: PlanLoopHUDEvidence<String>
     let state: PlanLoopHUDEvidence<String>
@@ -238,6 +287,8 @@ struct PlanLoopHUDSessionCardProjection: Equatable, Identifiable, Sendable {
     init(_ session: CodexUsageSessionProjection, now: Date) {
         let observedAt = session.lastObservedAt
         id = session.id
+        self.observedAt = observedAt
+        completedAt = session.completedAt
         workspace = Self.evidence(session.workspaceName, observedAt: observedAt)
         title = Self.evidence(session.displayName, observedAt: observedAt)
         state = Self.evidence(session.state, observedAt: observedAt)
@@ -253,6 +304,11 @@ struct PlanLoopHUDSessionCardProjection: Equatable, Identifiable, Sendable {
         eta = Self.evidence(session.eta, observedAt: observedAt)
         etaConfidence = Self.evidence(session.etaConfidence, observedAt: observedAt)
         outputSpeed = Self.evidence(session.modelOutputSpeed, observedAt: observedAt)
+    }
+
+    func hasCurrentEstimate(source: CodexUsageProjectionAvailability, retention: Int, now: Date) -> Bool {
+        let age = now.timeIntervalSince(observedAt)
+        return source == .available && completedAt == nil && age >= 0 && age <= Double(retention)
     }
 
     private static func evidence(_ value: String?, observedAt: Date) -> PlanLoopHUDEvidence<String> {

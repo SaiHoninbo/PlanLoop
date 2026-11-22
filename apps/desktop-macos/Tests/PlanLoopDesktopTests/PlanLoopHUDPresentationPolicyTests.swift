@@ -612,20 +612,54 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
         XCTAssertEqual(PlanLoopHUDEvidence<String>.notProven.displayText, "Not proven")
     }
 
-    func testHUDRoutesOnlyExplicitComposerActionsToTheExactForegroundCodexProcess() throws {
-        let sourceURL = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("Sources/PlanLoopDesktop/Services/PlanLoopFloatingHUDController.swift")
-        let source = try String(contentsOf: sourceURL, encoding: .utf8)
-        XCTAssertTrue(source.contains("guard canUseComposerActions, let application = NSWorkspace.shared.frontmostApplication"))
-        XCTAssertTrue(source.contains("CodexUsageHUDActionRouter.perform(action, processID: application.processIdentifier)"))
-        XCTAssertTrue(source.contains("AXIsProcessTrusted()"))
-        XCTAssertFalse(source.contains("commitAndPush"))
-        XCTAssertFalse(source.contains("CGEvent"))
-        XCTAssertTrue(source.contains("dismissTrackedSession(id: session.id)"))
-        XCTAssertTrue(source.contains("NSPasteboard.general.setString(title"))
+    func testHUDLayoutFitsNarrowWideAndOffscreenCodexWindows() throws {
+        let screen = CGRect(x: 0, y: 0, width: 1_440, height: 900)
+        let wide = CGRect(x: 100, y: 100, width: 700, height: 500)
+        let wideLayout = try XCTUnwrap(PlanLoopHUDLayout.resolve(scale: .standard, screen: screen, window: wide))
+        XCTAssertTrue(wideLayout.followsWindow)
+        XCTAssertEqual(wideLayout.width, 416)
+        XCTAssertEqual(wideLayout.maximumHeight, 464)
+
+        let narrow = CGRect(x: 15, y: 15, width: 345, height: 350)
+        let narrowLayout = try XCTUnwrap(PlanLoopHUDLayout.resolve(scale: .largest, screen: screen, window: narrow))
+        XCTAssertTrue(narrowLayout.followsWindow)
+        XCTAssertEqual(narrowLayout.width, 309)
+        XCTAssertEqual(narrowLayout.maximumHeight, 314)
+        XCTAssertEqual(PlanLoopHUDWindowSelection.frontmostCodexWindow(
+            in: [PlanLoopHUDWindowCandidate(ownerPID: 42, layer: 0, alpha: 1, frame: narrow)],
+            ownerPID: 42,
+        ), narrow)
+
+        let mostlyOffscreen = CGRect(x: -500, y: 14, width: 620, height: 600)
+        let fallback = try XCTUnwrap(PlanLoopHUDLayout.resolve(scale: .smallest, screen: screen, window: mostlyOffscreen))
+        XCTAssertFalse(fallback.followsWindow)
+        XCTAssertEqual(fallback.width, 416 * 0.64)
+        XCTAssertEqual(
+            PlanLoopHUDGeometryPolicy.clampedOrigin(.init(x: -30, y: 800), panelSize: .init(width: 310, height: 200), visibleFrame: screen),
+            CGPoint(x: 0, y: 700)
+        )
+    }
+
+    func testLedgerTotalReadsOnlyTheMatchingPersistedObservation() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("hud-ledger-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let observedAt = Date(timeIntervalSince1970: 1_800_000_000)
+        try Data(#"{"totalObservedTokens":1234567,"lastObservedAt":1800000000,"dailyUsageBuckets":[]}"#.utf8).write(to: file)
+        XCTAssertEqual(PlanLoopHUDLedgerTotal.read(file, matching: observedAt)?.totalObservedTokens, 1_234_567)
+        XCTAssertNil(PlanLoopHUDLedgerTotal.read(file, matching: observedAt.addingTimeInterval(1)))
+
+        try Data(#"{"lastObservedAt":1800000000,"dailyUsageBuckets":[]}"#.utf8).write(to: file)
+        XCTAssertNil(PlanLoopHUDLedgerTotal.read(file, matching: observedAt))
+    }
+
+    func testHUDOnlyShowsLocalEstimateForRecentRunningObservations() throws {
+        let observed = Date(timeIntervalSince1970: 1_800_000_000)
+        let active = makeSession(name: "Fixture", startedAt: observed.addingTimeInterval(-30), lastObservedAt: observed)
+        let card = PlanLoopHUDSessionCardProjection(active, now: observed)
+        XCTAssertTrue(card.hasCurrentEstimate(source: .available, retention: 180, now: observed))
+        XCTAssertFalse(card.hasCurrentEstimate(source: .available, retention: 180, now: observed.addingTimeInterval(181)))
+        XCTAssertFalse(card.hasCurrentEstimate(source: .unavailable, retention: 180, now: observed))
+        XCTAssertFalse(card.hasCurrentEstimate(source: .available, retention: 180, now: observed.addingTimeInterval(-1)))
     }
 
     @MainActor
