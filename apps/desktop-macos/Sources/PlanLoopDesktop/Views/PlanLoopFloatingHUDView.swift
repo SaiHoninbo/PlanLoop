@@ -3,10 +3,34 @@ import CodexUsageStatusCore
 import SwiftUI
 
 struct PlanLoopFloatingHUDView: View {
-    @ObservedObject var controller: PlanLoopFloatingHUDController
+    // Keep the context-menu anchor stable while the live projection child
+    // receives frequent Chat, token-ledger, quota, and freshness updates.
+    let controller: PlanLoopFloatingHUDController
+    let usageProjection: CodexUsageProjectionProvider
+    let quotaSource: DesktopCodexQuotaBridgeClient
+    let preferences: DesktopPreferences
+
+    var body: some View {
+        PlanLoopHUDMenuAnchor(
+            controller: controller,
+            quotaSource: quotaSource,
+            preferences: preferences,
+        ) {
+            PlanLoopHUDObservedContent(
+                controller: controller,
+                usageProjection: usageProjection,
+                quotaSource: quotaSource,
+                preferences: preferences,
+            )
+        }
+    }
+}
+
+private struct PlanLoopHUDObservedContent: View {
+    let controller: PlanLoopFloatingHUDController
     @ObservedObject var usageProjection: CodexUsageProjectionProvider
     @ObservedObject var quotaSource: DesktopCodexQuotaBridgeClient
-    @ObservedObject var preferences: DesktopPreferences
+    let preferences: DesktopPreferences
 
     var body: some View {
         PlanLoopHUDContent(
@@ -18,6 +42,141 @@ struct PlanLoopFloatingHUDView: View {
             usageProjection.dismissTrackedSession(id: $0)
         }
     }
+}
+
+private struct PlanLoopHUDMenuAnchor<Content: View>: View {
+    let controller: PlanLoopFloatingHUDController
+    let quotaSource: DesktopCodexQuotaBridgeClient
+    let preferences: DesktopPreferences
+    let content: Content
+
+    init(
+        controller: PlanLoopFloatingHUDController,
+        quotaSource: DesktopCodexQuotaBridgeClient,
+        preferences: DesktopPreferences,
+        @ViewBuilder content: () -> Content,
+    ) {
+        self.controller = controller
+        self.quotaSource = quotaSource
+        self.preferences = preferences
+        self.content = content()
+    }
+
+    var body: some View {
+        ZStack { content }
+            .contextMenu { hudMenu }
+    }
+
+    @ViewBuilder private var hudMenu: some View {
+        let quota = PlanLoopHUDQuotaPresentation(quotaSource.state, now: Date())
+        Section {
+            Label(quota.account.value?.displayIdentity ?? "Codex 帳號未取得", systemImage: "person.crop.circle")
+            Label(quota.account.value?.plan ?? "方案尚未取得", systemImage: "creditcard")
+            Label("Quota 來源 · \(quota.account.status.title)", systemImage: "arrow.triangle.2.circlepath")
+            Label("版本 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "未提供")", systemImage: "number.circle")
+            Button("重新整理額度", action: controller.refreshQuota)
+            Button("開啟詳細面板", action: controller.openDesktopOverview)
+        }
+        Section {
+            Button("開啟 Codex", action: controller.openCodex)
+            Button("重設 HUD 位置", action: controller.resetPosition)
+            Menu("HUD 尺寸") {
+                ForEach(Array(PlanLoopHUDScale.allCases.enumerated()), id: \.offset) { index, scale in
+                    menuChoice("\(index + 1) · \(scale.title)", selected: controller.scale == scale) {
+                        controller.setScale(scale)
+                    }
+                }
+            }
+            Menu("HUD 色系") {
+                menuChoice("跟隨 Desktop", selected: controller.followsDesktopTheme) {
+                    controller.followDesktopTheme()
+                }
+                ForEach(PlanLoopHUDTheme.allCases) { theme in
+                    menuChoice(theme.title, selected: controller.theme == theme) {
+                        controller.setTheme(theme)
+                    }
+                }
+            }
+            Menu("自動換色") {
+                Button {
+                    controller.setThemeRotation(false)
+                } label: {
+                    Label(
+                        "關閉自動換色",
+                        systemImage: controller.themeRotationEnabled ? "circle" : "checkmark",
+                    )
+                }
+                Divider()
+                ForEach(PlanLoopHUDThemeRotationInterval.allCases) { interval in
+                    menuChoice(
+                        interval.title,
+                        selected: controller.themeRotationEnabled && controller.themeRotationInterval == interval,
+                    ) {
+                        controller.setThemeRotation(true, interval: interval)
+                    }
+                }
+            }
+            Menu("視窗位置") {
+                ForEach(DesktopHUDPosition.allCases, id: \.self) { position in
+                    menuChoice(position.title, selected: position == controller.placement) {
+                        controller.setPlacement(position)
+                    }
+                }
+            }
+        }
+        Section {
+            ForEach(PlanLoopHUDComposerAction.allCases, id: \.self) { action in
+                Button(action.title) { controller.useComposerAction(action) }
+                    .disabled(controller.composerAvailability != .ready)
+                    .help(action.help)
+            }
+            if controller.composerAvailability == .needsAccessibility {
+                Button("輔助使用設定", action: controller.openAccessibilitySettings)
+            }
+        }
+        Section {
+            Button("管理帳號與登入") { controller.openAccountManagement() }
+            Text("額度來源目前提供單一登入帳號")
+                .foregroundStyle(.secondary)
+            Menu("通知與同步") {
+                Button(preferences.notificationsEnabled ? "停用完成通知" : "啟用完成通知") {
+                    controller.toggleNotifications()
+                }
+                .disabled(
+                    preferences.isUpdatingNotifications
+                        || preferences.notificationAuthorization == .unavailable
+                )
+                if let error = preferences.notificationError {
+                    Text(error).foregroundStyle(.secondary)
+                } else {
+                    Text("Quota 每 3 秒由既有 V2 bridge 更新").foregroundStyle(.secondary)
+                    Text("帳號與 Token 同步沿用 Desktop 設定").foregroundStyle(.secondary)
+                }
+                Button("通知與 Desktop 設定") { controller.openDesktopSettings() }
+            }
+            Menu("更新") {
+                Text("更新由 PlanLoop Desktop 安裝流程管理").foregroundStyle(.secondary)
+                Button("開啟 Desktop 詳細面板", action: controller.openDesktopOverview)
+            }
+        }
+        Section {
+            Button(role: .destructive) { NSApp.terminate(nil) } label: {
+                Label("結束 PlanLoop Desktop", systemImage: "power")
+            }
+        }
+        Divider()
+        Button("隱藏 HUD", action: controller.hideHUD)
+    }
+
+    private func menuChoice(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button {
+            controller.recordHUDMenuChoice(title)
+            action()
+        } label: {
+            if selected { Label(title, systemImage: "checkmark") } else { Text(title) }
+        }
+    }
+
 }
 
 struct PlanLoopHUDContent: View {
@@ -65,7 +224,6 @@ struct PlanLoopHUDContent: View {
         .background(panelColor)
         .clipShape(.rect(cornerRadius: corner))
         .overlay { panelOutline }
-        .contextMenu { hudMenu }
         .accessibilityIdentifier("hud.window")
     }
 
@@ -245,7 +403,7 @@ struct PlanLoopHUDContent: View {
             }
             Button("隱藏這個 Chat 卡片") { dismissChat(session.id) }
             Divider()
-            hudMenu
+            Button("隱藏 HUD", action: controller.hideHUD)
         }
     }
 
@@ -452,116 +610,6 @@ struct PlanLoopHUDContent: View {
         .font(font(10))
         .foregroundStyle(.secondary)
         .accessibilityIdentifier("hud.composer-actions")
-    }
-
-    @ViewBuilder private var hudMenu: some View {
-        let quota = PlanLoopHUDQuotaPresentation(quotaState, now: Date())
-        Section {
-            Label(quota.account.value?.displayIdentity ?? "Codex 帳號未取得", systemImage: "person.crop.circle")
-            Label(quota.account.value?.plan ?? "方案尚未取得", systemImage: "creditcard")
-            Label("Quota 來源 · \(quota.account.status.title)", systemImage: "arrow.triangle.2.circlepath")
-            Label("版本 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "未提供")", systemImage: "number.circle")
-            Button("重新整理額度", action: controller.refreshQuota)
-            Button("開啟詳細面板", action: controller.openDesktopOverview)
-        }
-        Section {
-            Button("開啟 Codex", action: controller.openCodex)
-            Button("重設 HUD 位置", action: controller.resetPosition)
-            Menu("HUD 尺寸") {
-                ForEach(Array(PlanLoopHUDScale.allCases.enumerated()), id: \.offset) { index, scale in
-                    menuChoice("\(index + 1) · \(scale.title)", selected: controller.scale == scale) {
-                        controller.setScale(scale)
-                    }
-                }
-            }
-            Menu("HUD 色系") {
-                menuChoice("跟隨 Desktop", selected: controller.followsDesktopTheme) {
-                    controller.followDesktopTheme()
-                }
-                ForEach(PlanLoopHUDTheme.allCases) { theme in
-                    menuChoice(theme.title, selected: controller.theme == theme) {
-                        controller.setTheme(theme)
-                    }
-                }
-            }
-            Menu("自動換色") {
-                Button {
-                    controller.setThemeRotation(false)
-                } label: {
-                    Label(
-                        "關閉自動換色",
-                        systemImage: controller.themeRotationEnabled ? "circle" : "checkmark",
-                    )
-                }
-                Divider()
-                ForEach(PlanLoopHUDThemeRotationInterval.allCases) { interval in
-                    menuChoice(
-                        interval.title,
-                        selected: controller.themeRotationEnabled && controller.themeRotationInterval == interval,
-                    ) {
-                        controller.setThemeRotation(true, interval: interval)
-                    }
-                }
-            }
-            Menu("視窗位置") {
-                ForEach(DesktopHUDPosition.allCases, id: \.self) { position in
-                    menuChoice(position.title, selected: position == controller.placement) {
-                        controller.setPlacement(position)
-                    }
-                }
-            }
-        }
-        Section {
-            ForEach(PlanLoopHUDComposerAction.allCases, id: \.self) { action in
-                Button(action.title) { controller.useComposerAction(action) }
-                    .disabled(controller.composerAvailability != .ready)
-                    .help(action.help)
-            }
-            if controller.composerAvailability == .needsAccessibility {
-                Button("輔助使用設定", action: controller.openAccessibilitySettings)
-            }
-        }
-        Section {
-            Button("管理帳號與登入") { controller.openAccountManagement() }
-            Text("額度來源目前提供單一登入帳號")
-                .foregroundStyle(.secondary)
-            Menu("通知與同步") {
-                Button(preferences.notificationsEnabled ? "停用完成通知" : "啟用完成通知") {
-                    controller.toggleNotifications()
-                }
-                .disabled(
-                    preferences.isUpdatingNotifications
-                        || preferences.notificationAuthorization == .unavailable
-                )
-                if let error = preferences.notificationError {
-                    Text(error).foregroundStyle(.secondary)
-                } else {
-                    Text("Quota 每 3 秒由既有 V2 bridge 更新").foregroundStyle(.secondary)
-                    Text("帳號與 Token 同步沿用 Desktop 設定").foregroundStyle(.secondary)
-                }
-                Button("通知與 Desktop 設定") { controller.openDesktopSettings() }
-            }
-            Menu("更新") {
-                Text("更新由 PlanLoop Desktop 安裝流程管理").foregroundStyle(.secondary)
-                Button("開啟 Desktop 詳細面板", action: controller.openDesktopOverview)
-            }
-        }
-        Section {
-            Button(role: .destructive) { NSApp.terminate(nil) } label: {
-                Label("結束 PlanLoop Desktop", systemImage: "power")
-            }
-        }
-        Divider()
-        Button("隱藏 HUD", action: controller.hideHUD)
-    }
-
-    private func menuChoice(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
-        Button {
-            controller.recordHUDMenuChoice(title)
-            action()
-        } label: {
-            if selected { Label(title, systemImage: "checkmark") } else { Text(title) }
-        }
     }
 
     private func actionColor(_ action: PlanLoopHUDComposerAction) -> Color {
