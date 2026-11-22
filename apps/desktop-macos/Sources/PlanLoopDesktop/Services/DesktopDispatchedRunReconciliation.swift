@@ -21,6 +21,19 @@ struct DesktopDispatchedRunReconciliationReadback: Codable, Equatable, Sendable 
         let currentEpoch: Int
         let currentFencingToken: Int
         let recoveryId: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case status, currentEpoch, currentFencingToken, recoveryId
+        }
+
+        func encode(to encoder: any Encoder) throws {
+            var fields = encoder.container(keyedBy: CodingKeys.self)
+            try fields.encode(status, forKey: .status)
+            try fields.encode(currentEpoch, forKey: .currentEpoch)
+            try fields.encode(currentFencingToken, forKey: .currentFencingToken)
+            // The Companion contract requires an explicit null until Cloud records a fence.
+            try fields.encode(recoveryId, forKey: .recoveryId)
+        }
     }
 
     let contractVersion: Int

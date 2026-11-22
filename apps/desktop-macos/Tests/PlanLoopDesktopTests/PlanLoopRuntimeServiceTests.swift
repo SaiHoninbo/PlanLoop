@@ -173,6 +173,8 @@ struct PlanLoopRuntimeServiceTests {
         [ "$PLANLOOP_CANDIDATE_BYTES_ROOT" = "\(existing.candidateBytes)" ]
         [ "$PLANLOOP_CANONICAL_REPOSITORY_PATH" = "/private/tmp/planloop-approved-repo" ]
         [ -z "${CLOUD_ACCESS_TOKEN-}" ] && [ -z "${PLANLOOP_OWNER_CAPABILITY_SOCKET-}" ]
+        review=$(/bin/cat)
+        case "$review" in *'"recoveryId":null'*) ;; *) exit 3 ;; esac
         exec /bin/cat "\(companion.path)/review-reply.json"
         """
         try script.write(to: node, atomically: true, encoding: .utf8)
