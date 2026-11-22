@@ -14,6 +14,7 @@ LOCAL_ALLOWED_HOSTS="127.0.0.1,localhost,[::1],mcp.foodiebro.tech"
 LOCAL_PORT="${LEGACY_LOCAL_PORT:-8787}"
 LOCAL_AUTH_REQUIRED="${MCP_LOCAL_AUTH_REQUIRED:-false}"
 LOCAL_AUTH_MODE="${MCP_LOCAL_AUTH_MODE:-}"
+LOCAL_PM_CLOUD_ORIGIN="${MCP_LOCAL_PM_CLOUD_ORIGIN:-https://planloop-cloud.up.railway.app}"
 
 prepare_local_auth() {
   case "$LOCAL_AUTH_REQUIRED" in
@@ -39,7 +40,14 @@ prepare_local_auth() {
         echo "Cloudflare Access mode requires MCP_CLOUDFLARE_ACCESS_TEAM_DOMAIN, MCP_CLOUDFLARE_ACCESS_AUDIENCE, and MCP_PUBLIC_ORIGIN." >&2
         return 1
       fi
-      export MCP_LOCAL_AUTH_MODE
+      local pm_node_bin
+      pm_node_bin="$(find_node_bin)"
+      if ! "$pm_node_bin" -e 'const u = new URL(process.argv[1]); if (u.protocol !== "https:" || !u.hostname || u.username || u.password || u.pathname !== "/" || u.search || u.hash || process.argv[1] !== u.origin) process.exit(1)' "$LOCAL_PM_CLOUD_ORIGIN"; then
+        echo "MCP_LOCAL_PM_CLOUD_ORIGIN must be a credential-free HTTPS origin." >&2
+        return 1
+      fi
+      MCP_LOCAL_PM_CLOUD_ORIGIN="$LOCAL_PM_CLOUD_ORIGIN"
+      export MCP_LOCAL_AUTH_MODE MCP_LOCAL_PM_CLOUD_ORIGIN
       echo "mcp-local Cloudflare Access Managed OAuth mode enabled; origin assertions will be verified on 8787"
       return 0
       ;;
@@ -160,6 +168,9 @@ if [[ -n "${MCP_PUBLIC_ORIGIN:-}" ]]; then
 fi
 if [[ -n "${MCP_OAUTH_SCOPES:-}" ]]; then
   LOCAL_ENV+=("MCP_OAUTH_SCOPES=$MCP_OAUTH_SCOPES")
+fi
+if [[ "${MCP_LOCAL_AUTH_MODE:-}" == "cloudflare_access" ]]; then
+  LOCAL_ENV+=("MCP_LOCAL_PM_CLOUD_ORIGIN=$MCP_LOCAL_PM_CLOUD_ORIGIN")
 fi
 
 env \

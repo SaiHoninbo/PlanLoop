@@ -37,6 +37,8 @@ export interface CloudRuntimeConfig {
   humanAuthMode: "NATIVE_ONLY";
   bootstrapOauth: BootstrapOauthConfig | null;
   managedTransportBootstrap: ManagedTransportBootstrapConfig | null;
+  /** Exact Cloudflare Access audience for the original Plus MCP application. */
+  originalMcpCloudflareAudience: string | null;
   secondStageWriterRecoveryTargetDigest?: string;
 }
 
@@ -461,6 +463,9 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): CloudRu
     humanAuthMode,
     bootstrapOauth: loadBootstrapOauthConfig(env, platformBootstrap),
     managedTransportBootstrap: loadManagedTransportBootstrapConfig(env),
+    originalMcpCloudflareAudience: env.PLANLOOP_ORIGINAL_MCP_CLOUDFLARE_AUDIENCE === undefined
+      ? null
+      : assertSha256Hex(env.PLANLOOP_ORIGINAL_MCP_CLOUDFLARE_AUDIENCE, "PLANLOOP_ORIGINAL_MCP_CLOUDFLARE_AUDIENCE"),
     ...(secondStageWriterRecoveryTargetDigest ? { secondStageWriterRecoveryTargetDigest } : {}),
   };
 }

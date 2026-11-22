@@ -17,6 +17,10 @@ BIN_DIR="$TEMP_ROOT/bin"
 CONFIG_FILE="$TEMP_ROOT/mcp-roots.conf"
 CAPTURE_FILE="$TEMP_ROOT/local-launch.txt"
 mkdir -p "$COMPONENT_ROOT/scripts" "$BIN_DIR" "$TEMP_ROOT/repo"
+NODE_BIN="$(command -v node || true)"
+if [[ -n "$NODE_BIN" ]]; then
+  ln -s "$NODE_BIN" "$BIN_DIR/node"
+fi
 cp "$SOURCE_ROOT/scripts/runtime-common.sh" "$COMPONENT_ROOT/scripts/runtime-common.sh"
 cp "$SOURCE_ROOT/scripts/start-mcp-local.sh" "$COMPONENT_ROOT/scripts/start-mcp-local.sh"
 mkdir -p "$COMPONENT_ROOT/config"
@@ -46,7 +50,7 @@ if [[ -n "${MCP_ACCESS_EXCHANGE_MODE:-}" || -n "${MCP_CONTROLLED_MODE:-}" || -n 
   exit 42
 fi
 
-printf 'PORT=%s\nHOST=%s\nALLOWED_HOSTS=%s\nMCP_ROOTS_FILE=%s\nPLANLOOP_MCP_MODERN_RUNTIME_ENABLED=%s\nMCP_LOCAL_AUTH_TOKEN_FILE=%s\nMCP_LOCAL_AUTH_MODE=%s\nMCP_CLOUDFLARE_ACCESS_TEAM_DOMAIN=%s\nMCP_CLOUDFLARE_ACCESS_AUDIENCE=%s\nMCP_PUBLIC_ORIGIN=%s\n' "$PORT" "$HOST" "$ALLOWED_HOSTS" "$MCP_ROOTS_FILE" "${PLANLOOP_MCP_MODERN_RUNTIME_ENABLED:-}" "${MCP_LOCAL_AUTH_TOKEN_FILE:-}" "${MCP_LOCAL_AUTH_MODE:-}" "${MCP_CLOUDFLARE_ACCESS_TEAM_DOMAIN:-}" "${MCP_CLOUDFLARE_ACCESS_AUDIENCE:-}" "${MCP_PUBLIC_ORIGIN:-}" > "$MCP_LOCAL_CAPTURE"
+printf 'PORT=%s\nHOST=%s\nALLOWED_HOSTS=%s\nMCP_ROOTS_FILE=%s\nPLANLOOP_MCP_MODERN_RUNTIME_ENABLED=%s\nMCP_LOCAL_AUTH_TOKEN_FILE=%s\nMCP_LOCAL_AUTH_MODE=%s\nMCP_CLOUDFLARE_ACCESS_TEAM_DOMAIN=%s\nMCP_CLOUDFLARE_ACCESS_AUDIENCE=%s\nMCP_PUBLIC_ORIGIN=%s\nMCP_LOCAL_PM_CLOUD_ORIGIN=%s\n' "$PORT" "$HOST" "$ALLOWED_HOSTS" "$MCP_ROOTS_FILE" "${PLANLOOP_MCP_MODERN_RUNTIME_ENABLED:-}" "${MCP_LOCAL_AUTH_TOKEN_FILE:-}" "${MCP_LOCAL_AUTH_MODE:-}" "${MCP_CLOUDFLARE_ACCESS_TEAM_DOMAIN:-}" "${MCP_CLOUDFLARE_ACCESS_AUDIENCE:-}" "${MCP_PUBLIC_ORIGIN:-}" "${MCP_LOCAL_PM_CLOUD_ORIGIN:-}" > "$MCP_LOCAL_CAPTURE"
 EOF
 chmod +x "$COMPONENT_ROOT/scripts/start-mcp-local.sh" "$COMPONENT_ROOT/scripts/start-multi-root-from-file.sh"
 
@@ -106,6 +110,10 @@ PATH="$BIN_DIR:/usr/bin:/bin" \
   PLANLOOP_MCP_LOCAL_START_TUNNEL=false \
   bash "$COMPONENT_ROOT/scripts/start-mcp-local.sh" >/dev/null
 grep -Fxq "MCP_LOCAL_AUTH_TOKEN_FILE=$DEFAULT_AUTH_FILE" "$CAPTURE_FILE"
+if grep -Fxq 'MCP_LOCAL_PM_CLOUD_ORIGIN=https://planloop-cloud.up.railway.app' "$CAPTURE_FILE"; then
+  echo "PM Cloud origin must not be passed outside Cloudflare Access mode." >&2
+  exit 1
+fi
 
 PATH="$BIN_DIR:/usr/bin:/bin" \
   MCP_ROOTS_FILE="$CONFIG_FILE" \
@@ -118,6 +126,7 @@ grep -Fxq 'MCP_LOCAL_AUTH_MODE=cloudflare_access' "$CAPTURE_FILE"
 grep -Fxq "MCP_CLOUDFLARE_ACCESS_TEAM_DOMAIN=$EXPECTED_TEAM_DOMAIN" "$CAPTURE_FILE"
 grep -Fxq "MCP_CLOUDFLARE_ACCESS_AUDIENCE=$EXPECTED_AUDIENCE" "$CAPTURE_FILE"
 grep -Fxq "MCP_PUBLIC_ORIGIN=$EXPECTED_PUBLIC_ORIGIN" "$CAPTURE_FILE"
+grep -Fxq 'MCP_LOCAL_PM_CLOUD_ORIGIN=https://planloop-cloud.up.railway.app' "$CAPTURE_FILE"
 
 # An inherited Cloudflare value cannot override or silently drift from the
 # single binding source.

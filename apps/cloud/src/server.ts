@@ -322,6 +322,7 @@ export async function createProductionServer(
     desktopConcurrencyStore: new PrismaDesktopConcurrencyStore(prisma),
     writerLeaseCustody: new PrismaWriterLeaseCustodyStore(prisma),
     secondStageWriterRecoveryTargetDigest: config.secondStageWriterRecoveryTargetDigest,
+    originalMcpCloudflareAudience: config.originalMcpCloudflareAudience,
     ownerSubjectRebind: config.ownerSubjectRebind ? { config: config.ownerSubjectRebind, persistence: membershipStore } : undefined,
     ownerSubjectReadback: config.ownerSubjectReadback ? { config: config.ownerSubjectReadback, persistence: membershipStore } : undefined,
     platformBootstrap,

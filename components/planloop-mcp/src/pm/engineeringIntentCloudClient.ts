@@ -207,8 +207,9 @@ export class EngineeringIntentCloudClient {
     }
   }
 
-  async readWorkspaceContext(bearer: string, workspaceMcp = false): Promise<EngineeringIntentWorkspaceContext> {
-    const path = workspaceMcp ? "/v1/pm/bootstrap?workspaceMcp=true" : "/v1/pm/bootstrap";
+  async readWorkspaceContext(bearer: string, workspaceMcp: boolean | "cloudflareAccess" = false): Promise<EngineeringIntentWorkspaceContext> {
+    const path = workspaceMcp === "cloudflareAccess" ? "/v1/pm/bootstrap?cloudflareAccess=true"
+      : workspaceMcp ? "/v1/pm/bootstrap?workspaceMcp=true" : "/v1/pm/bootstrap";
     const payload = await this.request(bearer, path, { method: "GET" });
     const context = workspaceContextSchema.safeParse(payload);
     if (!context.success) {

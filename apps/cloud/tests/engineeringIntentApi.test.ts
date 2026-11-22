@@ -18,6 +18,8 @@ const workspaceId = "22222222-2222-4222-8222-222222222222";
 const actorUserId = "33333333-3333-4333-8333-333333333333";
 const actorMembershipId = "44444444-4444-4444-8444-444444444444";
 const otherMembershipId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const originalMcpCloudflareAudience = "4aa93bf0c17b64d838f97585594e91aeca70bd1681ed606cde16dfdf6a04098a";
+const otherCloudflareAudience = "5bb93bf0c17b64d838f97585594e91aeca70bd1681ed606cde16dfdf6a04098b";
 const secret = createSecretKey(Buffer.from("engineering-intent-api-test-secret-32"));
 const provider: ProviderCandidate = {
   id: "provider-engineering-intent",
@@ -36,17 +38,23 @@ const cloudflareProvider: ProviderCandidate = {
   ...provider,
   id: "provider-cloudflare-pm",
   normalizedIssuer: "https://tenant.cloudflareaccess.com/cdn-cgi/access/sso/oidc/cloud-client",
+  canonicalAudience: originalMcpCloudflareAudience,
+};
+const otherCloudflareProvider: ProviderCandidate = {
+  ...cloudflareProvider,
+  id: "provider-cloudflare-other-app",
+  canonicalAudience: otherCloudflareAudience,
 };
 
 async function token(): Promise<string> {
   return issueNativeApiTestBearer(provider.organizationId, actorUserId);
 }
 
-async function cloudflareAssertion(): Promise<string> {
+async function cloudflareAssertion(audience = cloudflareProvider.canonicalAudience): Promise<string> {
   return new SignJWT({ sub: actorUserId, type: "app" })
     .setProtectedHeader({ alg: "HS256" })
     .setIssuer(cloudflareProvider.normalizedIssuer)
-    .setAudience(cloudflareProvider.canonicalAudience)
+    .setAudience(audience)
     .setIssuedAt()
     .setExpirationTime("10m")
     .sign(secret);
@@ -383,10 +391,16 @@ describe("Engineering Intent Cloud API", () => {
     let role: "workspace_member" | "workspace_owner" = "workspace_member";
     const app = buildCloudApp({
       nativeHumanAuth: createNativeApiTestRuntime(provider.organizationId),
-      providerStore: new InMemoryProviderCandidateStore([provider, cloudflareProvider]),
+      providerStore: new InMemoryProviderCandidateStore([provider, cloudflareProvider, otherCloudflareProvider]),
       deviceStore: new InMemoryDeviceStore(),
       engineeringIntentPrisma: persistenceStore,
+      originalMcpCloudflareAudience,
       resolveMembership: async () => ({ membershipActive: true, role, membershipId: "membership-1", userId: actorUserId }),
+      resolveFreshSessionWorkspaces: async () => ({
+        identityResolution: "NEW_ONLY", userId: actorUserId, truncated: false,
+        workspaces: [{ organizationId, workspaceId, membershipId: "membership-1", role,
+          displayName: "PM Fixture", status: "ACTIVE" }],
+      }),
     });
     const authorization = `Bearer ${await token()}`;
     const payload = draftPayload();
@@ -423,9 +437,67 @@ describe("Engineering Intent Cloud API", () => {
     const v2Bootstrap = await app.inject({ method: "GET", url: "/v1/pm/bootstrap?intentId=intent-api-v2&workspaceId=" + workspaceId, headers: { authorization } });
     expect(v2Bootstrap.statusCode).toBe(200);
     expect(v2Bootstrap.json()).toMatchObject({ intent: { payload: { version: 2, semanticRequirements: [{ semanticId: "api.v2-declaration" }] } }, authority: { executionAuthorized: false } });
-    const cloudflareReadback = await app.inject({ method: "GET", url: "/v1/pm/bootstrap?intentId=intent-api-1&workspaceId=" + workspaceId, headers: { "cf-access-jwt-assertion": await cloudflareAssertion() } });
-    expect(cloudflareReadback.statusCode).toBe(401);
-    expect(cloudflareReadback.json()).toEqual({ error: "MISSING_BEARER_TOKEN" });
+    const assertion = await cloudflareAssertion();
+    role = "workspace_member";
+    const cfPayload = { ...draftPayload(), intentId: "intent-cloudflare-access", revisionIdentity: { revisionId: "revision-cloudflare-access", revisionNumber: 1, reason: "HUMAN_REQUIREMENT_CHANGED" } };
+    const cfCreated = await app.inject({ method: "POST", url: "/v1/engineering-intents",
+      headers: { "cf-access-jwt-assertion": assertion }, payload: { organizationId, workspaceId, payload: cfPayload, payloadDigest: engineeringIntentDigest(cfPayload as any) } });
+    expect(cfCreated.statusCode).toBe(201);
+    expect(cfCreated.json()).toMatchObject({ authority: "CLOUD_AUTHORITATIVE", intent: { id: cfPayload.intentId, revision: 1, state: "INTENT_DRAFT" } });
+    const cloudflareReadback = await app.inject({ method: "GET", url: "/v1/pm/bootstrap?intentId=" + cfPayload.intentId + "&workspaceId=" + workspaceId, headers: { "cf-access-jwt-assertion": assertion } });
+    expect(cloudflareReadback.statusCode).toBe(200);
+    expect(cloudflareReadback.json()).toMatchObject({ intent: { id: cfPayload.intentId, payloadDigest: engineeringIntentDigest(cfPayload as any) }, authority: { executionAuthorized: false } });
+    const workspaces = await app.inject({ method: "GET", url: "/v1/pm/bootstrap?cloudflareAccess=true", headers: { "cf-access-jwt-assertion": assertion } });
+    expect(workspaces.statusCode).toBe(200);
+    expect(workspaces.json()).toMatchObject({ workspaces: [{ workspaceId, role: "workspace_member" }], executionAuthorized: false });
+    const otherAppAssertion = await cloudflareAssertion(otherCloudflareAudience);
+    const wrongAudienceCreate = await app.inject({ method: "POST", url: "/v1/engineering-intents",
+      headers: { "cf-access-jwt-assertion": otherAppAssertion }, payload: { organizationId, workspaceId, payload: cfPayload, payloadDigest: engineeringIntentDigest(cfPayload as any) } });
+    expect(wrongAudienceCreate.statusCode).toBe(401);
+    expect(wrongAudienceCreate.json()).toEqual({ error: "ACCESS_ASSERTION_AUDIENCE_INVALID" });
+    const wrongAudienceWorkspaceRead = await app.inject({ method: "GET", url: "/v1/pm/bootstrap?cloudflareAccess=true",
+      headers: { "cf-access-jwt-assertion": otherAppAssertion } });
+    expect(wrongAudienceWorkspaceRead.statusCode).toBe(401);
+    expect(wrongAudienceWorkspaceRead.json()).toEqual({ error: "ACCESS_ASSERTION_AUDIENCE_INVALID" });
+    const cfRevisionPayload = { ...cfPayload, revisionIdentity: { revisionId: "revision-cloudflare-decision", revisionNumber: 2, reason: "HUMAN_REQUIREMENT_CHANGED" } };
+    const cfDecisionRevision = await app.inject({ method: "POST", url: "/v1/engineering-intents/intent-cloudflare-access/revisions",
+      headers: { "cf-access-jwt-assertion": assertion }, payload: {
+        organizationId, workspaceId, expectedCurrentRevision: 1, payload: cfRevisionPayload,
+        payloadDigest: engineeringIntentDigest(cfRevisionPayload as any), proposalDecision: decisionPayload.proposalDecision,
+      } });
+    expect(cfDecisionRevision.statusCode).toBe(403);
+    expect(cfDecisionRevision.json()).toEqual({ error: "PM_ACCESS_SCOPE_INSUFFICIENT" });
+    const cfProposal = await app.inject({ method: "POST", url: "/v1/engineering-intents/intent-cloudflare-access/proposal-decisions",
+      headers: { "cf-access-jwt-assertion": assertion }, payload: { ...decisionPayload, proposalDigest: engineeringIntentDigest(cfPayload as any) } });
+    expect(cfProposal.statusCode).toBe(401);
+    const wrongOrganization = await app.inject({ method: "POST", url: "/v1/engineering-intents",
+      headers: { "cf-access-jwt-assertion": assertion }, payload: { organizationId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", workspaceId, payload: cfPayload, payloadDigest: engineeringIntentDigest(cfPayload as any) } });
+    expect(wrongOrganization.statusCode).toBe(403);
+    const noIdentity = await app.inject({ method: "POST", url: "/v1/engineering-intents", payload: { organizationId, workspaceId, payload: cfPayload, payloadDigest: engineeringIntentDigest(cfPayload as any) } });
+    expect(noIdentity.statusCode).toBe(401);
+    await app.close();
+  });
+
+  it("fails closed for original MCP Access assertions until the exact audience is configured", async () => {
+    const app = buildCloudApp({
+      nativeHumanAuth: createNativeApiTestRuntime(provider.organizationId),
+      providerStore: new InMemoryProviderCandidateStore([cloudflareProvider]),
+      deviceStore: new InMemoryDeviceStore(),
+      engineeringIntentPrisma: persistence(),
+      resolveMembership: async () => ({ membershipActive: true, role: "workspace_member", membershipId: "membership-1", userId: actorUserId }),
+      resolveFreshSessionWorkspaces: async () => ({ identityResolution: "NEW_ONLY", userId: actorUserId, truncated: false, workspaces: [] }),
+    });
+    const assertion = await cloudflareAssertion();
+    const payload = { ...draftPayload(), intentId: "intent-unconfigured-cloudflare-access", revisionIdentity: { revisionId: "revision-unconfigured-cloudflare-access", revisionNumber: 1, reason: "HUMAN_REQUIREMENT_CHANGED" } };
+    const create = await app.inject({
+      method: "POST", url: "/v1/engineering-intents", headers: { "cf-access-jwt-assertion": assertion },
+      payload: { organizationId, workspaceId, payload, payloadDigest: engineeringIntentDigest(payload as any) },
+    });
+    expect(create.statusCode).toBe(503);
+    expect(create.json()).toEqual({ error: "ORIGINAL_MCP_ACCESS_AUDIENCE_NOT_CONFIGURED" });
+    const workspaces = await app.inject({ method: "GET", url: "/v1/pm/bootstrap?cloudflareAccess=true", headers: { "cf-access-jwt-assertion": assertion } });
+    expect(workspaces.statusCode).toBe(503);
+    expect(workspaces.json()).toEqual({ error: "ORIGINAL_MCP_ACCESS_AUDIENCE_NOT_CONFIGURED" });
     await app.close();
   });
 

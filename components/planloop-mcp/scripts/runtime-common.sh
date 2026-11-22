@@ -541,6 +541,12 @@ submit_mcp_server_job() {
   if [[ -n "${MCP_OAUTH_SCOPES:-}" ]]; then
     launch_env+=("MCP_OAUTH_SCOPES=$MCP_OAUTH_SCOPES")
   fi
+  # The original Cloudflare authenticated 8787 resource uses this public
+  # Cloud origin for the end-user's PM tools. The signed assertion itself is
+  # never persisted or written into the launch arguments.
+  if [[ "${PORT:-}" == "$LEGACY_LOCAL_PORT" && -n "${MCP_LOCAL_PM_CLOUD_ORIGIN:-}" ]]; then
+    launch_env+=("MCP_LOCAL_PM_CLOUD_ORIGIN=$MCP_LOCAL_PM_CLOUD_ORIGIN")
+  fi
 
   submit_launchctl_job \
     "$label" \
