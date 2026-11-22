@@ -21,7 +21,7 @@ import { PrismaControlPlaneStore } from "../src/stores/prismaControlPlaneStore.j
 import { PrismaDesktopConcurrencyStore } from "../src/stores/prismaDesktopConcurrencyStore.js";
 import { PrismaDeviceStore } from "../src/stores/prismaDeviceStore.js";
 import { InMemoryWriterLeaseCustodyStore, PrismaWriterLeaseCustodyStore, issueWriterLeaseWithinLockedTransaction, readWriterLeaseCustody,
-  recordWriterLeaseTerminal, releaseWriterLease } from "../src/writerLeaseRecoveryService.js";
+  recordWriterLeaseTerminal, recoverOrphanedWriter, releaseWriterLease } from "../src/writerLeaseRecoveryService.js";
 import { canonicalizeExecutionPlanPayload, executionPlanDigest, executionScopeDigest } from "../src/executionScopeApprovalService.js";
 import { createPrismaFixture } from "./helpers/prismaFixtures.js";
 import { createNativeApiTestRuntime, issueNativeApiTestBearer } from "./helpers/nativeApiAuthFixture.js";
@@ -590,6 +590,7 @@ describe.skipIf(!databaseUrl)("PostgreSQL recovery readback persistence", () => 
         nativeHumanAuth: createNativeApiTestRuntime(f.identity.organizationId, { userId: f.identity.userId, membershipId: f.identity.membershipId }),
         providerStore: new InMemoryProviderCandidateStore([]), deviceStore: new PrismaDeviceStore(prisma),
         controlPlaneStore: policy, goalBindingPrisma: prisma, engineeringIntentPrisma: prisma, writerLeaseCustody: store,
+        desktopConcurrencyStore: new PrismaDesktopConcurrencyStore(prisma),
         secondStageWriterRecoveryTargetDigest: targetDigest,
         resolveMembership: async (identity, workspaceId) => ({
           membershipActive: identity.organizationId === scope.organizationId && workspaceId === scope.workspaceId,
@@ -692,6 +693,51 @@ describe.skipIf(!databaseUrl)("PostgreSQL recovery readback persistence", () => 
           .rejects.toMatchObject({ code: "RECOVERY_WRITER_LEASE_ALREADY_REPLACED" });
         expect(await store.listEvents(scope)).toEqual(events);
         expect((await review()).json()).toEqual({ review: null });
+
+        const reconciliationUrl = `/v1/engineering-execution-jobs/${f.jobId}/recovery-readback?workspaceId=${scope.workspaceId}&sessionId=${f.sessionId}&executionRunId=${f.runId}&mode=dispatched-reconciliation`;
+        const originalJob = await prisma.engineeringExecutionJob.findUniqueOrThrow({ where: { id: f.jobId } });
+        const beforeAudit = await prisma.auditEvent.count({ where: { organizationId: scope.organizationId } });
+        const pending = await app.inject({ method: "GET", url: reconciliationUrl, headers });
+        expect(pending.statusCode, pending.body).toBe(200);
+        expect(pending.json()).toMatchObject({
+          jobId: f.jobId, executionRunId: f.runId, leaseId: second.writerLease.leaseId,
+          approvedRelativePath: second.writerLease.allowedRelativePaths[0], expectedHead: f.expectedHead,
+          custody: { status: "FENCE_REQUIRED", recoveryId: null },
+          executionAuthority: false,
+        });
+        expect(await store.listEvents(scope)).toEqual(events);
+        expect(await prisma.auditEvent.count({ where: { organizationId: scope.organizationId } })).toBe(beforeAudit);
+
+        const locked = await recoverOrphanedWriter(store, {
+          ...scope, actorUserId: f.identity.userId,
+          leaseId: second.writerLease.leaseId,
+          expectedEpoch: second.writerLease.epoch,
+          expectedFencingToken: second.writerLease.fencingToken,
+          expectedLeaseDigest: computeWriterLeaseDigest(second.writerLease),
+          canonicalHead: f.expectedHead,
+          canonicalStatusDigest: f.statusDigest,
+          fencedWorktreeDigests: [f.pathDigest],
+          overlappingPaths: [],
+          idempotencyKey: `test-dispatched-reconciliation-${f.runId}`,
+          now: secondExpiry,
+        });
+        const afterFence = await store.listEvents(scope);
+        expect(afterFence.slice(0, -1)).toEqual(events);
+        expect(afterFence.at(-1)).toMatchObject({ action: "WRITER_LEASE_FENCED", lease: { leaseId: second.writerLease.leaseId } });
+        const fenced = await app.inject({ method: "GET", url: reconciliationUrl, headers });
+        expect(fenced.statusCode, fenced.body).toBe(200);
+        expect(fenced.json()).toMatchObject({
+          jobId: f.jobId, executionRunId: f.runId, leaseId: second.writerLease.leaseId,
+          custody: { status: "FENCED", recoveryId: locked.recovery.recoveryId,
+            currentEpoch: locked.currentEpoch, currentFencingToken: locked.currentFencingToken },
+          executionAuthority: false,
+        });
+        expect(fenced.json()).not.toHaveProperty("admission");
+        expect(await store.listEvents(scope)).toEqual(afterFence);
+        expect(await prisma.auditEvent.count({ where: { organizationId: scope.organizationId } })).toBe(beforeAudit + 1);
+        expect(await prisma.engineeringExecutionJob.findUniqueOrThrow({ where: { id: f.jobId } })).toEqual(originalJob);
+        await expect(readMaterialAuthorization(prisma, scope.organizationId, approvedGrant.approvalRef))
+          .resolves.toMatchObject({ status: "CONSUMED", consumptionRef: secondRequest.facts.requestId });
       } finally {
         clock.mockRestore();
       }
