@@ -122,6 +122,8 @@ final class DesktopStore: ObservableObject {
     @Published private(set) var desktopBuildIdentity: DesktopBuildIdentity?
     @Published private(set) var productReadiness: DesktopProductReadinessSnapshot = .empty
     @Published private(set) var engineeringWorkStatus: EngineeringWorkStatusReadback = .empty
+    @Published private(set) var isReviewingDispatchedRun = false
+    @Published private(set) var dispatchedRunReviewMessage: String?
     @Published private(set) var candidateVerifierStatus = "等待具備正式驗證契約與產品 runtime 的 exact candidate。"
     private(set) var candidateVerifierResults: [CandidateBoundVerifierProductResultV1] = []
     private(set) var candidateIntegrityEvidenceReceipts: [CandidateIntegrityEvidenceCloudReceiptV1] = []
@@ -1100,8 +1102,34 @@ final class DesktopStore: ObservableObject {
         refreshAuthoritativeEngineeringWorkStatus(localObservation: localObservation)
     }
 
-    private func currentEngineeringRepositoryObservation() -> EngineeringRepositoryObservation? {
-        guard let configuredRoot = configuration.roots.first else {
+    var canReviewDispatchedRun: Bool {
+        identityLifecycleService.dispatchedRunReviewRepository != nil
+    }
+
+    func reviewDispatchedRun() async {
+        guard !isReviewingDispatchedRun,
+              let root = identityLifecycleService.dispatchedRunReviewRepository,
+              let local = currentEngineeringRepositoryObservation(root: root),
+              let authority = identityLifecycleService.currentAuthority else { return }
+        isReviewingDispatchedRun = true
+        dispatchedRunReviewMessage = nil
+        defer { isReviewingDispatchedRun = false }
+        do {
+            let observation = try await identityLifecycleService.reviewDispatchedRun(localObservation: local) { readback, path in
+                try await self.runtimeService.observeDispatchedRun(readback, canonicalRepositoryPath: path)
+            }
+            dispatchedRunReviewMessage = observation.custody.status == .fenced
+                ? "已核對原 Run，未觀察到改檔。舊租約已封鎖。"
+                : "已核對原 Run，未觀察到改檔。舊租約待封鎖。"
+        } catch {
+            if identityLifecycleService.currentAuthority == authority {
+                dispatchedRunReviewMessage = "目前無法核對原 Run 的唯讀證據。"
+            }
+        }
+    }
+
+    private func currentEngineeringRepositoryObservation(root: RepoRoot? = nil) -> EngineeringRepositoryObservation? {
+        guard let configuredRoot = root ?? configuration.roots.first else {
             return nil
         }
         guard identityLifecycleService.currentAuthority != nil else {
@@ -3682,6 +3710,7 @@ final class DesktopStore: ObservableObject {
     }
 
     private func applyIdentityAuthority(_ authority: DesktopIdentityAuthority?) {
+        dispatchedRunReviewMessage = nil
         clearOwnerCapabilityProductPath(clearPendingBinding: true)
         authorityBrokerService.stop()
         if let authority {

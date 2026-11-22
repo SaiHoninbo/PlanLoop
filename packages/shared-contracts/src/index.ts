@@ -33,6 +33,7 @@ export * from "./productContractPrecedence.js";
 export * from "./engineeringContextReconciliation.js";
 export * from "./engineeringWorkStatusObservation.js";
 export * from "./executionAdmission.js";
+export * from "./dispatchedRunReconciliation.js";
 export * from "./freshSessionWorkContext.js";
 export * from "./freshSessionWorkContextDiscovery.js";
 export * from "./executionRequestAdmission.js";

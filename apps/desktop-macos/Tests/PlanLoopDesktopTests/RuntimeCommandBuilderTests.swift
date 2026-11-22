@@ -26,16 +26,32 @@ struct RuntimeCommandBuilderTests {
     }
 
     @Test
-    func buildsControlledHumanBearerSingleRootArguments() {
-        let builder = RuntimeCommandBuilder(port: DesktopConfiguration.managedMCPPort, host: "127.0.0.1", allowedHost: "mcp.foodiebro.tech")
-        let arguments = builder.managedArguments(
-            root: RepoRoot(alias: "planloop", path: "/Users/test/PlanLoop"),
+    func buildsControlledHumanBearerArgumentsForBoundTransportHost() throws {
+        let publicHost = "pl-device.mcp.example.com"
+        let runtime = ManagedMCPRuntimeConfiguration(
             endpointIdentity: "endpoint_identity_123456",
-            controlPlaneURL: URL(string: "https://planloop.foodiebro.tech")!,
+            endpointIdentityURL: URL(fileURLWithPath: "/tmp/endpoint-identity"),
             mappingsURL: URL(fileURLWithPath: "/tmp/device-repo-mappings.json"),
             approvalsURL: URL(fileURLWithPath: "/tmp/local-root-approvals.json"),
+            descriptorURL: URL(fileURLWithPath: "/tmp/managed-mcp-runtime.json"),
+            rootAlias: "planloop",
+            rootPath: "/Users/test/PlanLoop",
+            port: DesktopConfiguration.managedMCPPort,
+            controlPlaneURL: URL(string: "https://planloop.foodiebro.tech")!,
+            pluginAuthMode: "human_bearer",
+            pluginPublicOrigin: "https://\(publicHost)",
+            pluginOAuthIssuer: "https://accounts.example.com",
+            pluginOAuthScopes: ["openid", "profile"],
         )
+        let arguments = try #require(RuntimeCommandBuilder.managedArguments(
+            root: RepoRoot(alias: "planloop", path: "/Users/test/PlanLoop"),
+            runtime: runtime,
+        ))
 
+        #expect(Array(arguments.prefix(7)) == [
+            "dist/index.js", "--port", "8888", "--host", "127.0.0.1", "--allowed-host", publicHost,
+        ])
+        #expect(arguments.filter { $0 == "--allowed-host" }.count == 1)
         #expect(arguments.contains("--controlled"))
         #expect(!arguments.contains("--cloudflare-access-exchange"))
         #expect(arguments.contains("--endpoint-identity"))
@@ -262,6 +278,15 @@ struct BundleRuntimeLocatorTests {
 
         let bytes = try Data(contentsOf: binary)
         let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        let runtimeBin = binary.deletingLastPathComponent()
+        var helperDigests: [String: String] = [:]
+        for name in ["codex-code-mode-host", "codex-responses-api-proxy"] {
+            let helper = runtimeBin.appendingPathComponent(name)
+            let payload = Data("#!/bin/sh\n# \(name)\nexit 0\n".utf8)
+            try payload.write(to: helper)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helper.path)
+            helperDigests[name] = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        }
         let manifest: [String: Any] = [
             "manifest_version": 1,
             "codex_runtime": [
@@ -270,6 +295,7 @@ struct BundleRuntimeLocatorTests {
                 "version": BundleRuntimeLocator.codexRuntimeVersion,
                 "source_release_url": BundleRuntimeLocator.codexRuntimeSourceReleaseURL,
                 "artifact_sha256": digest,
+                "helper_sha256": helperDigests,
             ],
         ]
         let data = try JSONSerialization.data(withJSONObject: manifest, options: [.sortedKeys])
@@ -305,6 +331,11 @@ struct BundleRuntimeLocatorTests {
         try data.write(to: runtime.appendingPathComponent("runtime-manifest.json"))
 
         try Data("modified".utf8).write(to: binary)
+        #expect(locator.codexBinaryURL == nil)
+        try bytes.write(to: binary)
+        #expect(locator.codexBinaryURL?.standardizedFileURL == binary.standardizedFileURL)
+
+        try FileManager.default.removeItem(at: runtimeBin.appendingPathComponent("codex-code-mode-host"))
         #expect(locator.codexBinaryURL == nil)
         #expect(!locator.missingCodexRuntimeResources().isEmpty)
     }

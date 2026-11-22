@@ -337,6 +337,39 @@ export class CandidateBytesEscrowSinkV1 {
     }
   }
 
+  /** Inspect retained candidate identities for one Run without loading source bytes. */
+  async hasRetainedCandidateForRun(jobId: string, executionRunId: string): Promise<boolean> {
+    await assertPrivateDirectory(this.root);
+    let entryCount = 0;
+    for (const entry of await readdir(this.root, { withFileTypes: true })) {
+      if (!DIGEST.test(entry.name) || !entry.isDirectory() || entry.isSymbolicLink()) fail("DIRECTORY_INVALID");
+      const digestDirectory = join(this.root, entry.name);
+      await assertPrivateDirectory(digestDirectory);
+      for (const binding of await readdir(digestDirectory, { withFileTypes: true })) {
+        // An unfinished staging directory leaves the inventory incomplete.
+        if (!DIGEST.test(binding.name) || !binding.isDirectory() || binding.isSymbolicLink()
+          || ++entryCount > MAX_PENDING_SNAPSHOTS) fail("INVENTORY_UNPROVEN");
+        const directory = join(digestDirectory, binding.name);
+        await assertPrivateDirectory(directory);
+        const manifest: CandidateBytesSinkManifestV1 = JSON.parse(
+          Buffer.from(await this.readPrivateFile(join(directory, "manifest.json"), MAX_MANIFEST_BYTES)).toString("utf8"),
+        );
+        if (!manifest || manifest.schemaVersion !== 1
+          || typeof manifest.jobId !== "string" || !IDENTIFIER.test(manifest.jobId)
+          || typeof manifest.executionRunId !== "string" || !IDENTIFIER.test(manifest.executionRunId)
+          || typeof manifest.writerLeaseId !== "string" || !IDENTIFIER.test(manifest.writerLeaseId)
+          || !Number.isSafeInteger(manifest.writerEpoch) || manifest.writerEpoch < 1
+          || !Number.isSafeInteger(manifest.writerFencingToken) || manifest.writerFencingToken < 1
+          || manifest.candidateContentDigest !== entry.name || bindingKey(manifest) !== binding.name) {
+          fail("MANIFEST_INVALID");
+        }
+        if (manifest.executionRunId.toLowerCase() === executionRunId.toLowerCase()
+          || manifest.jobId.toLowerCase() === jobId.toLowerCase()) return true;
+      }
+    }
+    return false;
+  }
+
   private async assertExisting(snapshot: CandidateBytesSnapshotV1, directory: string): Promise<void> {
     await assertPrivateDirectory(directory);
     const manifestPath = join(directory, "manifest.json");

@@ -2,7 +2,6 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-REPO_DIR="$(cd "$ROOT_DIR/../.." && pwd)"
 ARCHIVE="${1:-${PLANLOOP_CODEX_RUNTIME_ARCHIVE:-}}"
 [[ "$ARCHIVE" == /private/tmp/* && -f "$ARCHIVE" && ! -L "$ARCHIVE" ]] || {
   echo "Pass the pinned Codex release archive from /private/tmp." >&2
@@ -37,20 +36,15 @@ prepare_codex_runtime_input
 }
 
 APP_RESOURCES="$TEST_ROOT/PlanLoop Desktop.app/Contents/Resources/Runtime"
-mkdir -p "$APP_RESOURCES/codex/bin"
-cp "$CODEX_RUNTIME_BIN" "$APP_RESOURCES/$CODEX_RUNTIME_RELATIVE_PATH"
-cp "$ROOT_DIR/Runtime/runtime-manifest.json" "$APP_RESOURCES/runtime-manifest.json"
-write_staged_codex_runtime_manifest
+if (stage_codex_runtime) >"$TEST_ROOT/incomplete-artifact.log" 2>&1; then
+  echo "Codex packager accepted the single-executable TAR as a complete runtime." >&2
+  exit 1
+fi
+rg -F "Desktop packaging requires the complete signed Codex runtime." "$TEST_ROOT/incomplete-artifact.log" >/dev/null
+codesign --verify --strict --verbose=2 "$CODEX_RUNTIME_BIN" >/dev/null 2>&1
+lipo -verify_arch arm64 "$CODEX_RUNTIME_BIN" >/dev/null
 
-[[ "$(jq -er '.codex_runtime.version' "$APP_RESOURCES/runtime-manifest.json")" == "$CODEX_VERSION" ]]
-[[ "$(jq -er '.codex_runtime.source_release_url' "$APP_RESOURCES/runtime-manifest.json")" == "$CODEX_ARCHIVE_URL" ]]
-[[ "$(jq -er '.codex_runtime.relative_path' "$APP_RESOURCES/runtime-manifest.json")" == "$CODEX_RUNTIME_RELATIVE_PATH" ]]
-[[ "$(jq -er '.codex_runtime.artifact_sha256' "$APP_RESOURCES/runtime-manifest.json")" == "$CODEX_RUNTIME_BINARY_SHA256" ]]
-[[ "$(shasum -a 256 "$APP_RESOURCES/$CODEX_RUNTIME_RELATIVE_PATH" | awk '{print $1}')" == "$CODEX_RUNTIME_BINARY_SHA256" ]]
-codesign --verify --strict --verbose=2 "$APP_RESOURCES/$CODEX_RUNTIME_RELATIVE_PATH" >/dev/null 2>&1
-lipo -verify_arch arm64 "$APP_RESOURCES/$CODEX_RUNTIME_RELATIVE_PATH" >/dev/null
-
-printf 'Pinned Codex artifact, signature, architecture, and staged manifest: PASS\n'
+printf 'Pinned Codex release executable and incomplete-runtime rejection: PASS\n'
 printf 'version=%s\n' "$CODEX_VERSION"
 printf 'archive_sha256=%s\n' "$CODEX_ARCHIVE_SHA256"
 printf 'artifact_sha256=%s\n' "$CODEX_RUNTIME_BINARY_SHA256"

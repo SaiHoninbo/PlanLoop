@@ -76,7 +76,7 @@ import {
 } from "./unstartedWriterRecoveryAuthorization.js";
 import { claimPendingEngineeringExecutionJob, persistEngineeringExecutionTerminalResult, verifyGoalContinuationSuccessorJobLineageV1 } from "./engineeringExecutionJobService.js";
 import { createGoalContinuationSuccessorForCurrentSession, type GoalContinuationSuccessorDispatchResultV1 } from "./goalContinuationSuccessorDispatchService.js";
-import { buildExecutionRunRecoveryReadback } from "./executionRunRecoveryService.js";
+import { buildExecutionRunRecoveryReadback, type ExecutionRunRecoverySnapshot } from "./executionRunRecoveryService.js";
 import { MAX_REQUESTED_PATHS, projectTrustedExecutionIntent } from "./trustedExecutionIntentProjection.js";
 import { resolveFreshSessionWorkContextDiscovery, type FreshSessionRepositoryResolution, type FreshSessionWorkspaceResolution } from "./freshSessionWorkContextDiscoveryService.js";
 import { consumeMaterialAuthorization, readMaterialAuthorization } from "./materialAuthorizationService.js";
@@ -495,7 +495,12 @@ const unstartedWriterRecoveryAuthorizationSchema = z.object({
   recoveryStage: z.union([z.literal(1), z.literal(2)]).optional(),
   expiresAt: z.string().datetime({ offset: true }).transform(value => new Date(value)),
 }).strict();
-const executionRunRecoveryQuerySchema = z.object({ workspaceId: uuid, sessionId: uuid, executionRunId: uuid }).strict();
+const executionRunRecoveryQuerySchema = z.object({
+  workspaceId: uuid,
+  sessionId: uuid,
+  executionRunId: uuid,
+  mode: z.literal("dispatched-reconciliation").optional(),
+}).strict();
 const engineeringExecutionJobTerminalResultSchema = z.object({
   workspaceId: uuid,
   deviceId: uuid,
@@ -2978,6 +2983,9 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       if (!membership.membershipActive || !membership.membershipId || !membership.userId) {
         throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active workspace membership is required for execution recovery readback", 403);
       }
+      if (query.mode && !["workspace_owner", "workspace_admin"].includes(membership.role)) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required for dispatched Run reconciliation", 403);
+      }
       const session = await dependencies.controlPlaneStore.getSession(query.sessionId);
       if (!session || session.id !== query.sessionId || session.status !== "ACTIVE"
         || session.organizationId !== identity.organizationId || session.workspaceId !== query.workspaceId
@@ -3117,11 +3125,48 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         scopeDigestIntegrityVerified = false;
       }
       const now = Date.now();
-      const custody = await readWriterLeaseCustody(dependencies.writerLeaseCustody, {
+      const leaseScope = {
         organizationId: identity.organizationId,
         workspaceId: query.workspaceId,
         repositoryBindingId: job.repositoryBindingId,
-      }, now);
+      };
+      let dispatchedRunEvidenceClear: boolean | undefined;
+      const ledgerEvents = query.mode ? await dependencies.writerLeaseCustody.listEvents(leaseScope) : undefined;
+      if (ledgerEvents) {
+        const [evidence, competingJob] = await Promise.all([
+          prisma.evidenceItem.findFirst({
+            where: {
+              organizationId: identity.organizationId,
+              workspaceId: query.workspaceId,
+              goalId: job.goalId,
+              OR: [
+                { scope: { path: ["jobId"], equals: job.id } },
+                { scope: { path: ["executionRunId"], equals: job.executionRunId } },
+              ],
+            },
+            select: { id: true },
+          }),
+          prisma.engineeringExecutionJob.findFirst({
+            where: {
+              organizationId: identity.organizationId,
+              workspaceId: query.workspaceId,
+              repositoryId: job.repositoryId,
+              id: { not: job.id },
+              status: "RUNNING",
+            },
+            select: { id: true },
+          }),
+        ]);
+        dispatchedRunEvidenceClear = job.terminalAt === null && job.terminalResult === null
+          && evidence === null && competingJob === null
+          && !ledgerEvents.some(event => event.lease.executionRunId === job.executionRunId && event.terminal != null);
+      }
+
+      const custody = await readWriterLeaseCustody(
+        ledgerEvents ? { listEvents: async () => ledgerEvents } : dependencies.writerLeaseCustody,
+        leaseScope,
+        now,
+      );
       const currentEpoch = custody.currentEpoch;
       const currentFencingToken = custody.currentFencingToken;
       if (typeof currentEpoch !== "number" || !Number.isSafeInteger(currentEpoch) || currentEpoch < 1
@@ -3129,7 +3174,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         throw new CloudDomainError("RECOVERY_LEASE_CUSTODY_UNAVAILABLE", "the active lease custody fence cannot be proven", 409);
       }
       const recoveryCustody = { ...custody, currentEpoch, currentFencingToken };
-      const result = buildExecutionRunRecoveryReadback({
+      const snapshot: ExecutionRunRecoverySnapshot = {
         now,
         actor: {
           organizationId: identity.organizationId,
@@ -3177,8 +3222,16 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         verifiedSuccessorRootIntentId,
         admissionEvent,
         custody: recoveryCustody,
-      });
-      if (!result.ok) throw new CloudDomainError(result.code, "the persisted Job, Scope, Admission Receipt and active Lease do not prove the same recoverable Run", 409);
+        dispatchedRunEvidenceClear,
+      };
+      const result = query.mode
+        ? buildExecutionRunRecoveryReadback(snapshot, query.mode)
+        : buildExecutionRunRecoveryReadback(snapshot);
+      if (!result.ok) {
+        throw new CloudDomainError(result.code, query.mode
+          ? "the persisted Job, Scope, Admission Receipt and custody cannot support dispatched Run reconciliation"
+          : "the persisted Job, Scope, Admission Receipt and active Lease do not prove the same recoverable Run", 409);
+      }
       return reply.send(result.readback);
     } catch (error) {
       const domain = asCloudError(error, "EXECUTION_RUN_RECOVERY_READ_REJECTED", 400);

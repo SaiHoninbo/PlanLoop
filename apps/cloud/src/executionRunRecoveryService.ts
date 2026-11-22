@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { DispatchedRunReconciliationReadbackV1 } from "@planloop/shared-contracts";
 
 export interface RecoveryWriterLease {
   contractVersion: 1;
@@ -59,7 +60,10 @@ export interface ExecutionRunRecoverySnapshot {
   custody: {
     resolutionStatus: string; writerAuthority: string; lease: RecoveryWriterLease | null;
     currentEpoch: number; currentFencingToken: number;
+    reason?: string;
+    recovery?: { recoveryId: string } | null;
   };
+  dispatchedRunEvidenceClear?: boolean;
 }
 
 export interface ExecutionRunRecoveryReadback {
@@ -122,8 +126,16 @@ function validTimestamp(value: unknown): value is string {
  * authenticated Cloud session, current Goal/Repo/Intent rows, persisted Scope,
  * append-only admission receipt, and current lease custody readback.
  */
-export function buildExecutionRunRecoveryReadback(snapshot: ExecutionRunRecoverySnapshot): ExecutionRunRecoveryResult {
-  const fail = (code: string): ExecutionRunRecoveryResult => ({ ok: false, code });
+export function buildExecutionRunRecoveryReadback(snapshot: ExecutionRunRecoverySnapshot): ExecutionRunRecoveryResult;
+export function buildExecutionRunRecoveryReadback(
+  snapshot: ExecutionRunRecoverySnapshot,
+  mode: "dispatched-reconciliation",
+): { ok: true; readback: DispatchedRunReconciliationReadbackV1 } | { ok: false; code: string };
+export function buildExecutionRunRecoveryReadback(
+  snapshot: ExecutionRunRecoverySnapshot,
+  mode?: "dispatched-reconciliation",
+): ExecutionRunRecoveryResult | { ok: true; readback: DispatchedRunReconciliationReadbackV1 } {
+  const fail = (code: string): { ok: false; code: string } => ({ ok: false, code });
   const { actor, session, device, job, binding, intent, intentRevision, goal, goalVersion, scopeApproval, admissionEvent, custody } = snapshot;
   if (!actor.active || !actor.userId || !actor.membershipId || actor.organizationId !== session.organizationId || actor.workspaceId !== session.workspaceId) return fail("RECOVERY_ACTOR_NOT_AUTHORIZED");
   if (!snapshot.desktopLeaseActive) return fail("RECOVERY_DESKTOP_LEASE_NOT_ACTIVE");
@@ -171,6 +183,63 @@ export function buildExecutionRunRecoveryReadback(snapshot: ExecutionRunRecovery
     || issuedLease.scopeDigest !== scopeApproval.scopeDigest || !samePaths(issuedLease.allowedRelativePaths, scopeApproval.allowedRelativePaths)) {
     return fail("RECOVERY_ISSUED_LEASE_MISMATCH");
   }
+  if (mode === "dispatched-reconciliation") {
+    const lease = custody.lease;
+    const [approvedRelativePath] = scopeApproval.allowedRelativePaths;
+    if (scopeApproval.allowedRelativePaths.length !== 1 || !approvedRelativePath) {
+      return fail("DISPATCHED_RECONCILIATION_SINGLE_PATH_REQUIRED");
+    }
+    if (snapshot.dispatchedRunEvidenceClear !== true) {
+      return fail("DISPATCHED_RECONCILIATION_CONFLICTING_EVIDENCE");
+    }
+    if (!lease || lease.leaseId !== issuedLease.leaseId || lease.executionRunId !== issuedLease.executionRunId
+      || lease.ownerId !== issuedLease.ownerId || lease.repositoryBindingId !== issuedLease.repositoryBindingId
+      || lease.scopeDigest !== issuedLease.scopeDigest || lease.expectedHead !== issuedLease.expectedHead
+      || !samePaths(lease.allowedRelativePaths, issuedLease.allowedRelativePaths)
+      || lease.epoch !== issuedLease.epoch || lease.fencingToken !== issuedLease.fencingToken
+      || !validTimestamp(lease.expiresAt) || Date.parse(lease.expiresAt) > snapshot.now) {
+      return fail("DISPATCHED_RECONCILIATION_LEASE_MISMATCH");
+    }
+    const recoveryId = custody.recovery?.recoveryId ?? null;
+    const fenced = custody.resolutionStatus === "FENCED" && custody.writerAuthority === "RELEASED"
+      && custody.reason === "LEASE_EXPIRED_AND_FENCED" && recoveryId !== null && UUID.test(recoveryId)
+      && custody.currentEpoch > issuedLease.epoch && custody.currentFencingToken > issuedLease.fencingToken;
+    const fenceRequired = custody.resolutionStatus === "EXPIRED" && custody.writerAuthority === "UNPROVEN"
+      && custody.reason === "LEASE_EXPIRED_REQUIRES_FENCING" && recoveryId === null
+      && custody.currentEpoch === issuedLease.epoch && custody.currentFencingToken === issuedLease.fencingToken;
+    if (!fenced && !fenceRequired) return fail("DISPATCHED_RECONCILIATION_CUSTODY_UNPROVEN");
+    return {
+      ok: true,
+      readback: {
+        contractVersion: 1,
+        messageType: "execution.run.dispatched-reconciliation.readback",
+        observedAt: new Date(snapshot.now).toISOString(),
+        jobId: job.id,
+        executionRunId: job.executionRunId,
+        goalId: job.goalId,
+        goalVersionId: job.goalVersionId,
+        repositoryId: job.repositoryId,
+        repositoryBindingId: binding.id,
+        deviceId: device.id,
+        sessionId: session.id,
+        authorityRevision: session.authorityRevision,
+        leaseId: lease.leaseId,
+        leaseEpoch: lease.epoch,
+        leaseFencingToken: lease.fencingToken,
+        approvedRelativePath,
+        expectedHead: issuedLease.expectedHead,
+        scopeDigest: scopeApproval.scopeDigest,
+        custody: {
+          status: fenced ? "FENCED" : "FENCE_REQUIRED",
+          currentEpoch: custody.currentEpoch,
+          currentFencingToken: custody.currentFencingToken,
+          recoveryId,
+        },
+        executionAuthority: false,
+      },
+    };
+  }
+
   if (custody.resolutionStatus !== "ACTIVE" || custody.writerAuthority !== "ACTIVE" || !custody.lease) return fail("RECOVERY_LEASE_NOT_ACTIVE");
   const currentLease = custody.lease;
   if (currentLease.leaseId !== issuedLease.leaseId || currentLease.executionRunId !== issuedLease.executionRunId

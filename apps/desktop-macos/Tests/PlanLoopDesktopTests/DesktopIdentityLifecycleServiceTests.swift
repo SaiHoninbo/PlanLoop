@@ -105,6 +105,88 @@ struct DesktopIdentityLifecycleServiceTests {
     }
 
     @Test
+    func dispatchedRunReconciliationReadsSameExpiredRunAndRejectsMidReviewSignout() async throws {
+        let cloud = MockLifecycleCloudWithExecutionJobs()
+        let (service, directory) = try await startGenesisAuthorizedLifecycle(cloud: cloud, includeFilesystemIdentity: true)
+        defer {
+            service.stop()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let authority = try #require(service.currentAuthority)
+        let repository = try #require(authority.repositoryBindings.first)
+        let jobId = UUID().uuidString.lowercased()
+        let runId = UUID().uuidString.lowercased()
+        let leaseId = UUID().uuidString.lowercased()
+        let head = String(repeating: "b", count: 40)
+        let scopeDigest = String(repeating: "a", count: 64)
+        let now = Date()
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        var status = makeEngineeringWorkStatusReadback(
+            authority: authority, now: now,
+            writer: EngineeringWorkStatusCloudWriter(
+                status: "EXPIRED", writerAuthority: "UNPROVEN", leaseId: leaseId,
+                epoch: 5, fencingToken: 5, expiresAt: formatter.string(from: now.addingTimeInterval(-60)),
+                reason: "fixture",
+            ),
+        )
+        let bindingId = try #require(status.repository.repositoryBindingId)
+        status.executionJob = EngineeringWorkStatusCloudExecutionJob(
+            jobId: jobId, status: "RUNNING", executionRunId: runId, deviceId: authority.deviceId,
+            repositoryId: repository.repositoryId, repositoryBindingId: bindingId,
+            repositoryObservation: .init(head: head, branch: "main"), writerLeaseId: leaseId, terminalAt: nil,
+        )
+        cloud.engineeringWorkStatusReadback = status
+        let custody = DesktopDispatchedRunReconciliationReadback.Custody(
+            status: .fenceRequired, currentEpoch: 5, currentFencingToken: 5, recoveryId: nil,
+        )
+        let readback = DesktopDispatchedRunReconciliationReadback(
+            contractVersion: 1, messageType: "execution.run.dispatched-reconciliation.readback",
+            observedAt: formatter.string(from: now), jobId: jobId, executionRunId: runId,
+            goalId: try #require(status.goal.goalId), goalVersionId: try #require(status.goal.goalVersionId),
+            repositoryId: repository.repositoryId, repositoryBindingId: bindingId,
+            deviceId: authority.deviceId, sessionId: authority.sessionId, authorityRevision: authority.authorityRevision,
+            leaseId: leaseId, leaseEpoch: 5, leaseFencingToken: 5, approvedRelativePath: "Tests/Original.test.ts",
+            expectedHead: head, scopeDigest: scopeDigest, custody: custody, executionAuthority: false,
+        )
+        cloud.dispatchedRunReadback = readback
+        let local = EngineeringRepositoryObservation(
+            root: repository.root, currentBranch: "main", currentHead: head, currentStatusDigest: scopeDigest,
+            status: .fresh, reason: "fixture",
+        )
+        _ = try await service.fetchAuthoritativeEngineeringWorkStatus(
+            currentBranch: local.currentBranch, currentHead: local.currentHead, currentStatusDigest: local.currentStatusDigest,
+        )
+        #expect(service.dispatchedRunReviewRepository == repository.root)
+        #expect(DesktopCompanionOwnerBinding(authority: authority, readback: status) == nil)
+
+        let observation = DesktopDispatchedRunObservation(
+            contractVersion: 1, messageType: "execution.run.dispatched-reconciliation.observation",
+            jobId: jobId, executionRunId: runId, leaseId: leaseId,
+            approvedRelativePath: readback.approvedRelativePath, expectedHead: head, scopeDigest: scopeDigest,
+            checkpointDigest: String(repeating: "c", count: 64), rolloutDigest: String(repeating: "d", count: 64),
+            toolAttempts: 2, localOutcome: "NO_SOURCE_CHANGES_OBSERVED", custody: custody, executionAuthority: false,
+        )
+        let returned = try await service.reviewDispatchedRun(localObservation: local) { requested, repositoryPath in
+            #expect(requested == readback)
+            #expect(repositoryPath == BundleRuntimeLocator.canonicalFilesystemPath(repository.root.path))
+            return observation
+        }
+        #expect(returned == observation)
+        #expect(cloud.dispatchedRunRequestCount == 1)
+        #expect(cloud.submittedAdmissionBodies.isEmpty)
+        await #expect(throws: DesktopIdentityLifecycleError.authoritativeReadbackUnavailable) {
+            try await service.reviewDispatchedRun(localObservation: local) { _, _ in
+                service.stop()
+                return observation
+            }
+        }
+        #expect(cloud.dispatchedRunRequestCount == 2)
+        #expect(cloud.submittedAdmissionBodies.isEmpty)
+        #expect(service.dispatchedRunReviewRepository == nil)
+    }
+
+    @Test
     func writerLeaseCustodyReadbackUsesDesktopCredentialAndFailsClosedOnDriftOrExpiry() async throws {
         let cloud = MockLifecycleCloud()
         cloud.requireCompleteEngineeringWorkStatusObservation = true
@@ -2700,6 +2782,10 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(managedStore.materializationCount == 1)
         #expect(cloud.managedTransportBootstrapRequestCount == 1)
         #expect(deliveredBootstrap?.endpointIdentity == service.currentAuthority?.endpointIdentity)
+        let hostname = try #require(deliveredBootstrap?.tunnelHostname)
+        let managedRuntime = try #require(service.currentAuthority?.managedRuntime)
+        #expect(hostname != configuration.tunnelHostname)
+        #expect(managedRuntime.pluginPublicOrigin == "https://\(hostname)")
         #expect(service.traceEvents.contains(where: { $0.stage == "managedTransportBootstrap.validated" }))
         #expect(service.currentAuthority?.managedRuntime?.port == DesktopConfiguration.managedMCPPort)
     }
@@ -4990,6 +5076,7 @@ struct DesktopIdentityLifecycleServiceTests {
         writerLeaseId: String = "writer-lease-1",
         writerEpoch: Int = 1,
         writerFencingToken: Int = 1,
+        writer: EngineeringWorkStatusCloudWriter? = nil,
     ) -> EngineeringWorkStatusCloudReadback {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -5033,7 +5120,7 @@ struct DesktopIdentityLifecycleServiceTests {
                 currentHead: head,
                 currentStatusDigest: digest,
             ),
-            writer: EngineeringWorkStatusCloudWriter(
+            writer: writer ?? EngineeringWorkStatusCloudWriter(
                 status: "ACTIVE",
                 writerAuthority: "ACTIVE",
                 leaseId: writerLeaseId,
@@ -5876,7 +5963,18 @@ private final class MockLifecycleCloudWithManagedTransportBootstrap: MockLifecyc
 
 private enum MockAdmissionError: Error { case stoppedBeforeSubmit }
 
-private final class MockLifecycleCloudWithExecutionJobs: MockLifecycleCloud, DesktopEngineeringExecutionJobCloudAPI, DesktopExecutionAdmissionCloudAPI, DesktopTrustedExecutionIntentCloudAPI, @unchecked Sendable {
+private final class MockLifecycleCloudWithExecutionJobs: MockLifecycleCloud, DesktopEngineeringExecutionJobCloudAPI, DesktopExecutionAdmissionCloudAPI, DesktopTrustedExecutionIntentCloudAPI, DesktopDispatchedRunReconciliationCloudAPI, @unchecked Sendable {
+    var dispatchedRunReadback: DesktopDispatchedRunReconciliationReadback?
+    var dispatchedRunRequestCount = 0
+
+    func fetchDispatchedRunReconciliation(
+        accessToken: String, workspaceId: String, sessionId: String, jobId: String, executionRunId: String,
+    ) async throws -> DesktopDispatchedRunReconciliationReadback {
+        dispatchedRunRequestCount += 1
+        guard let dispatchedRunReadback else { throw CloudDeviceClientError.invalidResponse }
+        return dispatchedRunReadback
+    }
+
     var engineeringJobClaimRequestCount = 0
     var engineeringJobClaim: EngineeringExecutionJobClaim?
     var preparedAdmissionIntentIds: [String] = []
@@ -6430,7 +6528,7 @@ private final class MockManagedRuntimeStore: ManagedMCPRuntimeConfigurationStori
             port: DesktopConfiguration.managedMCPPort,
             controlPlaneURL: URL(string: "https://cloud.example")!,
             pluginAuthMode: "human_bearer",
-            pluginPublicOrigin: "https://mcp.example.com",
+            pluginPublicOrigin: "https://\(configuration.tunnelHostname)",
             pluginOAuthIssuer: provider?.authorizationIssuer ?? "https://accounts.example.com",
             pluginOAuthScopes: provider?.scopes ?? ["openid", "profile"],
         )

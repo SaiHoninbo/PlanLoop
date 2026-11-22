@@ -852,6 +852,97 @@ final class DesktopIdentityLifecycleService: ObservableObject {
         return response
     }
 
+    var dispatchedRunReviewRepository: RepoRoot? {
+        guard activeCloud is any DesktopDispatchedRunReconciliationCloudAPI,
+              activeCredential?.isReusable() == true,
+              let authority = activeAuthority, let status = lastEngineeringWorkStatusReadback,
+              let job = dispatchedJob(in: status, authority: authority) else { return nil }
+        let matches = authority.repositoryBindings.filter { $0.repositoryId == job.repositoryId }
+        guard matches.count == 1 else { return nil }
+        return matches[0].root
+    }
+
+    private func dispatchedJob(
+        in status: EngineeringWorkStatusCloudReadback,
+        authority: DesktopIdentityAuthority,
+    ) -> EngineeringWorkStatusCloudExecutionJob? {
+        guard status.authority == "CLOUD_AUTHORITATIVE", status.source == "CLOUD_CONTROL_PLANE", !status.executionAuthority,
+              status.identity.organizationId == authority.organizationId,
+              status.identity.workspaceId == authority.workspaceId,
+              status.identity.sessionId == authority.sessionId,
+              status.identity.deviceId == authority.deviceId,
+              status.identity.membershipId == authority.membershipId,
+              status.identity.sessionStatus == "ACTIVE",
+              status.identity.authorityRevision == authority.authorityRevision,
+              status.goal.intentId == authority.projectRef,
+              ["EXPIRED", "FENCED"].contains(status.writer.status),
+              let job = status.executionJob, job.status == "RUNNING", job.terminalAt == nil,
+              job.deviceId == authority.deviceId,
+              job.repositoryId == status.repository.repositoryId,
+              job.repositoryBindingId == status.repository.repositoryBindingId,
+              let runId = job.executionRunId, UUID(uuidString: runId) != nil,
+              let leaseId = job.writerLeaseId, leaseId == status.writer.leaseId else { return nil }
+        return job
+    }
+
+    func reviewDispatchedRun(
+        localObservation: EngineeringRepositoryObservation,
+        observe: (DesktopDispatchedRunReconciliationReadback, String) async throws -> DesktopDispatchedRunObservation,
+    ) async throws -> DesktopDispatchedRunObservation {
+        guard let cloud = activeCloud as? any DesktopDispatchedRunReconciliationCloudAPI,
+              let authority = activeAuthority, let credential = activeCredential, credential.isReusable(),
+              let previousStatus = lastEngineeringWorkStatusReadback,
+              let target = dispatchedJob(in: previousStatus, authority: authority),
+              let runId = target.executionRunId,
+              let boundRepository = dispatchedRunReviewRepository,
+              let repositoryPath = BundleRuntimeLocator.canonicalFilesystemPath(localObservation.root.path),
+              BundleRuntimeLocator.canonicalFilesystemPath(boundRepository.path) == repositoryPath,
+              localObservation.status == .fresh,
+              let head = localObservation.currentHead, head == target.repositoryObservation?.head,
+              let branch = localObservation.currentBranch, branch == target.repositoryObservation?.branch,
+              let statusDigest = localObservation.currentStatusDigest else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+
+        func stillOwnsReview() -> Bool {
+            activeAuthority == authority && activeCredential?.tokens.accessToken == credential.tokens.accessToken
+                && activeCredential?.isReusable() == true
+                && activeLifecycleConfiguration?.workspaceId == authority.workspaceId
+        }
+
+        let status = try await fetchAuthoritativeEngineeringWorkStatus(
+            currentBranch: branch, currentHead: head, currentStatusDigest: statusDigest, localObservation: localObservation,
+        )
+        guard stillOwnsReview(), dispatchedJob(in: status, authority: authority) == target else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+        let readback = try await cloud.fetchDispatchedRunReconciliation(
+            accessToken: credential.tokens.accessToken, workspaceId: authority.workspaceId,
+            sessionId: authority.sessionId, jobId: target.jobId, executionRunId: runId,
+        )
+        let now = Date()
+        guard stillOwnsReview(), readback.isValid, readback.jobId == target.jobId,
+              readback.executionRunId == runId, readback.leaseId == target.writerLeaseId,
+              readback.sessionId == authority.sessionId, readback.deviceId == authority.deviceId,
+              readback.authorityRevision == authority.authorityRevision,
+              readback.repositoryBindingId == target.repositoryBindingId, readback.repositoryId == target.repositoryId,
+              readback.goalId == status.goal.goalId, readback.goalVersionId == status.goal.goalVersionId,
+              readback.leaseEpoch == status.writer.epoch, readback.leaseFencingToken == status.writer.fencingToken,
+              readback.expectedHead == head,
+              let observedAt = Self.parseExecutionAdmissionTimestamp(readback.observedAt),
+              observedAt <= now, now.timeIntervalSince(observedAt) <= 60 else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+
+        let observation = try await observe(readback, repositoryPath)
+        guard stillOwnsReview(), observation.matches(readback),
+              let currentStatus = lastEngineeringWorkStatusReadback,
+              dispatchedJob(in: currentStatus, authority: authority) == target else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+        return observation
+    }
+
     /// Pulls one Cloud Job only while this exact Desktop identity session is
     /// active. The returned Job remains data; execution still enters through
     /// the existing fresh-observation and Admission path.
@@ -4071,6 +4162,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
 
         var endpointIdentity: String?
         var managedRuntime: ManagedMCPRuntimeConfiguration?
+        var transportBootstrap: ManagedTransportBootstrapResponse?
         if let managedRuntimeStore {
             guard session.authorityRevision >= 1 else {
                 throw DesktopIdentityLifecycleError.responseBindingMismatch
@@ -4087,8 +4179,51 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                   registration.revokedAt == nil else {
                 throw DesktopIdentityLifecycleError.responseBindingMismatch
             }
+            var runtimeConfiguration = configuration.configuration
+            // Use the same validated destination for the tunnel and the MCP listener.
+            if let transportCloud = cloud as? any DesktopManagedTransportBootstrapCloudAPI {
+                let binding = ManagedTransportBootstrapBinding(
+                    organizationId: configuration.organizationId,
+                    deviceId: deviceId,
+                    workspaceId: configuration.workspaceId,
+                    membershipId: configuration.membershipId,
+                    sessionId: session.sessionId,
+                    endpointIdentity: identity,
+                )
+                do {
+                    let bootstrap = try await transportCloud.requestManagedTransportBootstrap(
+                        accessToken: accessToken,
+                        deviceId: deviceId,
+                        organizationId: configuration.organizationId,
+                        workspaceId: configuration.workspaceId,
+                        membershipId: configuration.membershipId,
+                        sessionId: session.sessionId,
+                        endpointIdentity: identity,
+                    )
+                    try bootstrap.validate(for: binding)
+                    transportBootstrap = bootstrap
+                    runtimeConfiguration.tunnelHostname = bootstrap.tunnelHostname
+                } catch {
+                    if runtimeLaunchMode.allowsUnavailableManagedTransportBootstrapForExistingTunnel,
+                       let cloudError = error as? CloudDeviceClientError,
+                       cloudError.statusCode == 503,
+                       cloudError.cloudErrorCode == "MANAGED_TRANSPORT_BOOTSTRAP_UNAVAILABLE" {
+                        trace(
+                            "managedTransportBootstrap.unavailable_existing_tunnel_validation",
+                            detail: "device=\(deviceId)",
+                        )
+                    } else if error is ManagedTransportBootstrapError {
+                        throw DesktopIdentityLifecycleError.responseBindingMismatch
+                    } else {
+                        throw error
+                    }
+                }
+                try Task.checkCancellation()
+            } else {
+                trace("managedTransportBootstrap.unavailable", detail: "cloud adapter does not implement managed transport")
+            }
             managedRuntime = try managedRuntimeStore.materialize(
-                configuration: configuration.configuration,
+                configuration: runtimeConfiguration,
                 deviceId: deviceId,
                 workspaceId: configuration.workspaceId,
                 repositoryId: boundRepositoryId,
@@ -4129,57 +4264,12 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             accessToken: accessToken,
             authority: authority,
         )
+        try Task.checkCancellation()
 
-        // Transport bootstrap is requested only after the complete Desktop
-        // authority has been materialized (ACTIVE device, lease, session and
-        // endpoint). The secret stays in this lifecycle owner and is handed
-        // to the existing tunnel adapter through a one-shot callback.
-        if let managedRuntime, let endpointIdentity {
-            if let transportCloud = cloud as? any DesktopManagedTransportBootstrapCloudAPI {
-                let binding = ManagedTransportBootstrapBinding(
-                    organizationId: configuration.organizationId,
-                    deviceId: deviceId,
-                    workspaceId: configuration.workspaceId,
-                    membershipId: configuration.membershipId,
-                    sessionId: session.sessionId,
-                    endpointIdentity: endpointIdentity,
-                )
-                do {
-                    let bootstrap = try await transportCloud.requestManagedTransportBootstrap(
-                        accessToken: accessToken,
-                        deviceId: deviceId,
-                        organizationId: configuration.organizationId,
-                        workspaceId: configuration.workspaceId,
-                        membershipId: configuration.membershipId,
-                        sessionId: session.sessionId,
-                        endpointIdentity: endpointIdentity,
-                    )
-                    try bootstrap.validate(for: binding)
-                    onManagedTransportBootstrapReady?(bootstrap)
-                    trace("managedTransportBootstrap.validated", detail: "device=\(deviceId) endpoint=\(endpointIdentity)")
-                } catch {
-                    if runtimeLaunchMode.allowsUnavailableManagedTransportBootstrapForExistingTunnel,
-                       let cloudError = error as? CloudDeviceClientError,
-                       cloudError.statusCode == 503,
-                       cloudError.cloudErrorCode == "MANAGED_TRANSPORT_BOOTSTRAP_UNAVAILABLE" {
-                        // The M2-C isolation lane may use the existing
-                        // Access-protected 8888 Tunnel. Tolerate only the
-                        // explicit not-configured response; provider or binding
-                        // failures remain fail-closed.
-                        onManagedTransportBootstrapReady?(nil)
-                        trace(
-                            "managedTransportBootstrap.unavailable_existing_tunnel_validation",
-                            detail: "descriptor=\(managedRuntime.descriptorURL.lastPathComponent)",
-                        )
-                    } else if error is ManagedTransportBootstrapError {
-                        throw DesktopIdentityLifecycleError.responseBindingMismatch
-                    } else {
-                        throw error
-                    }
-                }
-            } else {
-                onManagedTransportBootstrapReady?(nil)
-                trace("managedTransportBootstrap.unavailable", detail: "cloud adapter does not implement managed transport")
+        if managedRuntime != nil {
+            onManagedTransportBootstrapReady?(transportBootstrap)
+            if let transportBootstrap {
+                trace("managedTransportBootstrap.validated", detail: "device=\(deviceId) endpoint=\(transportBootstrap.endpointIdentity)")
             }
         }
         snapshot = DesktopIdentityLifecycleSnapshot(
