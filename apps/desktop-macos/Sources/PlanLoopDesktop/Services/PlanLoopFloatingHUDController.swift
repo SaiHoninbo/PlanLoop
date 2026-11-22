@@ -224,7 +224,9 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
               let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") else {
             return
         }
-        // Keep the panel visible while the user visits System Settings.
+        let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(options)
+        _ = CGRequestPostEventAccess()
         showHUDManually()
         NSWorkspace.shared.open(url)
     }

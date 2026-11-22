@@ -47,6 +47,16 @@ struct PlanLoopDesktopApp: App {
             fatalError("The requested local UI validation profile is not safe.")
         }
         isIsolatedUIValidation = profile != nil
+        let isValidationOnlyBundle = Bundle.main.url(
+                forResource: DesktopUIValidationProfile.validationOnlyMarker,
+                withExtension: "marker",
+            ) != nil
+        let allowsIsolatedComposerActions = DesktopUIValidationProfile.allowsComposerActions(
+            profile: profile,
+            isValidationOnlyBundle: isValidationOnlyBundle,
+            mode: runtimeLaunchMode,
+            arguments: ProcessInfo.processInfo.arguments,
+        )
         let preferences: any DesktopPreferenceStorage = profile == nil
             ? UserDefaults.standard : VolatileDesktopPreferences()
         let loginItemManager: (any DesktopLoginItemManaging)? = profile == nil ? nil : IsolatedDesktopLoginItemManager()
@@ -101,7 +111,7 @@ struct PlanLoopDesktopApp: App {
         let hudController = PlanLoopFloatingHUDController(
             usageProjection: usageProjection,
             quotaSource: quotaSource,
-            allowsComposerActions: profile == nil,
+            allowsComposerActions: profile == nil || allowsIsolatedComposerActions,
             defaults: preferences,
             localLedgerURL: profile?.file("token-usage-ledger.json") ?? PlanLoopHUDLedgerTotal.productionURL(),
         )
@@ -155,10 +165,10 @@ struct PlanLoopDesktopLauncher {
         do {
             _ = try DesktopUIValidationProfile.validateLaunch(
                 bundleURL: Bundle.main.bundleURL,
-                isValidationOnlyBundle: Bundle.main.url(
-                    forResource: DesktopUIValidationProfile.validationOnlyMarker,
-                    withExtension: "marker",
-                ) != nil,
+            isValidationOnlyBundle: Bundle.main.url(
+                forResource: DesktopUIValidationProfile.validationOnlyMarker,
+                withExtension: "marker",
+            ) != nil,
                 environment: ProcessInfo.processInfo.environment,
                 mode: DesktopRuntimeLaunchMode.from(arguments: ProcessInfo.processInfo.arguments),
             )

@@ -7,7 +7,19 @@ import Foundation
 struct DesktopUIValidationProfile: Equatable {
     static let environmentKey = "PLANLOOP_UI_VALIDATION_DIRECTORY"
     static let validationOnlyMarker = "planloop-ui-validation-only"
+    static let allowComposerActionsArgument = "--allow-isolated-composer-actions"
     let directory: URL
+
+    static func allowsComposerActions(
+        profile: Self?,
+        isValidationOnlyBundle: Bool,
+        mode: DesktopRuntimeLaunchMode,
+        arguments: [String]
+    ) -> Bool {
+        profile != nil && isValidationOnlyBundle
+            && mode == .m2cIdentityValidationNoWriter
+            && arguments.contains(allowComposerActionsArgument)
+    }
 
     /// A temporary or explicitly marked acceptance bundle must never fall
     /// back to the user's normal Desktop state when a UI tool relaunches it
