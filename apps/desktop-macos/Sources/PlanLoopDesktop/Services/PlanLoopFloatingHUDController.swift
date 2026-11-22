@@ -55,6 +55,8 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
     private var workspaceObserver: NSObjectProtocol?
     private var menuTrackingObservers: [NSObjectProtocol] = []
     private var menuTrackingDepth = 0
+    private var menuTrackingGeneration: UInt64 = 0
+    private var workspaceActivationDeferredForMenu = false
     private var ledgerSubscription: AnyCancellable?
     private var ledgerRead: Task<Void, Never>?
     private var geometryTimer: Timer?
@@ -467,6 +469,13 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
     }
 
     private func handleWorkspaceActivation() {
+        guard menuTrackingDepth == 0 else {
+            workspaceActivationDeferredForMenu = true
+            Self.menuLifecycleLogger.info(
+                "workspace.activation deferred menuDepth=\(self.menuTrackingDepth, privacy: .public) focus=\(String(describing: self.currentFocus), privacy: .public)"
+            )
+            return
+        }
         Self.menuLifecycleLogger.debug(
             "workspace.activation focusBefore=\(String(describing: self.currentFocus), privacy: .public) menuDepth=\(self.menuTrackingDepth, privacy: .public)"
         )
@@ -476,10 +485,20 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
     }
 
     private func reconcileCurrentFocus() {
-        let previousFocus = currentFocus
-        currentFocus = PlanLoopHUDVisibilityPolicy.focus(
+        let nextFocus = PlanLoopHUDVisibilityPolicy.focus(
             bundleIdentifier: NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
         )
+        guard menuTrackingDepth == 0 else {
+            if nextFocus != currentFocus {
+                workspaceActivationDeferredForMenu = true
+                Self.menuLifecycleLogger.info(
+                    "focus.changed deferred from=\(String(describing: self.currentFocus), privacy: .public) to=\(String(describing: nextFocus), privacy: .public) menuDepth=\(self.menuTrackingDepth, privacy: .public)"
+                )
+            }
+            return
+        }
+        let previousFocus = currentFocus
+        currentFocus = nextFocus
         if previousFocus != currentFocus {
             Self.menuLifecycleLogger.info(
                 "focus.changed from=\(String(describing: previousFocus), privacy: .public) to=\(String(describing: self.currentFocus), privacy: .public) menuDepth=\(self.menuTrackingDepth, privacy: .public) hudVisible=\(self.isHUDVisible, privacy: .public)"
@@ -642,6 +661,7 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
 
     private func beginMenuTracking() {
         menuTrackingDepth += 1
+        menuTrackingGeneration &+= 1
         focusLossGeneration &+= 1
         Self.menuLifecycleLogger.info(
             "menu.begin depth=\(self.menuTrackingDepth, privacy: .public) focus=\(String(describing: self.currentFocus), privacy: .public) hudVisible=\(self.isHUDVisible, privacy: .public) followsCodex=\(self.isFollowingCodexWindow, privacy: .public) panelSize=\(Int(self.panel?.frame.width ?? 0), privacy: .public)x\(Int(self.panel?.frame.height ?? 0), privacy: .public)"
@@ -654,8 +674,28 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
             "menu.end depth=\(self.menuTrackingDepth, privacy: .public) focus=\(String(describing: self.currentFocus), privacy: .public) hudVisible=\(self.isHUDVisible, privacy: .public) followsCodex=\(self.isFollowingCodexWindow, privacy: .public) panelSize=\(Int(self.panel?.frame.width ?? 0), privacy: .public)x\(Int(self.panel?.frame.height ?? 0), privacy: .public)"
         )
         guard menuTrackingDepth == 0 else { return }
-        reconcileCurrentFocus()
-        refreshFocusedWindowPosition()
+        menuTrackingGeneration &+= 1
+        let scheduledGeneration = menuTrackingGeneration
+        Self.menuLifecycleLogger.debug(
+            "menu.reconcile scheduled generation=\(scheduledGeneration, privacy: .public) deferredActivation=\(self.workspaceActivationDeferredForMenu, privacy: .public)"
+        )
+        // Let AppKit finish dispatching the selected menu item's action before
+        // changing the observed focus state or moving the non-key HUD panel.
+        DispatchQueue.main.async { [weak self] in
+            guard let self,
+                  self.menuTrackingDepth == 0,
+                  self.menuTrackingGeneration == scheduledGeneration else { return }
+            if self.workspaceActivationDeferredForMenu {
+                self.workspaceActivationDeferredForMenu = false
+                self.userSuppressedCurrentFocus = false
+                self.refreshAccessibility()
+            }
+            Self.menuLifecycleLogger.info(
+                "menu.reconcile generation=\(scheduledGeneration, privacy: .public) focus=\(String(describing: self.currentFocus), privacy: .public)"
+            )
+            self.reconcileCurrentFocus()
+            self.refreshFocusedWindowPosition()
+        }
     }
 
     private func refreshAccessibility() {
