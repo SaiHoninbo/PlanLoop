@@ -8,6 +8,7 @@ export const CODEX_RUNTIME_SOURCE_RELEASE_URL = "https://github.com/openai/codex
 const MANIFEST_NAME = "runtime-manifest.json";
 const MAX_MANIFEST_BYTES = 1_048_576;
 const SHA256 = /^[a-f0-9]{64}$/u;
+const CODEX_RUNTIME_HELPERS = ["codex-code-mode-host", "codex-responses-api-proxy"] as const;
 
 export type BundledCodexRuntimeErrorCode =
   | "CODEX_RUNTIME_DIRECTORY_INVALID"
@@ -91,8 +92,8 @@ function noSymlinkPath(runtimeRoot: string, candidate: string): boolean {
 /**
  * Resolves only the canonical PlanLoop-managed Codex location. It never uses
  * PATH, shell lookup, or caller-selected executable paths. The manifest pins
- * version, source release URL, and artifact digest; this check proves the
- * packaged bytes match that record, not the upstream publisher's signature.
+ * version, source release URL, and digests for the executable and its helpers.
+ * The packager verifies the upstream publisher's signature.
  */
 export function resolveVerifiedBundledCodexRuntime(runtimeDirectory: string): VerifiedBundledCodexRuntime {
   if (typeof runtimeDirectory !== "string" || runtimeDirectory.trim() !== runtimeDirectory || !isAbsolute(runtimeDirectory)) {
@@ -120,7 +121,7 @@ export function resolveVerifiedBundledCodexRuntime(runtimeDirectory: string): Ve
   const codex = manifest.codex_runtime;
   if (!record(codex)) return fail("CODEX_RUNTIME_MANIFEST_INVALID");
   if (codex.status === "NOT_INCLUDED" && exactKeys(codex, ["status"])) return fail("CODEX_RUNTIME_NOT_INCLUDED");
-  if (!exactKeys(codex, ["status", "relative_path", "version", "source_release_url", "artifact_sha256"])
+  if (!exactKeys(codex, ["status", "relative_path", "version", "source_release_url", "artifact_sha256", "helper_sha256"])
     || codex.status !== "INCLUDED"
     || codex.relative_path !== CODEX_RUNTIME_RELATIVE_PATH
     || codex.version !== CODEX_RUNTIME_VERSION
@@ -134,14 +135,17 @@ export function resolveVerifiedBundledCodexRuntime(runtimeDirectory: string): Ve
     return fail("CODEX_RUNTIME_PROVENANCE_INVALID");
   }
 
-  const binaryPath = join(root, ...CODEX_RUNTIME_RELATIVE_PATH.split("/"));
-  if (!noSymlinkPath(root, binaryPath)) return fail("CODEX_RUNTIME_BINARY_MISSING");
-  try {
-    accessExecutable(binaryPath);
-  } catch {
-    return fail("CODEX_RUNTIME_BINARY_UNSAFE");
+  const helpers = codex.helper_sha256;
+  if (!record(helpers) || !exactKeys(helpers, CODEX_RUNTIME_HELPERS)) {
+    return fail("CODEX_RUNTIME_PROVENANCE_INVALID");
   }
-  if (fileSHA256(binaryPath) !== codex.artifact_sha256) return fail("CODEX_RUNTIME_BINARY_DIGEST_MISMATCH");
+  const binaryPath = join(root, CODEX_RUNTIME_RELATIVE_PATH);
+  verifyRuntimeExecutable(root, binaryPath, codex.artifact_sha256);
+  for (const helper of CODEX_RUNTIME_HELPERS) {
+    const digest = helpers[helper];
+    if (typeof digest !== "string" || !SHA256.test(digest)) return fail("CODEX_RUNTIME_PROVENANCE_INVALID");
+    verifyRuntimeExecutable(root, join(root, "codex", "bin", helper), digest);
+  }
   return {
     binaryPath,
     version: codex.version,
@@ -150,7 +154,16 @@ export function resolveVerifiedBundledCodexRuntime(runtimeDirectory: string): Ve
   };
 }
 
-function accessExecutable(path: string): void {
-  const stat = lstatSync(path);
-  if (!stat.isFile() || stat.isSymbolicLink() || (stat.mode & 0o111) === 0) throw new Error("not an executable regular file");
+function verifyRuntimeExecutable(root: string, path: string, digest: string): void {
+  if (!noSymlinkPath(root, path)) return fail("CODEX_RUNTIME_BINARY_MISSING");
+  let stat;
+  try {
+    stat = lstatSync(path);
+  } catch {
+    return fail("CODEX_RUNTIME_BINARY_UNSAFE");
+  }
+  if (!stat.isFile() || stat.isSymbolicLink() || (stat.mode & 0o111) === 0) {
+    return fail("CODEX_RUNTIME_BINARY_UNSAFE");
+  }
+  if (fileSHA256(path) !== digest) return fail("CODEX_RUNTIME_BINARY_DIGEST_MISMATCH");
 }

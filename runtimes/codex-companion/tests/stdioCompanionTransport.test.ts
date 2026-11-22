@@ -564,11 +564,16 @@ function successfulDirectiveRuntime(observed: {
   releaseCount: number;
   releaseProof?: unknown;
   writerScopeVerifiedCount?: number;
+  turnInput?: Array<Record<string, unknown>>;
 }, options: { candidateSnapshot?: CandidateBytesSnapshotV1 } = {}): ManagedCompanionRuntime {
   const proof = { threadId: "thread-1", turnId: "turn-1", status: "completed" as const };
   const host = {
+    currentState: "IDLE",
     start: async () => undefined,
-    startTurn: async () => undefined,
+    startTurn: async (input: Array<Record<string, unknown>>) => {
+      observed.turnInput = input;
+      return proof.turnId;
+    },
     waitForTerminal: async () => proof,
     recordTerminalAfterTurn: async (terminalProof: unknown) => { observed.releaseCount += 1; observed.releaseProof = terminalProof; },
   };
@@ -1107,6 +1112,37 @@ test("Companion exposes terminal-pending recovery as available after the saved p
     else process.env.CODEX_HOME = priorCodexHome;
     rmSync(codexHomePath, { recursive: true, force: true });
   }
+});
+
+test("trusted V2 gives Codex the exact requested file inside the verified Writer lease", async () => {
+  const ownerContext = trustedDirectiveV2OwnerContext();
+  const requestedFile = "runtimes/codex-companion/tests/regression.test.ts";
+  const action = "Implement and run the regression test in the selected file.";
+  const request = {
+    ...directiveV2,
+    allowedRelativePaths: [requestedFile],
+    parameters: { action },
+  };
+  const observed: { releaseCount: number; turnInput?: Array<Record<string, unknown>> } = { releaseCount: 0 };
+
+  await executeTrustedDirectiveV2({
+    ...ownerContext,
+    intent: {
+      ...ownerContext.intent,
+      requestedPaths: [requestedFile],
+      action,
+      executionRequest: { ...ownerContext.intent.executionRequest, scope: [requestedFile], action },
+    },
+    request,
+    runtime: successfulDirectiveRuntime(observed),
+    now: Date.parse("2099-01-01T00:01:00.000Z"),
+  });
+
+  assert.deepEqual(observed.turnInput, [{
+    type: "text",
+    text: `${action}\n\nThe write scope for this turn is ["${requestedFile}"] (repository-relative paths).`,
+  }]);
+  assert.equal(observed.releaseCount, 1);
 });
 
 test("trusted V2 closeout replays the exact saved terminal proof instead of synthesizing a second result", async () => {

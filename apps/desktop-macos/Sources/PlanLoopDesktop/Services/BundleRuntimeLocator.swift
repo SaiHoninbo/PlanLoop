@@ -4,6 +4,7 @@ import Darwin
 
 struct BundleRuntimeLocator {
     static let codexBinaryRelativePath = "codex/bin/codex"
+    private static let codexRuntimeHelpers: Set<String> = ["codex-code-mode-host", "codex-responses-api-proxy"]
     private static let companionEntrypointRelativePath = "codex-companion/dist/src/companionProcess.js"
     static let codexRuntimeVersion = "0.157.1"
     static let codexRuntimeSourceReleaseURL = "https://github.com/openai/codex/releases/download/rust-v0.157.1/codex-aarch64-apple-darwin.tar.gz"
@@ -84,8 +85,7 @@ struct BundleRuntimeLocator {
     }
 
     /// Returns Codex only when the fixed PlanLoop-managed bundle location and
-    /// its artifact digest agree with the runtime manifest. There is no PATH,
-    /// shell lookup, or user-entered executable fallback.
+    /// its executable and helper digests agree with the runtime manifest.
     var codexBinaryURL: URL? {
         guard let runtimeDirectory,
               let resourceURL = bundle.resourceURL,
@@ -103,7 +103,7 @@ struct BundleRuntimeLocator {
               (manifest["manifest_version"] as? Int) == 1,
               let codex = manifest["codex_runtime"] as? [String: Any],
               codex["status"] as? String == "INCLUDED",
-              Set(codex.keys) == Set(["status", "relative_path", "version", "source_release_url", "artifact_sha256"]),
+              Set(codex.keys) == Set(["status", "relative_path", "version", "source_release_url", "artifact_sha256", "helper_sha256"]),
               codex["relative_path"] as? String == Self.codexBinaryRelativePath,
               codex["version"] as? String == Self.codexRuntimeVersion,
               let sourceReleaseURL = codex["source_release_url"] as? String,
@@ -114,22 +114,20 @@ struct BundleRuntimeLocator {
               sourceComponents.user == nil,
               sourceComponents.password == nil,
               let expectedDigest = codex["artifact_sha256"] as? String,
-              expectedDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              let helperDigests = codex["helper_sha256"] as? [String: String],
+              Set(helperDigests.keys) == Self.codexRuntimeHelpers,
               isCanonicalDirectory(resolvedRuntimePath) else {
             return nil
         }
 
         let binaryPath = resolvedRuntimePath + "/" + Self.codexBinaryRelativePath
-        let codexDirectoryIsCanonical = isCanonicalDirectory(resolvedRuntimePath + "/codex")
-        let binDirectoryIsCanonical = isCanonicalDirectory(resolvedRuntimePath + "/codex/bin")
-        let binaryIsCanonical = isCanonicalRegularFile(binaryPath, runtimeRoot: resolvedRuntimePath)
-        let binaryIsExecutable = FileManager.default.isExecutableFile(atPath: binaryPath)
-        let actualDigest = sha256File(atPath: binaryPath)
-        guard codexDirectoryIsCanonical,
-              binDirectoryIsCanonical,
-              binaryIsCanonical,
-              binaryIsExecutable,
-              actualDigest == expectedDigest else {
+        let binDirectory = resolvedRuntimePath + "/codex/bin"
+        guard isCanonicalDirectory(resolvedRuntimePath + "/codex"),
+              isCanonicalDirectory(binDirectory),
+              isVerifiedExecutable(binaryPath, expectedDigest: expectedDigest),
+              helperDigests.allSatisfy({
+                  isVerifiedExecutable(binDirectory + "/" + $0.key, expectedDigest: $0.value)
+              }) else {
             return nil
         }
         return URL(fileURLWithPath: binaryPath, isDirectory: false)
@@ -158,14 +156,16 @@ struct BundleRuntimeLocator {
         return Self.canonicalFilesystemPath(path) == path
     }
 
-    private func isCanonicalRegularFile(_ path: String, runtimeRoot: String) -> Bool {
-        guard let info = fileInfoWithoutFollowingLinks(atPath: path),
+    private func isVerifiedExecutable(_ path: String, expectedDigest: String) -> Bool {
+        guard expectedDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              let info = fileInfoWithoutFollowingLinks(atPath: path),
               info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
               info.st_size > 0,
-              Self.canonicalFilesystemPath(path) == path else {
+              Self.canonicalFilesystemPath(path) == path,
+              FileManager.default.isExecutableFile(atPath: path) else {
             return false
         }
-        return path == runtimeRoot + "/" + Self.codexBinaryRelativePath
+        return sha256File(atPath: path) == expectedDigest
     }
 
     private func isDirectoryWithoutFollowingLinks(_ path: String) -> Bool {
