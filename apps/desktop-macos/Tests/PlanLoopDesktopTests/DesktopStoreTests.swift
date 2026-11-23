@@ -67,6 +67,82 @@ struct DesktopStoreTests {
     }
 
     @Test
+    func confirmedRebindTargetDoesNotChangePersistedRootBeforeCloudReadback() throws {
+        let staleRepository = try makeRepository(remote: "https://github.com/SaiHoninbo/PlanLoop.git")
+        let selectedRepository = try makeRepository(remote: "https://github.com/SaiHoninbo/PlanLoop.git")
+        let configurationURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopDesktopRebind-\(UUID().uuidString).json")
+        defer {
+            try? FileManager.default.removeItem(at: staleRepository)
+            try? FileManager.default.removeItem(at: selectedRepository)
+            try? FileManager.default.removeItem(at: configurationURL)
+        }
+
+        let configuredRootID = UUID()
+        let staleRoot = try DesktopStore.materializeRepositoryRoot(
+            alias: "planloop",
+            path: staleRepository.path,
+            id: configuredRootID,
+        )
+        try FileManager.default.removeItem(at: staleRepository)
+        var configuration = DesktopConfiguration.cleanInstallBootstrap()
+        configuration.roots = [staleRoot]
+        try JSONEncoder().encode(configuration).write(to: configurationURL)
+
+        let store = DesktopStore(configurationURL: configurationURL)
+        let target = try #require(store.prepareRepositoryRebindConfirmationTarget(at: selectedRepository.path))
+        let persisted = try JSONDecoder().decode(DesktopConfiguration.self, from: Data(contentsOf: configurationURL))
+
+        #expect(target.alias == "planloop")
+        #expect(target.id == configuredRootID)
+        #expect(target.path == (try #require(BundleRuntimeLocator.canonicalFilesystemPath(selectedRepository.path))))
+        #expect(target.normalizedRemoteIdentity == staleRoot.normalizedRemoteIdentity)
+        #expect(target.defaultBranch == staleRoot.defaultBranch)
+        #expect(store.configuration.roots.first?.path == staleRoot.path)
+        #expect(persisted.roots.first?.path == staleRoot.path)
+    }
+
+    @Test
+    func rebindAuthorityMustMatchExactPlanloopLocationAndRepositoryIdentity() throws {
+        let repository = try FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopDesktopRebindAuthority-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: repository, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: repository) }
+        let expected = RepoRoot(
+            id: UUID(),
+            alias: "planloop",
+            path: repository.path,
+            normalizedRemoteIdentity: "https://github.com/saihoninbo/planloop",
+            defaultBranch: "main",
+        )
+        let binding = ManagedMCPRepositoryBinding(
+            root: expected,
+            repositoryId: "logical-repository-1",
+            deviceRepositoryLocationId: "00000000-0000-4000-8000-000000000001",
+            deviceRepositoryObservedAt: "2026-11-23T00:00:00Z",
+            canonicalRepoPathHash: String(repeating: "a", count: 64),
+            locationRevision: 2,
+            registryRevision: 3,
+        )
+
+        #expect(DesktopStore.rebindAuthorityMatches(
+            expectedPlanloopRoot: expected,
+            authorityRepositoryId: "logical-repository-1",
+            repositoryBindings: [binding],
+        ))
+        #expect(!DesktopStore.rebindAuthorityMatches(
+            expectedPlanloopRoot: expected,
+            authorityRepositoryId: "another-repository",
+            repositoryBindings: [binding],
+        ))
+        #expect(!DesktopStore.rebindAuthorityMatches(
+            expectedPlanloopRoot: expected,
+            authorityRepositoryId: "logical-repository-1",
+            repositoryBindings: [binding, binding],
+        ))
+    }
+
+    @Test
     func showsConfiguredRepositoryAtStartupAndUsesItsPhysicalPathForFreshAdmission() throws {
         let repository = try makeRepository(
             remote: "https://github.com/SaiHoninbo/PlanLoop.git",
