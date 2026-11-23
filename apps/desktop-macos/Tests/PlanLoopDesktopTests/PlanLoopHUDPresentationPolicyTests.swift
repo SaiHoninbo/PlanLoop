@@ -730,6 +730,30 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
         XCTAssertEqual(unavailable.outputSpeedText, "—")
     }
 
+    func testHUDChatDiagnosticsNeverInferModelOutputSpeedFromTokenRate() {
+        let observed = Date(timeIntervalSince1970: 1_800_000_000)
+        let projection = makeSession(
+            name: "Fixture",
+            startedAt: observed.addingTimeInterval(-30),
+            lastObservedAt: observed,
+            tokenRate: "7.1K tok/s",
+            eta: nil,
+            etaConfidence: nil,
+            modelOutputSpeed: nil,
+        )
+        let card = PlanLoopHUDSessionCardProjection(projection, now: observed)
+
+        let diagnostics = PlanLoopHUDSessionDiagnosticsPresentation.resolve(
+            session: card,
+            source: .available,
+            retention: 180,
+            now: observed,
+        )
+
+        XCTAssertEqual(diagnostics.tokenRateText, "7.1K tok/s")
+        XCTAssertEqual(diagnostics.outputSpeedText, "—")
+    }
+
     func testHUDChatDiagnosticsRetainTerminalRateButNeverClaimTerminalETA() {
         let observed = Date(timeIntervalSince1970: 1_800_000_000)
         let projection = makeSession(
