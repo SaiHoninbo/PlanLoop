@@ -190,15 +190,19 @@ struct PlanLoopHUDContent: View {
     @State private var isExpanded = false
 
     private var theme: PlanLoopHUDTheme { controller.theme }
-    private var isDark: Bool { theme.appearance == .darkAqua }
-    private var purple: Color { theme.border }
-    private var hourly: Color { theme.fiveHour }
-    private var weekly: Color { theme.sevenDay }
-    private var tokenTint: Color { theme.token }
-    private var panelColor: Color { theme.panel }
-    private var tileColor: Color { theme.surface.opacity(isDark ? 0.9 : 0.72) }
+    private var palette: PlanLoopHUDPalette { theme.palette }
+    private var purple: Color { palette.border }
+    private var hourly: Color { palette.fiveHour }
+    private var weekly: Color { palette.sevenDay }
+    private var tokenTint: Color { palette.token }
+    private var tileColor: Color { palette.surface }
     private var factor: CGFloat { controller.layout.factor }
     private var corner: CGFloat { 15 * factor }
+
+    @State private var lastDailyTokenObservation: PlanLoopHUDDailyTokenObservation?
+    @State private var dailyTokenFeedback: PlanLoopHUDDailyTokenFeedback?
+    @State private var dailyTokenFeedbackGeneration: UInt64 = 0
+    @State private var hoveredComposerAction: PlanLoopHUDComposerAction?
 
     var body: some View {
         ScrollView {
@@ -221,10 +225,38 @@ struct PlanLoopHUDContent: View {
             }
         }
         .defaultScrollAnchor(.top)
-        .background(panelColor)
+        .background {
+            RoundedRectangle(cornerRadius: corner, style: .continuous)
+                .fill(.regularMaterial)
+                .overlay {
+                    RoundedRectangle(cornerRadius: corner, style: .continuous)
+                        .fill(palette.panelSurface)
+                }
+                .overlay {
+                    RoundedRectangle(cornerRadius: corner, style: .continuous)
+                        .fill(palette.panelTint)
+                }
+        }
         .clipShape(.rect(cornerRadius: corner))
         .overlay { panelOutline }
         .accessibilityIdentifier("hud.window")
+        .onAppear {
+            lastDailyTokenObservation = currentDailyTokenObservation
+        }
+        .onChange(of: currentDailyTokenObservation) { oldValue, newValue in
+            let previous = lastDailyTokenObservation ?? oldValue
+            lastDailyTokenObservation = newValue
+            guard let next = PlanLoopHUDTokenOdometerPolicy.feedback(
+                from: previous,
+                to: newValue,
+                generation: dailyTokenFeedbackGeneration &+ 1
+            ) else {
+                dailyTokenFeedback = nil
+                return
+            }
+            dailyTokenFeedbackGeneration = next.generation
+            dailyTokenFeedback = next
+        }
     }
 
     private var panelOutline: some View {
@@ -235,7 +267,7 @@ struct PlanLoopHUDContent: View {
             let phase = (1 + cos(time.date.timeIntervalSinceReferenceDate * 2)) / 2
             let opacity = reduceMotion || !hasRunningChat ? 0.74 : 0.60 + phase * 0.28
             RoundedRectangle(cornerRadius: corner)
-                .strokeBorder(purple.opacity(opacity), lineWidth: max(1, 1.35 * factor))
+                .strokeBorder(palette.panelBorder.opacity(opacity), lineWidth: max(1, 1.35 * factor))
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
@@ -251,7 +283,7 @@ struct PlanLoopHUDContent: View {
             Spacer(minLength: 0)
             Text(controller.trackingSummary)
                 .font(font(9, .medium))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(palette.secondaryText)
                 .lineLimit(1)
                 .help(controller.trackingSummary)
                 .accessibilityIdentifier("hud.tracking-summary")
@@ -287,7 +319,7 @@ struct PlanLoopHUDContent: View {
             if usage.sessions.isEmpty {
                 Text(usage.sourceAvailability == .available ? "目前沒有執行中的 Chat" : localSource(usage))
                     .font(font(10))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(palette.secondaryText)
             } else {
                 if isExpanded, usage.sessions.count > 2 {
                     ScrollView {
@@ -333,7 +365,7 @@ struct PlanLoopHUDContent: View {
             HStack(spacing: 5 * factor) {
                 Label(text(session.workspace, fallback: "本機工作區"), systemImage: "folder")
                     .font(font(9, .medium))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(palette.secondaryText)
                     .lineLimit(1)
                 Spacer(minLength: 3)
                 Text(usage.sourceAvailability == .available ? text(session.state) : "最近觀測 · \(text(session.state))")
@@ -345,7 +377,7 @@ struct PlanLoopHUDContent: View {
                 } label: {
                     Image(systemName: "xmark.circle")
                         .font(font(12))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(palette.secondaryText)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("移除 \(title)")
@@ -360,35 +392,30 @@ struct PlanLoopHUDContent: View {
                     Text(text(session.elapsed))
                 }
                 .font(font(10, .medium))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(palette.secondaryText)
                 .lineLimit(1)
                 .monospacedDigit()
                 Spacer(minLength: 2)
-                VStack(alignment: .trailing, spacing: 0) {
-                    Text(sessionTokenText(session))
-                        .font(font(23, .bold))
-                        .monospacedDigit()
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.6)
-                        .foregroundStyle(tokenTint)
-                        .numericHUDTransition(reduceMotion: reduceMotion)
-                    Text("本輪本機 Token")
-                        .font(font(9, .medium))
-                        .foregroundStyle(.secondary)
-                }
+                Text("本輪 \(sessionTokenText(session)) Token")
+                    .font(font(10, .semibold))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.62)
+                    .foregroundStyle(palette.tertiaryText)
+                    .help("本輪本機 Token")
             }
             if session.hasCurrentEstimate(source: usage.sourceAvailability, retention: usage.tokenRateRetentionSeconds, now: now) {
                 if case .available(let rate, _) = session.tokenRate {
-                    Text("本機速率 \(rate)").font(font(9)).foregroundStyle(.secondary)
+                    Text("本機速率 \(rate)").font(font(9)).foregroundStyle(palette.secondaryText)
                 }
                 if case .available(let eta, _) = session.eta,
                    case .available(let confidence, _) = session.etaConfidence {
-                    Text("預估 \(eta) · \(confidence)").font(font(9)).foregroundStyle(.secondary)
+                    Text("預估 \(eta) · \(confidence)").font(font(9)).foregroundStyle(palette.secondaryText)
                 }
             }
         }
         .padding(8 * factor)
-        .background(tileColor, in: .rect(cornerRadius: 8 * factor))
+        .background(palette.surface, in: .rect(cornerRadius: 8 * factor))
         .overlay(alignment: .leading) {
             Capsule().fill(tint).frame(width: 2 * factor).padding(.vertical, 7 * factor).allowsHitTesting(false)
         }
@@ -407,54 +434,103 @@ struct PlanLoopHUDContent: View {
         }
     }
 
+    private var currentDailyTokenObservation: PlanLoopHUDDailyTokenObservation {
+        PlanLoopHUDDailyTokenObservation.make(from: snapshot)
+    }
+
     private func tokenSummary(_ usage: PlanLoopHUDUsageProjection) -> some View {
         let lifetime = controller.ledgerTotal.flatMap { total in
             total.lastObservedAt == snapshot.localTokenMetricsLastObservedAt
-                ? total.totalObservedTokens.formatted() : nil
+                ? total.totalObservedTokens.formatted()
+                : nil
         }
-        return VStack(alignment: .leading, spacing: 5 * factor) {
-            HStack(spacing: 10 * factor) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("今日本機 Token").font(font(10, .semibold)).foregroundStyle(.secondary)
-                    Text(text(usage.dailyObservedTokens))
-                        .font(font(28, .bold))
-                        .foregroundStyle(tokenTint)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.52)
-                        .numericHUDTransition(reduceMotion: reduceMotion)
+        let dailyText = text(usage.dailyObservedTokens)
+        return VStack(alignment: .leading, spacing: max(4, 6 * factor)) {
+            HStack(spacing: max(5, 8 * factor)) {
+                VStack(spacing: max(2, 3 * factor)) {
+                    HStack(spacing: 0) {
+                        Spacer(minLength: 0)
+                        PlanLoopHUDTokenOdometer(
+                            displayText: dailyText,
+                            feedback: dailyTokenFeedback,
+                            scaleFactor: factor,
+                            palette: palette,
+                            reduceMotion: reduceMotion,
+                        )
+                        Spacer(minLength: 0)
+                    }
+                    .frame(maxWidth: .infinity)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                VStack(alignment: .leading, spacing: 5 * factor) {
-                    summaryMetric("本機累計", value: lifetime ?? "—")
-                    summaryMetric("單日峰值", value: text(usage.dailyPeakTokens))
+                .frame(maxWidth: .infinity)
+
+                Rectangle()
+                    .fill(palette.divider)
+                    .frame(width: max(0.6, 0.8 * factor))
+                    .padding(.vertical, max(5, 7 * factor))
+
+                VStack(spacing: max(2, 3 * factor)) {
+                    HStack(spacing: max(3, 5 * factor)) {
+                        summaryMetric("單日峰值", value: text(usage.dailyPeakTokens))
+                        summaryMetric("最長 Turn", value: text(usage.longestTurn))
+                    }
+                    HStack(spacing: max(3, 5 * factor)) {
+                        summaryMetric("目前連續", value: text(usage.currentStreak))
+                        summaryMetric("最長連續", value: text(usage.longestStreak))
+                    }
                 }
-                .frame(minWidth: 113 * factor, alignment: .leading)
+                .frame(maxWidth: .infinity)
             }
-            HStack(spacing: 6 * factor) {
-                summaryMetric("最長 Turn", value: text(usage.longestTurn))
-                Spacer(minLength: 0)
-                summaryMetric("目前連續", value: text(usage.currentStreak))
-                Spacer(minLength: 0)
-                summaryMetric("最長連續", value: text(usage.longestStreak))
+
+            HStack(spacing: 4 * factor) {
+                Text("今日累積 Token")
+                    .font(font(8, .medium))
+                    .foregroundStyle(palette.tokenHeroSecondaryText)
+                Spacer(minLength: 5)
+                Text("本機累計")
+                    .font(font(8, .medium))
+                    .foregroundStyle(palette.tokenHeroSecondaryText)
+                Text(lifetime ?? "—")
+                    .font(font(9, .semibold))
+                    .foregroundStyle(palette.tokenHeroSecondaryValue)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.55)
+                    .allowsTightening(true)
             }
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("hud.usage.lifetime-total")
         }
         .monospacedDigit()
         .padding(8 * factor)
-        .background(theme.tokenHero, in: .rect(cornerRadius: 8 * factor))
+        .frame(maxWidth: .infinity)
+        .background(palette.tokenHeroSurface, in: .rect(cornerRadius: 8 * factor))
         .overlay {
             RoundedRectangle(cornerRadius: 8 * factor)
-                .stroke(theme.tokenHeroBorder.opacity(0.75), lineWidth: max(0.8, factor))
+                .stroke(palette.tokenHeroBorder, lineWidth: max(0.8, factor))
                 .allowsHitTesting(false)
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("本機今日 Token 與累計統計")
         .accessibilityIdentifier("hud.usage.local-summary")
         .help(snapshot.localTokenMetricsLastObservedAt.map { "Ledger 最後觀測 \($0.formatted())" } ?? "本機 Ledger 尚無觀測")
     }
 
     private func summaryMetric(_ title: String, value: String) -> some View {
-        HStack(spacing: 4 * factor) {
-            Text(title).font(font(9)).foregroundStyle(.secondary)
-            Text(value).font(font(11, .semibold)).lineLimit(1).minimumScaleFactor(0.65)
+        VStack(alignment: .leading, spacing: 1 * factor) {
+            Text(title)
+                .font(font(8, .medium))
+                .foregroundStyle(palette.tokenHeroSecondaryText)
+                .lineLimit(1)
+                .minimumScaleFactor(0.62)
+            Text(value)
+                .font(font(10, .semibold))
+                .foregroundStyle(palette.tokenHeroSecondaryValue)
+                .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.42)
+                .allowsTightening(true)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
     }
 
@@ -469,7 +545,7 @@ struct PlanLoopHUDContent: View {
                         .help(quota.account.value?.displayIdentity ?? quota.account.status.title)
                     Text(quota.account.value == nil ? "CodexUsageStatus" : "CodexUsageStatus · 帳號未核對")
                         .font(font(9))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(palette.secondaryText)
                         .lineLimit(1)
                 }
                 Spacer(minLength: 0)
@@ -481,8 +557,20 @@ struct PlanLoopHUDContent: View {
                 }
             }
             .accessibilityIdentifier("hud.usage.account-summary")
-            quotaRow("5 小時", field: quota.fiveHour, tint: hourly, now: now)
-            quotaRow("7 天", field: quota.sevenDay, tint: weekly, now: now)
+            quotaRow(
+                "5 小時",
+                field: quota.fiveHour,
+                tint: hourly,
+                surface: palette.fiveHourSurface,
+                now: now,
+            )
+            quotaRow(
+                "7 天",
+                field: quota.sevenDay,
+                tint: weekly,
+                surface: palette.sevenDaySurface,
+                now: now,
+            )
             HStack(alignment: .top, spacing: 6 * factor) {
                 Label("重置券", systemImage: "ticket")
                     .font(font(11, .semibold))
@@ -497,21 +585,25 @@ struct PlanLoopHUDContent: View {
                         if quota.credits.value != nil, let countdown = PlanLoopHUDQuotaPresentation.countdown(to: expiry, now: now) {
                             Text(countdown).font(font(10, .semibold)).foregroundStyle(tokenTint)
                         } else if quota.credits.status == .expired {
-                            Text("券已到期 · 等待重讀").font(font(9)).foregroundStyle(.secondary)
+                            Text("券已到期 · 等待重讀").font(font(9)).foregroundStyle(palette.secondaryText)
                         }
                     }
                     sourceText(quota.credits, now: now)
                 }
             }
             .padding(6 * factor)
-            .background(tileColor, in: .rect(cornerRadius: 6 * factor))
+            .background(palette.accountInfoSurface, in: .rect(cornerRadius: 6 * factor))
             .accessibilityElement(children: .combine)
         }
         .accessibilityIdentifier("hud.usage.quota-summary")
     }
 
     private func quotaRow(
-        _ title: String, field: PlanLoopHUDQuotaField<DesktopCodexQuotaV2.Window>, tint: Color, now: Date
+        _ title: String,
+        field: PlanLoopHUDQuotaField<DesktopCodexQuotaV2.Window>,
+        tint: Color,
+        surface: Color,
+        now: Date,
     ) -> some View {
         VStack(alignment: .leading, spacing: 3 * factor) {
             HStack(spacing: 5 * factor) {
@@ -522,14 +614,14 @@ struct PlanLoopHUDContent: View {
                 Spacer(minLength: 2)
                 if let deadline = field.deadline {
                     Text("重置 \(deadline.formatted(date: .abbreviated, time: .shortened))")
-                        .font(font(9)).foregroundStyle(.secondary).lineLimit(1)
+                        .font(font(9)).foregroundStyle(palette.secondaryText).lineLimit(1)
                 }
                 sourceText(field, now: now)
             }
             if let window = field.value {
                 GeometryReader { geometry in
                     Capsule()
-                        .fill(tileColor)
+                        .fill(palette.controlSurface)
                         .overlay(alignment: .leading) {
                             Capsule().fill(tint)
                                 .frame(width: geometry.size.width * Double(window.remainingPercent) / 100)
@@ -541,11 +633,11 @@ struct PlanLoopHUDContent: View {
                     .accessibilityLabel("\(title)剩餘額度")
                     .accessibilityValue("\(window.remainingPercent)%")
             } else {
-                Capsule().fill(tileColor).frame(height: 4 * factor)
+                Capsule().fill(palette.controlSurface).frame(height: 4 * factor)
             }
         }
         .padding(6 * factor)
-        .background(tileColor, in: .rect(cornerRadius: 6 * factor))
+        .background(surface, in: .rect(cornerRadius: 6 * factor))
     }
 
     private func sourceText<Value>(_ field: PlanLoopHUDQuotaField<Value>, now: Date) -> some View {
@@ -556,7 +648,7 @@ struct PlanLoopHUDContent: View {
         }
         return Text(statusText)
             .font(font(9, .medium))
-            .foregroundStyle(field.status == .fresh ? Color.secondary : (isDark ? hourly : Color(red: 0.54, green: 0.29, blue: 0.06)))
+            .foregroundStyle(field.status == .fresh ? palette.tertiaryText : palette.warning)
             .lineLimit(1)
             .fixedSize()
             .monospacedDigit()
@@ -567,6 +659,9 @@ struct PlanLoopHUDContent: View {
         VStack(alignment: .leading, spacing: 5 * factor) {
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 5 * factor), count: 3), spacing: 5 * factor) {
                 ForEach(PlanLoopHUDComposerAction.allCases, id: \.self) { action in
+                    let isEnabled = controller.composerAvailability == .ready
+                    let isPaste = action == .paste
+                    let fill = actionColor(action)
                     Button {
                         controller.useComposerAction(action)
                     } label: {
@@ -574,19 +669,26 @@ struct PlanLoopHUDContent: View {
                             .font(font(11, .semibold))
                             .lineLimit(1)
                             .minimumScaleFactor(0.75)
-                            .foregroundStyle(
-                                controller.composerAvailability == .ready ? theme.actionForeground : .secondary
-                            )
                             .frame(maxWidth: .infinity, minHeight: 25 * factor)
                             .padding(.horizontal, 2 * factor)
-                            .background(
-                                controller.composerAvailability == .ready ? actionColor(action) : tileColor,
-                                in: .rect(cornerRadius: 6 * factor),
-                            )
                             .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
-                    .disabled(controller.composerAvailability != .ready)
+                    .buttonStyle(
+                        PlanLoopHUDComposerButtonStyle(
+                            palette: palette,
+                            fill: fill,
+                            foreground: action == .commitAndPush
+                                ? palette.commitPushForeground
+                                : palette.filledActionForeground,
+                            isEnabled: isEnabled,
+                            isOutlined: isPaste,
+                            isHovered: hoveredComposerAction == action,
+                        )
+                    )
+                    .disabled(!isEnabled)
+                    .onHover { isHovering in
+                        hoveredComposerAction = isHovering ? action : nil
+                    }
                     .help(action.help)
                     .accessibilityIdentifier("hud.action.\(action.rawValue)")
                 }
@@ -604,17 +706,17 @@ struct PlanLoopHUDContent: View {
             case .ready: EmptyView()
             }
             if let status = controller.composerActionStatus {
-                Text(status).foregroundStyle(controller.composerActionFailed ? .red : .secondary)
+                Text(status).foregroundStyle(controller.composerActionFailed ? palette.error : palette.secondaryText)
             }
         }
         .font(font(10))
-        .foregroundStyle(.secondary)
+        .foregroundStyle(palette.secondaryText)
         .accessibilityIdentifier("hud.composer-actions")
     }
 
     private func actionColor(_ action: PlanLoopHUDComposerAction) -> Color {
         let index = PlanLoopHUDComposerAction.allCases.firstIndex(of: action) ?? 0
-        return theme.actionColors[index]
+        return palette.actionColors[index]
     }
 
     private func font(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
@@ -631,11 +733,11 @@ struct PlanLoopHUDContent: View {
     }
 
     private func stateTint(_ session: PlanLoopHUDSessionCardProjection, source: CodexUsageProjectionAvailability) -> Color {
-        guard source == .available else { return .secondary }
+        guard source == .available else { return palette.secondaryText }
         let state = text(session.state).lowercased()
-        if state.contains("失敗") || state.contains("error") || state.contains("fail") { return .red }
-        if state.contains("中斷") || state.contains("cancel") || state.contains("interrupt") { return hourly }
-        return session.completedAt == nil ? weekly : tokenTint
+        if state.contains("失敗") || state.contains("error") || state.contains("fail") { return palette.error }
+        if state.contains("中斷") || state.contains("cancel") || state.contains("interrupt") { return palette.warning }
+        return session.completedAt == nil ? weekly : palette.credits
     }
 
     private func text(_ evidence: PlanLoopHUDEvidence<String>, fallback: String = "—") -> String {
@@ -648,14 +750,5 @@ struct PlanLoopHUDContent: View {
             return number.formatted()
         }
         return "—"
-    }
-}
-
-private extension View {
-    func numericHUDTransition(reduceMotion: Bool) -> some View {
-        contentTransition(reduceMotion ? .identity : .numericText())
-            .transaction { transaction in
-                if !reduceMotion { transaction.animation = .easeOut(duration: 0.22) }
-            }
     }
 }
