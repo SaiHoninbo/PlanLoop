@@ -337,7 +337,9 @@ struct PlanLoopHUDSessionDiagnosticsPresentation: Equatable, Sendable {
         if session.completedAt != nil {
             eta = "ETA —"
         } else if session.hasCurrentEstimate(source: source, retention: retention, now: now) {
-            eta = "ETA \(value(session.eta) ?? "—") · 信心：\(value(session.etaConfidence) ?? "—")"
+            let remaining = value(session.eta).flatMap(Self.remainingEstimate)
+            let confidence = value(session.etaConfidence) ?? "信心：—"
+            eta = "\(remaining ?? "ETA —") · \(confidence)"
         } else {
             eta = "ETA — · 信心：—"
         }
@@ -348,6 +350,13 @@ struct PlanLoopHUDSessionDiagnosticsPresentation: Equatable, Sendable {
     private static func value(_ evidence: PlanLoopHUDEvidence<String>) -> String? {
         guard case .available(let value, _) = evidence else { return nil }
         return value
+    }
+
+    private static func remainingEstimate(_ accessibilitySummary: String) -> String? {
+        accessibilitySummary
+            .components(separatedBy: "；")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { $0.hasPrefix("預估剩餘 ") || $0.hasPrefix("剩餘時間：") })
     }
 }
 

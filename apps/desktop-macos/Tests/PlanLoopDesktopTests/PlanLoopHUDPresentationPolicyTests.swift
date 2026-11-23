@@ -662,15 +662,15 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
         XCTAssertFalse(card.hasCurrentEstimate(source: .available, retention: 180, now: observed.addingTimeInterval(-1)))
     }
 
-    func testHUDChatDiagnosticsKeepDonorRowsAndUsePlaceholdersWhenEvidenceIsMissing() {
+    func testHUDChatDiagnosticsUsePlaceholdersWhenNoReliableEstimateOrSpeedExists() {
         let observed = Date(timeIntervalSince1970: 1_800_000_000)
         let projection = makeSession(
             name: "Fixture",
             startedAt: observed.addingTimeInterval(-30),
             lastObservedAt: observed,
             tokenRate: nil,
-            eta: nil,
-            etaConfidence: "低",
+            eta: "本機耗時推估：暫無可靠估計；近期活動證據不足；信心：低",
+            etaConfidence: "信心：低",
             modelOutputSpeed: nil,
         )
         let card = PlanLoopHUDSessionCardProjection(projection, now: observed)
@@ -694,8 +694,8 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
             startedAt: observed.addingTimeInterval(-30),
             lastObservedAt: observed,
             tokenRate: "7.1K tok/s",
-            eta: "2m",
-            etaConfidence: "中",
+            eta: "本機耗時推估 70–80%；預估剩餘 約 2 分鐘；信心：中",
+            etaConfidence: "信心：中",
             modelOutputSpeed: "1.4K tok/s",
         )
         let card = PlanLoopHUDSessionCardProjection(projection, now: observed)
@@ -720,7 +720,7 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
         )
 
         XCTAssertEqual(current.tokenRateText, "7.1K tok/s")
-        XCTAssertEqual(current.etaText, "ETA 2m · 信心：中")
+        XCTAssertEqual(current.etaText, "預估剩餘 約 2 分鐘 · 信心：中")
         XCTAssertEqual(current.outputSpeedText, "1.4K tok/s")
         XCTAssertEqual(stale.tokenRateText, "—")
         XCTAssertEqual(stale.etaText, "ETA — · 信心：—")
@@ -728,6 +728,29 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
         XCTAssertEqual(unavailable.tokenRateText, "—")
         XCTAssertEqual(unavailable.etaText, "ETA — · 信心：—")
         XCTAssertEqual(unavailable.outputSpeedText, "—")
+    }
+
+    func testHUDChatDiagnosticsExtractOnlyTheRemainingEstimateFromAccessibilitySummary() {
+        let observed = Date(timeIntervalSince1970: 1_800_000_000)
+        let projection = makeSession(
+            name: "Fixture",
+            startedAt: observed.addingTimeInterval(-30),
+            lastObservedAt: observed,
+            tokenRate: "7.1K tok/s",
+            eta: "本機耗時推估 70–80%；預估剩餘 約 2–3 分鐘；信心：中",
+            etaConfidence: "信心：中",
+            modelOutputSpeed: nil,
+        )
+        let card = PlanLoopHUDSessionCardProjection(projection, now: observed)
+
+        let diagnostics = PlanLoopHUDSessionDiagnosticsPresentation.resolve(
+            session: card,
+            source: .available,
+            retention: 180,
+            now: observed,
+        )
+
+        XCTAssertEqual(diagnostics.etaText, "預估剩餘 約 2–3 分鐘 · 信心：中")
     }
 
     func testHUDChatDiagnosticsNeverInferModelOutputSpeedFromTokenRate() {
@@ -762,8 +785,8 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
             lastObservedAt: observed,
             completedAt: observed,
             tokenRate: "7.1K tok/s",
-            eta: "2m",
-            etaConfidence: "高",
+            eta: "本機耗時推估 70–80%；預估剩餘 約 2 分鐘；信心：高",
+            etaConfidence: "信心：高",
             modelOutputSpeed: nil,
         )
         let card = PlanLoopHUDSessionCardProjection(projection, now: observed)
