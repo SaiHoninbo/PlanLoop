@@ -317,6 +317,40 @@ struct PlanLoopHUDSessionCardProjection: Equatable, Identifiable, Sendable {
     }
 }
 
+struct PlanLoopHUDSessionDiagnosticsPresentation: Equatable, Sendable {
+    let tokenRateText: String
+    let etaText: String
+    let outputSpeedText: String
+
+    static func resolve(
+        session: PlanLoopHUDSessionCardProjection,
+        source: CodexUsageProjectionAvailability,
+        retention: Int,
+        now: Date
+    ) -> Self {
+        let age = now.timeIntervalSince(session.observedAt)
+        let observationIsCurrent = source == .available && age >= 0 && age <= Double(retention)
+        let tokenRate = observationIsCurrent ? value(session.tokenRate) ?? "—" : "—"
+        let outputSpeed = observationIsCurrent ? value(session.outputSpeed) ?? "—" : "—"
+
+        let eta: String
+        if session.completedAt != nil {
+            eta = "ETA —"
+        } else if session.hasCurrentEstimate(source: source, retention: retention, now: now) {
+            eta = "ETA \(value(session.eta) ?? "—") · 信心：\(value(session.etaConfidence) ?? "—")"
+        } else {
+            eta = "ETA — · 信心：—"
+        }
+
+        return Self(tokenRateText: tokenRate, etaText: eta, outputSpeedText: outputSpeed)
+    }
+
+    private static func value(_ evidence: PlanLoopHUDEvidence<String>) -> String? {
+        guard case .available(let value, _) = evidence else { return nil }
+        return value
+    }
+}
+
 struct PlanLoopHUDUsageProjection: Equatable, Sendable {
     let sourceAvailability: CodexUsageProjectionAvailability
     let sessions: [PlanLoopHUDSessionCardProjection]

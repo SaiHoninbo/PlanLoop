@@ -662,6 +662,99 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
         XCTAssertFalse(card.hasCurrentEstimate(source: .available, retention: 180, now: observed.addingTimeInterval(-1)))
     }
 
+    func testHUDChatDiagnosticsKeepDonorRowsAndUsePlaceholdersWhenEvidenceIsMissing() {
+        let observed = Date(timeIntervalSince1970: 1_800_000_000)
+        let projection = makeSession(
+            name: "Fixture",
+            startedAt: observed.addingTimeInterval(-30),
+            lastObservedAt: observed,
+            tokenRate: nil,
+            eta: nil,
+            etaConfidence: "低",
+            modelOutputSpeed: nil,
+        )
+        let card = PlanLoopHUDSessionCardProjection(projection, now: observed)
+
+        let diagnostics = PlanLoopHUDSessionDiagnosticsPresentation.resolve(
+            session: card,
+            source: .available,
+            retention: 180,
+            now: observed,
+        )
+
+        XCTAssertEqual(diagnostics.tokenRateText, "—")
+        XCTAssertEqual(diagnostics.etaText, "ETA — · 信心：低")
+        XCTAssertEqual(diagnostics.outputSpeedText, "—")
+    }
+
+    func testHUDChatDiagnosticsHideStaleOrUnavailableMeasurements() {
+        let observed = Date(timeIntervalSince1970: 1_800_000_000)
+        let projection = makeSession(
+            name: "Fixture",
+            startedAt: observed.addingTimeInterval(-30),
+            lastObservedAt: observed,
+            tokenRate: "7.1K tok/s",
+            eta: "2m",
+            etaConfidence: "中",
+            modelOutputSpeed: "1.4K tok/s",
+        )
+        let card = PlanLoopHUDSessionCardProjection(projection, now: observed)
+
+        let current = PlanLoopHUDSessionDiagnosticsPresentation.resolve(
+            session: card,
+            source: .available,
+            retention: 180,
+            now: observed,
+        )
+        let stale = PlanLoopHUDSessionDiagnosticsPresentation.resolve(
+            session: card,
+            source: .available,
+            retention: 180,
+            now: observed.addingTimeInterval(181),
+        )
+        let unavailable = PlanLoopHUDSessionDiagnosticsPresentation.resolve(
+            session: card,
+            source: .unavailable,
+            retention: 180,
+            now: observed,
+        )
+
+        XCTAssertEqual(current.tokenRateText, "7.1K tok/s")
+        XCTAssertEqual(current.etaText, "ETA 2m · 信心：中")
+        XCTAssertEqual(current.outputSpeedText, "1.4K tok/s")
+        XCTAssertEqual(stale.tokenRateText, "—")
+        XCTAssertEqual(stale.etaText, "ETA — · 信心：—")
+        XCTAssertEqual(stale.outputSpeedText, "—")
+        XCTAssertEqual(unavailable.tokenRateText, "—")
+        XCTAssertEqual(unavailable.etaText, "ETA — · 信心：—")
+        XCTAssertEqual(unavailable.outputSpeedText, "—")
+    }
+
+    func testHUDChatDiagnosticsRetainTerminalRateButNeverClaimTerminalETA() {
+        let observed = Date(timeIntervalSince1970: 1_800_000_000)
+        let projection = makeSession(
+            name: "Fixture",
+            startedAt: observed.addingTimeInterval(-30),
+            lastObservedAt: observed,
+            completedAt: observed,
+            tokenRate: "7.1K tok/s",
+            eta: "2m",
+            etaConfidence: "高",
+            modelOutputSpeed: nil,
+        )
+        let card = PlanLoopHUDSessionCardProjection(projection, now: observed)
+
+        let diagnostics = PlanLoopHUDSessionDiagnosticsPresentation.resolve(
+            session: card,
+            source: .available,
+            retention: 180,
+            now: observed,
+        )
+
+        XCTAssertEqual(diagnostics.tokenRateText, "7.1K tok/s")
+        XCTAssertEqual(diagnostics.etaText, "ETA —")
+    }
+
     @MainActor
     func testSharedObserverProjectsMultipleChatSessionsAndDismissesOneCard() async throws {
         let root = FileManager.default.temporaryDirectory
@@ -796,7 +889,12 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
     private func makeSession(
         name: String,
         startedAt: Date,
-        lastObservedAt: Date
+        lastObservedAt: Date,
+        completedAt: Date? = nil,
+        tokenRate: String? = "4 tok/s",
+        eta: String? = "3m",
+        etaConfidence: String? = nil,
+        modelOutputSpeed: String? = nil
     ) -> CodexUsageSessionProjection {
         CodexUsageSessionProjection(
             displayName: name,
@@ -804,10 +902,13 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
             state: "Running",
             model: "Codex model",
             startedAt: startedAt,
+            completedAt: completedAt,
             lastObservedAt: lastObservedAt,
             currentTurnTokens: 42,
-            tokenRate: "4 tok/s",
-            eta: "3m"
+            tokenRate: tokenRate,
+            eta: eta,
+            etaConfidence: etaConfidence,
+            modelOutputSpeed: modelOutputSpeed,
         )
     }
 

@@ -361,6 +361,12 @@ struct PlanLoopHUDContent: View {
     ) -> some View {
         let title = text(session.title, fallback: "Chat")
         let tint = stateTint(session, source: usage.sourceAvailability)
+        let diagnostics = PlanLoopHUDSessionDiagnosticsPresentation.resolve(
+            session: session,
+            source: usage.sourceAvailability,
+            retention: usage.tokenRateRetentionSeconds,
+            now: now,
+        )
         return VStack(alignment: .leading, spacing: 4 * factor) {
             HStack(spacing: 5 * factor) {
                 Label(text(session.workspace, fallback: "本機工作區"), systemImage: "folder")
@@ -404,15 +410,23 @@ struct PlanLoopHUDContent: View {
                     .foregroundStyle(palette.tertiaryText)
                     .help("本輪本機 Token")
             }
-            if session.hasCurrentEstimate(source: usage.sourceAvailability, retention: usage.tokenRateRetentionSeconds, now: now) {
-                if case .available(let rate, _) = session.tokenRate {
-                    Text("本機速率 \(rate)").font(font(9)).foregroundStyle(palette.secondaryText)
-                }
-                if case .available(let eta, _) = session.eta,
-                   case .available(let confidence, _) = session.etaConfidence {
-                    Text("預估 \(eta) · \(confidence)").font(font(9)).foregroundStyle(palette.secondaryText)
-                }
+            HStack(alignment: .firstTextBaseline, spacing: 6 * factor) {
+                Text("近窗 Token 消耗率：\(diagnostics.tokenRateText)")
+                Text(diagnostics.etaText)
             }
+            .font(font(9))
+            .foregroundStyle(palette.tertiaryText)
+            .lineLimit(1)
+            .minimumScaleFactor(0.68)
+            .monospacedDigit()
+            Text("模型輸出速度：\(diagnostics.outputSpeedText)")
+                .font(font(9))
+                .foregroundStyle(palette.tertiaryText)
+                .lineLimit(1)
+                .minimumScaleFactor(0.68)
+                .monospacedDigit()
+                .accessibilityLabel("模型輸出速度")
+                .accessibilityValue(diagnostics.outputSpeedText)
         }
         .padding(8 * factor)
         .background(palette.surface, in: .rect(cornerRadius: 8 * factor))
