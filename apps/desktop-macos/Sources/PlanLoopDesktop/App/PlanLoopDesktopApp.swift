@@ -60,6 +60,12 @@ struct PlanLoopDesktopApp: App {
         )
         let preferences: any DesktopPreferenceStorage = profile == nil
             ? UserDefaults.standard : VolatileDesktopPreferences()
+        if profile != nil {
+            PlanLoopHUDValidationThemePreview.seed(
+                environment: ProcessInfo.processInfo.environment,
+                storage: preferences,
+            )
+        }
         let loginItemManager: (any DesktopLoginItemManaging)? = profile == nil ? nil : IsolatedDesktopLoginItemManager()
         let notificationCenter: (any DesktopNotificationCenterManaging)? = profile == nil ? nil : IsolatedDesktopNotificationCenter()
         let desktopPreferences = DesktopPreferences(

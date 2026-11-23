@@ -247,6 +247,28 @@ enum PlanLoopHUDTheme: String, CaseIterable, Identifiable {
     var actionForeground: Color { palette.filledActionForeground }
 }
 
+enum PlanLoopHUDValidationThemePreview {
+    static let environmentKey = "PLANLOOP_UI_VALIDATION_HUD_THEME"
+    private static let themeKey = "planloop.desktop.hud.theme"
+    private static let followsDesktopThemeKey = "planloop.desktop.hud.follows-desktop-theme"
+    private static let rotationEnabledKey = "planloop.desktop.hud.theme-rotation-enabled"
+
+    @discardableResult
+    static func seed(
+        environment: [String: String],
+        storage: any DesktopPreferenceStorage
+    ) -> PlanLoopHUDTheme? {
+        guard let rawValue = environment[environmentKey],
+              let theme = PlanLoopHUDTheme(rawValue: rawValue) else {
+            return nil
+        }
+        storage.set(theme.rawValue, forKey: themeKey)
+        storage.set(false, forKey: followsDesktopThemeKey)
+        storage.set(false, forKey: rotationEnabledKey)
+        return theme
+    }
+}
+
 enum PlanLoopHUDThemeRotationInterval: Int, CaseIterable, Identifiable {
     case thirtyMinutes = 1_800
     case oneHour = 3_600

@@ -25,6 +25,27 @@ final class PlanLoopHUDThemeTests: XCTestCase {
         XCTAssertEqual(PlanLoopHUDTheme.mario.palette.tokenHeroLabel, Color.white.opacity(0.96))
     }
 
+    func testValidationThemePreviewOverridesOnlyRecognizedThemeAndDisablesRotation() {
+        let storage = VolatileDesktopPreferences()
+
+        XCTAssertNil(PlanLoopHUDValidationThemePreview.seed(
+            environment: [PlanLoopHUDValidationThemePreview.environmentKey: "invalid"],
+            storage: storage,
+        ))
+        XCTAssertNil(storage.object(forKey: "planloop.desktop.hud.theme"))
+
+        XCTAssertEqual(
+            PlanLoopHUDValidationThemePreview.seed(
+                environment: [PlanLoopHUDValidationThemePreview.environmentKey: "lightSky"],
+                storage: storage,
+            ),
+            .lightSky,
+        )
+        XCTAssertEqual(storage.object(forKey: "planloop.desktop.hud.theme") as? String, "lightSky")
+        XCTAssertEqual(storage.object(forKey: "planloop.desktop.hud.follows-desktop-theme") as? Bool, false)
+        XCTAssertEqual(storage.object(forKey: "planloop.desktop.hud.theme-rotation-enabled") as? Bool, false)
+    }
+
     func testOriginalSixRotationIntervalsAndSevenScalesAreAvailable() {
         XCTAssertEqual(
             PlanLoopHUDThemeRotationInterval.allCases.map(\.rawValue),
