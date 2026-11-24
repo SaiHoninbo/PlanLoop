@@ -5,6 +5,11 @@ MODE="${1:-run}"
 APP_NAME="PlanLoopDesktop"
 BUNDLE_ID="com.planloop.desktop"
 MIN_SYSTEM_VERSION="27.0"
+SWIFT_CONFIGURATION="${PLANLOOP_SWIFT_CONFIGURATION:-debug}"
+[[ "$SWIFT_CONFIGURATION" == "debug" || "$SWIFT_CONFIGURATION" == "release" ]] || {
+  echo "PLANLOOP_SWIFT_CONFIGURATION must be debug or release." >&2
+  exit 2
+}
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REPO_DIR="$(cd "$ROOT_DIR/../.." && pwd)"
@@ -798,11 +803,14 @@ compile_with_swiftc_fallback() {
 
 build_desktop_binary() {
   mkdir -p "$APP_MACOS"
-  if swift build -c debug --package-path "$ROOT_DIR"; then
-    cp "$(swift build --show-bin-path --configuration debug --package-path "$ROOT_DIR")/$APP_NAME" "$APP_BINARY"
-  else
+  if swift build -c "$SWIFT_CONFIGURATION" --package-path "$ROOT_DIR"; then
+    cp "$(swift build --show-bin-path --configuration "$SWIFT_CONFIGURATION" --package-path "$ROOT_DIR")/$APP_NAME" "$APP_BINARY"
+  elif [[ "$SWIFT_CONFIGURATION" == "debug" ]]; then
     echo "SwiftPM unavailable; using direct swiftc fallback with the installed macOS SDK." >&2
     compile_with_swiftc_fallback
+  else
+    echo "SwiftPM release build failed; refusing to package a non-Release fallback executable." >&2
+    exit 1
   fi
   chmod +x "$APP_BINARY"
 }
@@ -1423,6 +1431,7 @@ write_info_plist() {
   /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string 0.1.0" "$INFO_PLIST"
   /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string 0.1.0" "$INFO_PLIST"
   /usr/libexec/PlistBuddy -c "Add :CFBundlePackageType string APPL" "$INFO_PLIST"
+  /usr/libexec/PlistBuddy -c "Add :LSUIElement bool true" "$INFO_PLIST"
   /usr/libexec/PlistBuddy -c "Add :LSMinimumSystemVersion string $MIN_SYSTEM_VERSION" "$INFO_PLIST"
   /usr/libexec/PlistBuddy -c "Add :NSPrincipalClass string NSApplication" "$INFO_PLIST"
   /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes array" "$INFO_PLIST"
@@ -1498,6 +1507,19 @@ sign_local_bundle() {
 }
 
 build_bundle() {
+  local app_entry="$ROOT_DIR/Sources/PlanLoopDesktop/App/PlanLoopDesktopApp.swift"
+  if grep -Eq 'WindowGroup|ContentView' "$app_entry"; then
+    echo "Desktop app entry must stay MenuBarExtra + existing floating HUD only; main-window entry found." >&2
+    exit 1
+  fi
+  grep -q 'MenuBarExtra' "$app_entry" || {
+    echo "Desktop app entry is missing MenuBarExtra." >&2
+    exit 1
+  }
+  grep -q 'PlanLoopFloatingHUDController' "$app_entry" || {
+    echo "Desktop app entry is missing the existing floating HUD controller." >&2
+    exit 1
+  }
   require_signed_codex_runtime_inputs
   rm -rf "$APP_BUNDLE"
   mkdir -p "$APP_MACOS"

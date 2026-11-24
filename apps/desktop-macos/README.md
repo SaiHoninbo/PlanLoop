@@ -10,6 +10,14 @@ PlanLoop Desktop 是 macOS SwiftUI 桌面應用程式，負責讓團隊成員在
 
 Desktop 不會把 absolute local path 或 file content 上傳至 Cloud，也不會把 tunnel reachability 當成 authorization proof。
 
+## Menu Bar 與浮動 HUD
+
+正式 App 由 `MenuBarExtra` 提供常駐入口，`PlanLoopFloatingHUDController` 管理既有 Token／用量浮動 HUD；啟動時不建立大型 `WindowGroup`。Repo、帳號與設定頁由 Menu Bar 控制台明確開啟，HUD 與設定各用既有生命週期，不建立第二個 App。
+
+## Menu Bar 與浮動 HUD
+
+正式啟動入口使用 macOS `MenuBarExtra` 與既有 `PlanLoopFloatingHUDController`。App 不建立自動開啟的大型 `WindowGroup`；工作區、Repo、帳號與設定內容由 Menu Bar 的分頁及 HUD 明確操作。HUD 的 Token／用量投影沿用既有 observer、quota bridge 與偏好設定生命週期。
+
 ## GPT Web 授權模型
 
 Cloudflare Tunnel 只提供 HTTPS reachability。GPT Web 的 PlanLoop MCP app 仍必須在 ChatGPT Web 的 Settings → Apps 中另外完成：
@@ -32,6 +40,11 @@ Keychain-backed device proof，不要求 human bearer token。
 ```bash
 ./script/build_and_run.sh --verify
 ```
+
+To package an optimized local Release candidate without opening it, set
+`PLANLOOP_SWIFT_CONFIGURATION=release` and use `--package`; Release packaging
+fails closed if the SwiftPM Release build fails instead of using the Debug
+fallback.
 
 建置腳本會：
 

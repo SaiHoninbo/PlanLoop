@@ -51,6 +51,24 @@ final class DesktopCodexQuotaV2Tests: XCTestCase {
             sevenDay: nil, resetCredits: .init(count: 1, observedAt: resetTime, earliestExpiry: resetTime))
         XCTAssertNil(DesktopQuotaV2Presentation.window(renewedIdentity.fiveHour, in: renewedIdentity, now: resetTime))
         XCTAssertNil(DesktopQuotaV2Presentation.credits(renewedIdentity, now: resetTime))
+        let hud = PlanLoopHUDQuotaPresentation(.received(renewedIdentity), now: resetTime)
+        XCTAssertEqual(hud.fiveHour.status, .expired)
+        XCTAssertEqual(hud.sevenDay.status, .missing)
+        XCTAssertNil(hud.credits.value)
+        XCTAssertEqual(hud.credits.status, .expired)
+    }
+
+    func testHUDReportsFreshnessPerFieldAndUsesRealDeadlineForCountdown() {
+        let hud = PlanLoopHUDQuotaPresentation(.received(snapshot()), now: now)
+        XCTAssertEqual(hud.account.value?.plan, "Plus")
+        XCTAssertEqual(hud.fiveHour.value?.remainingPercent, 75)
+        XCTAssertEqual(hud.sevenDay.status, .stale)
+        XCTAssertNil(hud.sevenDay.value)
+        XCTAssertEqual(hud.credits.value?.count, 3)
+        XCTAssertEqual(PlanLoopHUDQuotaPresentation.countdown(to: now.addingTimeInterval(1000), now: now), "16 分 40 秒")
+        XCTAssertNil(PlanLoopHUDQuotaPresentation.countdown(to: now, now: now))
+        XCTAssertEqual(PlanLoopHUDQuotaPresentation(.offline, now: now).fiveHour.status, .offline)
+        XCTAssertEqual(PlanLoopHUDQuotaPresentation(.invalidResponse, now: now).credits.status, .invalid)
     }
 
     func testRejectsUnexpectedFieldsAndDataWithoutProfileIdentity() throws {
@@ -98,6 +116,7 @@ final class DesktopCodexQuotaV2Tests: XCTestCase {
         server.stop()
         await client.refreshNow()
         XCTAssertNil(client.snapshotV2)
+        XCTAssertEqual(client.state, .offline)
         XCTAssertEqual(client.accountQuotaSnapshot, .notProven)
 
         let second = snapshot()
@@ -127,6 +146,7 @@ final class DesktopCodexQuotaV2Tests: XCTestCase {
         defer { client.stop(); server.stop() }
         await client.refreshNow()
         XCTAssertNil(client.snapshotV2)
+        XCTAssertEqual(client.state, .invalidResponse)
         XCTAssertEqual(client.accountQuotaSnapshot, .notProven)
     }
 

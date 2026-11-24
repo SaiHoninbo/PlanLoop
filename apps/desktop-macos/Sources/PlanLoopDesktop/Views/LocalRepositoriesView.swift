@@ -9,6 +9,8 @@ struct LocalRepositoriesView: View {
     @State private var editingAlias = false
     @State private var aliasDraft = ""
     @State private var bindingError: String?
+    @State private var isConfirmingRepositoryRebind = false
+    @State private var repositoryRebindConfirmationTarget: RepoRoot?
 
     private var filteredItems: [LocalRepositoryEntry] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -97,6 +99,32 @@ struct LocalRepositoriesView: View {
             }
         } message: {
             Text("此別名只影響本機清單顯示。")
+        }
+        .confirmationDialog(
+            "更新 Cloud 上此 Mac 的 planloop Repository 位置？",
+            isPresented: $isConfirmingRepositoryRebind,
+            titleVisibility: .visible,
+        ) {
+            Button("確認重新綁定") {
+                guard let repositoryRebindConfirmationTarget else { return }
+                store.explicitlyRebindConfiguredRepositories(expectedPlanloopRoot: repositoryRebindConfirmationTarget)
+                self.repositoryRebindConfirmationTarget = nil
+            }
+            Button("取消", role: .cancel) {
+                repositoryRebindConfirmationTarget = nil
+            }
+        } message: {
+            if let target = repositoryRebindConfirmationTarget {
+                Text("""
+                目標 Repo 路徑：\(target.path)
+                Remote：\(target.normalizedRemoteIdentity ?? "NOT_PROVEN")
+                Default branch：\(target.defaultBranch ?? "NOT_PROVEN")
+
+                確認後會再次驗證 Repo 身分。只有既有 Cloud Repository、Desktop lease 與 revisions 都通過，且 Cloud 新鮮讀回與此位置完全一致後，才保存本機位置；不建立 Repository、不授予 Writer 權限。
+                """)
+            } else {
+                Text("尚未固定唯一的 planloop Repo 目標；不會呼叫 Cloud declaration。")
+            }
         }
         .padding(20)
         .onAppear {
@@ -194,9 +222,18 @@ struct LocalRepositoriesView: View {
     private var repoDetails: some View {
         VStack(alignment: .leading, spacing: 14) {
             if let item = catalog.selected {
+                let selectedCanonicalPath = BundleRuntimeLocator.canonicalFilesystemPath(item.path)
+                    ?? URL(fileURLWithPath: item.path).standardizedFileURL.path
                 let configuredRoot = store.configuration.roots.first {
-                    URL(fileURLWithPath: $0.path).standardizedFileURL.path == item.path
+                    (BundleRuntimeLocator.canonicalFilesystemPath($0.path)
+                        ?? URL(fileURLWithPath: $0.path).standardizedFileURL.path) == selectedCanonicalPath
                 }
+                let planloopRoots = store.configuration.roots.filter { $0.alias == "planloop" }
+                let configuredPlanloopRoot = planloopRoots.count == 1 ? planloopRoots.first : nil
+                let targetIsDifferent = configuredPlanloopRoot.map {
+                    (BundleRuntimeLocator.canonicalFilesystemPath($0.path)
+                        ?? URL(fileURLWithPath: $0.path).standardizedFileURL.path) != selectedCanonicalPath
+                } ?? false
                 let current = store.identityLifecycleService.currentAuthority
                 let connected = configuredRoot.map { root in
                     current?.repositoryBindings.contains { $0.root.path == root.path } == true
@@ -229,6 +266,25 @@ struct LocalRepositoriesView: View {
                 }
                 .controlSize(.large)
                 .disabled(isIsolatedUIValidation)
+
+                if configuredPlanloopRoot != nil, targetIsDifferent {
+                    Button("重新綁定 Cloud 位置至此 Repo…", systemImage: "arrow.triangle.2.circlepath") {
+                        bindingError = nil
+                        guard let target = store.prepareRepositoryRebindConfirmationTarget(at: item.path) else {
+                            bindingError = store.notice
+                            return
+                        }
+                        repositoryRebindConfirmationTarget = target
+                        isConfirmingRepositoryRebind = true
+                    }
+                    .disabled(isIsolatedUIValidation)
+                    .accessibilityIdentifier("local-repo.rebind-cloud-location")
+                    if let bindingError {
+                        Label(bindingError, systemImage: "exclamationmark.circle")
+                            .font(.callout)
+                            .foregroundStyle(DesktopPalette.warning)
+                    }
+                }
 
                 VStack(spacing: 0) {
                     detailRow("本機路徑", value: displayPath(item.path), icon: "folder")
