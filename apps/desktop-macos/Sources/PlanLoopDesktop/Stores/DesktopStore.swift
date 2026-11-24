@@ -178,6 +178,12 @@ final class DesktopStore: ObservableObject {
     private var readinessCancellables = Set<AnyCancellable>()
     private let genesisDeepLinkReceiver = GenesisAdmissionDeepLinkReceiver()
     private var managedEndpointIdentity: String?
+    /// A confirmed repository target stays in memory until Cloud's fresh
+    /// declaration readback proves the exact existing logical repository.
+    private var pendingPlanloopRebindRoot: RepoRoot?
+    private var pendingPlanloopRebindCloudLocationConfirmed = false
+    private var pendingPlanloopRebindLocationWasPersisted = false
+    private var isStartingConfirmedRepositoryRebind = false
     private var pendingCompanionOwnerBinding: DesktopCompanionOwnerBinding?
     private(set) var activeCompanionOwnerBinding: DesktopCompanionOwnerBinding?
     private var pendingCompanionExecutionAdmission: DesktopExecutionAdmissionBinding?
@@ -262,6 +268,10 @@ final class DesktopStore: ObservableObject {
         refreshMCPCompatibility()
         self.identityLifecycleService.onAuthorityChanged = { [weak self] authority in
             self?.applyIdentityAuthority(authority)
+        }
+        self.identityLifecycleService.onRepositoryRebindReadback = { [weak self] binding in
+            guard let self else { return }
+            try self.persistPendingPlanloopRebindAfterCloudReadback(binding)
         }
         self.identityLifecycleService.onManagedTransportBootstrapReady = { [weak self] bootstrap in
             self?.tunnelService.prepareManagedTransportBootstrap(bootstrap)
@@ -472,7 +482,7 @@ final class DesktopStore: ObservableObject {
         return root
     }
 
-    static func materializeRepositoryRoot(alias: String, path: String) throws -> RepoRoot {
+    static func materializeRepositoryRoot(alias: String, path: String, id: UUID = UUID()) throws -> RepoRoot {
         guard isCanonicalRepositoryAlias(alias) else {
             throw RepositoryIdentityError.invalidRepositoryAlias
         }
@@ -530,6 +540,7 @@ final class DesktopStore: ObservableObject {
         let statusDigest = try inheritedStatusDigest(for: canonicalPath)
 
         return RepoRoot(
+            id: id,
             alias: alias,
             path: canonicalPath,
             normalizedRemoteIdentity: remote,
@@ -639,9 +650,10 @@ final class DesktopStore: ObservableObject {
     /// Repository declaration changes require the separate confirmed action
     /// below and are never a side effect of this login path.
     func startEverything() {
+        clearPendingPlanloopRebind()
         do {
             let refreshedRoots = try configuration.roots.map {
-                try Self.materializeRepositoryRoot(alias: $0.alias, path: $0.path)
+                try Self.materializeRepositoryRoot(alias: $0.alias, path: $0.path, id: $0.id)
             }
             configuration.roots = refreshedRoots
             identityLifecycleService.start(
@@ -654,30 +666,161 @@ final class DesktopStore: ObservableObject {
         refreshProductReadiness()
     }
 
-    /// Runs the separate, user-confirmed repository location rebind action.
-    /// Ordinary readiness/login actions always use `establishExistingAuthority`.
+    /// Captures an exact target for the user-confirmation UI without changing
+    /// persisted settings or contacting Cloud.
+    func prepareRepositoryRebindConfirmationTarget(at localPath: String) -> RepoRoot? {
+        guard runtimeLaunchMode.allowsRepositoryRebind else {
+            notice = "M2-C identity validation mode forbids Repository Rebind."
+            return nil
+        }
+        let configuredRoots = configuration.roots.filter { $0.alias == "planloop" }
+        guard configuredRoots.count == 1, let configuredRoot = configuredRoots.first else {
+            notice = "需要唯一的本機 planloop Repo 設定；未呼叫 Cloud declaration。"
+            return nil
+        }
+        do {
+            let target = try Self.materializeRepositoryRoot(alias: "planloop", path: localPath, id: configuredRoot.id)
+            guard Self.configuredRootIdentityMatchesRebindTarget(configuredRoot: configuredRoot, target: target) else {
+                notice = "選取 Repo 的 remote/default branch 與既有 planloop 身分不同；未呼叫 Cloud declaration。"
+                return nil
+            }
+            return target
+        } catch {
+            notice = "重新綁定前的唯讀 Repo 預檢失敗；未呼叫 Cloud declaration：\(error.localizedDescription)"
+            return nil
+        }
+    }
+
+    /// Starts the separately confirmed location rebind. The local root remains
+    /// unchanged until Cloud returns a fresh, exact declaration readback.
+    func explicitlyRebindConfiguredRepositories(expectedPlanloopRoot: RepoRoot) {
+        guard runtimeLaunchMode.allowsRepositoryRebind else {
+            notice = "M2-C identity validation mode forbids Repository Rebind."
+            return
+        }
+        let configuredRoots = configuration.roots.filter { $0.alias == "planloop" }
+        guard configuredRoots.count == 1,
+              let configuredRoot = configuredRoots.first,
+              Self.configuredRootIdentityMatchesRebindTarget(configuredRoot: configuredRoot, target: expectedPlanloopRoot) else {
+            notice = "選取的本機 Repo 無法對應至唯一既有 planloop 身分；未呼叫 Cloud declaration。"
+            return
+        }
+
+        do {
+            let refreshedRoots = try configuration.roots.map { root in
+                let path = root.alias == "planloop" ? expectedPlanloopRoot.path : root.path
+                return try Self.materializeRepositoryRoot(alias: root.alias, path: path, id: root.id)
+            }
+            guard let refreshedTarget = refreshedRoots.first(where: { $0.alias == "planloop" }),
+                  Self.rebindTargetMatches(expected: expectedPlanloopRoot, actual: refreshedTarget) else {
+                notice = "確認期間內 planloop Repo 的路徑、remote 或 default branch 已改變；未呼叫 Cloud declaration。"
+                return
+            }
+
+            var stagedConfiguration = configuration
+            stagedConfiguration.roots = refreshedRoots
+            pendingPlanloopRebindRoot = refreshedTarget
+            pendingPlanloopRebindCloudLocationConfirmed = false
+            pendingPlanloopRebindLocationWasPersisted = false
+            isStartingConfirmedRepositoryRebind = true
+            identityLifecycleService.start(
+                configuration: stagedConfiguration,
+                repositoryOperation: .declareOrRebindConfiguredRepositories
+            )
+            isStartingConfirmedRepositoryRebind = false
+            if identityLifecycleService.snapshot.state == .failed {
+                clearPendingPlanloopRebind()
+                notice = "Repository rebind 未通過 Cloud 預檢；本機路徑保持不變。"
+            } else {
+                notice = "已開始明確的 Repository rebind；Cloud 讀回前不會保存本機路徑。"
+            }
+        } catch {
+            isStartingConfirmedRepositoryRebind = false
+            clearPendingPlanloopRebind()
+            notice = "重新驗證本機 Repository 失敗；未呼叫 Cloud declaration：\(error.localizedDescription)"
+        }
+        refreshProductReadiness()
+    }
+
+    /// Compatibility entry point retained for existing callers. Rebind now
+    /// requires a fresh, user-confirmed target; this overload never mutates
+    /// Cloud or local configuration without that target.
     func explicitlyRebindConfiguredRepositories() {
         guard runtimeLaunchMode.allowsRepositoryRebind else {
             notice = "M2-C identity validation mode forbids Repository Rebind."
             return
         }
-        guard configuration.roots.filter({ $0.alias == "planloop" }).count == 1 else {
-            notice = "需要唯一的本機 planloop Repo 設定；未呼叫 Cloud declaration。"
-            return
+        notice = "請在本機 Repo 清單選取目標並確認 Cloud 位置重新綁定；目前未呼叫 Cloud declaration。"
+    }
+
+    static func rebindTargetMatches(expected: RepoRoot, actual: RepoRoot) -> Bool {
+        guard let expectedPath = BundleRuntimeLocator.canonicalFilesystemPath(expected.path),
+              let actualPath = BundleRuntimeLocator.canonicalFilesystemPath(actual.path) else {
+            return false
+        }
+        return expected.id == actual.id &&
+            expected.alias == "planloop" &&
+            actual.alias == "planloop" &&
+            expectedPath == actualPath &&
+            expected.normalizedRemoteIdentity == actual.normalizedRemoteIdentity &&
+            expected.defaultBranch == actual.defaultBranch
+    }
+
+    static func configuredRootIdentityMatchesRebindTarget(configuredRoot: RepoRoot, target: RepoRoot) -> Bool {
+        configuredRoot.id == target.id &&
+            configuredRoot.alias == "planloop" &&
+            target.alias == "planloop" &&
+            (configuredRoot.normalizedRemoteIdentity == nil || configuredRoot.normalizedRemoteIdentity == target.normalizedRemoteIdentity) &&
+            (configuredRoot.defaultBranch == nil || configuredRoot.defaultBranch == target.defaultBranch)
+    }
+
+    static func rebindAuthorityMatches(
+        expectedPlanloopRoot: RepoRoot,
+        authorityRepositoryId: String?,
+        repositoryBindings: [ManagedMCPRepositoryBinding],
+    ) -> Bool {
+        let planloopBindings = repositoryBindings.filter { $0.root.alias == "planloop" }
+        guard planloopBindings.count == 1,
+              let binding = planloopBindings.first,
+              !binding.repositoryId.isEmpty,
+              authorityRepositoryId == nil || authorityRepositoryId == binding.repositoryId else {
+            return false
+        }
+        return rebindTargetMatches(expected: expectedPlanloopRoot, actual: binding.root)
+    }
+
+    private func persistPendingPlanloopRebindAfterCloudReadback(_ repositoryBinding: ManagedMCPRepositoryBinding) throws {
+        guard let pendingPlanloopRebindRoot else { return }
+        guard configuration.roots.filter({ $0.alias == "planloop" }).count == 1,
+              Self.rebindAuthorityMatches(
+                  expectedPlanloopRoot: pendingPlanloopRebindRoot,
+                  authorityRepositoryId: repositoryBinding.repositoryId,
+                  repositoryBindings: [repositoryBinding],
+              ) else {
+            throw DesktopIdentityLifecycleError.repositoryDeclarationReadbackMismatch
+        }
+
+        pendingPlanloopRebindCloudLocationConfirmed = true
+        var updatedConfiguration = configuration
+        updatedConfiguration.roots = updatedConfiguration.roots.map { root in
+            root.alias == "planloop" ? pendingPlanloopRebindRoot : root
         }
         do {
-            configuration.roots = try configuration.roots.map {
-                try Self.materializeRepositoryRoot(alias: $0.alias, path: $0.path)
-            }
-            identityLifecycleService.start(
-                configuration: configuration,
-                repositoryOperation: .declareOrRebindConfiguredRepositories
-            )
-            notice = "已開始明確的 Repository rebind；Cloud discovery、lease 與 revision preflight 通過後才會更新位置。"
+            try persistConfiguration(updatedConfiguration)
         } catch {
-            notice = "重新驗證本機 Repository 失敗；未呼叫 Cloud declaration：\(error.localizedDescription)"
+            notice = "Cloud Repo 位置讀回已確認，但本機設定保存失敗；Control Session 與 8888 維持關閉。"
+            throw error
         }
-        refreshProductReadiness()
+        configuration = updatedConfiguration
+        pendingPlanloopRebindLocationWasPersisted = true
+        notice = "Cloud Repo 位置讀回已確認並保存；正在建立 Control Session。"
+    }
+
+    private func clearPendingPlanloopRebind() {
+        pendingPlanloopRebindRoot = nil
+        pendingPlanloopRebindCloudLocationConfirmed = false
+        pendingPlanloopRebindLocationWasPersisted = false
+        isStartingConfirmedRepositoryRebind = false
     }
 
     func autoStartIfConfigured() {
@@ -757,6 +900,7 @@ final class DesktopStore: ObservableObject {
     }
 
     func stopEverything() {
+        clearPendingPlanloopRebind()
         clearOwnerCapabilityProductPath(clearPendingBinding: true)
         identityLifecycleService.stop()
         authorityBrokerService.stop()
@@ -875,6 +1019,7 @@ final class DesktopStore: ObservableObject {
     }
 
     func signOutIdentity() {
+        clearPendingPlanloopRebind()
         clearOwnerCapabilityProductPath(clearPendingBinding: true)
         identityLifecycleService.signOut()
         authorityBrokerService.stop()
@@ -3700,13 +3845,17 @@ final class DesktopStore: ObservableObject {
 
     private func saveConfiguration() {
         do {
-            let directory = configurationURL.deletingLastPathComponent()
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            let data = try JSONEncoder().encode(configuration)
-            try data.write(to: configurationURL, options: .atomic)
+            try persistConfiguration(configuration)
         } catch {
             notice = "無法保存本機設定：\(error.localizedDescription)"
         }
+    }
+
+    private func persistConfiguration(_ value: DesktopConfiguration) throws {
+        let directory = configurationURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let data = try JSONEncoder().encode(value)
+        try data.write(to: configurationURL, options: .atomic)
     }
 
     private func applyIdentityAuthority(_ authority: DesktopIdentityAuthority?) {
@@ -3715,7 +3864,36 @@ final class DesktopStore: ObservableObject {
         authorityBrokerService.stop()
         if let authority {
             var updatedConfiguration = configuration
-            if let root = authority.repositoryBindings.first(where: { $0.root.alias == "planloop" })?.root {
+            if let pendingPlanloopRebindRoot {
+                guard configuration.roots.filter({ $0.alias == "planloop" }).count == 1,
+                      Self.rebindAuthorityMatches(
+                          expectedPlanloopRoot: pendingPlanloopRebindRoot,
+                          authorityRepositoryId: authority.repositoryId,
+                          repositoryBindings: authority.repositoryBindings,
+                      ) else {
+                    let cloudConfirmed = pendingPlanloopRebindCloudLocationConfirmed
+                    let locationWasPersisted = pendingPlanloopRebindLocationWasPersisted
+                    clearPendingPlanloopRebind()
+                    managedEndpointIdentity = nil
+                    runtimeService.stop()
+                    tunnelService.stop()
+                    notice = locationWasPersisted
+                        ? "Cloud Repo 位置已讀回並保存，但 active Control Session Repo 綁定不符；8888 與 tunnel 維持關閉。"
+                        : cloudConfirmed
+                            ? "Cloud Repo 位置讀回已確認，但本機設定保存失敗；8888 與 tunnel 維持關閉。"
+                            : "Cloud Rebind authority readback 與確認的本機 planloop Repo 不符；本機設定未變更，受管服務維持關閉。"
+                    refreshProductReadiness()
+                    return
+                }
+                updatedConfiguration.roots = updatedConfiguration.roots.map { root in
+                    root.alias == "planloop" ? pendingPlanloopRebindRoot : root
+                }
+                let reboundPath = URL(fileURLWithPath: pendingPlanloopRebindRoot.path).standardizedFileURL.path
+                pendingRepositorySelections.removeAll {
+                    URL(fileURLWithPath: $0.path).standardizedFileURL.path == reboundPath
+                }
+                clearPendingPlanloopRebind()
+            } else if let root = authority.repositoryBindings.first(where: { $0.root.alias == "planloop" })?.root {
                 if let index = updatedConfiguration.roots.firstIndex(where: { $0.alias == root.alias }) {
                     let previousID = updatedConfiguration.roots[index].id
                     updatedConfiguration.roots[index] = root
@@ -3835,6 +4013,16 @@ final class DesktopStore: ObservableObject {
                 },
             )
         } else {
+            if pendingPlanloopRebindRoot != nil, !isStartingConfirmedRepositoryRebind {
+                let cloudConfirmed = pendingPlanloopRebindCloudLocationConfirmed
+                let locationWasPersisted = pendingPlanloopRebindLocationWasPersisted
+                clearPendingPlanloopRebind()
+                notice = locationWasPersisted
+                    ? "Cloud Repo 位置已讀回並保存，但 Control Session 未建立；8888 與 tunnel 維持關閉。"
+                    : cloudConfirmed
+                        ? "Cloud Repo 位置讀回已確認，但本機設定保存失敗；原本機路徑保留，受管服務維持關閉。"
+                        : "Cloud Rebind 未通過 Cloud 位置讀回；本機設定保持不變，受管服務維持關閉。"
+            }
             googleAccountAuthorizationService.clearRuntimeBinding()
             attemptedAutomaticHandoffGoalID = nil
             configuration.enrolledDeviceId = ""

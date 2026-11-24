@@ -46,7 +46,7 @@ struct MenuBarView: View {
     @ObservedObject private var preferences: DesktopPreferences
     @ObservedObject private var localRepositories: LocalRepositoryCatalog
     private let isIsolatedUIValidation: Bool
-    @State private var selectedTab: DesktopMenuTab = .overview
+    @State private var selectedTab: DesktopMenuTab
 
     init(
         store: DesktopStore,
@@ -56,6 +56,7 @@ struct MenuBarView: View {
         preferences: DesktopPreferences,
         localRepositories: LocalRepositoryCatalog,
         isIsolatedUIValidation: Bool = false,
+        initialTab: DesktopMenuTab = .overview,
     ) {
         self.store = store
         _hudController = ObservedObject(wrappedValue: hudController)
@@ -64,6 +65,7 @@ struct MenuBarView: View {
         _preferences = ObservedObject(wrappedValue: preferences)
         _localRepositories = ObservedObject(wrappedValue: localRepositories)
         self.isIsolatedUIValidation = isIsolatedUIValidation
+        _selectedTab = State(initialValue: initialTab)
     }
 
     var body: some View {
@@ -138,6 +140,8 @@ struct MenuBarView: View {
                 .padding(.leading, 4)
             Spacer()
             Menu {
+                Button(hudController.isHUDVisible ? "隱藏 HUD" : "顯示 HUD", action: hudController.toggleVisibility)
+                    .disabled(!hudController.trackingEnabled)
                 Button("離開 PlanLoop") { NSApp.terminate(nil) }
             } label: {
                 Image(systemName: "ellipsis")

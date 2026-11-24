@@ -560,6 +560,10 @@ final class DesktopIdentityLifecycleService: ObservableObject {
     }
 
     var onAuthorityChanged: ((DesktopIdentityAuthority?) -> Void)?
+    /// Fires after an explicit repository location declaration has been
+    /// validated against a fresh Cloud discovery projection, before the
+    /// lifecycle attempts to create the next Control Session.
+    var onRepositoryRebindReadback: ((ManagedMCPRepositoryBinding) throws -> Void)?
     /// Notifies the Desktop product owner when a validated memory-only grant
     /// becomes available. The credential and capability token stay in this
     /// lifecycle service; consumers may only retry their existing startup seam.
@@ -3733,7 +3737,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             do {
                 let identity = try await mutationCloud.fetchProductionRuntimeBuildIdentity(accessToken: accessToken)
                 guard identity.service == "planloop-cloud",
-                      identity.commitSha == "89fe69ca5db0fb6d03cebfbe1546f51ca9cbb4b0",
+                      identity.commitSha == "c74ec4795ef5ff9c2b777fe4204574093473f801",
                       identity.branch == "main",
                       identity.buildIdentityStatus == "PROVEN" else {
                     throw DesktopIdentityLifecycleError.productionRuntimeIdentityUnverified
@@ -3941,6 +3945,15 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                 "repositoryAuthority.rebound",
                 detail: "alias=planloop; registryRevision=\(declaration.registryRevision); locationRevision=\(declaration.locationRevision)",
             )
+            try onRepositoryRebindReadback?(ManagedMCPRepositoryBinding(
+                root: rebind.root,
+                repositoryId: readback.logicalRepositoryId,
+                deviceRepositoryLocationId: readback.location.deviceRepositoryLocationId,
+                deviceRepositoryObservedAt: readback.location.deviceRepositoryObservedAt,
+                canonicalRepoPathHash: readback.location.canonicalRepoPathHash,
+                locationRevision: readback.location.locationRevision,
+                registryRevision: discovery.projection.registryRevision,
+            ))
         }
 
         var bindings: [ManagedMCPRepositoryBinding] = []

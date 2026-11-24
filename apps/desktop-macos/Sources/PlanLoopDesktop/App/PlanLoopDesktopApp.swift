@@ -46,9 +46,26 @@ struct PlanLoopDesktopApp: App {
         } catch {
             fatalError("The requested local UI validation profile is not safe.")
         }
-        isIsolatedUIValidation = profile != nil
+        let isIsolatedUIValidation = profile != nil
+        self.isIsolatedUIValidation = isIsolatedUIValidation
+        let isValidationOnlyBundle = Bundle.main.url(
+                forResource: DesktopUIValidationProfile.validationOnlyMarker,
+                withExtension: "marker",
+            ) != nil
+        let allowsIsolatedComposerActions = DesktopUIValidationProfile.allowsComposerActions(
+            profile: profile,
+            isValidationOnlyBundle: isValidationOnlyBundle,
+            mode: runtimeLaunchMode,
+            arguments: ProcessInfo.processInfo.arguments,
+        )
         let preferences: any DesktopPreferenceStorage = profile == nil
             ? UserDefaults.standard : VolatileDesktopPreferences()
+        if profile != nil {
+            PlanLoopHUDValidationThemePreview.seed(
+                environment: ProcessInfo.processInfo.environment,
+                storage: preferences,
+            )
+        }
         let loginItemManager: (any DesktopLoginItemManaging)? = profile == nil ? nil : IsolatedDesktopLoginItemManager()
         let notificationCenter: (any DesktopNotificationCenterManaging)? = profile == nil ? nil : IsolatedDesktopNotificationCenter()
         let desktopPreferences = DesktopPreferences(
@@ -98,23 +115,42 @@ struct PlanLoopDesktopApp: App {
             accountQuotaSource: quotaSource,
         )
         _usageProjection = StateObject(wrappedValue: usageProjection)
+        var makeDetailsView: (DesktopMenuTab) -> AnyView = { _ in AnyView(EmptyView()) }
+        let detailsWindow = PlanLoopHUDDesktopDetailsWindow(makeRootView: { tab in makeDetailsView(tab) })
         let hudController = PlanLoopFloatingHUDController(
-            store: store,
             usageProjection: usageProjection,
             quotaSource: quotaSource,
-            allowsComposerActions: profile == nil,
+            desktopPreferences: desktopPreferences,
+            allowsComposerActions: profile == nil || allowsIsolatedComposerActions,
             defaults: preferences,
+            localLedgerURL: profile?.file("token-usage-ledger.json") ?? PlanLoopHUDLedgerTotal.productionURL(),
+            openDesktopDetails: { tab in detailsWindow.show(tab: tab) },
         )
         _hudController = StateObject(wrappedValue: hudController)
-        switch desktopPreferences.appearance {
-        case .system: hudController.setAppearance(nil)
-        case .dark: hudController.setAppearance(NSAppearance(named: .darkAqua))
-        case .light: hudController.setAppearance(NSAppearance(named: .aqua))
+        makeDetailsView = { [weak hudController, isIsolatedUIValidation] tab in
+            guard let hudController else { return AnyView(EmptyView()) }
+            return AnyView(MenuBarView(
+                store: store,
+                hudController: hudController,
+                usageProjection: usageProjection,
+                quotaSource: quotaSource,
+                preferences: desktopPreferences,
+                localRepositories: localRepositories,
+                isIsolatedUIValidation: isIsolatedUIValidation,
+                initialTab: tab,
+            ))
         }
         let sessionNotifications = DesktopSessionNotifications(preferences: desktopPreferences)
+        let showValidationHUD = profile != nil && ProcessInfo.processInfo.arguments.contains("--show-validation-hud")
 
         appDelegate.onDidFinishLaunching = {
+            switch desktopPreferences.appearance {
+            case .system: hudController.setAppearance(NSApp.effectiveAppearance)
+            case .dark: hudController.setAppearance(NSAppearance(named: .darkAqua))
+            case .light: hudController.setAppearance(NSAppearance(named: .aqua))
+            }
             hudController.start()
+            if showValidationHUD { hudController.showHUDManually() }
             sessionNotifications.startObserving(usageProjection)
             store.autoStartIfConfigured()
         }
@@ -153,10 +189,10 @@ struct PlanLoopDesktopLauncher {
         do {
             _ = try DesktopUIValidationProfile.validateLaunch(
                 bundleURL: Bundle.main.bundleURL,
-                isValidationOnlyBundle: Bundle.main.url(
-                    forResource: DesktopUIValidationProfile.validationOnlyMarker,
-                    withExtension: "marker",
-                ) != nil,
+            isValidationOnlyBundle: Bundle.main.url(
+                forResource: DesktopUIValidationProfile.validationOnlyMarker,
+                withExtension: "marker",
+            ) != nil,
                 environment: ProcessInfo.processInfo.environment,
                 mode: DesktopRuntimeLaunchMode.from(arguments: ProcessInfo.processInfo.arguments),
             )

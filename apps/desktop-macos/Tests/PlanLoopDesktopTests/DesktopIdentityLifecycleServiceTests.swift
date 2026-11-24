@@ -3280,6 +3280,11 @@ struct DesktopIdentityLifecycleServiceTests {
             managedRuntimeStore: MockManagedRuntimeStore(),
             heartbeatIntervalNanoseconds: 1_000_000,
         )
+        var confirmedRepositoryReadback: ManagedMCPRepositoryBinding?
+        service.onRepositoryRebindReadback = { binding in
+            #expect(cloud.createdSessionCount == 0)
+            confirmedRepositoryReadback = binding
+        }
 
         service.start(
             configuration: Self.configuration(roots: [RepoRoot(
@@ -3302,8 +3307,121 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(cloud.productionRuntimeBuildIdentityAccessToken == "access-token")
         #expect(cloud.discoveryCount == 2)
         #expect(cloud.declarationCallCountAtSessionCreation == 1)
+        #expect(confirmedRepositoryReadback?.repositoryId == "repository-1")
+        #expect(confirmedRepositoryReadback?.canonicalRepoPathHash == repositoryPathHash(root))
+        #expect(confirmedRepositoryReadback?.locationRevision == 5)
+        #expect(confirmedRepositoryReadback?.registryRevision == 8)
         #expect(service.currentAuthority?.repositoryBindings.first?.locationRevision == 5)
         #expect(service.currentAuthority?.repositoryBindings.first?.registryRevision == 8)
+        service.stop()
+    }
+
+    @Test
+    func confirmedRepositoryLocationReadbackPrecedesRejectedControlSession() async throws {
+        let root = try temporaryRepositoryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cloud = MockLifecycleCloud()
+        cloud.repositoryRegistryRevision = 7
+        cloud.repositoryDiscoveryEntries = [MockLifecycleCloud.discoveryEntry(
+            repositoryId: "repository-1",
+            alias: "planloop",
+            remote: "https://github.com/example/planloop",
+            pathHash: String(repeating: "a", count: 64),
+            locationRevision: 4,
+        )]
+        cloud.controlSessionError = CloudDeviceClientError.rejectedWithCode(503, "CONTROL_SESSION_REJECTED")
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: BoundMemoryOAuthTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            managedRuntimeStore: MockManagedRuntimeStore(),
+        )
+        var confirmedRepositoryLocation: ManagedMCPRepositoryBinding?
+        service.onRepositoryRebindReadback = { binding in
+            #expect(cloud.createdSessionCount == 0)
+            confirmedRepositoryLocation = binding
+        }
+
+        service.start(
+            configuration: Self.configuration(roots: [RepoRoot(
+                alias: "planloop",
+                path: root.path,
+                normalizedRemoteIdentity: "https://github.com/example/planloop",
+                defaultBranch: "main",
+            )]),
+            repositoryOperation: .declareOrRebindConfiguredRepositories,
+        )
+        try await waitUntil { service.snapshot.state == .failed }
+
+        #expect(confirmedRepositoryLocation?.canonicalRepoPathHash == repositoryPathHash(root))
+        #expect(confirmedRepositoryLocation?.locationRevision == 5)
+        #expect(cloud.createdSessionCount == 1)
+        #expect(service.currentAuthority == nil)
+        try await waitUntil { cloud.leaseReleaseCount == 1 }
+        service.stop()
+    }
+
+    @Test
+    func desktopStorePersistsReboundPathAfterCloudReadbackBeforeRejectedControlSession() async throws {
+        let oldRepository = try temporaryRepositoryDirectory()
+        let targetRepository = try temporaryRepositoryDirectory()
+        defer {
+            try? FileManager.default.removeItem(at: oldRepository)
+            try? FileManager.default.removeItem(at: targetRepository)
+        }
+        let remote = "https://github.com/example/planloop"
+        try initializeRebindRepository(at: oldRepository, remote: remote)
+        try initializeRebindRepository(at: targetRepository, remote: remote)
+
+        let stableRootID = UUID()
+        let staleRoot = try DesktopStore.materializeRepositoryRoot(
+            alias: "planloop",
+            path: oldRepository.path,
+            id: stableRootID,
+        )
+        try FileManager.default.removeItem(at: oldRepository)
+        let configurationURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopDesktopRebindLifecycle-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: configurationURL) }
+        try JSONEncoder().encode(Self.configuration(roots: [staleRoot])).write(to: configurationURL)
+
+        let cloud = MockLifecycleCloud()
+        cloud.repositoryRegistryRevision = 7
+        cloud.repositoryDiscoveryEntries = [MockLifecycleCloud.discoveryEntry(
+            repositoryId: "repository-1",
+            alias: "planloop",
+            remote: remote,
+            pathHash: String(repeating: "a", count: 64),
+            locationRevision: 4,
+        )]
+        cloud.controlSessionError = CloudDeviceClientError.rejectedWithCode(503, "CONTROL_SESSION_REJECTED")
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: BoundMemoryOAuthTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            managedRuntimeStore: MockManagedRuntimeStore(),
+        )
+        let store = DesktopStore(
+            identityLifecycleService: service,
+            configurationURL: configurationURL,
+        )
+        let target = try #require(store.prepareRepositoryRebindConfirmationTarget(at: targetRepository.path))
+        store.explicitlyRebindConfiguredRepositories(expectedPlanloopRoot: target)
+        try await waitUntil { service.snapshot.state == .failed }
+
+        let persisted = try JSONDecoder().decode(DesktopConfiguration.self, from: Data(contentsOf: configurationURL))
+        let expectedPath = try #require(BundleRuntimeLocator.canonicalFilesystemPath(targetRepository.path))
+        #expect(target.id == stableRootID)
+        #expect(store.configuration.roots.first?.path == expectedPath)
+        #expect(persisted.roots.first?.path == expectedPath)
+        #expect(persisted.roots.first?.normalizedRemoteIdentity == staleRoot.normalizedRemoteIdentity)
+        #expect(store.notice.contains("Cloud Repo 位置已讀回並保存"))
+        #expect(cloud.declarationCalls.count == 1)
+        #expect(cloud.createdSessionCount == 1)
+        #expect(service.currentAuthority == nil)
+        #expect(store.runtimeService.snapshot.state != .running)
         service.stop()
     }
 
@@ -3357,19 +3475,19 @@ struct DesktopIdentityLifecycleServiceTests {
             ),
             CloudRuntimeBuildIdentityReadback(
                 service: "planloop-cloud",
-                commitSha: "89fe69ca5db0fb6d03cebfbe1546f51ca9cbb4b0",
+                commitSha: "c74ec4795ef5ff9c2b777fe4204574093473f801",
                 branch: "release",
                 buildIdentityStatus: "PROVEN",
             ),
             CloudRuntimeBuildIdentityReadback(
                 service: "planloop-cloud",
-                commitSha: "89fe69ca5db0fb6d03cebfbe1546f51ca9cbb4b0",
+                commitSha: "c74ec4795ef5ff9c2b777fe4204574093473f801",
                 branch: "main",
                 buildIdentityStatus: "UNPROVEN",
             ),
             CloudRuntimeBuildIdentityReadback(
                 service: "unexpected-cloud",
-                commitSha: "89fe69ca5db0fb6d03cebfbe1546f51ca9cbb4b0",
+                commitSha: "c74ec4795ef5ff9c2b777fe4204574093473f801",
                 branch: "main",
                 buildIdentityStatus: "PROVEN",
             ),
@@ -5215,6 +5333,18 @@ struct DesktopIdentityLifecycleServiceTests {
         return url
     }
 
+    private func initializeRebindRepository(at repository: URL, remote: String) throws {
+        _ = try runGitFixture(["-C", repository.path, "init", "-b", "main"])
+        _ = try runGitFixture(["-C", repository.path, "config", "user.email", "codex@example.invalid"])
+        _ = try runGitFixture(["-C", repository.path, "config", "user.name", "Codex Test"])
+        _ = try runGitFixture(["-C", repository.path, "remote", "add", "origin", remote])
+        try Data("fixture\n".utf8).write(to: repository.appendingPathComponent("README.md"))
+        _ = try runGitFixture(["-C", repository.path, "add", "README.md"])
+        _ = try runGitFixture(["-C", repository.path, "commit", "-m", "initial"])
+        _ = try runGitFixture(["-C", repository.path, "update-ref", "refs/remotes/origin/main", "HEAD"])
+        _ = try runGitFixture(["-C", repository.path, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"])
+    }
+
     private func repositoryPathHash(_ url: URL) -> String {
         guard let canonicalPath = BundleRuntimeLocator.canonicalFilesystemPath(url.path) else {
             Issue.record("Could not resolve the test repository path")
@@ -5304,7 +5434,7 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
     var productionRuntimeBuildIdentityError: Error?
     var productionRuntimeBuildIdentity: CloudRuntimeBuildIdentityReadback? = CloudRuntimeBuildIdentityReadback(
         service: "planloop-cloud",
-        commitSha: "89fe69ca5db0fb6d03cebfbe1546f51ca9cbb4b0",
+        commitSha: "c74ec4795ef5ff9c2b777fe4204574093473f801",
         branch: "main",
         buildIdentityStatus: "PROVEN",
     )

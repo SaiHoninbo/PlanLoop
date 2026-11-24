@@ -66,11 +66,13 @@ struct LegacyDesktopRemovalTests {
             .deletingLastPathComponent()
         let controllerURL = packageRoot.appendingPathComponent("Sources/PlanLoopDesktop/Services/PlanLoopFloatingHUDController.swift")
         let controller = try String(contentsOf: controllerURL, encoding: .utf8)
+        let viewURL = packageRoot.appendingPathComponent("Sources/PlanLoopDesktop/Views/PlanLoopFloatingHUDView.swift")
+        let view = try String(contentsOf: viewURL, encoding: .utf8)
 
         #expect(DesktopMenuTab.allCases.map(\.title) == ["概覽", "儲存庫", "帳號", "設定"])
         #expect(controller.contains("isFloatingPanel = true"))
-        #expect(controller.contains("hud.execution"))
-        #expect(controller.contains(".contextMenu"))
+        #expect(view.contains("hud.execution"))
+        #expect(view.contains(".contextMenu"))
         #expect(!controller.contains("chatGPTReadbackHistory"))
     }
 }

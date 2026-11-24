@@ -4,6 +4,48 @@ import Testing
 
 @Suite
 struct DesktopUIValidationProfileTests {
+    @Test
+    func composerActionsRequireExplicitIsolatedNoWriterOptIn() throws {
+        let directory = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+            .appendingPathComponent("planloop-ui-actions-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: directory,
+            withIntermediateDirectories: false,
+            attributes: [.posixPermissions: 0o700],
+        )
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let resolved = try DesktopUIValidationProfile.resolve(
+            environment: [DesktopUIValidationProfile.environmentKey: directory.path],
+            mode: .m2cIdentityValidationNoWriter,
+        )
+        let profile = try #require(resolved)
+        #expect(!DesktopUIValidationProfile.allowsComposerActions(
+            profile: nil, isValidationOnlyBundle: true,
+            mode: .m2cIdentityValidationNoWriter,
+            arguments: [DesktopUIValidationProfile.allowComposerActionsArgument],
+        ))
+        #expect(!DesktopUIValidationProfile.allowsComposerActions(
+            profile: profile, isValidationOnlyBundle: false,
+            mode: .m2cIdentityValidationNoWriter,
+            arguments: [DesktopUIValidationProfile.allowComposerActionsArgument],
+        ))
+        #expect(!DesktopUIValidationProfile.allowsComposerActions(
+            profile: profile, isValidationOnlyBundle: true,
+            mode: .standard,
+            arguments: [DesktopUIValidationProfile.allowComposerActionsArgument],
+        ))
+        #expect(!DesktopUIValidationProfile.allowsComposerActions(
+            profile: profile, isValidationOnlyBundle: true,
+            mode: .m2cIdentityValidationNoWriter,
+            arguments: [],
+        ))
+        #expect(DesktopUIValidationProfile.allowsComposerActions(
+            profile: profile, isValidationOnlyBundle: true,
+            mode: .m2cIdentityValidationNoWriter,
+            arguments: [DesktopUIValidationProfile.allowComposerActionsArgument],
+        ))
+    }
+
     @MainActor
     @Test
     func isolatedPreferencesCannotRegisterLoginItemsOrRequestNotifications() async {
