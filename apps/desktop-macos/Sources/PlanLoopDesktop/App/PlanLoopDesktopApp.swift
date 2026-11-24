@@ -140,15 +140,15 @@ struct PlanLoopDesktopApp: App {
                 initialTab: tab,
             ))
         }
-        switch desktopPreferences.appearance {
-        case .system: hudController.setAppearance(nil)
-        case .dark: hudController.setAppearance(NSAppearance(named: .darkAqua))
-        case .light: hudController.setAppearance(NSAppearance(named: .aqua))
-        }
         let sessionNotifications = DesktopSessionNotifications(preferences: desktopPreferences)
         let showValidationHUD = profile != nil && ProcessInfo.processInfo.arguments.contains("--show-validation-hud")
 
         appDelegate.onDidFinishLaunching = {
+            switch desktopPreferences.appearance {
+            case .system: hudController.setAppearance(NSApp.effectiveAppearance)
+            case .dark: hudController.setAppearance(NSAppearance(named: .darkAqua))
+            case .light: hudController.setAppearance(NSAppearance(named: .aqua))
+            }
             hudController.start()
             if showValidationHUD { hudController.showHUDManually() }
             sessionNotifications.startObserving(usageProjection)

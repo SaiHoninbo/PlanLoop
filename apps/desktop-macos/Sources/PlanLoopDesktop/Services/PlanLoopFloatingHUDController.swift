@@ -221,10 +221,18 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
     }
 
     func setAppearance(_ appearance: NSAppearance?) {
-        desktopAppearance = appearance ?? NSApp.effectiveAppearance
+        desktopAppearance = Self.resolveAppearance(
+            explicit: appearance,
+            system: NSApp?.effectiveAppearance,
+        )
         guard followsDesktopTheme else { return }
-        let dark = desktopAppearance?.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        guard let desktopAppearance else { return }
+        let dark = desktopAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         updateTheme(dark ? .neonPurple : .lightSky)
+    }
+
+    static func resolveAppearance(explicit: NSAppearance?, system: NSAppearance?) -> NSAppearance? {
+        explicit ?? system
     }
 
     func setTheme(_ theme: PlanLoopHUDTheme) {
