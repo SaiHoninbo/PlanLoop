@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -48,6 +48,28 @@ function provenRailwayArtifact(overrides: Record<string, unknown> = {}) {
 }
 
 describe("runtime build identity artifact", () => {
+  it("passes Railway source and production deployment identity into the Cloud image build", async () => {
+    const dockerfile = await readFile(new URL("../Dockerfile", import.meta.url), "utf8");
+    const buildIdentityWriter = dockerfile.indexOf("node /workspace/apps/cloud/dist/writeRuntimeBuildIdentity.js");
+    expect(buildIdentityWriter).toBeGreaterThan(0);
+
+    for (const variable of [
+      "RAILWAY_GIT_COMMIT_SHA",
+      "RAILWAY_GIT_BRANCH",
+      "RAILWAY_GIT_REPO_OWNER",
+      "RAILWAY_GIT_REPO_NAME",
+      "RAILWAY_PROJECT_ID",
+      "RAILWAY_ENVIRONMENT_ID",
+      "RAILWAY_ENVIRONMENT_NAME",
+      "RAILWAY_SERVICE_ID",
+    ]) {
+      const declaration = `ARG ${variable}`;
+      const declarationOffset = dockerfile.indexOf(declaration);
+      expect(declarationOffset, `${declaration} must be declared in the Cloud Dockerfile`).toBeGreaterThanOrEqual(0);
+      expect(declarationOffset, `${declaration} must precede the build identity writer`).toBeLessThan(buildIdentityWriter);
+    }
+  });
+
   it("projects the Zeabur build commit and branch into a proven artifact", () => {
     expect(runtimeBuildIdentityFromBuildEnvironment({
       ZEABUR_GIT_COMMIT_SHA: commitSha,
