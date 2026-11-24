@@ -958,6 +958,9 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         service: "planloop-cloud",
         commitSha: buildIdentity.commitSha,
         branch: buildIdentity.branch,
+        sourceRepository: buildIdentity.sourceRepository,
+        deployment: buildIdentity.deployment,
+        rebindCompatibilityContract: buildIdentity.rebindCompatibilityContract,
         buildIdentityStatus: buildIdentity.status,
       });
     } catch (error) {

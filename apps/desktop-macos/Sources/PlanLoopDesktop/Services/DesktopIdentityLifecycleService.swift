@@ -3737,12 +3737,16 @@ final class DesktopIdentityLifecycleService: ObservableObject {
             do {
                 let identity = try await mutationCloud.fetchProductionRuntimeBuildIdentity(accessToken: accessToken)
                 guard identity.service == "planloop-cloud",
-                      identity.commitSha == "c74ec4795ef5ff9c2b777fe4204574093473f801",
+                      identity.commitSha.range(of: "^[a-f0-9]{40}$", options: .regularExpression) != nil,
+                      identity.commitSha != String(repeating: "0", count: 40),
                       identity.branch == "main",
+                      identity.sourceRepository == CloudRuntimeBuildIdentityReadback.expectedRepository,
+                      identity.deployment == CloudRuntimeDeploymentIdentity.expectedProduction,
+                      identity.rebindCompatibilityContract == CloudRuntimeBuildIdentityReadback.supportedRebindCompatibilityContract,
                       identity.buildIdentityStatus == "PROVEN" else {
                     throw DesktopIdentityLifecycleError.productionRuntimeIdentityUnverified
                 }
-                trace("repositoryAuthority.productionIdentity.proven", detail: "branch=main; commitMatch=true")
+                trace("repositoryAuthority.productionIdentity.proven", detail: "source=official-main; rebindCompatibility=\(identity.rebindCompatibilityContract)")
             } catch {
                 trace(
                     "repositoryAuthority.productionIdentity.unverified",

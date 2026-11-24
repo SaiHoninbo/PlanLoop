@@ -92,10 +92,18 @@ describe("native human auth HTTP seam", () => {
     let workspaceRole = "workspace_owner";
     const runtimeBuildIdentity: Record<string, unknown> = {
       schema: "planloop.runtime-build-identity",
-      version: 1,
+      version: 2,
       status: "PROVEN",
       commitSha: "e90ca3d320ba25e851a30f370f54d99f7cb803b3",
       branch: "main",
+      sourceRepository: "saihoninbo/planloop",
+      deployment: {
+        projectId: "629cd4fa-9a36-4979-b19b-fa90e9c1b488",
+        environmentId: "5a6f30b7-0326-44f4-95e0-a4cc9602bc5b",
+        environmentName: "production",
+        serviceId: "beaa1268-13a6-429c-a988-b2e577ab7180",
+      },
+      rebindCompatibilityContract: "planloop.repository-rebind/v1",
     };
     const credentials = new InMemoryPasswordCredentialLifecycleStore();
     native.passwordAuth = { config: { enabled: true }, store: credentials };
@@ -166,6 +174,14 @@ describe("native human auth HTTP seam", () => {
         service: "planloop-cloud",
         commitSha: "e90ca3d320ba25e851a30f370f54d99f7cb803b3",
         branch: "main",
+        sourceRepository: "saihoninbo/planloop",
+        deployment: {
+          projectId: "629cd4fa-9a36-4979-b19b-fa90e9c1b488",
+          environmentId: "5a6f30b7-0326-44f4-95e0-a4cc9602bc5b",
+          environmentName: "production",
+          serviceId: "beaa1268-13a6-429c-a988-b2e577ab7180",
+        },
+        rebindCompatibilityContract: "planloop.repository-rebind/v1",
         buildIdentityStatus: "PROVEN",
       });
 
@@ -183,7 +199,15 @@ describe("native human auth HTTP seam", () => {
       runtimeBuildIdentity.commitSha = "forged";
       const malformedIdentityReadback = await app.inject({ method: "GET", url: "/v1/admin/runtime/readback", headers: { authorization: `Bearer ${token.json().access_token}` } });
       expect(malformedIdentityReadback.statusCode).toBe(200);
-      expect(malformedIdentityReadback.json()).toEqual({ service: "planloop-cloud", commitSha: null, branch: null, buildIdentityStatus: "UNPROVEN" });
+      expect(malformedIdentityReadback.json()).toEqual({
+        service: "planloop-cloud",
+        commitSha: null,
+        branch: null,
+        sourceRepository: null,
+        deployment: null,
+        rebindCompatibilityContract: "planloop.repository-rebind/v1",
+        buildIdentityStatus: "UNPROVEN",
+      });
 
       workspaceRole = "workspace_member";
       const nonAdminReadback = await app.inject({ method: "GET", url: "/v1/admin/runtime/readback", headers: { authorization: `Bearer ${token.json().access_token}` } });
