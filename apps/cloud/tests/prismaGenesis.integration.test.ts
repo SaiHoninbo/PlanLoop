@@ -4,6 +4,8 @@ import type { PrismaClient } from "@prisma/client";
 import { canonicalProviderGoalBindingAttestationRequestBytes, digestProviderGoalReadback, PROVIDER_GOAL_BINDING_ATTESTATION_PATH, type ProviderGoalBindingAttestationRequest } from "@planloop/shared-contracts";
 import { admitGenesis } from "../src/genesisService.js";
 import { attestProviderGoalBinding } from "../src/providerGoalBindingAttestationService.js";
+import { recordDeviceRepositoryLocationRevision } from "../src/deviceRepositoryLocationRevisionPersistence.js";
+import { upsertRepositoryRegistry } from "../src/repositoryRegistryPersistence.js";
 import { bindGoalRepository, createGoalVersion, transitionGoalVersion } from "../src/goalBindingService.js";
 import { createPrismaFixture } from "./helpers/prismaFixtures.js";
 import { freshPrismaTestDatabase } from "./helpers/freshPrismaTestDatabase.js";
@@ -28,7 +30,8 @@ async function setup() {
   const locationObservedAt = new Date(Date.now() - 1_000);
   const locationId = randomUUID();
   const locationDigest = sha256("genesis-path");
-  await client.deviceRepositoryLocation.create({ data: { id: locationId, organizationId: fixture.organizationId, workspaceId: fixture.workspaceId, membershipId: fixture.membershipId, deviceId, repositoryId, canonicalRepoPathHash: locationDigest, observedAt: locationObservedAt } });
+  const location = await client.deviceRepositoryLocation.create({ data: { id: locationId, organizationId: fixture.organizationId, workspaceId: fixture.workspaceId, membershipId: fixture.membershipId, deviceId, repositoryId, canonicalRepoPathHash: locationDigest, observedAt: locationObservedAt } });
+  await recordDeviceRepositoryLocationRevision(client, location);
   await client.controlSession.create({ data: { id: sessionId, organizationId: fixture.organizationId, workspaceId: fixture.workspaceId, deviceId, membershipId: fixture.membershipId, activeGoalRef: providerGoalId, authorityRevision: 1, status: "ACTIVE" } });
   await client.goal.create({ data: { id: goalId, organizationId: fixture.organizationId, workspaceId: fixture.workspaceId, codexGoalId: providerGoalId, status: "ACTIVE", createdByUserId: fixture.userId } });
   const version = await createGoalVersion(client, { goalId, workspaceId: fixture.workspaceId, actorUserId: fixture.userId, version: 1, contractSchemaVersion: 1, contractPayload: { objective: "genesis", acceptanceCriteria: [{ criterionId: "one", description: "one", required: true, verification: { verifierId: "v", verifierVersion: "1", verifierPolicyVersion: "1", typedParameters: {}, expectedResult: {}, freeFormCommand: false } }], constraints: [], nonGoals: [], stopConditions: [], verificationPolicy: {} } });
@@ -83,6 +86,68 @@ describe.skipIf(!databaseUrl)("Prisma Genesis admission durability", () => {
     await expect((prisma! as any).genesisAuditEvent.count({ where: { genesisId: first.genesisId } })).resolves.toBe(1);
     await expect(prisma!.$executeRaw`UPDATE "GenesisAuditEvent" SET "action" = 'GENESIS_ADMITTED' WHERE "genesisId" = ${first.genesisId}::uuid`).rejects.toThrow(/immutable/);
     await expect(prisma!.$executeRaw`DELETE FROM "GenesisAuditEvent" WHERE "genesisId" = ${first.genesisId}::uuid`).rejects.toThrow(/immutable/);
+  });
+
+  it("rebinds the current location while retaining the exact Genesis and attestation snapshots", async () => {
+    const state = await setup();
+    const genesis = await admitGenesis(prisma!, state.fixture.userId, state.request);
+    const workspace = await prisma!.workspace.findUnique({ where: { id: state.fixture.workspaceId }, select: { registryRevision: true } });
+    expect(workspace).not.toBeNull();
+
+    const reboundPathHash = sha256("genesis-rebound-path");
+    const rebound = await upsertRepositoryRegistry(prisma!, {
+      organizationId: state.fixture.organizationId,
+      workspaceId: state.fixture.workspaceId,
+      membershipId: state.fixture.membershipId,
+      deviceId: state.deviceId,
+      repositoryId: state.repositoryId,
+      canonicalAlias: "genesis-repository",
+      canonicalRepoPathHash: reboundPathHash,
+      canonicalRemoteIdentity: "https://example.test/genesis",
+      defaultBranch: "main",
+      expectedRegistryRevision: workspace!.registryRevision,
+      expectedLocationRevision: state.request.deviceRepositoryLocationRevision,
+      actorUserId: state.fixture.userId,
+    });
+
+    const currentLocation = await prisma!.deviceRepositoryLocation.findUnique({
+      where: { deviceId_repositoryId: { deviceId: state.deviceId, repositoryId: state.repositoryId } },
+    });
+    const revisions = await prisma!.deviceRepositoryLocationRevision.findMany({
+      where: { deviceRepositoryLocationId: state.request.deviceRepositoryLocationId },
+      orderBy: { locationRevision: "asc" },
+    });
+    const historicalGenesis = await prisma!.genesisBootstrap.findUnique({ where: { id: genesis.genesisId } });
+    const historicalAttestation = await prisma!.providerGoalBindingAttestation.findUnique({
+      where: { id: state.request.providerAttestationId },
+      include: { deviceRepositoryLocation: true },
+    });
+
+    expect(rebound.locationRevision).toBe(state.request.deviceRepositoryLocationRevision + 1);
+    expect(currentLocation).toMatchObject({ locationRevision: rebound.locationRevision, canonicalRepoPathHash: reboundPathHash });
+    expect(revisions).toHaveLength(2);
+    expect(revisions[0]).toMatchObject({
+      locationRevision: state.request.deviceRepositoryLocationRevision,
+      canonicalRepoPathHash: state.request.deviceRepositoryPathDigest,
+    });
+    expect(revisions[1]).toMatchObject({ locationRevision: rebound.locationRevision, canonicalRepoPathHash: reboundPathHash });
+    expect(historicalGenesis).toMatchObject({
+      deviceRepositoryLocationRevision: state.request.deviceRepositoryLocationRevision,
+      deviceRepositoryPathDigest: state.request.deviceRepositoryPathDigest,
+    });
+    expect(historicalAttestation?.deviceRepositoryLocation).toMatchObject({
+      locationRevision: state.request.deviceRepositoryLocationRevision,
+      canonicalRepoPathHash: state.request.deviceRepositoryPathDigest,
+    });
+    await expect(prisma!.deviceRepositoryLocationRevision.update({
+      where: {
+        deviceRepositoryLocationId_locationRevision: {
+          deviceRepositoryLocationId: state.request.deviceRepositoryLocationId,
+          locationRevision: state.request.deviceRepositoryLocationRevision,
+        },
+      },
+      data: { canonicalRepoPathHash: sha256("tampered-genesis-path") },
+    })).rejects.toThrow();
   });
 
   it("serializes concurrent admission into one winner", async () => {

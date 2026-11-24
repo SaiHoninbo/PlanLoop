@@ -71,6 +71,11 @@ describe.skipIf(!databaseUrl)("V4 device-declaration-scoped registry readback", 
         canonicalAlias: input.canonicalAlias, synonyms: ["project"], defaultBranch: "main",
         canonicalRepoPathHash: refresh.canonicalRepoPathHash, locationRevision: 2,
       })]);
+      const locationHistory = await prisma.deviceRepositoryLocationRevision.findMany({
+        where: { deviceRepositoryLocationId: initial.deviceRepositoryLocationId },
+        orderBy: { locationRevision: "asc" },
+      });
+      expect(locationHistory.map(row => row.locationRevision)).toEqual([1, 2]);
     } finally { await cleanupPrismaFixture(prisma, fixture); }
   });
 
@@ -83,7 +88,12 @@ describe.skipIf(!databaseUrl)("V4 device-declaration-scoped registry readback", 
       await prisma.device.create({ data: { id: deviceId, organizationId: fixture.organizationId, workspaceId: fixture.workspaceId, publicKeyPem: "v4-r2-registry-device", publicKeyHash: digest(deviceId), membershipId: fixture.membershipId, status: "ACTIVE", desktopLeaseExpiresAt: new Date(Date.now() + 60_000) } });
       await prisma.logicalRepository.create({ data: { id: repositoryId, organizationId: fixture.organizationId, workspaceId: fixture.workspaceId, logicalKey: "v4-r2-registry", displayName: "V4 Registry", normalizedRemoteIdentity: "https://example.com/v4-registry", defaultBranch: "main", status: "ACTIVE" } });
       await prisma.membershipRepositoryAssignment.create({ data: { id: randomUUID(), organizationId: fixture.organizationId, workspaceId: fixture.workspaceId, membershipId: fixture.membershipId, repositoryId } });
-      await upsertRepositoryRegistry(prisma, { organizationId: fixture.organizationId, workspaceId: fixture.workspaceId, membershipId: fixture.membershipId, deviceId, repositoryId, canonicalAlias: "v4-registry", synonyms: ["v4r"], canonicalRepoPathHash: digest("/v4-registry"), canonicalRemoteIdentity: "https://example.com/v4-registry", defaultBranch: "main", expectedRegistryRevision: 1, actorUserId: fixture.userId });
+      const initial = await upsertRepositoryRegistry(prisma, { organizationId: fixture.organizationId, workspaceId: fixture.workspaceId, membershipId: fixture.membershipId, deviceId, repositoryId, canonicalAlias: "v4-registry", synonyms: ["v4r"], canonicalRepoPathHash: digest("/v4-registry"), canonicalRemoteIdentity: "https://example.com/v4-registry", defaultBranch: "main", expectedRegistryRevision: 1, actorUserId: fixture.userId });
+      const rebound = await upsertRepositoryRegistry(prisma, { organizationId: fixture.organizationId, workspaceId: fixture.workspaceId, membershipId: fixture.membershipId, deviceId, repositoryId, canonicalAlias: "v4-registry", synonyms: ["v4r"], canonicalRepoPathHash: digest("/v4-registry-rebound"), canonicalRemoteIdentity: "https://example.com/v4-registry", defaultBranch: "main", expectedRegistryRevision: 2, expectedLocationRevision: initial.locationRevision, actorUserId: fixture.userId });
+      expect(rebound.locationRevision).toBe(initial.locationRevision + 1);
+      const currentLocation = await prisma.deviceRepositoryLocation.findUnique({ where: { deviceId_repositoryId: { deviceId, repositoryId } } });
+      const registryHistory = await prisma.deviceRepositoryLocationRevision.findMany({ where: { deviceRepositoryLocationId: currentLocation!.id }, orderBy: { locationRevision: "asc" } });
+      expect(registryHistory.map(row => row.locationRevision)).toEqual([initial.locationRevision, rebound.locationRevision]);
       await expect(readAssignedRepositoryRegistry(prisma, { workspaceId: fixture.workspaceId, membershipId: fixture.membershipId, deviceId })).resolves.toHaveLength(1);
       await prisma.membershipRepositoryAssignment.delete({ where: { membershipId_repositoryId: { membershipId: fixture.membershipId, repositoryId } } });
       await expect(readAssignedRepositoryRegistry(prisma, { workspaceId: fixture.workspaceId, membershipId: fixture.membershipId, deviceId })).resolves.toHaveLength(1);

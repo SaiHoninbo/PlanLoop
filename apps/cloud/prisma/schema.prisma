@@ -1398,7 +1398,7 @@ model GoalLifecycleCloseout {
   repository                     LogicalRepository @relation(fields: [repositoryId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict, onUpdate: Restrict)
   goalRepoBinding                GoalRepoBinding @relation(fields: [goalRepoBindingId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict, onUpdate: Restrict)
   goalVersionRecord               GoalVersion @relation(fields: [goalVersionId, organizationId, workspaceId, goalId, goalVersion, goalContractDigest], references: [id, organizationId, workspaceId, goalId, version, contractDigest], onDelete: Restrict, onUpdate: Restrict)
-  deviceRepositoryLocation       DeviceRepositoryLocation @relation(fields: [deviceRepositoryLocationId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict, onUpdate: Restrict)
+    deviceRepositoryLocation       DeviceRepositoryLocationRevision @relation(fields: [deviceRepositoryLocationId, organizationId, workspaceId, membershipId, deviceId, repositoryId, deviceRepositoryLocationRevision, deviceRepositoryPathDigest, deviceRepositoryObservedAt], references: [deviceRepositoryLocationId, organizationId, workspaceId, membershipId, deviceId, repositoryId, locationRevision, canonicalRepoPathHash, observedAt], onDelete: Restrict, onUpdate: Restrict, map: "GoalLifecycleCloseout_device_location_revision_fk")
   providerAttestation            ProviderGoalBindingAttestation @relation(fields: [providerAttestationId, organizationId, workspaceId, deviceId, sessionId, providerEvidenceDigest], references: [id, organizationId, workspaceId, deviceId, sessionId, providerEvidenceDigest], onDelete: Restrict, onUpdate: Restrict)
   closeoutActor                   User @relation("GoalLifecycleCloseoutActors", fields: [closeoutActorUserId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   goalGitCustody                  GoalGitCustody? @relation(fields: [goalGitCustodyId], references: [id], onDelete: Restrict, onUpdate: Restrict)
@@ -1520,7 +1520,7 @@ model ProviderGoalBindingAttestation {
   membership              Membership @relation(fields: [membershipId, workspaceId, attestedByUserId], references: [id, workspaceId, userId], onDelete: Restrict, onUpdate: Restrict)
   repository              LogicalRepository @relation(fields: [repositoryId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
   goalVersionRecord       GoalVersion @relation(fields: [goalVersionId, organizationId, workspaceId, goalId, goalVersion, goalContractDigest], references: [id, organizationId, workspaceId, goalId, version, contractDigest], onDelete: Restrict, onUpdate: Restrict)
-  deviceRepositoryLocation DeviceRepositoryLocation @relation(fields: [deviceRepositoryLocationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+    deviceRepositoryLocation DeviceRepositoryLocationRevision @relation(fields: [deviceRepositoryLocationId, organizationId, workspaceId, membershipId, deviceId, repositoryId, deviceRepositoryLocationRevision, deviceRepositoryPathDigest, deviceRepositoryObservedAt], references: [deviceRepositoryLocationId, organizationId, workspaceId, membershipId, deviceId, repositoryId, locationRevision, canonicalRepoPathHash, observedAt], onDelete: Restrict, onUpdate: Restrict, map: "ProviderGoalBindingAttestation_location_revision_fkey")
   attestedByUser          User @relation("ProviderGoalBindingAttestationActors", fields: [attestedByUserId], references: [id], onDelete: Restrict)
   nonceRecords            ProviderGoalBindingAttestationNonce[]
   genesisBootstraps       GenesisBootstrap[]
@@ -1568,13 +1568,31 @@ model DeviceRepositoryLocation {
   membership           Membership          @relation(fields: [membershipId, workspaceId], references: [id, workspaceId], onDelete: Restrict)
   device              Device              @relation(fields: [deviceId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
   repository          LogicalRepository   @relation(fields: [repositoryId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict)
-  providerGoalBindingAttestations ProviderGoalBindingAttestation[]
-  goalLifecycleCloseouts GoalLifecycleCloseout[]
-  genesisBootstraps GenesisBootstrap[]
+  revisions DeviceRepositoryLocationRevision[]
   @@unique([deviceId, repositoryId])
   @@unique([id, organizationId, workspaceId], map: "DeviceRepositoryLocation_id_scope_key")
-  @@unique([id, organizationId, workspaceId, membershipId, deviceId, repositoryId, locationRevision, canonicalRepoPathHash, observedAt], map: "DeviceRepositoryLocation_genesis_scope_key")
   @@index([workspaceId, membershipId, repositoryId])
+}
+
+model DeviceRepositoryLocationRevision {
+  id                       String   @id @default(uuid()) @db.Uuid
+  deviceRepositoryLocationId String  @db.Uuid
+  organizationId           String   @db.Uuid
+  workspaceId              String   @db.Uuid
+  membershipId             String   @db.Uuid
+  deviceId                 String   @db.Uuid
+  repositoryId             String   @db.Uuid
+  canonicalRepoPathHash    String
+  locationRevision         Int
+  observedAt               DateTime
+  createdAt                DateTime @default(now())
+  deviceRepositoryLocation DeviceRepositoryLocation @relation(fields: [deviceRepositoryLocationId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict, onUpdate: Restrict, map: "DeviceRepositoryLocationRevision_current_scope_fkey")
+  providerGoalBindingAttestations ProviderGoalBindingAttestation[]
+  goalLifecycleCloseouts  GoalLifecycleCloseout[]
+  genesisBootstraps       GenesisBootstrap[]
+  @@unique([deviceRepositoryLocationId, locationRevision], map: "DeviceRepositoryLocationRevision_revision_key")
+  @@unique([deviceRepositoryLocationId, organizationId, workspaceId, membershipId, deviceId, repositoryId, locationRevision, canonicalRepoPathHash, observedAt], map: "DeviceRepositoryLocationRevision_snapshot_key")
+  @@index([workspaceId, membershipId, deviceId, repositoryId], map: "DeviceRepositoryLocationRevision_scope_idx")
 }
 
 model ControlSession {
@@ -1849,7 +1867,7 @@ model GenesisBootstrap {
   repository              LogicalRepository @relation(fields: [repositoryId, organizationId, workspaceId], references: [id, organizationId, workspaceId], onDelete: Restrict, onUpdate: Restrict)
   providerThreadBinding   ProviderThreadBinding? @relation(fields: [providerThreadBindingId, organizationId, workspaceId, goalId, providerGoalId, providerThreadId], references: [id, organizationId, workspaceId, goalId, providerGoalId, providerThreadId], onDelete: Restrict, onUpdate: Restrict)
   providerAttestation     ProviderGoalBindingAttestation? @relation(fields: [providerAttestationId, organizationId, workspaceId, deviceId, sessionId, providerEvidenceDigest], references: [id, organizationId, workspaceId, deviceId, sessionId, providerEvidenceDigest], onDelete: Restrict, onUpdate: Restrict)
-  deviceRepositoryLocation DeviceRepositoryLocation @relation(fields: [deviceRepositoryLocationId, organizationId, workspaceId, membershipId, deviceId, repositoryId, deviceRepositoryLocationRevision, deviceRepositoryPathDigest, deviceRepositoryObservedAt], references: [id, organizationId, workspaceId, membershipId, deviceId, repositoryId, locationRevision, canonicalRepoPathHash, observedAt], onDelete: Restrict, onUpdate: Restrict)
+  deviceRepositoryLocation DeviceRepositoryLocationRevision @relation(fields: [deviceRepositoryLocationId, organizationId, workspaceId, membershipId, deviceId, repositoryId, deviceRepositoryLocationRevision, deviceRepositoryPathDigest, deviceRepositoryObservedAt], references: [deviceRepositoryLocationId, organizationId, workspaceId, membershipId, deviceId, repositoryId, locationRevision, canonicalRepoPathHash, observedAt], onDelete: Restrict, onUpdate: Restrict, map: "GenesisBootstrap_location_revision_fkey")
   providerProofNonce      ProviderGoalBindingAttestationNonce? @relation(fields: [organizationId, workspaceId, deviceId, sessionId, providerAttestationId, proofRequestId, proofNonce, providerEvidenceDigest, proofIssuedAt], references: [organizationId, workspaceId, deviceId, sessionId, attestationId, requestId, nonce, providerEvidenceDigest, proofIssuedAt], onDelete: Restrict, onUpdate: Restrict)
   auditEvent              GenesisAuditEvent?
   @@unique([guardId])

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { PrismaClient } from "@prisma/client";
 import { CloudDomainError } from "./errors.js";
+import { recordDeviceRepositoryLocationRevision } from "./deviceRepositoryLocationRevisionPersistence.js";
 import { normalizeRepositoryRemoteIdentity } from "@planloop/shared-contracts";
 
 type Db = PrismaClient & Record<string, any>;
@@ -72,6 +73,7 @@ export async function upsertRepositoryRegistry(
     const existingLocation = await tx.deviceRepositoryLocation.findUnique({ where: { deviceId_repositoryId: { deviceId: input.deviceId, repositoryId: input.repositoryId } } });
     if (existingLocation && (input.expectedLocationRevision === undefined || input.expectedLocationRevision !== existingLocation.locationRevision)) throw new CloudDomainError("STALE_LOCATION_REVISION", "location observation is stale", 409);
     const location = await tx.deviceRepositoryLocation.upsert({ where: { deviceId_repositoryId: { deviceId: input.deviceId, repositoryId: input.repositoryId } }, update: { organizationId: input.organizationId, workspaceId: input.workspaceId, membershipId: input.membershipId, canonicalRepoPathHash: input.canonicalRepoPathHash.toLowerCase(), observedAt: input.observedAt ?? new Date(), locationRevision: { increment: 1 } }, create: { id: randomUUID(), organizationId: input.organizationId, workspaceId: input.workspaceId, membershipId: input.membershipId, deviceId: input.deviceId, repositoryId: input.repositoryId, canonicalRepoPathHash: input.canonicalRepoPathHash.toLowerCase(), observedAt: input.observedAt ?? new Date() } });
+    await recordDeviceRepositoryLocationRevision(tx, location);
     const updatedWorkspace = await tx.workspace.update({ where: { id: input.workspaceId }, data: { registryRevision: { increment: 1 } } });
     await tx.auditEvent.create({ data: { organizationId: input.organizationId, actorUserId: input.actorUserId, action: "REPOSITORY_REGISTRY_UPDATED", resourceType: "LOGICAL_REPOSITORY", resourceId: input.repositoryId, metadata: { registryRevisionBefore: workspace.registryRevision, registryRevisionAfter: updatedWorkspace.registryRevision, locationRevisionBefore: existingLocation?.locationRevision ?? null, locationRevisionAfter: location.locationRevision, canonicalAlias, synonyms, canonicalRemoteIdentity: remoteIdentity, defaultBranch } } });
     return { registryRevision: updatedWorkspace.registryRevision, repositoryId: input.repositoryId, canonicalAlias, synonyms, locationRevision: location.locationRevision };

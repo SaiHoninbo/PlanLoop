@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { PrismaClient } from "@prisma/client";
 import { CloudDomainError } from "./errors.js";
+import { recordDeviceRepositoryLocationRevision } from "./deviceRepositoryLocationRevisionPersistence.js";
 import { issueDeviceRepoDiscoveryExchange } from "./workspaceRepoDiscoveryService.js";
 import { normalizeRepositoryRemoteIdentity, type RepoLocalAuthorityBinding, type DeclaredRepositoryLocation } from "@planloop/shared-contracts";
 
@@ -145,6 +146,7 @@ export async function declareRepositoryForDevice(prisma: PrismaClient, input: De
       throw new CloudDomainError("REPOSITORY_LOCATION_IN_USE", "the path digest can only be repaired before a control session is active", 409);
     }
     const location = await tx.deviceRepositoryLocation.upsert({ where: { deviceId_repositoryId: { deviceId: input.deviceId, repositoryId: repository.id } }, update: { organizationId: input.organizationId, workspaceId: input.workspaceId, membershipId: input.membershipId, canonicalRepoPathHash: pathHash, observedAt: input.observedAt ?? new Date(), locationRevision: { increment: 1 } }, create: { id: randomUUID(), organizationId: input.organizationId, workspaceId: input.workspaceId, membershipId: input.membershipId, deviceId: input.deviceId, repositoryId: repository.id, canonicalRepoPathHash: pathHash, observedAt: input.observedAt ?? new Date() } });
+    await recordDeviceRepositoryLocationRevision(tx, location);
     for (const session of sessions) {
       await tx.readonlyCapability.updateMany({ where: { sessionId: session.id, revokedAt: null }, data: { revokedAt: new Date() } });
       await tx.controlSession.update({ where: { id: session.id }, data: { authorityRevision: { increment: 1 } } });

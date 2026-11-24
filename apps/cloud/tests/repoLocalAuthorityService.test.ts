@@ -29,6 +29,7 @@ function declarationFixture(repositoryOverrides: Record<string, unknown> = {}, a
   };
   const repositoryUpdates: unknown[] = [];
   const locations: Record<string, unknown>[] = [];
+  const locationRevisions: Record<string, unknown>[] = [];
   let aliasMutationCount = 0;
   const aliases: Record<string, unknown>[] = [{
     id: "00000000-0000-4000-8000-000000000008",
@@ -76,11 +77,17 @@ function declarationFixture(repositoryOverrides: Record<string, unknown> = {}, a
         return location;
       },
     },
+    deviceRepositoryLocationRevision: {
+      create: async ({ data }: { data: Record<string, unknown> }) => {
+        locationRevisions.push(data);
+        return data;
+      },
+    },
     controlSession: { findMany: async () => [] },
     auditEvent: { create: async () => ({ id: "00000000-0000-4000-8000-000000000010" }) },
   };
   const prisma = { $transaction: async (callback: (transaction: typeof tx) => Promise<unknown>) => callback(tx) };
-  return { prisma: prisma as never, repository, repositoryUpdates, locations, aliases, get aliasMutationCount() { return aliasMutationCount; } };
+  return { prisma: prisma as never, repository, repositoryUpdates, locations, locationRevisions, aliases, get aliasMutationCount() { return aliasMutationCount; } };
 }
 
 describe("repo-local authority service", () => {
@@ -94,6 +101,11 @@ describe("repo-local authority service", () => {
     await expect(declareRepositoryForDevice(fixture.prisma, input)).rejects.toMatchObject({ code: "STALE_LOCATION_REVISION" });
     expect(fixture.aliasMutationCount).toBe(0);
     expect(fixture.locations).toHaveLength(1);
+    expect(fixture.locationRevisions).toMatchObject([{
+      deviceRepositoryLocationId: fixture.locations[0]!.id,
+      locationRevision: 1,
+      canonicalRepoPathHash: input.canonicalRepoPathHash,
+    }]);
   });
 
   it("rejects an initial location unless the assigned repository identity and registry revision match", async () => {
