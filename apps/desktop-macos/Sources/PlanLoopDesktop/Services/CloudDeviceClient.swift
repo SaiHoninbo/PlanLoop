@@ -1298,11 +1298,64 @@ struct DeviceRepositoryDeclarationResponse: Decodable {
     let registryRevision: Int
 }
 
+struct CloudRuntimeDeploymentIdentity: Decodable, Equatable, Sendable {
+    let projectId: String
+    let environmentId: String
+    let environmentName: String
+    let serviceId: String
+
+    private enum CodingKeys: String, CodingKey, CaseIterable {
+        case projectId
+        case environmentId
+        case environmentName
+        case serviceId
+    }
+
+    static let expectedProduction = CloudRuntimeDeploymentIdentity(
+        projectId: "629cd4fa-9a36-4979-b19b-fa90e9c1b488",
+        environmentId: "5a6f30b7-0326-44f4-95e0-a4cc9602bc5b",
+        environmentName: "production",
+        serviceId: "beaa1268-13a6-429c-a988-b2e577ab7180",
+    )
+
+    init(projectId: String, environmentId: String, environmentName: String, serviceId: String) {
+        self.projectId = projectId
+        self.environmentId = environmentId
+        self.environmentName = environmentName
+        self.serviceId = serviceId
+    }
+
+    init(from decoder: Decoder) throws {
+        try rejectUnknownCloudResponseKeys(decoder, allowed: Set(CodingKeys.allCases.map(\.rawValue)))
+        let value = try decoder.container(keyedBy: CodingKeys.self)
+        projectId = try value.decode(String.self, forKey: .projectId)
+        environmentId = try value.decode(String.self, forKey: .environmentId)
+        environmentName = try value.decode(String.self, forKey: .environmentName)
+        serviceId = try value.decode(String.self, forKey: .serviceId)
+
+        let identifiers = [projectId, environmentId, serviceId]
+        guard identifiers.allSatisfy({
+            guard let parsed = UUID(uuidString: $0) else { return false }
+            return parsed.uuidString.lowercased() == $0
+        }),
+        !environmentName.isEmpty,
+        environmentName.utf8.count <= 64,
+        environmentName == environmentName.trimmingCharacters(in: .whitespacesAndNewlines),
+        !environmentName.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+            throw DecodingError.dataCorrupted(.init(
+                codingPath: decoder.codingPath,
+                debugDescription: "invalid Cloud runtime deployment identity",
+            ))
+        }
+    }
+}
+
 struct CloudRuntimeBuildIdentityReadback: Decodable, Equatable, Sendable {
     let service: String
     let commitSha: String
     let branch: String
     let sourceRepository: String?
+    let deployment: CloudRuntimeDeploymentIdentity?
     let rebindCompatibilityContract: String
     let buildIdentityStatus: String
 
@@ -1314,6 +1367,7 @@ struct CloudRuntimeBuildIdentityReadback: Decodable, Equatable, Sendable {
         case commitSha
         case branch
         case sourceRepository
+        case deployment
         case rebindCompatibilityContract
         case buildIdentityStatus
     }
@@ -1323,6 +1377,7 @@ struct CloudRuntimeBuildIdentityReadback: Decodable, Equatable, Sendable {
         commitSha: String,
         branch: String,
         sourceRepository: String?,
+        deployment: CloudRuntimeDeploymentIdentity?,
         rebindCompatibilityContract: String,
         buildIdentityStatus: String,
     ) {
@@ -1330,6 +1385,7 @@ struct CloudRuntimeBuildIdentityReadback: Decodable, Equatable, Sendable {
         self.commitSha = commitSha
         self.branch = branch
         self.sourceRepository = sourceRepository
+        self.deployment = deployment
         self.rebindCompatibilityContract = rebindCompatibilityContract
         self.buildIdentityStatus = buildIdentityStatus
     }
@@ -1341,6 +1397,7 @@ struct CloudRuntimeBuildIdentityReadback: Decodable, Equatable, Sendable {
         commitSha = try value.decode(String.self, forKey: .commitSha)
         branch = try value.decode(String.self, forKey: .branch)
         sourceRepository = try value.decodeIfPresent(String.self, forKey: .sourceRepository)
+        deployment = try value.decodeIfPresent(CloudRuntimeDeploymentIdentity.self, forKey: .deployment)
         rebindCompatibilityContract = try value.decode(String.self, forKey: .rebindCompatibilityContract)
         buildIdentityStatus = try value.decode(String.self, forKey: .buildIdentityStatus)
 

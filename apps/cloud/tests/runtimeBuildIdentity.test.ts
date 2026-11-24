@@ -12,6 +12,12 @@ import {
 const commitSha = "e90ca3d320ba25e851a30f370f54d99f7cb803b3";
 const sourceRepository = "saihoninbo/planloop";
 const rebindCompatibilityContract = "planloop.repository-rebind/v1";
+const productionDeployment = {
+  projectId: "629cd4fa-9a36-4979-b19b-fa90e9c1b488",
+  environmentId: "5a6f30b7-0326-44f4-95e0-a4cc9602bc5b",
+  environmentName: "production",
+  serviceId: "beaa1268-13a6-429c-a988-b2e577ab7180",
+};
 
 function railwayBuildEnvironment(overrides: Record<string, string> = {}) {
   return {
@@ -19,6 +25,10 @@ function railwayBuildEnvironment(overrides: Record<string, string> = {}) {
     RAILWAY_GIT_BRANCH: "main",
     RAILWAY_GIT_REPO_OWNER: "SaiHoninbo",
     RAILWAY_GIT_REPO_NAME: "PlanLoop",
+    RAILWAY_PROJECT_ID: productionDeployment.projectId,
+    RAILWAY_ENVIRONMENT_ID: productionDeployment.environmentId,
+    RAILWAY_ENVIRONMENT_NAME: productionDeployment.environmentName,
+    RAILWAY_SERVICE_ID: productionDeployment.serviceId,
     ...overrides,
   };
 }
@@ -31,6 +41,7 @@ function provenRailwayArtifact(overrides: Record<string, unknown> = {}) {
     commitSha,
     branch: "main",
     sourceRepository,
+    deployment: productionDeployment,
     rebindCompatibilityContract,
     ...overrides,
   };
@@ -48,11 +59,12 @@ describe("runtime build identity artifact", () => {
       commitSha,
       branch: "main",
       sourceRepository: null,
+      deployment: null,
       rebindCompatibilityContract,
     });
   });
 
-  it("projects Railway source repository, commit, branch, and rebind compatibility", () => {
+  it("projects the Railway source and formal project, environment, and service identity", () => {
     expect(runtimeBuildIdentityFromBuildEnvironment(railwayBuildEnvironment())).toEqual({
       schema: "planloop.runtime-build-identity",
       version: 2,
@@ -60,6 +72,7 @@ describe("runtime build identity artifact", () => {
       commitSha,
       branch: "main",
       sourceRepository,
+      deployment: productionDeployment,
       rebindCompatibilityContract,
     });
   });
@@ -95,6 +108,13 @@ describe("runtime build identity artifact", () => {
     ["an incomplete Railway pair alongside a valid Zeabur pair", {
       ZEABUR_GIT_COMMIT_SHA: commitSha, ZEABUR_GIT_BRANCH: "main",
       RAILWAY_GIT_COMMIT_SHA: commitSha,
+      RAILWAY_GIT_REPO_OWNER: "SaiHoninbo",
+      RAILWAY_GIT_REPO_NAME: "PlanLoop",
+    }],
+    ["a Railway build with an invalid environment identity", railwayBuildEnvironment({ RAILWAY_ENVIRONMENT_ID: "production" })],
+    ["a Railway build without an environment identity", {
+      RAILWAY_GIT_COMMIT_SHA: commitSha,
+      RAILWAY_GIT_BRANCH: "main",
       RAILWAY_GIT_REPO_OWNER: "SaiHoninbo",
       RAILWAY_GIT_REPO_NAME: "PlanLoop",
     }],

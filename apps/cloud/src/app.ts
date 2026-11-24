@@ -959,6 +959,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         commitSha: buildIdentity.commitSha,
         branch: buildIdentity.branch,
         sourceRepository: buildIdentity.sourceRepository,
+        deployment: buildIdentity.deployment,
         rebindCompatibilityContract: buildIdentity.rebindCompatibilityContract,
         buildIdentityStatus: buildIdentity.status,
       });

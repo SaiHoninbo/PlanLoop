@@ -3741,6 +3741,7 @@ final class DesktopIdentityLifecycleService: ObservableObject {
                       identity.commitSha != String(repeating: "0", count: 40),
                       identity.branch == "main",
                       identity.sourceRepository == CloudRuntimeBuildIdentityReadback.expectedRepository,
+                      identity.deployment == CloudRuntimeDeploymentIdentity.expectedProduction,
                       identity.rebindCompatibilityContract == CloudRuntimeBuildIdentityReadback.supportedRebindCompatibilityContract,
                       identity.buildIdentityStatus == "PROVEN" else {
                     throw DesktopIdentityLifecycleError.productionRuntimeIdentityUnverified
