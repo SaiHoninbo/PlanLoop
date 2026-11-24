@@ -92,10 +92,12 @@ describe("native human auth HTTP seam", () => {
     let workspaceRole = "workspace_owner";
     const runtimeBuildIdentity: Record<string, unknown> = {
       schema: "planloop.runtime-build-identity",
-      version: 1,
+      version: 2,
       status: "PROVEN",
       commitSha: "e90ca3d320ba25e851a30f370f54d99f7cb803b3",
       branch: "main",
+      sourceRepository: "saihoninbo/planloop",
+      rebindCompatibilityContract: "planloop.repository-rebind/v1",
     };
     const credentials = new InMemoryPasswordCredentialLifecycleStore();
     native.passwordAuth = { config: { enabled: true }, store: credentials };
@@ -166,6 +168,8 @@ describe("native human auth HTTP seam", () => {
         service: "planloop-cloud",
         commitSha: "e90ca3d320ba25e851a30f370f54d99f7cb803b3",
         branch: "main",
+        sourceRepository: "saihoninbo/planloop",
+        rebindCompatibilityContract: "planloop.repository-rebind/v1",
         buildIdentityStatus: "PROVEN",
       });
 
@@ -183,7 +187,14 @@ describe("native human auth HTTP seam", () => {
       runtimeBuildIdentity.commitSha = "forged";
       const malformedIdentityReadback = await app.inject({ method: "GET", url: "/v1/admin/runtime/readback", headers: { authorization: `Bearer ${token.json().access_token}` } });
       expect(malformedIdentityReadback.statusCode).toBe(200);
-      expect(malformedIdentityReadback.json()).toEqual({ service: "planloop-cloud", commitSha: null, branch: null, buildIdentityStatus: "UNPROVEN" });
+      expect(malformedIdentityReadback.json()).toEqual({
+        service: "planloop-cloud",
+        commitSha: null,
+        branch: null,
+        sourceRepository: null,
+        rebindCompatibilityContract: "planloop.repository-rebind/v1",
+        buildIdentityStatus: "UNPROVEN",
+      });
 
       workspaceRole = "workspace_member";
       const nonAdminReadback = await app.inject({ method: "GET", url: "/v1/admin/runtime/readback", headers: { authorization: `Bearer ${token.json().access_token}` } });

@@ -1302,19 +1302,35 @@ struct CloudRuntimeBuildIdentityReadback: Decodable, Equatable, Sendable {
     let service: String
     let commitSha: String
     let branch: String
+    let sourceRepository: String?
+    let rebindCompatibilityContract: String
     let buildIdentityStatus: String
+
+    static let expectedRepository = "saihoninbo/planloop"
+    static let supportedRebindCompatibilityContract = "planloop.repository-rebind/v1"
 
     private enum CodingKeys: String, CodingKey, CaseIterable {
         case service
         case commitSha
         case branch
+        case sourceRepository
+        case rebindCompatibilityContract
         case buildIdentityStatus
     }
 
-    init(service: String, commitSha: String, branch: String, buildIdentityStatus: String) {
+    init(
+        service: String,
+        commitSha: String,
+        branch: String,
+        sourceRepository: String?,
+        rebindCompatibilityContract: String,
+        buildIdentityStatus: String,
+    ) {
         self.service = service
         self.commitSha = commitSha
         self.branch = branch
+        self.sourceRepository = sourceRepository
+        self.rebindCompatibilityContract = rebindCompatibilityContract
         self.buildIdentityStatus = buildIdentityStatus
     }
 
@@ -1324,6 +1340,8 @@ struct CloudRuntimeBuildIdentityReadback: Decodable, Equatable, Sendable {
         service = try value.decode(String.self, forKey: .service)
         commitSha = try value.decode(String.self, forKey: .commitSha)
         branch = try value.decode(String.self, forKey: .branch)
+        sourceRepository = try value.decodeIfPresent(String.self, forKey: .sourceRepository)
+        rebindCompatibilityContract = try value.decode(String.self, forKey: .rebindCompatibilityContract)
         buildIdentityStatus = try value.decode(String.self, forKey: .buildIdentityStatus)
 
         let shaBytes = Array(commitSha.utf8)
@@ -1331,10 +1349,21 @@ struct CloudRuntimeBuildIdentityReadback: Decodable, Equatable, Sendable {
         guard service == "planloop-cloud",
               shaBytes.count == 40,
               shaBytes.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+              !shaBytes.allSatisfy({ $0 == 48 }),
               !branchBytes.isEmpty,
               branchBytes.count <= 255,
               branch == branch.trimmingCharacters(in: .whitespacesAndNewlines),
               !branch.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
+              sourceRepository.map({
+                  !$0.isEmpty
+                      && $0.utf8.count <= 201
+                      && $0 == $0.lowercased()
+                      && $0.components(separatedBy: "/").count == 2
+                      && !$0.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
+              }) ?? true,
+              !rebindCompatibilityContract.isEmpty,
+              rebindCompatibilityContract.utf8.count <= 128,
+              rebindCompatibilityContract == rebindCompatibilityContract.trimmingCharacters(in: .whitespacesAndNewlines),
               buildIdentityStatus == "PROVEN" else {
             throw DecodingError.dataCorrupted(.init(
                 codingPath: decoder.codingPath,

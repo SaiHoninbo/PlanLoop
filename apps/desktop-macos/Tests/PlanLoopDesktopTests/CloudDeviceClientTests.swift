@@ -2900,8 +2900,10 @@ struct CloudDeviceClientTests {
     func productionRuntimeBuildIdentityReadbackUsesExactBearerAndRoute() async throws {
         let payload = try JSONSerialization.data(withJSONObject: [
             "service": "planloop-cloud",
-            "commitSha": "89fe69ca5db0fb6d03cebfbe1546f51ca9cbb4b0",
+            "commitSha": "2705ce218cc4c8b667ba438a78cb8ad2f93d4f9b",
             "branch": "main",
+            "sourceRepository": "saihoninbo/planloop",
+            "rebindCompatibilityContract": "planloop.repository-rebind/v1",
             "buildIdentityStatus": "PROVEN",
         ], options: [.sortedKeys])
         ProductionRuntimeBuildIdentityURLProtocol.reset(statusCode: 200, payload: payload)
@@ -2916,8 +2918,10 @@ struct CloudDeviceClientTests {
         let readback = try await client.fetchProductionRuntimeBuildIdentity(accessToken: "access-token")
 
         #expect(readback.service == "planloop-cloud")
-        #expect(readback.commitSha == "89fe69ca5db0fb6d03cebfbe1546f51ca9cbb4b0")
+        #expect(readback.commitSha == "2705ce218cc4c8b667ba438a78cb8ad2f93d4f9b")
         #expect(readback.branch == "main")
+        #expect(readback.sourceRepository == "saihoninbo/planloop")
+        #expect(readback.rebindCompatibilityContract == "planloop.repository-rebind/v1")
         #expect(readback.buildIdentityStatus == "PROVEN")
         let request = ProductionRuntimeBuildIdentityURLProtocol.lastRequest
         #expect(ProductionRuntimeBuildIdentityURLProtocol.requestCount == 1)
@@ -2929,15 +2933,18 @@ struct CloudDeviceClientTests {
 
     @Test
     func productionRuntimeBuildIdentityReadbackRejectsMalformedAndUnprovenPayloads() async throws {
-        let validSHA = "89fe69ca5db0fb6d03cebfbe1546f51ca9cbb4b0"
+        let validSHA = "2705ce218cc4c8b667ba438a78cb8ad2f93d4f9b"
         let invalidPayloads: [[String: Any]] = [
-            ["service": "planloop-cloud", "commitSha": "not-a-sha", "branch": "main", "buildIdentityStatus": "PROVEN"],
-            ["service": "unexpected-cloud", "commitSha": validSHA, "branch": "main", "buildIdentityStatus": "PROVEN"],
-            ["service": "planloop-cloud", "commitSha": validSHA, "branch": "main", "buildIdentityStatus": "UNPROVEN"],
-            ["service": "planloop-cloud", "commitSha": validSHA, "branch": "main", "buildIdentityStatus": "PROVEN", "extra": true],
-            ["service": "planloop-cloud", "commitSha": validSHA, "branch": "", "buildIdentityStatus": "PROVEN"],
-            ["service": "planloop-cloud", "commitSha": validSHA, "branch": String(repeating: "b", count: 256), "buildIdentityStatus": "PROVEN"],
-            ["service": "planloop-cloud", "commitSha": validSHA, "branch": "main"],
+            ["service": "planloop-cloud", "commitSha": "not-a-sha", "branch": "main", "sourceRepository": "saihoninbo/planloop", "rebindCompatibilityContract": "planloop.repository-rebind/v1", "buildIdentityStatus": "PROVEN"],
+            ["service": "planloop-cloud", "commitSha": String(repeating: "0", count: 40), "branch": "main", "sourceRepository": "saihoninbo/planloop", "rebindCompatibilityContract": "planloop.repository-rebind/v1", "buildIdentityStatus": "PROVEN"],
+            ["service": "unexpected-cloud", "commitSha": validSHA, "branch": "main", "sourceRepository": "saihoninbo/planloop", "rebindCompatibilityContract": "planloop.repository-rebind/v1", "buildIdentityStatus": "PROVEN"],
+            ["service": "planloop-cloud", "commitSha": validSHA, "branch": "main", "sourceRepository": "saihoninbo/planloop", "rebindCompatibilityContract": "planloop.repository-rebind/v1", "buildIdentityStatus": "UNPROVEN"],
+            ["service": "planloop-cloud", "commitSha": validSHA, "branch": "main", "sourceRepository": "saihoninbo/planloop", "rebindCompatibilityContract": "planloop.repository-rebind/v1", "buildIdentityStatus": "PROVEN", "extra": true],
+            ["service": "planloop-cloud", "commitSha": validSHA, "branch": "", "sourceRepository": "saihoninbo/planloop", "rebindCompatibilityContract": "planloop.repository-rebind/v1", "buildIdentityStatus": "PROVEN"],
+            ["service": "planloop-cloud", "commitSha": validSHA, "branch": String(repeating: "b", count: 256), "sourceRepository": "saihoninbo/planloop", "rebindCompatibilityContract": "planloop.repository-rebind/v1", "buildIdentityStatus": "PROVEN"],
+            ["service": "planloop-cloud", "commitSha": validSHA, "branch": "main", "sourceRepository": "saihoninbo/planloop"],
+            ["service": "planloop-cloud", "commitSha": validSHA, "branch": "main", "sourceRepository": "bad repo", "rebindCompatibilityContract": "planloop.repository-rebind/v1", "buildIdentityStatus": "PROVEN"],
+            ["service": "planloop-cloud", "commitSha": validSHA, "branch": "main", "sourceRepository": "saihoninbo/planloop", "rebindCompatibilityContract": "", "buildIdentityStatus": "PROVEN"],
         ]
         for payloadObject in invalidPayloads {
             let payload = try JSONSerialization.data(withJSONObject: payloadObject, options: [.sortedKeys])
