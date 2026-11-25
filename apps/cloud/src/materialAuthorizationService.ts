@@ -98,6 +98,7 @@ interface AuditEventRow {
 }
 
 type MaterialAuthorizationPrisma = Pick<PrismaClient, "auditEvent"> & Partial<Pick<PrismaClient, "$transaction">>;
+const SERIALIZABLE_TRANSACTION_MAX_ATTEMPTS = 3;
 
 function assertId(value: string, name: string): string {
   if (typeof value !== "string" || !ID.test(value)) throw new CloudDomainError("MATERIAL_AUTHORIZATION_INVALID", `${name} is invalid`, 400);
@@ -275,6 +276,26 @@ async function appendEvent(prisma: any, input: { organizationId: string; actorUs
   await prisma.auditEvent.create({ data: { organizationId: input.organizationId, actorUserId: input.actorUserId ?? null, action: input.action, resourceType: MATERIAL_AUTHORIZATION_RESOURCE_TYPE, resourceId: input.approvalRef, metadata: input.metadata } });
 }
 
+async function runSerializable<T>(
+  prisma: MaterialAuthorizationPrisma,
+  operation: (tx: any) => Promise<T>,
+): Promise<T> {
+  const transaction = (prisma as any).$transaction;
+  if (typeof transaction !== "function") return operation(prisma);
+  for (let attempt = 0; attempt < SERIALIZABLE_TRANSACTION_MAX_ATTEMPTS; attempt += 1) {
+    try {
+      return await transaction.call(prisma, operation, { isolationLevel: "Serializable" });
+    } catch (error) {
+      if ((error as { code?: unknown } | null)?.code !== "P2034") throw error;
+      if (attempt === SERIALIZABLE_TRANSACTION_MAX_ATTEMPTS - 1) {
+        throw new CloudDomainError("MATERIAL_AUTHORIZATION_CONCURRENT_CONFLICT", "material authorization transaction could not be serialized", 409);
+      }
+      await new Promise(resolve => setTimeout(resolve, 5 * (attempt + 1)));
+    }
+  }
+  throw new CloudDomainError("MATERIAL_AUTHORIZATION_CONCURRENT_CONFLICT", "material authorization transaction could not be serialized", 409);
+}
+
 export async function readMaterialAuthorization(prisma: MaterialAuthorizationPrisma, organizationId: string, approvalRef: string, now = new Date()): Promise<MaterialAuthorizationGrant> {
   assertId(organizationId, "organizationId");
   assertId(approvalRef, "approvalRef");
@@ -300,9 +321,7 @@ export async function issueMaterialAuthorization(prisma: MaterialAuthorizationPr
   };
   // Serialize the exact-scope existence check with the append. Otherwise two
   // simultaneous approval clicks can both create a first issue record.
-  return (prisma as any).$transaction
-    ? (prisma as any).$transaction(run, { isolationLevel: "Serializable" })
-    : run(prisma);
+  return runSerializable(prisma, run);
 }
 
 export async function consumeMaterialAuthorization(prisma: MaterialAuthorizationPrisma, input: ConsumeMaterialAuthorizationInput): Promise<MaterialAuthorizationGrant> {
@@ -322,7 +341,7 @@ export async function consumeMaterialAuthorization(prisma: MaterialAuthorization
   };
   // The append-only ledger has no uniqueness constraint by design; serialize
   // the read/terminal-append pair so two consumers cannot both observe ACTIVE.
-  return (prisma as any).$transaction ? (prisma as any).$transaction(run, { isolationLevel: "Serializable" }) : run(prisma);
+  return runSerializable(prisma, run);
 }
 
 export async function revokeMaterialAuthorization(prisma: MaterialAuthorizationPrisma, input: RevokeMaterialAuthorizationInput): Promise<MaterialAuthorizationGrant> {
@@ -335,7 +354,5 @@ export async function revokeMaterialAuthorization(prisma: MaterialAuthorizationP
     await appendEvent(tx, { organizationId: current.organizationId, actorUserId: input.actorUserId, action: MATERIAL_AUTHORIZATION_ACTIONS.revoked, approvalRef: current.approvalRef, metadata: grantMetadata(next) });
     return next;
   };
-  return (prisma as any).$transaction
-    ? (prisma as any).$transaction(run, { isolationLevel: "Serializable" })
-    : run(prisma);
+  return runSerializable(prisma, run);
 }

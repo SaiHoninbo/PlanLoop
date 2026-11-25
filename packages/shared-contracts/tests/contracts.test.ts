@@ -151,6 +151,30 @@ describe("provider-neutral contract v1.1", () => {
   });
 
   it("parses the strict device-bound access exchange contract", () => {
+    const capabilityPolicyV2 = {
+      snapshotVersion: 2,
+      sessionId: "session-1",
+      workspaceId: "workspace-1",
+      deviceId: "device-1",
+      repositoryId: "repo-1",
+      canonicalAlias: "planloop",
+      canonicalRepoPathHash: "a".repeat(64),
+      locationRevision: 1,
+      registryRevision: 1,
+      activeGoalRef: "goal-1",
+      authorityRevision: 3,
+      defaultEffect: "DENY",
+      capabilities: [{
+        capabilityId: "CLOUD_SYNC",
+        effect: "ALLOW",
+        binding: { workspaceId: "workspace-1", sessionId: "session-1", deviceId: "device-1", repositoryId: "repo-1", goalRef: "goal-1" },
+        authorityRevision: 3,
+        issuedAt: "2099-07-19T00:00:00.000Z",
+        expiresAt: "2099-07-19T00:04:00.000Z",
+      }],
+      issuedAt: "2099-07-19T00:00:00.000Z",
+      expiresAt: "2099-07-19T00:04:00.000Z",
+    } as const;
     expect(parseControlAccessExchangeRequest({
       exchangeVersion: 1,
       endpointIdentity: "endpoint_identity_123456",
@@ -160,6 +184,17 @@ describe("provider-neutral contract v1.1", () => {
       endpointIdentity: "endpoint_identity_123456",
       repositoryAlias: "old-idin-pm_adminboss",
     });
+    expect(parseControlAccessExchangeRequest({
+      exchangeVersion: 1,
+      endpointIdentity: "endpoint_identity_123456",
+      repositoryAlias: "planloop",
+      includeCapabilityPolicyV2: true,
+    })).toEqual({
+      exchangeVersion: 1,
+      endpointIdentity: "endpoint_identity_123456",
+      repositoryAlias: "planloop",
+      includeCapabilityPolicyV2: true,
+    });
     expect(parseControlAccessExchangeResponse({
       exchangeVersion: 1,
       capabilityToken: "capability_token_123456",
@@ -168,6 +203,15 @@ describe("provider-neutral contract v1.1", () => {
       exchangeVersion: 1,
       capabilityToken: "capability_token_123456",
       expiresAt: "2099-07-19T00:05:00.000Z",
+    });
+    expect(parseControlAccessExchangeResponse({
+      exchangeVersion: 1,
+      capabilityToken: "capability_token_123456",
+      expiresAt: "2099-07-19T00:05:00.000Z",
+      capabilityPolicyV2,
+    })).toMatchObject({
+      capabilityToken: "capability_token_123456",
+      capabilityPolicyV2: { capabilities: [{ capabilityId: "CLOUD_SYNC" }] },
     });
 
     for (const repositoryAlias of ["planloop", "desktop_control", "idin_pm"]) {
@@ -190,8 +234,15 @@ describe("provider-neutral contract v1.1", () => {
     expect(() => parseControlAccessExchangeRequest({ exchangeVersion: 1, endpointIdentity: "endpoint_identity_123456", repositoryAlias: "bad alias" })).toThrow();
     expect(() => parseControlAccessExchangeRequest({ exchangeVersion: 1, endpointIdentity: "endpoint_identity_123456", repositoryAlias: "" })).toThrow();
     expect(() => parseControlAccessExchangeRequest({ exchangeVersion: 1, endpointIdentity: "endpoint_identity_123456", repositoryAlias: `a${"b".repeat(64)}` })).toThrow();
+    expect(() => parseControlAccessExchangeRequest({ exchangeVersion: 1, endpointIdentity: "endpoint_identity_123456", includeCapabilityPolicyV2: false })).toThrow();
     expect(() => parseControlAccessExchangeResponse({ exchangeVersion: 1, capabilityToken: "short", expiresAt: "2099-07-19T00:05:00.000Z" })).toThrow();
     expect(() => parseControlAccessExchangeResponse({ exchangeVersion: 1, capabilityToken: "capability_token_123456", expiresAt: "not-a-date" })).toThrow();
+    expect(() => parseControlAccessExchangeResponse({
+      exchangeVersion: 1,
+      capabilityToken: "capability_token_123456",
+      expiresAt: "2099-07-19T00:03:00.000Z",
+      capabilityPolicyV2,
+    })).toThrow(/outlives its exchange/u);
   });
 
   it("normalizes only credential-free repository remotes", () => {

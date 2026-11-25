@@ -190,6 +190,53 @@ test("HTTP Plugin exchange forwards bearer to Cloud and emits sanitized trace on
   assert.doesNotMatch(JSON.stringify(traceEvents), /external-oidc-human-token|capability_token_123456/);
 });
 
+test("managed Plugin exchange requests and parses the fresh Cloud V2 capability policy", async () => {
+  const capabilityPolicyV2 = {
+    snapshotVersion: 2,
+    sessionId: "session-1",
+    workspaceId: "workspace-1",
+    deviceId: "device-1",
+    repositoryId: "repo-1",
+    canonicalAlias: "planloop",
+    canonicalRepoPathHash: "a".repeat(64),
+    locationRevision: 1,
+    registryRevision: 1,
+    activeGoalRef: "goal-1",
+    authorityRevision: 3,
+    defaultEffect: "DENY",
+    capabilities: [{
+      capabilityId: "CLOUD_SYNC",
+      effect: "ALLOW",
+      binding: { workspaceId: "workspace-1", sessionId: "session-1", deviceId: "device-1", repositoryId: "repo-1", goalRef: "goal-1" },
+      authorityRevision: 3,
+      issuedAt: "2099-07-19T00:00:00.000Z",
+      expiresAt: "2099-07-19T00:04:00.000Z",
+    }],
+    issuedAt: "2099-07-19T00:00:00.000Z",
+    expiresAt: "2099-07-19T00:04:00.000Z",
+  };
+  let seenBody: unknown;
+  const client = new HttpControlPlaneClient("https://cloud.example", 1000, async (_input, init) => {
+    seenBody = JSON.parse(String(init?.body));
+    return new Response(JSON.stringify({
+      exchangeVersion: 1,
+      capabilityToken: "capability_token_123456",
+      expiresAt: "2099-07-19T00:05:00.000Z",
+      capabilityPolicyV2,
+    }), { status: 201, headers: { "content-type": "application/json" } });
+  });
+
+  const result = await client.exchangePluginHumanBearer(VALID_BEARER, ENDPOINT, REPOSITORY, undefined, true);
+
+  assert.deepEqual(seenBody, {
+    exchangeVersion: 1,
+    endpointIdentity: ENDPOINT,
+    repositoryAlias: REPOSITORY,
+    includeCapabilityPolicyV2: true,
+  });
+  assert.deepEqual(result.capabilityPolicyV2, capabilityPolicyV2);
+});
+
 test("HTTP Plugin exchange rejects malformed bearer before network", async () => {
   let called = false;
   const client = new HttpControlPlaneClient("https://cloud.example", 1000, async () => {

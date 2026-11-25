@@ -75,8 +75,10 @@ const intentId = z.string().trim().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u)
 const digest = z.string().regex(/^[a-f0-9]{64}$/iu);
 const contextGetInput = z.object({ intentId, workspaceId: uuid }).strict();
 const createInput = z.object({ organizationId: uuid, workspaceId: uuid, payload: z.unknown(), payloadDigest: digest }).strict();
+export const PLUGIN_PM_DRAFT_CREATE_INPUT_SCHEMA = createInput.extend({ repository_alias: z.string().trim().min(1).max(128) }).strict();
 const appendInput = z.object({ intentId, organizationId: uuid, workspaceId: uuid, expectedCurrentRevision: z.number().int().positive(), payload: z.unknown(), payloadDigest: digest }).strict();
 const output = z.object({ pm_context: z.unknown() }).strict();
+export const PLUGIN_PM_DRAFT_CREATE_OUTPUT_SCHEMA = output;
 const workspaceContextOutput = z.object({
   authority: z.literal("CLOUD_AUTHORITATIVE"),
   source: z.literal("CLOUD_CONTROL_PLANE"),
@@ -124,6 +126,28 @@ export type EngineeringIntentMcpContext = {
   authorizeOperation?: (operation: string) => Promise<boolean> | boolean;
 };
 
+export const PLUGIN_PM_DRAFT_CREATE_TOOL_NAME = "planloop_engineering_intent_create" as const;
+export const PLUGIN_PM_DRAFT_CREATE_OPERATION = "pm.planloop_engineering_intent_create" as const;
+export const PLUGIN_PM_DRAFT_CREATE_METADATA = Object.freeze({
+  name: PLUGIN_PM_DRAFT_CREATE_TOOL_NAME,
+  title: "Create PlanLoop PM Draft",
+  description: "Create one INTENT_DRAFT through the authenticated PlanLoopMCP session. Requires the existing Cloud-issued CLOUD_SYNC capability; Cloud independently validates the human identity and active workspace membership. Returns Cloud-authoritative PM readback and grants no Goal, Writer, or execution authority.",
+  when_to_use: "Use only for an explicitly requested typed INTENT_DRAFT in the selected repository's active workspace.",
+  annotations: Object.freeze({ readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }),
+});
+
+export interface PluginPmDraftCreateContext {
+  readonly cloudClient?: EngineeringIntentCloudClient;
+  /** Request-scoped native human bearer; never persist or log it. */
+  readonly bearer: string;
+  /** Evaluates the existing request-bound CLOUD_SYNC capability and repo/workspace binding. */
+  readonly authorizeDraftCreate: (input: { repositoryAlias: string; workspaceId: string }) => Promise<boolean> | boolean;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
 function requireClient(context: EngineeringIntentMcpContext): EngineeringIntentCloudClient {
   if (!context.cloudClient) throw new EngineeringIntentCloudError("CLOUD_UNAVAILABLE", "Engineering Intent Cloud is not configured.", 503);
   return context.cloudClient;
@@ -146,6 +170,10 @@ function safeErrorResponse(error: unknown, context: EngineeringIntentMcpContext)
     isError: true,
     _meta: { "mcp/www_authenticate": [buildPmIntentWwwAuthenticate(context.resourceMetadataUri)] },
   };
+}
+
+function safePluginDraftError(code: string) {
+  return { content: [{ type: "text" as const, text: JSON.stringify({ error: code }) }], isError: true as const };
 }
 
 function metadata(readOnly: boolean, idempotent: boolean, scopes?: readonly string[]) {
@@ -220,6 +248,38 @@ export function registerEngineeringIntentTools(server: McpServer, context: Engin
       return { structuredContent: { pm_context: pmContext }, content: [{ type: "text", text: JSON.stringify({ pm_context: pmContext }) }] };
     } catch (error) {
       return safeErrorResponse(error, context);
+    }
+  });
+}
+
+/**
+ * Adds a bounded INTENT_DRAFT create tool to the native OAuth /mcp request
+ * as a separately annotated Cloud write surface. It neither creates a Goal
+ * nor grants execution; request-scoped capability admission and Cloud human
+ * membership validation are both required before the write occurs.
+ */
+export function registerPluginPmDraftCreateTool(server: McpServer, context: PluginPmDraftCreateContext): void {
+  server.registerTool(PLUGIN_PM_DRAFT_CREATE_TOOL_NAME, {
+    title: PLUGIN_PM_DRAFT_CREATE_METADATA.title,
+    description: PLUGIN_PM_DRAFT_CREATE_METADATA.description,
+    inputSchema: PLUGIN_PM_DRAFT_CREATE_INPUT_SCHEMA,
+    outputSchema: PLUGIN_PM_DRAFT_CREATE_OUTPUT_SCHEMA,
+    annotations: { ...PLUGIN_PM_DRAFT_CREATE_METADATA.annotations },
+  }, async ({ repository_alias: repositoryAlias, organizationId, workspaceId, payload, payloadDigest }) => {
+    if (!isRecord(payload) || payload.state !== "INTENT_DRAFT" || !isRecord(payload.revisionIdentity) || payload.revisionIdentity.revisionNumber !== 1) {
+      return safePluginDraftError("PM_DRAFT_REQUIRED");
+    }
+    try {
+      if (!(await context.authorizeDraftCreate({ repositoryAlias, workspaceId }))) return safePluginDraftError("FORBIDDEN");
+      if (!context.cloudClient) throw new EngineeringIntentCloudError("CLOUD_UNAVAILABLE", "Engineering Intent Cloud is not configured.", 503);
+      const pmContext = await context.cloudClient.createIntent(context.bearer, { organizationId, workspaceId, payload, payloadDigest });
+      return {
+        structuredContent: { pm_context: pmContext as unknown as Record<string, unknown> },
+        content: [{ type: "text" as const, text: "Cloud-authoritative INTENT_DRAFT created and read back." }],
+      };
+    } catch (error) {
+      const code = error instanceof EngineeringIntentCloudError ? error.code : "CLOUD_UNAVAILABLE";
+      return safePluginDraftError(code);
     }
   });
 }

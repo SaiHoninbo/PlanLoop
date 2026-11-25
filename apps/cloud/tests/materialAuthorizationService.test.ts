@@ -36,6 +36,25 @@ describe("Cloud material authorization ledger", () => {
     expect(readback).toEqual(grant);
   });
 
+  it("retries a serializable conflict and keeps an idempotent issue append single", async () => {
+    const { prisma, rows } = ledger();
+    const transaction = prisma.$transaction;
+    let attempts = 0;
+    prisma.$transaction = async (callback: (tx: any) => unknown, options: unknown) => {
+      attempts += 1;
+      if (attempts === 1) {
+        throw Object.assign(new Error("synthetic PostgreSQL serialization conflict"), { code: "P2034" });
+      }
+      return transaction(callback, options);
+    };
+
+    const grant = await issue(prisma);
+
+    expect(grant.status).toBe("ACTIVE");
+    expect(attempts).toBe(2);
+    expect(rows.filter(row => row.action === "MATERIAL_AUTHORIZATION_ISSUED")).toHaveLength(1);
+  });
+
   it("derives EXPIRED without mutating the ledger and rejects stale consumption", async () => {
     const { prisma, rows } = ledger();
     await issue(prisma, "approval-expired", new Date("2026-09-20T00:10:00.000Z"));

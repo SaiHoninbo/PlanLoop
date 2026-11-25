@@ -21,7 +21,7 @@ import {
   parseScopedPath,
   PolicyError,
 } from "../src/policy.js";
-import { createReadonlyApp } from "../src/index.js";
+import { createReadonlyApp, enforceFormalCapabilityPolicy } from "../src/index.js";
 import type { AuthoritativeGoalRepoBindingReadback, ControlAuthoritySnapshot } from "@planloop/shared-contracts";
 import { computeMappingFingerprint } from "../src/localRootApprovals.js";
 
@@ -510,6 +510,7 @@ test("controlled MCP POST introspects every request and fails closed before file
     } finally {
       await new Promise<void>(resolve => server.close(() => resolve()));
     }
+
   });
 });
 
@@ -885,6 +886,11 @@ test("formal planloop_context_get consumes only validated Cloud runtime binding 
       provenance: { intent: "CLOUD_AUTHORITATIVE", goal: "NOT_PROVEN" },
       authority: { executionAuthorized: false },
     };
+    const createdIntentId = "intent-single-plugin-created-draft";
+    const createdDraftReadback = {
+      ...pmBootstrap,
+      intent: { ...pmBootstrap.intent, id: createdIntentId },
+    };
     const capabilityPolicyV2 = {
       snapshotVersion: 2 as const,
       sessionId,
@@ -905,13 +911,35 @@ test("formal planloop_context_get consumes only validated Cloud runtime binding 
         authorityRevision: authority.authorityRevision,
         issuedAt: "2026-09-18T00:00:00.000Z",
         expiresAt: "2099-01-01T00:00:00.000Z",
+      }, {
+        capabilityId: "CLOUD_SYNC" as const,
+        effect: "ALLOW" as const,
+        binding: { workspaceId, sessionId, deviceId: authority.deviceId, repositoryId, goalRef: authority.activeGoalRef },
+        authorityRevision: authority.authorityRevision,
+        issuedAt: "2026-09-18T00:00:00.000Z",
+        expiresAt: "2099-01-01T00:00:00.000Z",
       }],
       issuedAt: "2026-09-18T00:00:00.000Z",
       expiresAt: "2099-01-01T00:00:00.000Z",
     };
-    const app = createReadonlyApp(await createPolicyContext({ ...config, pluginMcpOAuth, capabilityPolicyV2 }), {
+    const localReadOnlyOnlyPolicy = {
+      ...capabilityPolicyV2,
+      capabilities: capabilityPolicyV2.capabilities.filter(capability => capability.capabilityId !== "CLOUD_SYNC"),
+    };
+    assert.throws(
+      () => enforceFormalCapabilityPolicy(
+        { method: "tools/call" },
+        { config: { port: 8888, pluginMcpOAuth }, capabilityPolicyV2: localReadOnlyOnlyPolicy, authority } as never,
+        "planloop_engineering_intent_create",
+      ),
+      error => error instanceof PolicyError && error.code === "CAPABILITY_POLICY_DENIED",
+    );
+    const app = createReadonlyApp(await createPolicyContext({ ...config, pluginMcpOAuth }), {
       controlPlaneClient: {
-        exchangePluginHumanBearer: async () => ({ exchangeVersion: 1, capabilityToken: VALID_TOKEN, expiresAt: "2099-01-01T00:00:00.000Z" }),
+        exchangePluginHumanBearer: async (_bearer, _endpoint, _repositoryAlias, _traceContext, includeCapabilityPolicyV2) => {
+          assert.equal(includeCapabilityPolicyV2, true);
+          return { exchangeVersion: 1, capabilityToken: VALID_TOKEN, expiresAt: "2099-01-01T00:00:00.000Z", capabilityPolicyV2 };
+        },
         introspectCapability: async () => authority,
         getPmBootstrap: async (capability, requestedIntentId, requestedWorkspaceId) => {
           pmBootstrapReads += 1;
@@ -927,6 +955,17 @@ test("formal planloop_context_get consumes only validated Cloud runtime binding 
         },
         getAuthoritativeGoalRepoBindingReadback: async () => authoritativeGoalReadback(),
       } as never,
+      engineeringIntentCloudClient: {
+        createIntent: async (bearer: string, request: { organizationId: string; workspaceId: string; payload: unknown; payloadDigest: string }) => {
+          assert.equal(bearer, `Bearer ${VALID_TOKEN}`);
+          assert.equal(request.organizationId, "33333333-3333-4333-8333-333333333333");
+          assert.equal(request.workspaceId, workspaceId);
+          assert.equal((request.payload as { state?: string }).state, "INTENT_DRAFT");
+          assert.equal(request.payloadDigest, "b".repeat(64));
+          return createdDraftReadback as never;
+        },
+      } as never,
+      modernRuntimeEnabled: true,
     });
     const server = await new Promise<import("node:http").Server>(resolve => {
       const listener = app.listen(0, "127.0.0.1", () => resolve(listener));
@@ -934,6 +973,41 @@ test("formal planloop_context_get consumes only validated Cloud runtime binding 
     try {
       const address = server.address();
       assert.ok(address && typeof address !== "string");
+      const toolListResponse = await fetch(`http://127.0.0.1:${address.port}/mcp`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${VALID_TOKEN}`, "x-planloop-repository-alias": "planloop", accept: "application/json, text/event-stream", "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: "single-plugin-tool-list", method: "tools/list", params: {} }),
+      });
+      const toolListBody = await toolListResponse.text();
+      assert.equal(toolListResponse.status, 200, toolListBody);
+      const toolListLine = toolListBody.split(/\r?\n/).find(line => line.startsWith("data:"));
+      assert.ok(toolListLine);
+      const toolList = JSON.parse(toolListLine.slice("data:".length).trim()) as { result?: { tools?: Array<{ name: string; annotations?: { readOnlyHint?: boolean } }> } };
+      assert.equal(toolList.result?.tools?.filter(tool => tool.name === "planloop_engineering_intent_create").length, 1);
+      assert.equal(toolList.result?.tools?.find(tool => tool.name === "planloop_engineering_intent_create")?.annotations?.readOnlyHint, false);
+
+      const modernMeta = {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {},
+      };
+      const modernToolListResponse = await fetch(`http://127.0.0.1:${address.port}/mcp`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${VALID_TOKEN}`,
+          "x-planloop-repository-alias": "planloop",
+          "mcp-protocol-version": "2026-07-28",
+          "mcp-method": "tools/list",
+          accept: "application/json, text/event-stream",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: "single-plugin-modern-tool-list", method: "tools/list", params: { _meta: modernMeta } }),
+      });
+      const modernToolListBody = await modernToolListResponse.text();
+      assert.equal(modernToolListResponse.status, 200, modernToolListBody);
+      const modernToolList = JSON.parse(modernToolListBody) as { result?: { tools?: Array<{ name: string; annotations?: { readOnlyHint?: boolean } }> } };
+      assert.equal(modernToolList.result?.tools?.filter(tool => tool.name === "planloop_engineering_intent_create").length, 1);
+      assert.equal(modernToolList.result?.tools?.find(tool => tool.name === "planloop_engineering_intent_create")?.annotations?.readOnlyHint, false);
+
       const response = await fetch(`http://127.0.0.1:${address.port}/mcp`, {
         method: "POST",
         headers: { authorization: `Bearer ${VALID_TOKEN}`, accept: "application/json, text/event-stream", "content-type": "application/json" },
@@ -976,6 +1050,96 @@ test("formal planloop_context_get consumes only validated Cloud runtime binding 
       assert.equal(pmPayload.result?.structuredContent?.data?.cloud_pm_context?.authority?.executionAuthorized, false);
       assert.equal(pmBootstrapReads, 1);
 
+      const draftPayload = {
+        kind: "planloop.engineering-intent",
+        version: 2,
+        intentId: createdIntentId,
+        state: "INTENT_DRAFT",
+        revisionIdentity: { revisionId: "99999999-9999-4999-8999-999999999999", revisionNumber: 1, reason: "INITIAL" },
+      };
+      const draftResponse = await fetch(`http://127.0.0.1:${address.port}/mcp`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${VALID_TOKEN}`, accept: "application/json, text/event-stream", "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "formal-pm-draft-create",
+          method: "tools/call",
+          params: { name: "planloop_engineering_intent_create", arguments: {
+            repository_alias: "planloop",
+            organizationId: "33333333-3333-4333-8333-333333333333",
+            workspaceId,
+            payload: draftPayload,
+            payloadDigest: "b".repeat(64),
+          } },
+        }),
+      });
+      const draftResponseBody = await draftResponse.text();
+      assert.equal(draftResponse.status, 200, draftResponseBody);
+      const draftDataLine = draftResponseBody.split(/\r?\n/).find(line => line.startsWith("data:"));
+      assert.ok(draftDataLine);
+      const draftResult = JSON.parse(draftDataLine.slice("data:".length).trim()) as {
+        result?: { structuredContent?: { pm_context?: { intent?: { id?: string; state?: string }; authority?: { executionAuthorized?: boolean } } } };
+      };
+      assert.equal(draftResult.result?.structuredContent?.pm_context?.intent?.id, createdIntentId);
+      assert.equal(draftResult.result?.structuredContent?.pm_context?.intent?.state, "INTENT_DRAFT");
+      assert.equal(draftResult.result?.structuredContent?.pm_context?.authority?.executionAuthorized, false);
+
+      const modernDraftResponse = await fetch(`http://127.0.0.1:${address.port}/mcp`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${VALID_TOKEN}`,
+          "mcp-protocol-version": "2026-07-28",
+          "mcp-method": "tools/call",
+          "mcp-name": "planloop_engineering_intent_create",
+          accept: "application/json, text/event-stream",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "formal-modern-pm-draft-create",
+          method: "tools/call",
+          params: {
+            name: "planloop_engineering_intent_create",
+            arguments: {
+              repository_alias: "planloop",
+              organizationId: "33333333-3333-4333-8333-333333333333",
+              workspaceId,
+              payload: draftPayload,
+              payloadDigest: "b".repeat(64),
+            },
+            _meta: modernMeta,
+          },
+        }),
+      });
+      const modernDraftBody = await modernDraftResponse.text();
+      assert.equal(modernDraftResponse.status, 200, modernDraftBody);
+      const modernDraftResult = JSON.parse(modernDraftBody) as {
+        result?: { structuredContent?: { pm_context?: { intent?: { id?: string; state?: string }; authority?: { executionAuthorized?: boolean } } } };
+      };
+      assert.equal(modernDraftResult.result?.structuredContent?.pm_context?.intent?.id, createdIntentId);
+      assert.equal(modernDraftResult.result?.structuredContent?.pm_context?.intent?.state, "INTENT_DRAFT");
+      assert.equal(modernDraftResult.result?.structuredContent?.pm_context?.authority?.executionAuthorized, false);
+
+      const readyPayloadResponse = await fetch(`http://127.0.0.1:${address.port}/mcp`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${VALID_TOKEN}`, accept: "application/json, text/event-stream", "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "formal-pm-ready-create-rejected",
+          method: "tools/call",
+          params: { name: "planloop_engineering_intent_create", arguments: {
+            repository_alias: "planloop",
+            organizationId: "33333333-3333-4333-8333-333333333333",
+            workspaceId,
+            payload: { ...draftPayload, intentId: "intent-ready-must-not-be-created", state: "INTENT_READY" },
+            payloadDigest: "c".repeat(64),
+          } },
+        }),
+      });
+      const readyResponseBody = await readyPayloadResponse.text();
+      assert.equal(readyPayloadResponse.status, 200, readyResponseBody);
+      assert.match(readyResponseBody, /PM_DRAFT_REQUIRED/);
+
       const mismatchedWorkspaceResponse = await fetch(`http://127.0.0.1:${address.port}/mcp`, {
         method: "POST",
         headers: { authorization: `Bearer ${VALID_TOKEN}`, accept: "application/json, text/event-stream", "content-type": "application/json" },
@@ -1008,6 +1172,74 @@ test("formal planloop_context_get consumes only validated Cloud runtime binding 
       assert.match(await otherRepository.text(), /REPOSITORY_ALIAS_MISMATCH/);
     } finally {
       await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+
+    let deniedCreateCalls = 0;
+    const deniedApp = createReadonlyApp(await createPolicyContext({
+      ...config,
+      pluginMcpOAuth,
+    }), {
+      controlPlaneClient: {
+        exchangePluginHumanBearer: async (_bearer, _endpoint, _repositoryAlias, _traceContext, includeCapabilityPolicyV2) => {
+          assert.equal(includeCapabilityPolicyV2, true);
+          return { exchangeVersion: 1, capabilityToken: VALID_TOKEN, expiresAt: "2099-01-01T00:00:00.000Z", capabilityPolicyV2: localReadOnlyOnlyPolicy };
+        },
+        introspectCapability: async () => authority,
+        getAuthoritativeGoalRepoBindingReadback: async () => authoritativeGoalReadback(),
+      } as never,
+      engineeringIntentCloudClient: {
+        createIntent: async () => {
+          deniedCreateCalls += 1;
+          return createdDraftReadback as never;
+        },
+      } as never,
+      modernRuntimeEnabled: true,
+    });
+    const deniedServer = await new Promise<import("node:http").Server>(resolve => {
+      const listener = deniedApp.listen(0, "127.0.0.1", () => resolve(listener));
+    });
+    try {
+      const address = deniedServer.address();
+      assert.ok(address && typeof address !== "string");
+      const deniedToolListResponse = await fetch(`http://127.0.0.1:${address.port}/mcp`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${VALID_TOKEN}`, "x-planloop-repository-alias": "planloop", accept: "application/json, text/event-stream", "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: "single-plugin-tool-list-without-cloud-sync", method: "tools/list", params: {} }),
+      });
+      assert.equal(deniedToolListResponse.status, 200);
+      const deniedToolListBody = await deniedToolListResponse.text();
+      const deniedToolListLine = deniedToolListBody.split(/\r?\n/u).find(line => line.startsWith("data:"));
+      assert.ok(deniedToolListLine);
+      const deniedToolList = JSON.parse(deniedToolListLine.slice("data:".length).trim()) as { result?: { tools?: Array<{ name: string }> } };
+      assert.equal(deniedToolList.result?.tools?.filter(tool => tool.name === "planloop_engineering_intent_create").length, 0);
+
+      const deniedCreateResponse = await fetch(`http://127.0.0.1:${address.port}/mcp`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${VALID_TOKEN}`, "x-planloop-repository-alias": "planloop", accept: "application/json, text/event-stream", "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "single-plugin-create-without-cloud-sync",
+          method: "tools/call",
+          params: { name: "planloop_engineering_intent_create", arguments: {
+            repository_alias: "planloop",
+            organizationId: "33333333-3333-4333-8333-333333333333",
+            workspaceId,
+            payload: {
+              kind: "planloop.engineering-intent",
+              version: 2,
+              intentId: "intent-denied-create",
+              state: "INTENT_DRAFT",
+              revisionIdentity: { revisionId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", revisionNumber: 1, reason: "INITIAL" },
+            },
+            payloadDigest: "d".repeat(64),
+          } },
+        }),
+      });
+      assert.equal(deniedCreateResponse.status, 403);
+      assert.deepEqual(await deniedCreateResponse.json(), { error: "CAPABILITY_POLICY_DENIED" });
+      assert.equal(deniedCreateCalls, 0);
+    } finally {
+      await new Promise<void>(resolve => deniedServer.close(() => resolve()));
     }
   });
 });
