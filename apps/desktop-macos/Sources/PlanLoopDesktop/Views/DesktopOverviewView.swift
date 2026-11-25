@@ -8,6 +8,11 @@ struct DesktopOverviewView: View {
     @ObservedObject var hudController: PlanLoopFloatingHUDController
     @State private var requestedWriterAction = ""
     @State private var selectedWriterPaths = Set<String>()
+    @State private var materialOperation: MaterialApprovalOperation = .schemaMigration
+    @State private var materialTarget = ""
+    @State private var materialScope = ""
+    @State private var materialPlan = ""
+    @State private var materialRevokeReason = "Owner 在執行前取消"
 
     private var usage: DesktopUsagePresentation {
         DesktopUsagePresentation(snapshot: usageProjection.snapshot.accountQuotaSnapshot)
@@ -70,6 +75,130 @@ struct DesktopOverviewView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 DesktopPageHeading(title: "概覽", english: "Overview", subtitle: "PlanLoop 狀態與資源一覽")
+
+                if let pending = store.pendingMaterialOperation {
+                    let card = pending.card
+                    DesktopCard {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("待核准操作").font(.headline)
+                            Text(card.title).font(.title3.weight(.semibold))
+                            Text(card.purpose).fixedSize(horizontal: false, vertical: true)
+                            Text(card.impact)
+                                .font(.callout)
+                                .foregroundStyle(DesktopPalette.muted)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Group {
+                                Text("目標").font(.caption.weight(.semibold))
+                                Text(card.target)
+                                Text("操作範圍").font(.caption.weight(.semibold))
+                                Text(card.scope)
+                                Text("執行計畫").font(.caption.weight(.semibold))
+                                Text(card.plan)
+                            }
+                            .fixedSize(horizontal: false, vertical: true)
+                            Text("Goal \(pending.goalId) · authority revision \(pending.authorityRevision)")
+                                .font(.caption.monospaced())
+                                .textSelection(.enabled)
+                            Text("到期：\(pending.expiresAt ?? "由 Cloud 管理")")
+                                .font(.caption)
+                                .foregroundStyle(DesktopPalette.muted)
+                            if case let .failed(message) = store.materialApprovalState {
+                                Text(message)
+                                    .font(.caption)
+                                    .foregroundStyle(DesktopPalette.muted)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            HStack {
+                                Button("取消這項請求") {
+                                    Task { await store.cancelPendingMaterialOperation() }
+                                }
+                                .disabled(store.materialApprovalState == .approving)
+                                Button(store.materialApprovalState == .approving ? "核准中…" : "核准此確切操作") {
+                                    Task { await store.approvePendingMaterialOperation() }
+                                }
+                                .disabled(store.materialApprovalState == .approving)
+                                .accessibilityIdentifier("planloop.overview.material-approval.approve")
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(18)
+                    }
+                    .accessibilityIdentifier("planloop.overview.material-approval")
+                } else if let event = store.materialAuthorizationEvent,
+                          let grant = store.materialAuthorizationReadback {
+                    DesktopCard {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text(grant.status == .active ? "Cloud 一次性授權已核准" : "Cloud 一次性授權已結束")
+                                .font(.headline)
+                            Text(event.operation.title).font(.title3.weight(.semibold))
+                            Text(event.targetDescription)
+                            Text(event.scopeDescription)
+                            Text(event.planDescription)
+                            Text("Approval \(grant.approvalRef) · \(grant.status.rawValue) · SINGLE_USE")
+                                .font(.caption.monospaced())
+                                .textSelection(.enabled)
+                            if grant.status == .active {
+                                TextField("撤銷原因", text: $materialRevokeReason)
+                                Button(store.materialApprovalState == .approving ? "撤銷中…" : "撤銷尚未消耗的授權") {
+                                    Task { await store.revokeMaterialAuthorization(reason: materialRevokeReason) }
+                                }
+                                .disabled(store.materialApprovalState == .approving
+                                    || materialRevokeReason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                .accessibilityIdentifier("planloop.overview.material-approval.revoke")
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(18)
+                    }
+                    .accessibilityIdentifier("planloop.overview.material-authorization")
+                } else {
+                    DesktopCard {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("提出重大操作請求").font(.headline)
+                            Text("此操作只會向目前 Cloud session 提出一項請求。只有 Cloud 驗證此 Mac、Repo、Goal 和 Workspace 後，Owner 再核准畫面上的相同目標、範圍與計畫，Cloud 才會簽發一次性授權。")
+                                .font(.caption)
+                                .foregroundStyle(DesktopPalette.muted)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Picker("操作", selection: $materialOperation) {
+                                ForEach(MaterialApprovalOperation.allCases, id: \.self) { operation in
+                                    Text(operation.title).tag(operation)
+                                }
+                            }
+                            TextField("確切目標，例如正式資料庫識別碼", text: $materialTarget, axis: .vertical)
+                                .lineLimit(1...3)
+                            TextField("精確範圍，例如只套用 migration 0036", text: $materialScope, axis: .vertical)
+                                .lineLimit(1...3)
+                            TextField("執行計畫，例如核對前置條件、執行單次 migration、讀回結果", text: $materialPlan, axis: .vertical)
+                                .lineLimit(1...4)
+                            HStack {
+                                Button("向 Cloud 提出待核准請求") {
+                                    let proposal = MaterialOperationProposal(
+                                        operation: materialOperation,
+                                        targetDescription: materialTarget.trimmingCharacters(in: .whitespacesAndNewlines),
+                                        scopeDescription: materialScope.trimmingCharacters(in: .whitespacesAndNewlines),
+                                        planDescription: materialPlan.trimmingCharacters(in: .whitespacesAndNewlines),
+                                    )
+                                    Task { await store.requestMaterialOperation(proposal) }
+                                }
+                                .disabled([
+                                    materialTarget.trimmingCharacters(in: .whitespacesAndNewlines),
+                                    materialScope.trimmingCharacters(in: .whitespacesAndNewlines),
+                                    materialPlan.trimmingCharacters(in: .whitespacesAndNewlines),
+                                ].contains(where: \.isEmpty) || store.materialApprovalState == .approving)
+                                .accessibilityIdentifier("planloop.overview.material-approval.request")
+                                Button("讀取待核准請求") {
+                                    Task { await store.refreshPendingMaterialOperations() }
+                                }
+                            }
+                            if case let .failed(message) = store.materialApprovalState {
+                                Text(message).font(.caption).foregroundStyle(DesktopPalette.muted)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(18)
+                    }
+                    .accessibilityIdentifier("planloop.overview.material-approval.refresh")
+                }
 
                 if let pending = store.pendingGenesisAdmission {
                     DesktopCard {
@@ -287,6 +416,9 @@ struct DesktopOverviewView: View {
             .padding(20)
         }
         .accessibilityIdentifier("planloop.overview")
+        .task {
+            await store.refreshPendingMaterialOperations()
+        }
     }
 
     private func quotaWindow(_ title: String, value: DesktopCodexQuotaV2.Window?, snapshot: DesktopCodexQuotaV2) -> some View {

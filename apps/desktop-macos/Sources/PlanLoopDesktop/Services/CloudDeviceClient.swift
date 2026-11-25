@@ -1748,6 +1748,12 @@ private enum CloudRequestOperation {
     case capabilityIssuance
     case materialAuthorizationRead
     case materialAuthorizationConsume
+    case materialOperationEventList
+    case materialOperationEventCreate
+    case materialOperationEventApprove
+    case materialOperationEventCancel
+    case materialAuthorizationOwnerRead
+    case materialAuthorizationOwnerRevoke
     case executionAdmission
     case executionScopeApproval
     case goalGitCustodyObservation
@@ -1790,6 +1796,12 @@ private enum CloudRequestOperation {
         case .capabilityIssuance: return "capabilityIssuance"
         case .materialAuthorizationRead: return "materialAuthorizationRead"
         case .materialAuthorizationConsume: return "materialAuthorizationConsume"
+        case .materialOperationEventList: return "materialOperationEventList"
+        case .materialOperationEventCreate: return "materialOperationEventCreate"
+        case .materialOperationEventApprove: return "materialOperationEventApprove"
+        case .materialOperationEventCancel: return "materialOperationEventCancel"
+        case .materialAuthorizationOwnerRead: return "materialAuthorizationOwnerRead"
+        case .materialAuthorizationOwnerRevoke: return "materialAuthorizationOwnerRevoke"
         case .executionAdmission: return "executionAdmission"
         case .executionScopeApproval: return "executionScopeApproval"
         case .goalGitCustodyObservation: return "goalGitCustodyObservation"
@@ -1833,6 +1845,12 @@ private enum CloudRequestOperation {
         case .capabilityIssuance: return "/v1/control-sessions/:sessionId/capabilities"
         case .materialAuthorizationRead: return "/v1/control-capabilities/material-authorizations/:approvalRef"
         case .materialAuthorizationConsume: return "/v1/control-capabilities/material-authorizations/:approvalRef/consume"
+        case .materialOperationEventList: return "/v1/admin/workspaces/:workspaceId/material-operation-events"
+        case .materialOperationEventCreate: return "/v1/admin/workspaces/:workspaceId/material-operation-events"
+        case .materialOperationEventApprove: return "/v1/admin/workspaces/:workspaceId/material-operation-events/:eventId/approve"
+        case .materialOperationEventCancel: return "/v1/admin/workspaces/:workspaceId/material-operation-events/:eventId/cancel"
+        case .materialAuthorizationOwnerRead: return "/v1/admin/workspaces/:workspaceId/material-operation-events/:eventId/authorization"
+        case .materialAuthorizationOwnerRevoke: return "/v1/admin/workspaces/:workspaceId/material-operation-events/:eventId/revoke"
         case .executionAdmission: return "/v1/execution-admissions"
         case .executionScopeApproval: return "/v1/goals/:goalId/execution-scope-approvals"
         case .goalGitCustodyObservation: return "/v1/goals/:goalId/git-custody/observations"
@@ -1941,7 +1959,7 @@ private struct AcceptedCandidateEscrowAuthorityComposeBody: Encodable {
     let idempotencyKey: String
 }
 
-final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadonlyCapabilityIssuanceCloudAPI, DesktopMaterialAuthorizationCloudAPI, DesktopWriterLeaseAuthorityCloudAPI, DesktopDispatchedRunReconciliationCloudAPI, DesktopEngineeringExecutionJobCloudAPI, DesktopCandidateVerifierCloudAPI, DesktopCandidateIntegrityEvidenceCloudAPI, @unchecked Sendable {
+final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadonlyCapabilityIssuanceCloudAPI, DesktopMaterialAuthorizationCloudAPI, DesktopMaterialApprovalCloudAPI, DesktopWriterLeaseAuthorityCloudAPI, DesktopDispatchedRunReconciliationCloudAPI, DesktopEngineeringExecutionJobCloudAPI, DesktopCandidateVerifierCloudAPI, DesktopCandidateIntegrityEvidenceCloudAPI, @unchecked Sendable {
     private static let desktopOAuthRedirectURI = "com.planloop.desktop://oauth/callback"
     private let baseURL: URL
     private let session: URLSession
@@ -2188,6 +2206,185 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
             redactingCredential: capability.token,
         )
         return try projectMaterialAuthorizationGrant(response, owner: owner, expectation: expectation)
+    }
+
+    func listPendingMaterialOperations(
+        accessToken: String,
+        context: MaterialApprovalCloudContext,
+    ) async throws -> [PendingMaterialOperationEvent] {
+        try validateMaterialApprovalContext(context)
+        var components = URLComponents(
+            url: materialOperationEventsURL(context: context, eventId: nil, action: nil),
+            resolvingAgainstBaseURL: false,
+        )
+        components?.queryItems = [
+            URLQueryItem(name: "sessionId", value: context.sessionId),
+            URLQueryItem(name: "deviceId", value: context.deviceId),
+        ]
+        guard let url = components?.url else { throw CloudDeviceClientError.invalidResponse }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        let response: CloudMaterialOperationEventListDTO = try await execute(
+            request,
+            operation: .materialOperationEventList,
+            redactingCredential: accessToken,
+        )
+        guard response.source == "CLOUD_AUTHORITATIVE",
+              response.events.allSatisfy({ Self.event($0, matches: context) }) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        return response.events
+    }
+
+    func createPendingMaterialOperation(
+        accessToken: String,
+        context: MaterialApprovalCloudContext,
+        proposal: MaterialOperationProposal,
+    ) async throws -> PendingMaterialOperationEvent {
+        try validateMaterialApprovalContext(context)
+        guard !proposal.targetDescription.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !proposal.scopeDescription.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !proposal.planDescription.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              [proposal.targetDescription, proposal.scopeDescription, proposal.planDescription].allSatisfy({ $0.count <= 2_048 }) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        let url = materialOperationEventsURL(context: context, eventId: nil, action: nil)
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        request.httpBody = try JSONEncoder().encode(CloudMaterialOperationEventRequestBody(
+            sessionId: context.sessionId,
+            deviceId: context.deviceId,
+            repositoryId: context.repositoryId,
+            goalId: context.goalId,
+            operation: proposal.operation.rawValue,
+            authorityRevision: context.authorityRevision,
+            targetDescription: proposal.targetDescription,
+            scopeDescription: proposal.scopeDescription,
+            planDescription: proposal.planDescription,
+        ))
+        let event: PendingMaterialOperationEvent = try await execute(
+            request,
+            operation: .materialOperationEventCreate,
+            redactingCredential: accessToken,
+        )
+        guard Self.event(event, matches: context),
+              event.operation == proposal.operation,
+              event.targetDescription == proposal.targetDescription,
+              event.scopeDescription == proposal.scopeDescription,
+              event.planDescription == proposal.planDescription else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        return event
+    }
+
+    func approveMaterialOperation(
+        accessToken: String,
+        context: MaterialApprovalCloudContext,
+        event: PendingMaterialOperationEvent,
+    ) async throws -> OwnerCapabilityProtocolV1.MaterialAuthorizationGrant {
+        try validateMaterialApprovalContext(context)
+        guard Self.event(event, matches: context) else { throw CloudDeviceClientError.invalidResponse }
+        let url = materialOperationEventsURL(context: context, eventId: event.eventId, action: "approve")
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        request.httpBody = try JSONEncoder().encode(CloudMaterialOperationEventApprovalBody(event: event))
+        let dto: CloudMaterialAuthorizationGrantDTO = try await execute(
+            request,
+            operation: .materialOperationEventApprove,
+            redactingCredential: accessToken,
+        )
+        return try projectMaterialAuthorizationGrant(dto, owner: Self.ownerContext(context), expectation: Self.expectation(event))
+    }
+
+    func readMaterialAuthorization(
+        accessToken: String,
+        context: MaterialApprovalCloudContext,
+        event: PendingMaterialOperationEvent,
+    ) async throws -> OwnerCapabilityProtocolV1.MaterialAuthorizationGrant? {
+        try validateMaterialApprovalContext(context)
+        guard Self.event(event, matches: context) else { throw CloudDeviceClientError.invalidResponse }
+        let url = materialOperationEventsURL(context: context, eventId: event.eventId, action: "authorization")
+        var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        components?.queryItems = [
+            URLQueryItem(name: "sessionId", value: context.sessionId),
+            URLQueryItem(name: "deviceId", value: context.deviceId),
+        ]
+        guard let resolvedURL = components?.url else { throw CloudDeviceClientError.invalidResponse }
+        var request = URLRequest(url: resolvedURL)
+        request.httpMethod = "GET"
+        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        let dto: CloudMaterialAuthorizationGrantDTO
+        do {
+            dto = try await execute(
+                request,
+                operation: .materialAuthorizationOwnerRead,
+                redactingCredential: accessToken,
+            )
+        } catch CloudDeviceClientError.rejectedWithCode(404, "MATERIAL_AUTHORIZATION_NOT_FOUND") {
+            return nil
+        }
+        return try projectMaterialAuthorizationGrant(dto, owner: Self.ownerContext(context), expectation: Self.expectation(event))
+    }
+
+    func cancelMaterialOperation(
+        accessToken: String,
+        context: MaterialApprovalCloudContext,
+        event: PendingMaterialOperationEvent,
+    ) async throws {
+        try validateMaterialApprovalContext(context)
+        guard Self.event(event, matches: context) else { throw CloudDeviceClientError.invalidResponse }
+        let url = materialOperationEventsURL(context: context, eventId: event.eventId, action: "cancel")
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        request.httpBody = try JSONEncoder().encode(CloudMaterialOperationEventSessionBody(sessionId: context.sessionId, deviceId: context.deviceId))
+        let _: CloudMaterialOperationEventCancelDTO = try await execute(
+            request,
+            operation: .materialOperationEventCancel,
+            redactingCredential: accessToken,
+        )
+    }
+
+    func revokeMaterialAuthorization(
+        accessToken: String,
+        context: MaterialApprovalCloudContext,
+        event: PendingMaterialOperationEvent,
+        reason: String,
+    ) async throws -> OwnerCapabilityProtocolV1.MaterialAuthorizationGrant {
+        try validateMaterialApprovalContext(context)
+        guard Self.event(event, matches: context),
+              !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              reason.count <= 256 else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        let url = materialOperationEventsURL(context: context, eventId: event.eventId, action: "revoke")
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        request.httpBody = try JSONEncoder().encode(CloudMaterialOperationEventRevokeBody(
+            sessionId: context.sessionId,
+            deviceId: context.deviceId,
+            reason: reason,
+        ))
+        let dto: CloudMaterialAuthorizationGrantDTO = try await execute(
+            request,
+            operation: .materialAuthorizationOwnerRevoke,
+            redactingCredential: accessToken,
+        )
+        return try projectMaterialAuthorizationGrant(dto, owner: Self.ownerContext(context), expectation: Self.expectation(event))
     }
 
     func fetchCandidateVerifierAuthority(
@@ -3442,6 +3639,63 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
             throw CloudDeviceClientError.invalidResponse
         }
         return result
+    }
+
+    private func validateMaterialApprovalContext(_ context: MaterialApprovalCloudContext) throws {
+        guard [
+            context.organizationId, context.workspaceId, context.sessionId, context.deviceId,
+            context.repositoryId, context.goalId,
+        ].allSatisfy({ UUID(uuidString: $0) != nil }),
+              context.authorityRevision > 0,
+              context.authorityRevision <= Self.maximumSafeMaterialAuthorizationRevision else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+    }
+
+    private static func event(_ event: PendingMaterialOperationEvent, matches context: MaterialApprovalCloudContext) -> Bool {
+        event.source == .cloudAuthoritative
+            && event.organizationId == context.organizationId.lowercased()
+            && event.workspaceId == context.workspaceId.lowercased()
+            && event.sessionId == context.sessionId.lowercased()
+            && event.deviceId == context.deviceId.lowercased()
+            && event.repositoryId == context.repositoryId.lowercased()
+            && event.goalId == context.goalId.lowercased()
+            && event.authorityRevision == context.authorityRevision
+    }
+
+    private static func ownerContext(_ context: MaterialApprovalCloudContext) -> DesktopMaterialAuthorizationOwnerContext {
+        DesktopMaterialAuthorizationOwnerContext(
+            organizationId: context.organizationId,
+            workspaceId: context.workspaceId,
+            sessionId: context.sessionId,
+            deviceId: context.deviceId,
+        )
+    }
+
+    private static func expectation(_ event: PendingMaterialOperationEvent) -> DesktopMaterialAuthorizationExpectation {
+        DesktopMaterialAuthorizationExpectation(
+            approvalRef: event.eventId,
+            goalId: event.goalId,
+            operation: event.operation.rawValue,
+            scopeDigest: event.scopeDigest,
+            targetDigest: event.targetDigest,
+            planDigest: event.planDigest,
+            authorityRevision: event.authorityRevision,
+        )
+    }
+
+    private func materialOperationEventsURL(
+        context: MaterialApprovalCloudContext,
+        eventId: String?,
+        action: String?,
+    ) -> URL {
+        var url = baseURL
+            .appendingPathComponent("v1/admin/workspaces")
+            .appendingPathComponent(context.workspaceId)
+            .appendingPathComponent("material-operation-events")
+        if let eventId { url.appendPathComponent(eventId) }
+        if let action { url.appendPathComponent(action) }
+        return url
     }
 
     private func validateMaterialAuthorizationRequest(
@@ -5044,6 +5298,95 @@ private struct ReadonlyCapabilityIssueResponse: Decodable {
     let token: String
     let scope: [String]
     let expiresAt: String
+}
+
+private struct CloudMaterialOperationEventListDTO: Decodable {
+    let source: String
+    let events: [PendingMaterialOperationEvent]
+
+    private enum CodingKeys: String, CodingKey, CaseIterable {
+        case source
+        case events
+    }
+
+    init(from decoder: Decoder) throws {
+        try rejectUnknownDiscoveryKeys(decoder, allowed: Set(CodingKeys.allCases.map(\.rawValue)))
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        source = try container.decode(String.self, forKey: .source)
+        events = try container.decode([PendingMaterialOperationEvent].self, forKey: .events)
+    }
+}
+
+private struct CloudMaterialOperationEventRequestBody: Encodable {
+    let sessionId: String
+    let deviceId: String
+    let repositoryId: String
+    let goalId: String
+    let operation: String
+    let authorityRevision: Int
+    let targetDescription: String
+    let scopeDescription: String
+    let planDescription: String
+}
+
+private struct CloudMaterialOperationEventApprovalBody: Encodable {
+    let sessionId: String
+    let deviceId: String
+    let repositoryId: String
+    let goalId: String
+    let operation: String
+    let scopeDigest: String
+    let targetDigest: String
+    let planDigest: String
+    let authorityRevision: Int
+    let targetDescription: String
+    let scopeDescription: String
+    let planDescription: String
+    let confirmed: Bool
+
+    init(event: PendingMaterialOperationEvent) {
+        sessionId = event.sessionId
+        deviceId = event.deviceId
+        repositoryId = event.repositoryId
+        goalId = event.goalId
+        operation = event.operation.rawValue
+        scopeDigest = event.scopeDigest
+        targetDigest = event.targetDigest
+        planDigest = event.planDigest
+        authorityRevision = event.authorityRevision
+        targetDescription = event.targetDescription
+        scopeDescription = event.scopeDescription
+        planDescription = event.planDescription
+        confirmed = true
+    }
+}
+
+private struct CloudMaterialOperationEventSessionBody: Encodable {
+    let sessionId: String
+    let deviceId: String
+}
+
+private struct CloudMaterialOperationEventRevokeBody: Encodable {
+    let sessionId: String
+    let deviceId: String
+    let reason: String
+}
+
+private struct CloudMaterialOperationEventCancelDTO: Decodable {
+    let eventId: String
+    let status: String
+
+    private enum CodingKeys: String, CodingKey, CaseIterable {
+        case eventId
+        case status
+    }
+
+    init(from decoder: Decoder) throws {
+        try rejectUnknownDiscoveryKeys(decoder, allowed: Set(CodingKeys.allCases.map(\.rawValue)))
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        eventId = try container.decode(String.self, forKey: .eventId)
+        status = try container.decode(String.self, forKey: .status)
+    }
 }
 
 private struct CloudMaterialAuthorizationGrantDTO: Decodable {

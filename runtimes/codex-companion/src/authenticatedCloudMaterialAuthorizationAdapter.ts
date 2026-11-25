@@ -1,5 +1,6 @@
 import type { MaterialAuthorizationGrant } from "./continuationEngine.js";
 import type { TrustedOperatorRuntimeAuthorizationStore } from "./trustedOperatorRuntime.js";
+import type { MaterialOperationProposal, PendingMaterialOperationEvent } from "@planloop/shared-contracts";
 
 export const AUTHENTICATED_CLOUD_MATERIAL_AUTHORIZATION_CHANNEL_KIND = "AUTHENTICATED_CLOUD_MATERIAL_AUTHORIZATION_CHANNEL" as const;
 export const AUTHENTICATED_CLOUD_MATERIAL_AUTHORIZATION_ADAPTER_KIND = "AUTHENTICATED_CLOUD_MATERIAL_AUTHORIZATION_ADAPTER" as const;
@@ -20,6 +21,10 @@ export interface AuthenticatedCloudMaterialAuthorizationContext {
 export interface AuthenticatedCloudMaterialAuthorizationChannel {
   readonly kind: typeof AUTHENTICATED_CLOUD_MATERIAL_AUTHORIZATION_CHANNEL_KIND;
   readContext(): Promise<AuthenticatedCloudMaterialAuthorizationContext>;
+  request(input: {
+    readonly context: AuthenticatedCloudMaterialAuthorizationContext;
+    readonly proposal: MaterialOperationProposal;
+  }): Promise<unknown>;
   /** Read the exact Cloud ledger state after an ambiguous consume transport result. */
   read(input: {
     readonly context: AuthenticatedCloudMaterialAuthorizationContext;
@@ -44,7 +49,7 @@ export interface AuthenticatedCloudMaterialAuthorizationExpectedContext {
   readonly authorityRevision: number;
 }
 
-export type AuthenticatedCloudMaterialAuthorizationAdapterErrorCode = "CHANNEL_NOT_AUTHENTICATED" | "AUTHENTICATED_CONTEXT_INVALID" | "AUTHORITY_BINDING_MISMATCH" | "CONSUMED_READBACK_INVALID" | "CONSUME_UNAVAILABLE";
+export type AuthenticatedCloudMaterialAuthorizationAdapterErrorCode = "CHANNEL_NOT_AUTHENTICATED" | "AUTHENTICATED_CONTEXT_INVALID" | "AUTHORITY_BINDING_MISMATCH" | "CONSUMED_READBACK_INVALID" | "CONSUME_UNAVAILABLE" | "REQUEST_READBACK_INVALID";
 
 export class AuthenticatedCloudMaterialAuthorizationAdapterError extends Error {
   constructor(readonly code: AuthenticatedCloudMaterialAuthorizationAdapterErrorCode, message: string) {
@@ -113,6 +118,39 @@ function validateConsumedReadback(value: unknown, input: { readonly grant: Mater
   return grant;
 }
 
+function validateRequestedEvent(
+  value: unknown,
+  input: { readonly context: AuthenticatedCloudMaterialAuthorizationContext; readonly proposal: MaterialOperationProposal },
+): PendingMaterialOperationEvent {
+  if (!value || typeof value !== "object" || Array.isArray(value)) fail("REQUEST_READBACK_INVALID", "Cloud material operation request readback is not an event");
+  const event = value as PendingMaterialOperationEvent;
+  const digest = (candidate: unknown): candidate is string => typeof candidate === "string" && /^[a-f0-9]{64}$/iu.test(candidate);
+  const createdAt = typeof event.createdAt === "string" ? Date.parse(event.createdAt) : Number.NaN;
+  const expiresAt = typeof event.expiresAt === "string" ? Date.parse(event.expiresAt) : Number.NaN;
+  if (event.source !== "CLOUD_AUTHORITATIVE"
+      || event.organizationId !== input.context.organizationId
+      || event.workspaceId !== input.context.workspaceId
+      || event.sessionId !== input.context.sessionId
+      || event.deviceId !== input.context.deviceId
+      || event.repositoryId !== input.context.repositoryId
+      || event.goalId !== input.context.goalId
+      || event.authorityRevision !== input.context.authorityRevision
+      || event.operation !== input.proposal.operation
+      || event.targetDescription !== input.proposal.targetDescription
+      || event.scopeDescription !== input.proposal.scopeDescription
+      || event.planDescription !== input.proposal.planDescription
+      || !digest(event.scopeDigest) || !digest(event.targetDigest) || !digest(event.planDigest)
+      || !Number.isFinite(createdAt) || !Number.isFinite(expiresAt)
+      || createdAt > Date.now() + 5_000 || expiresAt <= Date.now() || expiresAt - createdAt > 5 * 60_000) {
+    fail("REQUEST_READBACK_INVALID", "Cloud material operation event does not match the exact active owner request");
+  }
+  for (const [field, candidate] of [
+    ["eventId", event.eventId], ["organizationId", event.organizationId], ["workspaceId", event.workspaceId],
+    ["sessionId", event.sessionId], ["deviceId", event.deviceId], ["repositoryId", event.repositoryId], ["goalId", event.goalId],
+  ] as const) identifier(candidate, "event." + field);
+  return event;
+}
+
 /**
  * Concrete Cloud-authoritative consume adapter. It delegates the state
  * transition to the authenticated Cloud channel and only returns a consumed
@@ -126,9 +164,23 @@ export class AuthenticatedCloudMaterialAuthorizationAdapter implements TrustedOp
     private readonly expectedContext: AuthenticatedCloudMaterialAuthorizationExpectedContext,
   ) {
     if (!channel || channel.kind !== AUTHENTICATED_CLOUD_MATERIAL_AUTHORIZATION_CHANNEL_KIND) fail("CHANNEL_NOT_AUTHENTICATED", "an authenticated Cloud material-authorization channel is required");
-    for (const method of ["readContext", "read", "consume"] as const) if (typeof channel[method] !== "function") fail("CHANNEL_NOT_AUTHENTICATED", `material-authorization channel is missing ${method}`);
+    for (const method of ["readContext", "request", "read", "consume"] as const) if (typeof channel[method] !== "function") fail("CHANNEL_NOT_AUTHENTICATED", "material-authorization channel is missing " + method);
     for (const field of ["organizationId", "workspaceId", "sessionId", "deviceId", "repositoryId", "goalId"] as const) identifier(expectedContext[field], `expectedContext.${field}`);
     if (!Number.isSafeInteger(expectedContext.authorityRevision) || expectedContext.authorityRevision < 1) fail("AUTHORITY_BINDING_MISMATCH", "expectedContext.authorityRevision is invalid");
+  }
+
+  async request(proposal: MaterialOperationProposal): Promise<PendingMaterialOperationEvent> {
+    const context = validateContext(await this.channel.readContext());
+    assertExpectedContext(context, this.expectedContext);
+    try {
+      return validateRequestedEvent(await this.channel.request({ context, proposal }), { context, proposal });
+    } catch (error) {
+      if (error instanceof AuthenticatedCloudMaterialAuthorizationAdapterError) throw error;
+      throw new AuthenticatedCloudMaterialAuthorizationAdapterError(
+        "REQUEST_READBACK_INVALID",
+        error instanceof Error ? error.message : "Cloud material operation request is unavailable",
+      );
+    }
   }
 
   async consume(input: Parameters<TrustedOperatorRuntimeAuthorizationStore["consume"]>[0]): Promise<MaterialAuthorizationGrant> {

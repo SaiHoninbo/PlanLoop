@@ -131,6 +131,9 @@ function materialAuthorizationChannel(): AuthenticatedCloudMaterialAuthorization
     async readContext() {
       return context;
     },
+    async request() {
+      throw new Error("not invoked in trusted operator runtime test");
+    },
     async read(input) {
       return { ...input.grant, organizationId: context.organizationId };
     },

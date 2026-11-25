@@ -49,6 +49,100 @@ struct DesktopOwnerCapabilityServiceTests {
     }
 
     @Test
+    func companionRequestCreatesAndReturnsOnlyTheCloudPendingEvent() async throws {
+        let binding = Self.makeBinding()
+        let capability = Self.makeCapability()
+        let authority = AuthoritySnapshotVerifierFake(snapshot: Self.makeSnapshot())
+        let backend = MaterialAuthorizationBackendFake()
+        let proposal = MaterialOperationProposal(
+            operation: .schemaMigration,
+            targetDescription: "PlanLoop production PostgreSQL",
+            scopeDescription: "Apply migration 0036 only",
+            planDescription: "Use the reviewed migration artifact",
+        )
+        let event = try Self.makeMaterialEvent(binding: binding, proposal: proposal)
+        let requests = MaterialOperationRequestFake(event: event)
+        let observer = PendingMaterialOperationObserverFake()
+        let service = DesktopOwnerCapabilityService(
+            currentOwnerBinding: { binding },
+            currentReadonlyCapabilityGrant: { capability },
+            runAuthorityVerifier: authority,
+            materialAuthorizationBackend: backend,
+            requestMaterialOperation: { envelope, requestedProposal in
+                try await requests.create(envelope: envelope, proposal: requestedProposal)
+            },
+            observePendingMaterialOperation: { pending in await observer.record(pending) },
+            now: { Self.now },
+        )
+        let baseRequest = Self.request(operation: "material.authorization.request")
+        var requestObject = try #require(JSONSerialization.jsonObject(with: baseRequest) as? [String: Any])
+        requestObject["materialOperation"] = [
+            "operation": proposal.operation.rawValue,
+            "targetDescription": proposal.targetDescription,
+            "scopeDescription": proposal.scopeDescription,
+            "planDescription": proposal.planDescription,
+        ]
+        let responseData = await service.handle(try JSONSerialization.data(withJSONObject: requestObject))
+        let response = try OwnerCapabilityProtocolV1.decodeResponse(responseData)
+        guard case let .request(requestId, returnedEvent) = response else {
+            Issue.record("Expected Cloud pending event response, got \(response)")
+            return
+        }
+        #expect(requestId == "request-1")
+        #expect(returnedEvent == event)
+        #expect(await requests.requestCount == 1)
+        #expect(await requests.lastProposal == proposal)
+        #expect(await observer.event == event)
+        #expect(await backend.readCallCount == 0)
+        #expect(await backend.consumeCallCount == 0)
+        #expect(!String(decoding: responseData, as: UTF8.self).contains(capability.token))
+    }
+
+    @Test
+    func companionRequestRejectsEventFromDifferentRepository() async throws {
+        let binding = Self.makeBinding()
+        let proposal = MaterialOperationProposal(
+            operation: .schemaMigration,
+            targetDescription: "PlanLoop production PostgreSQL",
+            scopeDescription: "Apply migration 0036 only",
+            planDescription: "Use the reviewed migration artifact",
+        )
+        let wrongBinding = Self.makeBinding()
+        let wrongEvent = try Self.makeMaterialEvent(binding: wrongBinding, proposal: proposal, repositoryId: "other-repository")
+        let requests = MaterialOperationRequestFake(event: wrongEvent)
+        let observer = PendingMaterialOperationObserverFake()
+        let backend = MaterialAuthorizationBackendFake()
+        let service = DesktopOwnerCapabilityService(
+            currentOwnerBinding: { binding },
+            currentReadonlyCapabilityGrant: { Self.makeCapability() },
+            runAuthorityVerifier: AuthoritySnapshotVerifierFake(snapshot: Self.makeSnapshot()),
+            materialAuthorizationBackend: backend,
+            requestMaterialOperation: { envelope, requestedProposal in
+                try await requests.create(envelope: envelope, proposal: requestedProposal)
+            },
+            observePendingMaterialOperation: { pending in await observer.record(pending) },
+            now: { Self.now },
+        )
+        let baseRequest = Self.request(operation: "material.authorization.request")
+        var requestObject = try #require(JSONSerialization.jsonObject(with: baseRequest) as? [String: Any])
+        requestObject["materialOperation"] = [
+            "operation": proposal.operation.rawValue,
+            "targetDescription": proposal.targetDescription,
+            "scopeDescription": proposal.scopeDescription,
+            "planDescription": proposal.planDescription,
+        ]
+        let response = try OwnerCapabilityProtocolV1.decodeResponse(
+            await service.handle(try JSONSerialization.data(withJSONObject: requestObject)),
+        )
+        guard case let .rejected(_, _, code) = response else {
+            Issue.record("Expected Cloud event binding rejection, got \(response)")
+            return
+        }
+        #expect(code == .bindingMismatch)
+        #expect(await observer.event == nil)
+    }
+
+    @Test
     func runMismatchIsRejectedWithoutMaterialAuthorizationCall() async throws {
         let binding = Self.makeBinding()
         let authority = AuthoritySnapshotVerifierFake(snapshot: Self.makeSnapshot(runId: "other-run"))
@@ -508,6 +602,32 @@ struct DesktopOwnerCapabilityServiceTests {
         #expect(oversized.count < 256)
     }
 
+    private static func makeMaterialEvent(
+        binding: DesktopCompanionOwnerBinding,
+        proposal: MaterialOperationProposal,
+        repositoryId: String? = nil,
+    ) throws -> PendingMaterialOperationEvent {
+        try PendingMaterialOperationEvent(
+            eventId: "event-1",
+            organizationId: binding.organizationId,
+            workspaceId: binding.workspaceId,
+            sessionId: binding.sessionId,
+            deviceId: binding.deviceId,
+            repositoryId: repositoryId ?? binding.repositoryId,
+            goalId: binding.goalId,
+            operation: proposal.operation,
+            scopeDigest: String(repeating: "a", count: 64),
+            targetDigest: String(repeating: "b", count: 64),
+            planDigest: String(repeating: "c", count: 64),
+            authorityRevision: binding.authorityRevision,
+            targetDescription: proposal.targetDescription,
+            scopeDescription: proposal.scopeDescription,
+            planDescription: proposal.planDescription,
+            createdAt: Self.timestamp(Self.now),
+            expiresAt: Self.timestamp(Self.now.addingTimeInterval(300)),
+        )
+    }
+
     private static func makeService(
         binding: DesktopCompanionOwnerBinding,
         capability: DesktopReadonlyCapabilityGrant,
@@ -795,6 +915,34 @@ struct DesktopOwnerCapabilityServiceTests {
         )
         return parent.appendingPathComponent("owner.sock")
     }
+}
+
+private actor MaterialOperationRequestFake {
+    private let event: PendingMaterialOperationEvent
+    private(set) var requestCount = 0
+    private(set) var lastProposal: MaterialOperationProposal?
+
+    init(event: PendingMaterialOperationEvent) {
+        self.event = event
+    }
+
+    func create(
+        envelope: OwnerCapabilityProtocolV1.RequestEnvelope,
+        proposal: MaterialOperationProposal,
+    ) throws -> PendingMaterialOperationEvent {
+        requestCount += 1
+        lastProposal = proposal
+        guard envelope.goalId == event.goalId,
+              envelope.authorityRevision == event.authorityRevision else {
+            throw MaterialApprovalContractError.readbackMismatch
+        }
+        return event
+    }
+}
+
+private actor PendingMaterialOperationObserverFake {
+    private(set) var event: PendingMaterialOperationEvent?
+    func record(_ event: PendingMaterialOperationEvent) { self.event = event }
 }
 
 private actor OwnerCapabilityStateFake {

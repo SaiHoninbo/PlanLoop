@@ -10,9 +10,10 @@ export const MATERIAL_AUTHORIZATION_ACTIONS = {
   revoked: "MATERIAL_AUTHORIZATION_REVOKED",
 } as const;
 export const MATERIAL_AUTHORIZATION_CONTRACT_VERSION = 1 as const;
-const MATERIAL_OPERATIONS = [
+export const MATERIAL_AUTHORIZATION_OPERATIONS = [
   "PUSH", "PR", "MERGE", "RELEASE", "DEPLOY", "PRODUCTION_MUTATION", "PRODUCTION_DB_MUTATION", "SCHEMA_MIGRATION", "SECRET_ACCESS", "EXTERNAL_INFRASTRUCTURE_MUTATION", "CLOUDFLARE_TUNNEL_DNS_MUTATION", "NEW_AUTHORITY_SCOPE", "NEW_CAPABILITY_AUTHORITY", "WRITER_RECOVERY_STAGE_2", "PRIVILEGED_SYSTEM_INTEGRATION", "TRUSTED_OPERATOR_RUNTIME_PROVISIONING", "NATIVE_ACCOUNT_ACTIVATION", "PASSWORD_CREDENTIAL_MATERIALIZATION",
 ] as const;
+const MATERIAL_OPERATIONS = MATERIAL_AUTHORIZATION_OPERATIONS;
 const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/u;
 const DIGEST = /^[a-f0-9]{64}$/iu;
 
@@ -115,6 +116,10 @@ function optionalDigest(value: string | null | undefined, name: string): string 
 function assertOperation(value: string): string {
   if (!(MATERIAL_OPERATIONS as readonly string[]).includes(value)) throw new CloudDomainError("MATERIAL_AUTHORIZATION_INVALID", "operation is not a registered material operation", 400);
   return value;
+}
+
+export function isMaterialAuthorizationOperation(value: string): boolean {
+  return (MATERIAL_OPERATIONS as readonly string[]).includes(value);
 }
 
 function assertText(value: string, name: string): string {
@@ -283,14 +288,21 @@ export async function issueMaterialAuthorization(prisma: MaterialAuthorizationPr
   if (input.expiresAt !== null && input.expiresAt !== undefined && input.expiresAt.getTime() <= approvedAt.getTime()) throw new CloudDomainError("MATERIAL_AUTHORIZATION_INVALID", "expiresAt must be after approvedAt", 400);
   const grant: MaterialAuthorizationGrant = { contractVersion: 1, organizationId: input.organizationId, approvalRef, goalId: assertId(input.goalId, "goalId"), operation: assertOperation(input.operation), scopeDigest: assertDigest(input.scopeDigest, "scopeDigest"), targetDigest: optionalDigest(input.targetDigest, "targetDigest"), planDigest: optionalDigest(input.planDigest, "planDigest"), authorityRevision: assertRevision(input.authorityRevision), status: "ACTIVE", approvedAt: timestamp(approvedAt, "approvedAt"), expiresAt: nullableDateTimestamp(input.expiresAt, "expiresAt"), replayPolicy: input.replayPolicy ?? "REPLAYABLE_UNTIL_CONSUMED", replayCount: 0, lastReplayedAt: null, consumedAt: null, consumedBy: null, consumptionRef: null, revokedAt: null, revokedBy: null, revocationReason: null };
   if (grant.replayPolicy !== "REPLAYABLE_UNTIL_CONSUMED" && grant.replayPolicy !== "SINGLE_USE") throw new CloudDomainError("MATERIAL_AUTHORIZATION_INVALID", "replayPolicy is invalid", 400);
-  const existing = await readRows(prisma, grant.organizationId, grant.approvalRef);
-  if (existing.length > 0) {
-    const current = deriveGrant(existing, approvedAt);
-    assertExpectation(current, grant);
-    return current;
-  }
-  await appendEvent(prisma, { organizationId: grant.organizationId, actorUserId: input.actorUserId, action: MATERIAL_AUTHORIZATION_ACTIONS.issued, approvalRef: grant.approvalRef, metadata: grantMetadata(grant) });
-  return grant;
+  const run = async (tx: any): Promise<MaterialAuthorizationGrant> => {
+    const existing = await readRows(tx, grant.organizationId, grant.approvalRef);
+    if (existing.length > 0) {
+      const current = deriveGrant(existing, approvedAt);
+      assertExpectation(current, grant);
+      return current;
+    }
+    await appendEvent(tx, { organizationId: grant.organizationId, actorUserId: input.actorUserId, action: MATERIAL_AUTHORIZATION_ACTIONS.issued, approvalRef: grant.approvalRef, metadata: grantMetadata(grant) });
+    return grant;
+  };
+  // Serialize the exact-scope existence check with the append. Otherwise two
+  // simultaneous approval clicks can both create a first issue record.
+  return (prisma as any).$transaction
+    ? (prisma as any).$transaction(run, { isolationLevel: "Serializable" })
+    : run(prisma);
 }
 
 export async function consumeMaterialAuthorization(prisma: MaterialAuthorizationPrisma, input: ConsumeMaterialAuthorizationInput): Promise<MaterialAuthorizationGrant> {
@@ -314,11 +326,16 @@ export async function consumeMaterialAuthorization(prisma: MaterialAuthorization
 }
 
 export async function revokeMaterialAuthorization(prisma: MaterialAuthorizationPrisma, input: RevokeMaterialAuthorizationInput): Promise<MaterialAuthorizationGrant> {
-  const current = await readMaterialAuthorization(prisma, input.organizationId, input.approvalRef, input.revokedAt ?? new Date());
-  if (current.status === "REVOKED") return current;
-  if (current.status !== "ACTIVE") throw new CloudDomainError("MATERIAL_AUTHORIZATION_NOT_ACTIVE", "authorization is not active", 409);
-  const revokedAt = input.revokedAt ?? new Date();
-  const next = { ...current, status: "REVOKED" as const, revokedAt: timestamp(revokedAt, "revokedAt"), revokedBy: assertId(input.revokedBy, "revokedBy"), revocationReason: assertText(input.reason, "reason") };
-  await appendEvent(prisma, { organizationId: current.organizationId, actorUserId: input.actorUserId, action: MATERIAL_AUTHORIZATION_ACTIONS.revoked, approvalRef: current.approvalRef, metadata: grantMetadata(next) });
-  return next;
+  const run = async (tx: any): Promise<MaterialAuthorizationGrant> => {
+    const current = await readMaterialAuthorization(tx, input.organizationId, input.approvalRef, input.revokedAt ?? new Date());
+    if (current.status === "REVOKED") return current;
+    if (current.status !== "ACTIVE") throw new CloudDomainError("MATERIAL_AUTHORIZATION_NOT_ACTIVE", "authorization is not active", 409);
+    const revokedAt = input.revokedAt ?? new Date();
+    const next = { ...current, status: "REVOKED" as const, revokedAt: timestamp(revokedAt, "revokedAt"), revokedBy: assertId(input.revokedBy, "revokedBy"), revocationReason: assertText(input.reason, "reason") };
+    await appendEvent(tx, { organizationId: current.organizationId, actorUserId: input.actorUserId, action: MATERIAL_AUTHORIZATION_ACTIONS.revoked, approvalRef: current.approvalRef, metadata: grantMetadata(next) });
+    return next;
+  };
+  return (prisma as any).$transaction
+    ? (prisma as any).$transaction(run, { isolationLevel: "Serializable" })
+    : run(prisma);
 }

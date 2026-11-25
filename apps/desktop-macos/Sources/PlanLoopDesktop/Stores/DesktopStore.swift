@@ -140,6 +140,7 @@ final class DesktopStore: ObservableObject {
     @Published private(set) var pendingMaterialOperation: PendingMaterialOperationEvent? = nil
     @Published private(set) var materialApprovalState: MaterialApprovalUIState = .idle
     @Published private(set) var materialAuthorizationReadback: MaterialAuthorizationReadback? = nil
+    @Published private(set) var materialAuthorizationEvent: PendingMaterialOperationEvent? = nil
     @Published private(set) var isRequestingExecutionAdmission = false
     @Published private(set) var executionAdmissionStatus = "等待目前 Companion owner binding。"
     @Published private(set) var acceptedExecutionAdmission: DesktopExecutionAdmissionBinding? {
@@ -238,14 +239,15 @@ final class DesktopStore: ObservableObject {
         self.tunnelService = tunnelService ?? CloudflareTunnelService()
         self.authorityBrokerService = authorityBrokerService ?? AuthorityBrokerService()
         self.runtimeLaunchMode = runtimeLaunchMode
-        self.identityLifecycleService = identityLifecycleService ?? DesktopIdentityLifecycleService(
+        let resolvedIdentityLifecycleService = identityLifecycleService ?? DesktopIdentityLifecycleService(
             managedRuntimeStore: ManagedMCPRuntimeConfigurationStore(),
             runtimeLaunchMode: runtimeLaunchMode,
         )
+        self.identityLifecycleService = resolvedIdentityLifecycleService
         self.googleAccountAuthorizationService = googleAccountAuthorizationService ?? GoogleAccountAuthorizationService()
         self.mcpCompatibilityService = mcpCompatibilityService ?? MCPCompatibilityService()
         self.chatGPTReadbackIngress = chatGPTReadbackIngress ?? ChatGPTReadbackIngress()
-        self.materialApprovalAdapter = materialApprovalAdapter ?? UnavailableMaterialApprovalAuthoritativeAdapter()
+        self.materialApprovalAdapter = materialApprovalAdapter ?? resolvedIdentityLifecycleService
         self.managedCompanionWorkspaceRoot = managedCompanionWorkspaceRoot ?? ManagedCompanionWorkspaceRoot()
         let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("PlanLoop Desktop", isDirectory: true)
@@ -302,9 +304,87 @@ final class DesktopStore: ObservableObject {
             materialApprovalState = .failed(MaterialApprovalContractError.eventNotAuthoritative.localizedDescription)
             return
         }
+        guard let expiresAt = OwnerCapabilityProtocolV1DateFormatter.parse(event.expiresAt), expiresAt > Date() else {
+            pendingMaterialOperation = nil
+            materialApprovalState = .failed(MaterialApprovalContractError.requestExpired.localizedDescription)
+            return
+        }
         pendingMaterialOperation = event
+        materialAuthorizationEvent = event
         materialApprovalState = .pending
         materialAuthorizationReadback = nil
+    }
+
+    func refreshPendingMaterialOperations() async {
+        guard materialApprovalState != .approving else { return }
+        pendingMaterialOperation = nil
+        materialAuthorizationEvent = nil
+        materialAuthorizationReadback = nil
+        materialApprovalState = .idle
+        do {
+            let events = try await materialApprovalAdapter.listPendingMaterialOperations()
+            guard events.count <= 1 else {
+                materialApprovalState = .failed("Cloud 回傳多筆同時待核准操作；保持 fail closed。")
+                return
+            }
+            guard let event = events.first else {
+                return
+            }
+            if let readback = try await materialApprovalAdapter.readMaterialAuthorization(for: event) {
+                guard readback.matches(event) else {
+                    pendingMaterialOperation = event
+                    materialAuthorizationEvent = event
+                    materialApprovalState = .failed(MaterialApprovalContractError.readbackMismatch.localizedDescription)
+                    return
+                }
+                materialAuthorizationEvent = event
+                materialAuthorizationReadback = readback
+                if readback.isReusable() {
+                    pendingMaterialOperation = nil
+                    materialApprovalState = .approved
+                    notice = "已恢復同一個 Cloud exact material approval；不需要重複核准。"
+                } else {
+                    pendingMaterialOperation = nil
+                    materialApprovalState = .failed("Cloud 授權已終止或到期；請建立新的 exact operation request。")
+                }
+            } else {
+                receivePendingMaterialOperation(event)
+            }
+        } catch {
+            materialApprovalState = .failed(error.localizedDescription)
+        }
+    }
+
+    func requestMaterialOperation(_ proposal: MaterialOperationProposal) async {
+        guard pendingMaterialOperation == nil,
+              materialApprovalState != .approving else { return }
+        materialApprovalState = .approving
+        do {
+            let event = try await materialApprovalAdapter.requestMaterialOperation(proposal)
+            receivePendingMaterialOperation(event)
+            notice = "Cloud 已建立這項待核准操作；尚未授予執行權。"
+        } catch {
+            materialApprovalState = .failed(error.localizedDescription)
+            notice = "Cloud 未建立待核准操作：\(error.localizedDescription)"
+        }
+    }
+
+    func revokeMaterialAuthorization(reason: String) async {
+        guard let event = materialAuthorizationEvent,
+              materialAuthorizationReadback?.status == .active else { return }
+        materialApprovalState = .approving
+        do {
+            let revoked = try await materialApprovalAdapter.revokeMaterialAuthorization(for: event, reason: reason)
+            guard revoked.matches(event), revoked.status == .revoked else {
+                throw MaterialApprovalContractError.readbackMismatch
+            }
+            materialAuthorizationReadback = revoked
+            materialApprovalState = .idle
+            notice = "Cloud 已撤銷這項尚未消耗的 material authorization。"
+        } catch {
+            materialApprovalState = .failed(error.localizedDescription)
+            notice = "Cloud 未撤銷 material authorization：\(error.localizedDescription)"
+        }
     }
 
     /// Reconcile a pending event against the existing authoritative grant.
@@ -323,6 +403,7 @@ final class DesktopStore: ObservableObject {
                 return
             }
             materialAuthorizationReadback = readback
+            materialAuthorizationEvent = event
             if readback.isReusable() {
                 pendingMaterialOperation = nil
                 materialApprovalState = .approved
@@ -337,10 +418,18 @@ final class DesktopStore: ObservableObject {
         }
     }
 
-    func cancelPendingMaterialOperation() {
-        pendingMaterialOperation = nil
-        materialApprovalState = .idle
-        notice = "已取消這次 material operation；未修改 authorization。"
+    func cancelPendingMaterialOperation() async {
+        guard let event = pendingMaterialOperation else { return }
+        materialApprovalState = .approving
+        do {
+            try await materialApprovalAdapter.cancelMaterialOperation(event)
+            pendingMaterialOperation = nil
+            materialApprovalState = .idle
+            notice = "已在 Cloud 取消這項待核准操作；未建立 authorization。"
+        } catch {
+            materialApprovalState = .failed(error.localizedDescription)
+            notice = "Cloud 未取消待核准操作：\(error.localizedDescription)"
+        }
     }
 
     /// Submit exactly one card decision to the authoritative adapter, then
@@ -358,6 +447,7 @@ final class DesktopStore: ObservableObject {
                 throw MaterialApprovalContractError.readbackMismatch
             }
             materialAuthorizationReadback = readback
+            materialAuthorizationEvent = event
             pendingMaterialOperation = nil
             materialApprovalState = .approved
             notice = "已批准並取得 exact durable approval；同一 operation 不會重複詢問。"
@@ -3437,6 +3527,13 @@ final class DesktopStore: ObservableObject {
             },
             runAuthorityVerifier: runAuthorityVerifier,
             materialAuthorizationBackend: materialAuthorizationBackend,
+            requestMaterialOperation: { [weak lifecycleService] envelope, proposal in
+                guard let lifecycleService else { throw MaterialApprovalContractError.approvalUnavailable }
+                return try await lifecycleService.requestMaterialOperation(proposal, matching: envelope)
+            },
+            observePendingMaterialOperation: { [weak self] event in
+                await MainActor.run { self?.receivePendingMaterialOperation(event) }
+            },
         )
         let executionOwnerService = DesktopExecutionOwnerCallbackService { [weak self] request in
             guard let self else { throw DesktopExecutionOwnerCallbackError("OWNER_NOT_READY") }

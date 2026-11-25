@@ -291,6 +291,52 @@ test("owner capability client maps context.read through the strict owner-bound V
   }
 });
 
+test("owner capability client submits an operation request and accepts only its Cloud event", async () => {
+  const proposal = {
+    operation: "SCHEMA_MIGRATION" as const,
+    targetDescription: "production database",
+    scopeDescription: "migration 0036 only",
+    planDescription: "apply the reviewed migration",
+  };
+  const requests: OwnerCapabilityRequest[] = [];
+  const event = {
+    eventId: "event-1",
+    organizationId: binding.organizationId,
+    workspaceId: binding.workspaceId,
+    sessionId: binding.sessionId,
+    deviceId: binding.deviceId,
+    repositoryId: binding.repositoryId,
+    goalId: binding.goalId,
+    operation: proposal.operation,
+    scopeDigest: "a".repeat(64),
+    targetDigest: "b".repeat(64),
+    planDigest: "c".repeat(64),
+    authorityRevision: binding.authorityRevision,
+    targetDescription: proposal.targetDescription,
+    scopeDescription: proposal.scopeDescription,
+    planDescription: proposal.planDescription,
+    createdAt: new Date(NOW).toISOString(),
+    expiresAt: new Date(NOW + 300_000).toISOString(),
+    source: "CLOUD_AUTHORITATIVE",
+  };
+  const server = await listen((request, socket) => {
+    requests.push(request);
+    assert.equal(request.operation, "material.authorization.request");
+    assert.deepEqual(request.operation === "material.authorization.request" ? request.materialOperation : null, proposal);
+    writeResponse(socket, success(request, { event }));
+  });
+  try {
+    const result = await client(server.socketPath).requestMaterialOperation(proposal);
+    assert.deepEqual(result, event);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0]?.sessionId, binding.sessionId);
+    assert.equal(requests[0]?.goalId, binding.goalId);
+    assert.doesNotMatch(JSON.stringify(requests[0]), /bearer|token|secret/i);
+  } finally {
+    await server.close();
+  }
+});
+
 test("read and consume preserve the grant snapshot and stable consumptionRef across fresh IPC ids", async () => {
   const requests: OwnerCapabilityRequest[] = [];
   const server = await listen((request, socket) => {
@@ -300,7 +346,7 @@ test("read and consume preserve the grant snapshot and stable consumptionRef acr
     } else if (request.operation === "material.authorization.read") {
       assert.deepEqual(request.grant, activeGrant);
       writeResponse(socket, success(request, { grant: activeGrant }));
-    } else {
+    } else if (request.operation === "material.authorization.consume") {
       assert.deepEqual(request.grant, activeGrant);
       assert.equal(request.consumptionRef, "stable-cloud-consumption-1");
       assert.equal(request.consumedBy, "companion-runtime-1");
@@ -314,6 +360,8 @@ test("read and consume preserve the grant snapshot and stable consumptionRef acr
           consumptionRef: request.consumptionRef,
         },
       }));
+    } else {
+      assert.fail("unexpected material authorization request operation");
     }
   });
 

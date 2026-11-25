@@ -1837,6 +1837,114 @@ struct CloudDeviceClientTests {
     }
 
     @Test
+    func materialOperationInboxReadsOnlyStrictCloudEvents() async throws {
+        let token = "OwnerAccessToken_Canary_123456"
+        let context = Self.materialApprovalContext()
+        let event = Self.materialOperationEventObject(context: context)
+        let collector = LockedTraceCollector()
+        let client = traceClient(collector: collector)
+
+        TraceURLProtocol.reset(
+            statusCode: 200,
+            payload: try JSONSerialization.data(withJSONObject: ["source": "CLOUD_AUTHORITATIVE", "events": [event]], options: [.sortedKeys]),
+        )
+        let events = try await client.listPendingMaterialOperations(accessToken: token, context: context)
+        #expect(events.count == 1)
+        #expect(events[0].source == .cloudAuthoritative)
+        #expect(events[0].targetDescription == "production database")
+        let request = try #require(TraceURLProtocol.lastRequest)
+        #expect(request.httpMethod == "GET")
+        #expect(request.url?.path == "/v1/admin/workspaces/\(context.workspaceId)/material-operation-events")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer \(token)")
+        #expect(request.value(forHTTPHeaderField: "Cache-Control") == "no-store")
+        let listRequestURL = try #require(request.url)
+        let listRequestComponents = try #require(URLComponents(url: listRequestURL, resolvingAgainstBaseURL: false))
+        let queryItems = try #require(listRequestComponents.queryItems)
+        #expect(Set(queryItems.map(\.name)) == Set(["sessionId", "deviceId"]))
+        #expect(collector.events.map(\.detail).joined().contains(token) == false)
+
+        var unsafe = event
+        unsafe["accessToken"] = token
+        TraceURLProtocol.reset(
+            statusCode: 200,
+            payload: try JSONSerialization.data(withJSONObject: ["source": "CLOUD_AUTHORITATIVE", "events": [unsafe]], options: [.sortedKeys]),
+        )
+        await expectInvalidResponse {
+            _ = try await client.listPendingMaterialOperations(accessToken: token, context: context)
+        }
+    }
+
+    @Test
+    func materialOperationRequestAndOwnerApprovalUseExactCloudEvent() async throws {
+        let token = "OwnerAccessToken_Canary_123456"
+        let context = Self.materialApprovalContext()
+        let eventObject = Self.materialOperationEventObject(context: context)
+        let proposal = MaterialOperationProposal(
+            operation: .schemaMigration,
+            targetDescription: "production database",
+            scopeDescription: "migration 0036 only",
+            planDescription: "apply the reviewed migration",
+        )
+        let client = traceClient(collector: LockedTraceCollector())
+
+        TraceURLProtocol.reset(
+            statusCode: 201,
+            payload: try JSONSerialization.data(withJSONObject: eventObject, options: [.sortedKeys]),
+        )
+        let event = try await client.createPendingMaterialOperation(accessToken: token, context: context, proposal: proposal)
+        #expect(event.eventId == eventObject["eventId"] as? String)
+        let createRequest = try #require(TraceURLProtocol.lastRequest)
+        #expect(createRequest.httpMethod == "POST")
+        #expect(createRequest.url?.path == "/v1/admin/workspaces/\(context.workspaceId)/material-operation-events")
+        let createBodyData = try #require(TraceURLProtocol.lastRequestBody)
+        let createBodyObject = try JSONSerialization.jsonObject(with: createBodyData)
+        let createBody = try #require(createBodyObject as? [String: Any])
+        #expect(createBody["targetDescription"] as? String == proposal.targetDescription)
+        #expect(createBody["scopeDescription"] as? String == proposal.scopeDescription)
+        #expect(createBody["planDescription"] as? String == proposal.planDescription)
+        #expect(createBody["operation"] as? String == proposal.operation.rawValue)
+
+        let grantPayload: [String: Any] = [
+            "contractVersion": 1,
+            "organizationId": context.organizationId,
+            "approvalRef": event.eventId,
+            "goalId": context.goalId,
+            "operation": proposal.operation.rawValue,
+            "scopeDigest": event.scopeDigest,
+            "targetDigest": event.targetDigest,
+            "planDigest": event.planDigest,
+            "authorityRevision": context.authorityRevision,
+            "status": "ACTIVE",
+            "approvedAt": event.createdAt,
+            "expiresAt": event.expiresAt,
+            "replayPolicy": "SINGLE_USE",
+            "replayCount": 0,
+            "lastReplayedAt": NSNull(),
+            "consumedAt": NSNull(),
+            "consumedBy": NSNull(),
+            "consumptionRef": NSNull(),
+            "revokedAt": NSNull(),
+            "revokedBy": NSNull(),
+            "revocationReason": NSNull(),
+        ]
+        TraceURLProtocol.reset(statusCode: 201, payload: try JSONSerialization.data(withJSONObject: grantPayload, options: [.sortedKeys]))
+        let grant = try await client.approveMaterialOperation(accessToken: token, context: context, event: event)
+        #expect(grant.approvalRef == event.eventId)
+        #expect(grant.operation == proposal.operation.rawValue)
+        #expect(grant.replayPolicy == .singleUse)
+        let approvalRequest = try #require(TraceURLProtocol.lastRequest)
+        #expect(approvalRequest.httpMethod == "POST")
+        #expect(approvalRequest.url?.path == "/v1/admin/workspaces/\(context.workspaceId)/material-operation-events/\(event.eventId)/approve")
+        let approvalBodyData = try #require(TraceURLProtocol.lastRequestBody)
+        let approvalBodyObject = try JSONSerialization.jsonObject(with: approvalBodyData)
+        let body = try #require(approvalBodyObject as? [String: Any])
+        #expect(body["confirmed"] as? Bool == true)
+        #expect(body["scopeDigest"] as? String == event.scopeDigest)
+        #expect(body["targetDigest"] as? String == event.targetDigest)
+        #expect(body["planDigest"] as? String == event.planDigest)
+    }
+
+    @Test
     func materialAuthorizationReadMapsExactRouteQueryAndCloudProjection() async throws {
         let token = "ReadonlyCapabilityToken_0123456789"
         let targetDigest = String(repeating: "b", count: 64)
@@ -2687,6 +2795,48 @@ struct CloudDeviceClientTests {
             sessionId: "00000000-0000-0000-0000-000000000002",
             deviceId: "00000000-0000-0000-0000-000000000003",
         )
+    }
+
+    private static func materialApprovalContext() -> MaterialApprovalCloudContext {
+        MaterialApprovalCloudContext(
+            organizationId: "00000000-0000-0000-0000-000000000004",
+            workspaceId: "00000000-0000-0000-0000-000000000001",
+            sessionId: "00000000-0000-0000-0000-000000000002",
+            deviceId: "00000000-0000-0000-0000-000000000003",
+            repositoryId: "00000000-0000-0000-0000-000000000007",
+            goalId: "00000000-0000-0000-0000-000000000005",
+            authorityRevision: 9,
+        )
+    }
+
+    private static func materialOperationEventObject(
+        context: MaterialApprovalCloudContext,
+        targetDescription: String = "production database",
+        scopeDescription: String = "migration 0036 only",
+        planDescription: String = "apply the reviewed migration",
+    ) -> [String: Any] {
+        let createdAt = Date()
+        let formatter = OwnerCapabilityProtocolV1DateFormatter.make()
+        return [
+            "eventId": "00000000-0000-0000-0000-000000000008",
+            "organizationId": context.organizationId,
+            "workspaceId": context.workspaceId,
+            "sessionId": context.sessionId,
+            "deviceId": context.deviceId,
+            "repositoryId": context.repositoryId,
+            "goalId": context.goalId,
+            "operation": "SCHEMA_MIGRATION",
+            "scopeDigest": String(repeating: "a", count: 64),
+            "targetDigest": String(repeating: "b", count: 64),
+            "planDigest": String(repeating: "c", count: 64),
+            "authorityRevision": context.authorityRevision,
+            "targetDescription": targetDescription,
+            "scopeDescription": scopeDescription,
+            "planDescription": planDescription,
+            "createdAt": formatter.string(from: createdAt),
+            "expiresAt": formatter.string(from: createdAt.addingTimeInterval(300)),
+            "source": "CLOUD_AUTHORITATIVE",
+        ]
     }
 
     private static func materialAuthorizationCapability(

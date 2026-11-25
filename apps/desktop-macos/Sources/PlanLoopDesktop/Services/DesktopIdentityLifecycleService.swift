@@ -545,7 +545,7 @@ enum DesktopRepositoryDiscoveryValidator {
 }
 
 @MainActor
-final class DesktopIdentityLifecycleService: ObservableObject {
+final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalAuthoritativeAdapter {
     private static let readonlyCapabilityRenewalLeadTime: TimeInterval = 60
 
     @Published private(set) var snapshot = DesktopIdentityLifecycleSnapshot()
@@ -695,6 +695,170 @@ final class DesktopIdentityLifecycleService: ObservableObject {
     func currentMaterialAuthorizationCloudAPI() -> (any DesktopMaterialAuthorizationCloudAPI)? {
         guard activeAuthority != nil else { return nil }
         return activeCloud as? any DesktopMaterialAuthorizationCloudAPI
+    }
+
+    func listPendingMaterialOperations() async throws -> [PendingMaterialOperationEvent] {
+        let (cloud, accessToken, context, authority) = try currentMaterialApprovalSession()
+        let events = try await cloud.listPendingMaterialOperations(accessToken: accessToken, context: context)
+        guard activeAuthority == authority, activeCredential?.tokens.accessToken == accessToken,
+              events.allSatisfy({ Self.materialEvent($0, matches: context) }) else {
+            throw MaterialApprovalContractError.readbackMismatch
+        }
+        return events
+    }
+
+    func requestMaterialOperation(_ proposal: MaterialOperationProposal) async throws -> PendingMaterialOperationEvent {
+        let (cloud, accessToken, context, authority) = try currentMaterialApprovalSession()
+        let event = try await cloud.createPendingMaterialOperation(
+            accessToken: accessToken,
+            context: context,
+            proposal: proposal,
+        )
+        guard activeAuthority == authority, activeCredential?.tokens.accessToken == accessToken,
+              Self.materialEvent(event, matches: context),
+              event.operation == proposal.operation,
+              event.targetDescription == proposal.targetDescription,
+              event.scopeDescription == proposal.scopeDescription,
+              event.planDescription == proposal.planDescription else {
+            throw MaterialApprovalContractError.readbackMismatch
+        }
+        return event
+    }
+
+    func requestMaterialOperation(
+        _ proposal: MaterialOperationProposal,
+        matching envelope: OwnerCapabilityProtocolV1.RequestEnvelope,
+    ) async throws -> PendingMaterialOperationEvent {
+        let (_, _, context, _) = try currentMaterialApprovalSession()
+        guard envelope.sessionId == context.sessionId,
+              envelope.repositoryId == context.repositoryId,
+              envelope.goalId == context.goalId,
+              envelope.authorityRevision == context.authorityRevision else {
+            throw MaterialApprovalContractError.readbackMismatch
+        }
+        return try await requestMaterialOperation(proposal)
+    }
+
+    func approveMaterialOperation(_ event: PendingMaterialOperationEvent) async throws -> MaterialAuthorizationReadback {
+        let (cloud, accessToken, context, authority) = try currentMaterialApprovalSession()
+        guard Self.materialEvent(event, matches: context) else { throw MaterialApprovalContractError.readbackMismatch }
+        let grant = try await cloud.approveMaterialOperation(accessToken: accessToken, context: context, event: event)
+        guard activeAuthority == authority, activeCredential?.tokens.accessToken == accessToken else {
+            throw MaterialApprovalContractError.readbackMismatch
+        }
+        let readback = try Self.materialReadback(grant)
+        guard readback.matches(event), readback.isReusable() else {
+            throw MaterialApprovalContractError.readbackMismatch
+        }
+        return readback
+    }
+
+    func readMaterialAuthorization(for event: PendingMaterialOperationEvent) async throws -> MaterialAuthorizationReadback? {
+        let (cloud, accessToken, context, authority) = try currentMaterialApprovalSession()
+        guard Self.materialEvent(event, matches: context) else { throw MaterialApprovalContractError.readbackMismatch }
+        guard let grant = try await cloud.readMaterialAuthorization(accessToken: accessToken, context: context, event: event) else {
+            return nil
+        }
+        guard activeAuthority == authority, activeCredential?.tokens.accessToken == accessToken else {
+            throw MaterialApprovalContractError.readbackMismatch
+        }
+        let readback = try Self.materialReadback(grant)
+        guard readback.matches(event) else { throw MaterialApprovalContractError.readbackMismatch }
+        return readback
+    }
+
+    func cancelMaterialOperation(_ event: PendingMaterialOperationEvent) async throws {
+        let (cloud, accessToken, context, authority) = try currentMaterialApprovalSession()
+        guard Self.materialEvent(event, matches: context) else { throw MaterialApprovalContractError.readbackMismatch }
+        try await cloud.cancelMaterialOperation(accessToken: accessToken, context: context, event: event)
+        guard activeAuthority == authority, activeCredential?.tokens.accessToken == accessToken else {
+            throw MaterialApprovalContractError.readbackMismatch
+        }
+    }
+
+    func revokeMaterialAuthorization(
+        for event: PendingMaterialOperationEvent,
+        reason: String,
+    ) async throws -> MaterialAuthorizationReadback {
+        let (cloud, accessToken, context, authority) = try currentMaterialApprovalSession()
+        guard Self.materialEvent(event, matches: context) else { throw MaterialApprovalContractError.readbackMismatch }
+        let grant = try await cloud.revokeMaterialAuthorization(
+            accessToken: accessToken,
+            context: context,
+            event: event,
+            reason: reason,
+        )
+        guard activeAuthority == authority, activeCredential?.tokens.accessToken == accessToken else {
+            throw MaterialApprovalContractError.readbackMismatch
+        }
+        let readback = try Self.materialReadback(grant)
+        guard readback.matches(event), readback.status == .revoked else {
+            throw MaterialApprovalContractError.readbackMismatch
+        }
+        return readback
+    }
+
+    private func currentMaterialApprovalSession() throws -> (
+        any DesktopMaterialApprovalCloudAPI,
+        String,
+        MaterialApprovalCloudContext,
+        DesktopIdentityAuthority
+    ) {
+        guard let authority = activeAuthority,
+              authority.deviceStatus == "ACTIVE",
+              authority.sessionStatus == "ACTIVE",
+              let repositoryId = authority.repositoryId,
+              let goalId = authority.goalId,
+              let credential = activeCredential,
+              credential.isReusable(),
+              let cloud = activeCloud as? any DesktopMaterialApprovalCloudAPI else {
+            throw MaterialApprovalContractError.approvalUnavailable
+        }
+        let context = MaterialApprovalCloudContext(
+            organizationId: authority.organizationId,
+            workspaceId: authority.workspaceId,
+            sessionId: authority.sessionId,
+            deviceId: authority.deviceId,
+            repositoryId: repositoryId,
+            goalId: goalId,
+            authorityRevision: authority.authorityRevision,
+        )
+        return (cloud, credential.tokens.accessToken, context, authority)
+    }
+
+    private static func materialEvent(
+        _ event: PendingMaterialOperationEvent,
+        matches context: MaterialApprovalCloudContext,
+    ) -> Bool {
+        event.source == .cloudAuthoritative
+            && event.organizationId == context.organizationId.lowercased()
+            && event.workspaceId == context.workspaceId.lowercased()
+            && event.sessionId == context.sessionId.lowercased()
+            && event.deviceId == context.deviceId.lowercased()
+            && event.repositoryId == context.repositoryId.lowercased()
+            && event.goalId == context.goalId.lowercased()
+            && event.authorityRevision == context.authorityRevision
+    }
+
+    private static func materialReadback(
+        _ grant: OwnerCapabilityProtocolV1.MaterialAuthorizationGrant,
+    ) throws -> MaterialAuthorizationReadback {
+        guard let operation = MaterialApprovalOperation(rawValue: grant.operation),
+              let status = MaterialAuthorizationStatus(rawValue: grant.status.rawValue) else {
+            throw MaterialApprovalContractError.readbackMismatch
+        }
+        return MaterialAuthorizationReadback(
+            approvalRef: grant.approvalRef,
+            goalId: grant.goalId,
+            operation: operation,
+            scopeDigest: grant.scopeDigest,
+            targetDigest: grant.targetDigest,
+            planDigest: grant.planDigest,
+            authorityRevision: grant.authorityRevision,
+            approvedAt: grant.approvedAt,
+            expiresAt: grant.expiresAt,
+            status: status,
+        )
     }
 
     /// The existing lifecycle owner keeps both OAuth and capability credentials

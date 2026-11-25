@@ -18,6 +18,7 @@ import {
   type TrustedOperatorRuntimeLease,
   type TrustedOperatorRuntimeRequest,
 } from "../src/index.js";
+import type { MaterialOperationProposal, PendingMaterialOperationEvent } from "@planloop/shared-contracts";
 
 const now = new Date();
 const request: TrustedOperatorRuntimeRequest = {
@@ -95,6 +96,28 @@ function materialChannel(overrides: Partial<AuthenticatedCloudMaterialAuthorizat
   return {
     kind: AUTHENTICATED_CLOUD_MATERIAL_AUTHORIZATION_CHANNEL_KIND,
     async readContext() { return context; },
+    async request(input) {
+      return {
+        eventId: "event-contract-1",
+        organizationId: input.context.organizationId,
+        workspaceId: input.context.workspaceId,
+        sessionId: input.context.sessionId,
+        deviceId: input.context.deviceId,
+        repositoryId: input.context.repositoryId,
+        goalId: input.context.goalId,
+        operation: input.proposal.operation,
+        scopeDigest: "d".repeat(64),
+        targetDigest: "e".repeat(64),
+        planDigest: "f".repeat(64),
+        authorityRevision: input.context.authorityRevision,
+        targetDescription: input.proposal.targetDescription,
+        scopeDescription: input.proposal.scopeDescription,
+        planDescription: input.proposal.planDescription,
+        createdAt: now.toISOString(),
+        expiresAt: new Date(now.getTime() + 300_000).toISOString(),
+        source: "CLOUD_AUTHORITATIVE",
+      } satisfies PendingMaterialOperationEvent;
+    },
     async read(input) { return { ...input.grant, organizationId: context.organizationId }; },
     async consume(input) { return { ...consumeMaterialAuthorization(input.grant, input.consumptionRef, input.consumedBy, input.consumedAt), organizationId: context.organizationId }; },
     ...overrides,
@@ -123,6 +146,31 @@ test("concrete channel factory binds callback transports without provisioning du
   assert.throws(
     () => createAuthenticatedCloudRuntimeChannels({ runtime: { ...runtime, kind: "FIXTURE" } as never, materialAuthorization: material }),
     (error: unknown) => error instanceof AuthenticatedCloudRuntimeChannelError && error.code === "TRANSPORT_REQUIRED",
+  );
+});
+
+test("material authorization request returns only an exact Cloud-authoritative event", async () => {
+  const proposal: MaterialOperationProposal = {
+    operation: "SCHEMA_MIGRATION",
+    targetDescription: "production database",
+    scopeDescription: "migration 0036 only",
+    planDescription: "apply the reviewed migration",
+  };
+  const adapter = new AuthenticatedCloudMaterialAuthorizationAdapter(materialChannel(), expectedContext);
+  const event = await adapter.request(proposal);
+  assert.equal(event.source, "CLOUD_AUTHORITATIVE");
+  assert.equal(event.workspaceId, context.workspaceId);
+  assert.equal(event.operation, proposal.operation);
+
+  const mismatched = new AuthenticatedCloudMaterialAuthorizationAdapter(materialChannel({
+    async request(input) {
+      const event = await materialChannel().request(input) as Record<string, unknown>;
+      return { ...event, scopeDescription: "different scope" };
+    },
+  }), expectedContext);
+  await assert.rejects(
+    mismatched.request(proposal),
+    (error: unknown) => error instanceof AuthenticatedCloudMaterialAuthorizationAdapterError && error.code === "REQUEST_READBACK_INVALID",
   );
 });
 

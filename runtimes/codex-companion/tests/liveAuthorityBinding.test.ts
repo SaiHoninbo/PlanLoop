@@ -282,6 +282,7 @@ test("the existing live runtime owner exposes only the bounded trusted-operator 
   const materialAuthorizationChannel: AuthenticatedCloudMaterialAuthorizationChannel = {
     kind: AUTHENTICATED_CLOUD_MATERIAL_AUTHORIZATION_CHANNEL_KIND,
     async readContext() { return context; },
+    async request() { throw new Error("not invoked in live owner binding test"); },
     async read(input) { return { ...input.grant, organizationId: context.organizationId }; },
     async consume() { throw new Error("not invoked in owner wiring test"); },
   };
@@ -327,6 +328,7 @@ test("the live owner builds concrete channels from callback-only transports and 
   };
   const materialAuthorization: AuthenticatedCloudMaterialAuthorizationTransport = {
     readContext: async () => context,
+    request: async () => { throw new Error("must not request material authorization during bootstrap"); },
     read: async ({ grant }) => ({ ...grant, organizationId: context.organizationId }),
     consume: async () => { throw new Error("must not consume during bootstrap"); },
   };

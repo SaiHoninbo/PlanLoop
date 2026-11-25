@@ -393,6 +393,30 @@
         "requestExpiresAt": "2026-09-28T12:00:05.000Z",
         "operation": "material.authorization.context.read"
       }
+    },
+    {
+      "name": "material-operation-request",
+      "expected": "ACCEPT",
+      "json": {
+        "protocolVersion": 1,
+        "requestId": "ipc-material-request-1",
+        "runId": "run-1",
+        "bindingId": "binding-1",
+        "sessionId": "session-1",
+        "repositoryId": "repo-1",
+        "goalId": "goal-1",
+        "authorityRevision": 7,
+        "capabilityReference": "cloud.material-authorization",
+        "requestedAt": "2026-09-28T11:59:59.000Z",
+        "requestExpiresAt": "2026-09-28T12:00:05.000Z",
+        "operation": "material.authorization.request",
+        "materialOperation": {
+          "operation": "SCHEMA_MIGRATION",
+          "targetDescription": "PlanLoop production PostgreSQL",
+          "scopeDescription": "Apply migration 0036 only",
+          "planDescription": "Use the reviewed migration artifact"
+        }
+      }
     }
   ],
   "responses": [
@@ -552,6 +576,36 @@
         "operation": "unknown",
         "result": "REJECTED",
         "errorCode": "OWNER_NOT_READY"
+      }
+    },
+    {
+      "name": "material-operation-request-readback",
+      "expected": "ACCEPT",
+      "json": {
+        "protocolVersion": 1,
+        "requestId": "ipc-material-request-1",
+        "operation": "material.authorization.request",
+        "result": "OK",
+        "event": {
+          "eventId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          "organizationId": "11111111-1111-4111-8111-111111111111",
+          "workspaceId": "22222222-2222-4222-8222-222222222222",
+          "sessionId": "33333333-3333-4333-8333-333333333333",
+          "deviceId": "44444444-4444-4444-8444-444444444444",
+          "repositoryId": "55555555-5555-4555-8555-555555555555",
+          "goalId": "66666666-6666-4666-8666-666666666666",
+          "operation": "SCHEMA_MIGRATION",
+          "scopeDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "targetDigest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "planDigest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "authorityRevision": 7,
+          "targetDescription": "PlanLoop production PostgreSQL",
+          "scopeDescription": "Apply migration 0036 only",
+          "planDescription": "Use the reviewed migration artifact",
+          "createdAt": "2026-09-28T11:59:59.000Z",
+          "expiresAt": "2026-09-28T12:04:59.000Z",
+          "source": "CLOUD_AUTHORITATIVE"
+        }
       }
     }
   ]

@@ -148,6 +148,7 @@ enum MaterialApprovalContractError: Error, Equatable, LocalizedError, Sendable {
     case unsupportedOperation(String)
     case invalidRevision
     case invalidTimestamp(String)
+    case requestExpired
     case eventNotAuthoritative
     case readbackMismatch
     case approvalUnavailable
@@ -160,6 +161,7 @@ enum MaterialApprovalContractError: Error, Equatable, LocalizedError, Sendable {
         case let .unsupportedOperation(operation): return "不支援的 material operation：\(operation)"
         case .invalidRevision: return "Material approval authority revision 無效"
         case let .invalidTimestamp(field): return "Material approval \(field) 時間無效"
+        case .requestExpired: return "Material operation event 已過期"
         case .eventNotAuthoritative: return "Material approval event 不是 authoritative Cloud input"
         case .readbackMismatch: return "Material approval readback 與原始 request 不一致"
         case .approvalUnavailable: return "目前沒有可用的 authoritative approval path"
@@ -170,61 +172,115 @@ enum MaterialApprovalContractError: Error, Equatable, LocalizedError, Sendable {
 
 struct PendingMaterialOperationEvent: Codable, Equatable, Identifiable, Sendable {
     let eventId: String
+    let organizationId: String
+    let workspaceId: String
+    let sessionId: String
+    let deviceId: String
+    let repositoryId: String
     let goalId: String
     let operation: MaterialApprovalOperation
     let scopeDigest: String
-    let targetDigest: String?
-    let planDigest: String?
+    let targetDigest: String
+    let planDigest: String
     let authorityRevision: Int
-    let expiresAt: String?
+    let targetDescription: String
+    let scopeDescription: String
+    let planDescription: String
+    let createdAt: String
+    let expiresAt: String
     let source: MaterialApprovalEventSource
 
     init(
         eventId: String,
+        organizationId: String,
+        workspaceId: String,
+        sessionId: String,
+        deviceId: String,
+        repositoryId: String,
         goalId: String,
         operation: MaterialApprovalOperation,
         scopeDigest: String,
-        targetDigest: String? = nil,
-        planDigest: String? = nil,
+        targetDigest: String,
+        planDigest: String,
         authorityRevision: Int,
-        expiresAt: String? = nil,
+        targetDescription: String,
+        scopeDescription: String,
+        planDescription: String,
+        createdAt: String,
+        expiresAt: String,
         source: MaterialApprovalEventSource = .cloudAuthoritative,
     ) throws {
         guard Self.isIdentifier(eventId) else { throw MaterialApprovalContractError.invalidIdentifier("eventId") }
-        guard Self.isIdentifier(goalId) else { throw MaterialApprovalContractError.invalidIdentifier("goalId") }
+        for (field, value) in [
+            ("organizationId", organizationId), ("workspaceId", workspaceId), ("sessionId", sessionId),
+            ("deviceId", deviceId), ("repositoryId", repositoryId), ("goalId", goalId),
+        ] where !Self.isIdentifier(value) {
+            throw MaterialApprovalContractError.invalidIdentifier(field)
+        }
         guard Self.isDigest(scopeDigest) else { throw MaterialApprovalContractError.invalidDigest("scopeDigest") }
-        if let targetDigest, !Self.isDigest(targetDigest) { throw MaterialApprovalContractError.invalidDigest("targetDigest") }
-        if let planDigest, !Self.isDigest(planDigest) { throw MaterialApprovalContractError.invalidDigest("planDigest") }
+        guard Self.isDigest(targetDigest) else { throw MaterialApprovalContractError.invalidDigest("targetDigest") }
+        guard Self.isDigest(planDigest) else { throw MaterialApprovalContractError.invalidDigest("planDigest") }
         guard authorityRevision >= 1 else { throw MaterialApprovalContractError.invalidRevision }
-        if let expiresAt, !Self.isTimestamp(expiresAt) { throw MaterialApprovalContractError.invalidTimestamp("expiresAt") }
+        guard Self.isTimestamp(createdAt) else { throw MaterialApprovalContractError.invalidTimestamp("createdAt") }
+        guard let createdDate = Self.parseTimestamp(createdAt),
+              let expiryDate = Self.parseTimestamp(expiresAt),
+              expiryDate > createdDate,
+              expiryDate.timeIntervalSince(createdDate) <= 300 else {
+            throw MaterialApprovalContractError.invalidTimestamp("expiresAt")
+        }
+        for (field, value) in [
+            ("targetDescription", targetDescription), ("scopeDescription", scopeDescription), ("planDescription", planDescription),
+        ] where value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || value.count > 2_048 {
+            throw MaterialApprovalContractError.invalidIdentifier(field)
+        }
         guard source == .cloudAuthoritative else { throw MaterialApprovalContractError.eventNotAuthoritative }
         self.eventId = eventId
+        self.organizationId = organizationId.lowercased()
+        self.workspaceId = workspaceId.lowercased()
+        self.sessionId = sessionId.lowercased()
+        self.deviceId = deviceId.lowercased()
+        self.repositoryId = repositoryId.lowercased()
         self.goalId = goalId
         self.operation = operation
         self.scopeDigest = scopeDigest.lowercased()
-        self.targetDigest = targetDigest?.lowercased()
-        self.planDigest = planDigest?.lowercased()
+        self.targetDigest = targetDigest.lowercased()
+        self.planDigest = planDigest.lowercased()
         self.authorityRevision = authorityRevision
+        self.targetDescription = targetDescription
+        self.scopeDescription = scopeDescription
+        self.planDescription = planDescription
+        self.createdAt = createdAt
         self.expiresAt = expiresAt
         self.source = source
     }
 
-    private enum CodingKeys: String, CodingKey {
-        case eventId, goalId, operation, scopeDigest, targetDigest, planDigest,
-             authorityRevision, expiresAt, source
+    private enum CodingKeys: String, CodingKey, CaseIterable {
+        case eventId, organizationId, workspaceId, sessionId, deviceId, repositoryId, goalId, operation,
+             scopeDigest, targetDigest, planDigest, authorityRevision, targetDescription, scopeDescription,
+             planDescription, createdAt, expiresAt, source
     }
 
     init(from decoder: Decoder) throws {
+        try rejectUnknownDiscoveryKeys(decoder, allowed: Set(CodingKeys.allCases.map(\.rawValue)))
         let container = try decoder.container(keyedBy: CodingKeys.self)
         try self.init(
             eventId: container.decode(String.self, forKey: .eventId),
+            organizationId: container.decode(String.self, forKey: .organizationId),
+            workspaceId: container.decode(String.self, forKey: .workspaceId),
+            sessionId: container.decode(String.self, forKey: .sessionId),
+            deviceId: container.decode(String.self, forKey: .deviceId),
+            repositoryId: container.decode(String.self, forKey: .repositoryId),
             goalId: container.decode(String.self, forKey: .goalId),
             operation: container.decode(MaterialApprovalOperation.self, forKey: .operation),
             scopeDigest: container.decode(String.self, forKey: .scopeDigest),
-            targetDigest: container.decodeIfPresent(String.self, forKey: .targetDigest),
-            planDigest: container.decodeIfPresent(String.self, forKey: .planDigest),
+            targetDigest: container.decode(String.self, forKey: .targetDigest),
+            planDigest: container.decode(String.self, forKey: .planDigest),
             authorityRevision: container.decode(Int.self, forKey: .authorityRevision),
-            expiresAt: container.decodeIfPresent(String.self, forKey: .expiresAt),
+            targetDescription: container.decode(String.self, forKey: .targetDescription),
+            scopeDescription: container.decode(String.self, forKey: .scopeDescription),
+            planDescription: container.decode(String.self, forKey: .planDescription),
+            createdAt: container.decode(String.self, forKey: .createdAt),
+            expiresAt: container.decode(String.self, forKey: .expiresAt),
             source: container.decode(MaterialApprovalEventSource.self, forKey: .source),
         )
     }
@@ -242,12 +298,24 @@ struct PendingMaterialOperationEvent: Codable, Equatable, Identifiable, Sendable
     }
 
     fileprivate static func isTimestamp(_ value: String) -> Bool {
-        ISO8601DateFormatter().date(from: value) != nil
+        parseTimestamp(value) != nil
+    }
+
+    fileprivate static func parseTimestamp(_ value: String) -> Date? {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = formatter.date(from: value) { return date }
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter.date(from: value)
     }
 }
 
 struct MaterialApprovalTechnicalDetails: Equatable, Sendable {
     let approvalRef: String?
+    let workspaceId: String
+    let sessionId: String
+    let deviceId: String
+    let repositoryId: String
     let goalId: String
     let operation: String
     let scopeDigest: String
@@ -255,6 +323,9 @@ struct MaterialApprovalTechnicalDetails: Equatable, Sendable {
     let planDigest: String?
     let authorityRevision: Int
     let eventId: String
+    let targetDescription: String
+    let scopeDescription: String
+    let planDescription: String
     let expiresAt: String?
 }
 
@@ -264,6 +335,7 @@ struct MaterialApprovalCard: Equatable, Sendable {
     let impact: String
     let target: String
     let scope: String
+    let plan: String
     let interruption: String
     let reversibility: String
     let duration: String
@@ -273,13 +345,18 @@ struct MaterialApprovalCard: Equatable, Sendable {
         title = event.operation.title
         purpose = event.operation.purpose
         impact = event.operation.impact
-        target = "只限於這次核准的 exact target"
-        scope = "只限於這次核准的 exact scope"
+        target = event.targetDescription
+        scope = event.scopeDescription
+        plan = event.planDescription
         interruption = event.operation.interruption
         reversibility = event.operation.reversibility
-        duration = event.expiresAt.map { "核准有效至：\($0)" } ?? "核准期限由 authoritative approval path 決定"
+        duration = "核准有效至：\(event.expiresAt)"
         technicalDetails = MaterialApprovalTechnicalDetails(
             approvalRef: nil,
+            workspaceId: event.workspaceId,
+            sessionId: event.sessionId,
+            deviceId: event.deviceId,
+            repositoryId: event.repositoryId,
             goalId: event.goalId,
             operation: event.operation.rawValue,
             scopeDigest: event.scopeDigest,
@@ -287,6 +364,9 @@ struct MaterialApprovalCard: Equatable, Sendable {
             planDigest: event.planDigest,
             authorityRevision: event.authorityRevision,
             eventId: event.eventId,
+            targetDescription: event.targetDescription,
+            scopeDescription: event.scopeDescription,
+            planDescription: event.planDescription,
             expiresAt: event.expiresAt,
         )
     }
@@ -314,26 +394,95 @@ struct MaterialAuthorizationReadback: Codable, Equatable, Sendable {
     let status: MaterialAuthorizationStatus
 
     func matches(_ event: PendingMaterialOperationEvent) -> Bool {
-        goalId == event.goalId
+        approvalRef == event.eventId
+            && goalId == event.goalId
+            && expiresAt == event.expiresAt
             && operation == event.operation
             && scopeDigest.caseInsensitiveCompare(event.scopeDigest) == .orderedSame
-            && targetDigest?.lowercased() == event.targetDigest?.lowercased()
-            && planDigest?.lowercased() == event.planDigest?.lowercased()
+            && targetDigest?.lowercased() == event.targetDigest.lowercased()
+            && planDigest?.lowercased() == event.planDigest.lowercased()
             && authorityRevision == event.authorityRevision
     }
 
     func isReusable(at date: Date = Date()) -> Bool {
         guard status == .active else { return false }
         guard let expiresAt else { return true }
-        guard let expiry = ISO8601DateFormatter().date(from: expiresAt) else { return false }
+        guard let expiry = PendingMaterialOperationEvent.parseTimestamp(expiresAt) else { return false }
         return expiry > date
     }
 }
 
 @MainActor
 protocol MaterialApprovalAuthoritativeAdapter: AnyObject {
+    func listPendingMaterialOperations() async throws -> [PendingMaterialOperationEvent]
+    func requestMaterialOperation(_ proposal: MaterialOperationProposal) async throws -> PendingMaterialOperationEvent
     func approveMaterialOperation(_ event: PendingMaterialOperationEvent) async throws -> MaterialAuthorizationReadback
     func readMaterialAuthorization(for event: PendingMaterialOperationEvent) async throws -> MaterialAuthorizationReadback?
+    func cancelMaterialOperation(_ event: PendingMaterialOperationEvent) async throws
+    func revokeMaterialAuthorization(for event: PendingMaterialOperationEvent, reason: String) async throws -> MaterialAuthorizationReadback
+}
+
+struct MaterialOperationProposal: Codable, Equatable, Sendable {
+    let operation: MaterialApprovalOperation
+    let targetDescription: String
+    let scopeDescription: String
+    let planDescription: String
+}
+
+struct MaterialApprovalCloudContext: Equatable, Sendable {
+    let organizationId: String
+    let workspaceId: String
+    let sessionId: String
+    let deviceId: String
+    let repositoryId: String
+    let goalId: String
+    let authorityRevision: Int
+}
+
+protocol DesktopMaterialApprovalCloudAPI: Sendable {
+    func listPendingMaterialOperations(
+        accessToken: String,
+        context: MaterialApprovalCloudContext,
+    ) async throws -> [PendingMaterialOperationEvent]
+    func createPendingMaterialOperation(
+        accessToken: String,
+        context: MaterialApprovalCloudContext,
+        proposal: MaterialOperationProposal,
+    ) async throws -> PendingMaterialOperationEvent
+    func approveMaterialOperation(
+        accessToken: String,
+        context: MaterialApprovalCloudContext,
+        event: PendingMaterialOperationEvent,
+    ) async throws -> OwnerCapabilityProtocolV1.MaterialAuthorizationGrant
+    func readMaterialAuthorization(
+        accessToken: String,
+        context: MaterialApprovalCloudContext,
+        event: PendingMaterialOperationEvent,
+    ) async throws -> OwnerCapabilityProtocolV1.MaterialAuthorizationGrant?
+    func cancelMaterialOperation(
+        accessToken: String,
+        context: MaterialApprovalCloudContext,
+        event: PendingMaterialOperationEvent,
+    ) async throws
+    func revokeMaterialAuthorization(
+        accessToken: String,
+        context: MaterialApprovalCloudContext,
+        event: PendingMaterialOperationEvent,
+        reason: String,
+    ) async throws -> OwnerCapabilityProtocolV1.MaterialAuthorizationGrant
+}
+
+extension MaterialApprovalAuthoritativeAdapter {
+    func listPendingMaterialOperations() async throws -> [PendingMaterialOperationEvent] { [] }
+    func requestMaterialOperation(_: MaterialOperationProposal) async throws -> PendingMaterialOperationEvent {
+        throw MaterialApprovalContractError.approvalUnavailable
+    }
+    func cancelMaterialOperation(_: PendingMaterialOperationEvent) async throws {
+        throw MaterialApprovalContractError.approvalUnavailable
+    }
+    func revokeMaterialAuthorization(for _: PendingMaterialOperationEvent, reason _: String) async throws -> MaterialAuthorizationReadback {
+        throw MaterialApprovalContractError.approvalUnavailable
+    }
 }
 
 /// Safe default until a real Cloud authoritative endpoint is wired. It makes
