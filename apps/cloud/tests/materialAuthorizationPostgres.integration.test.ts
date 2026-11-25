@@ -288,6 +288,8 @@ describe.skipIf(!databaseUrl)("Prisma material authorization request durability"
     } as any);
     const bearer = await issueNativeApiTestBearer(owner.organizationId, owner.userId, { membershipId: owner.membershipId });
     const headers = { authorization: `Bearer ${bearer}` };
+    const nonOwnerUserId = randomUUID();
+    const nonOwnerMembershipId = randomUUID();
     const eventBody = {
       sessionId,
       deviceId,
@@ -301,6 +303,35 @@ describe.skipIf(!databaseUrl)("Prisma material authorization request durability"
     };
 
     try {
+      await db.user.create({ data: {
+        id: nonOwnerUserId,
+        subjectHash: createHash("sha256").update(`non-owner-${nonOwnerUserId}`).digest("hex"),
+      } });
+      await db.membership.create({ data: {
+        id: nonOwnerMembershipId,
+        userId: nonOwnerUserId,
+        workspaceId: owner.workspaceId,
+        role: "workspace_member",
+        status: "ACTIVE",
+      } });
+      const nonOwnerBearer = await issueNativeApiTestBearer(owner.organizationId, nonOwnerUserId, {
+        membershipId: nonOwnerMembershipId,
+      });
+      const deniedNonOwner = await app.inject({
+        method: "POST",
+        url: `/v1/admin/workspaces/${owner.workspaceId}/material-operation-events`,
+        headers: { authorization: `Bearer ${nonOwnerBearer}` },
+        payload: eventBody,
+      });
+      expect(deniedNonOwner.statusCode).toBe(403);
+      expect(deniedNonOwner.json()).toEqual({ error: "MATERIAL_OPERATION_OWNER_REQUIRED" });
+      await expect(db.auditEvent.count({
+        where: {
+          organizationId: owner.organizationId,
+          resourceType: "PENDING_MATERIAL_OPERATION",
+        },
+      })).resolves.toBe(0);
+
       const created = await app.inject({
         method: "POST",
         url: `/v1/admin/workspaces/${owner.workspaceId}/material-operation-events`,
@@ -366,6 +397,8 @@ describe.skipIf(!databaseUrl)("Prisma material authorization request durability"
       }
     } finally {
       await app.close();
+      await db.membership.deleteMany({ where: { id: nonOwnerMembershipId } });
+      await db.user.deleteMany({ where: { id: nonOwnerUserId } });
     }
   });
 });
