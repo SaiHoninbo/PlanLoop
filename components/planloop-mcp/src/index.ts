@@ -1092,8 +1092,9 @@ export function createReadonlyApp(
         if (!controlPlaneClient) {
           throw new ControlledAuthorityError("CONTROL_PLANE_UNAVAILABLE", "Control authority is unavailable.", 503);
         }
-        if (pmBootstrapRequest) {
-          throw new ControlledAuthorityError("PM_BOOTSTRAP_UNAVAILABLE", "Plugin human-bearer mode does not grant PM bootstrap authority.", 503);
+        const getPmBootstrap = controlPlaneClient.getPmBootstrap;
+        if (pmBootstrapRequest && typeof getPmBootstrap !== "function") {
+          throw new ControlledAuthorityError("PM_BOOTSTRAP_UNAVAILABLE", "Cloud PM bootstrap readback is unavailable.", 503);
         }
         if (!config.endpointIdentity) {
           throw new ControlledAuthorityError("CONTROL_PLANE_UNAVAILABLE", "Control authority is unavailable.", 503);
@@ -1118,6 +1119,27 @@ export function createReadonlyApp(
         try {
           requestPolicyContext = await createControlledPolicyContext(config, authority, policyContext.searchEngine);
           requestPolicyContext = { ...requestPolicyContext, capabilityToken: exchange.capabilityToken };
+          if (pmBootstrapRequest) {
+            if (authority.workspaceId !== pmBootstrapRequest.workspaceId) {
+              throw new ControlledAuthorityError("CAPABILITY_STALE", "PM bootstrap workspace does not match the exchanged capability.", 401);
+            }
+            // Authorize the existing readonly MCP operation before asking Cloud
+            // for PM data. Cloud independently checks that this capability
+            // is live, workspace-scoped, and carries readonly_filesystem scope.
+            enforceFormalCapabilityPolicy(req.body, requestPolicyContext, toolCallTrace.toolName);
+            const bootstrap = await getPmBootstrap!.call(
+              controlPlaneClient,
+              exchange.capabilityToken,
+              pmBootstrapRequest.intentId,
+              pmBootstrapRequest.workspaceId,
+              traceContext,
+            );
+            if (bootstrap.intent.id !== pmBootstrapRequest.intentId) {
+              throw new ControlledAuthorityError("PM_BOOTSTRAP_RESPONSE_INVALID", "Cloud PM bootstrap returned a different Intent.", 503);
+            }
+            requestPolicyContext = { ...requestPolicyContext, authoritativePmBootstrap: bootstrap };
+            traceChannel.write({ request_id: requestId, stage: "pm.bootstrap.readback", pm_bootstrap_available: true, authority_fields_complete: true });
+          }
           requestPolicyContext = await attachAuthoritativeGoalReadback(
             requestPolicyContext,
             controlPlaneClient,
