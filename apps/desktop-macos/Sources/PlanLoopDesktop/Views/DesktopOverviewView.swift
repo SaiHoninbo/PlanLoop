@@ -99,7 +99,7 @@ struct DesktopOverviewView: View {
                             Text("Goal \(pending.goalId) · authority revision \(pending.authorityRevision)")
                                 .font(.caption.monospaced())
                                 .textSelection(.enabled)
-                            Text("到期：\(pending.expiresAt ?? "由 Cloud 管理")")
+                            Text("到期：\(pending.expiresAt)")
                                 .font(.caption)
                                 .foregroundStyle(DesktopPalette.muted)
                             if case let .failed(message) = store.materialApprovalState {
