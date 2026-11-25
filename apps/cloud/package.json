@@ -20,7 +20,7 @@
     "prisma:validate": "prisma validate",
     "prisma:migrate:status": "prisma migrate status",
     "prisma:migrate:deploy": "prisma migrate deploy",
-    "test:integration": "vitest run tests/prismaDeviceLifecycle.integration.test.ts tests/prismaProviderMembership.integration.test.ts tests/prismaStores.integration.test.ts tests/prismaAuthoritySnapshot.integration.test.ts tests/prismaGenesis.integration.test.ts"
+    "test:integration": "vitest run tests/prismaDeviceLifecycle.integration.test.ts tests/prismaProviderMembership.integration.test.ts tests/prismaStores.integration.test.ts tests/prismaAuthoritySnapshot.integration.test.ts tests/prismaGenesis.integration.test.ts tests/materialAuthorizationPostgres.integration.test.ts"
   },
   "dependencies": {
     "@planloop/shared-contracts": "file:../../packages/shared-contracts",

@@ -1,6 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { randomUUID } from "node:crypto";
+import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
 import type { PrismaClient } from "@prisma/client";
+import { buildCloudApp } from "../src/app.js";
+import { InMemoryDeviceStore } from "../src/deviceService.js";
+import { InMemoryProviderCandidateStore, type ValidatedCloudIdentity } from "../src/providerBinding.js";
+import { PrismaControlPlaneStore } from "../src/stores/prismaControlPlaneStore.js";
+import { PrismaDesktopConcurrencyStore } from "../src/stores/prismaDesktopConcurrencyStore.js";
 import {
   consumeMaterialAuthorization,
   issueMaterialAuthorization,
@@ -13,9 +18,11 @@ import {
   listPendingMaterialOperations,
   markPendingMaterialOperationApproved,
   markPendingMaterialOperationCancelled,
+  PENDING_MATERIAL_OPERATION_ACTIONS,
 } from "../src/materialAuthorizationRequestService.js";
 import { cleanupPrismaFixture, createPrismaFixture, type PrismaFixture } from "./helpers/prismaFixtures.js";
 import { freshPrismaTestDatabase } from "./helpers/freshPrismaTestDatabase.js";
+import { createNativeApiTestRuntime, issueNativeApiTestBearer } from "./helpers/nativeApiAuthFixture.js";
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
 let prisma: PrismaClient | null = null;
@@ -171,5 +178,166 @@ describe.skipIf(!databaseUrl)("Prisma material authorization request durability"
         action: { in: [MATERIAL_AUTHORIZATION_ACTIONS.consumed, MATERIAL_AUTHORIZATION_ACTIONS.revoked] },
       },
     })).resolves.toBe(1);
+  });
+
+  it("serializes real owner approve/cancel API requests against the PostgreSQL ledger", async () => {
+    const db = prisma!;
+    const owner = fixture!;
+    const repositoryId = randomUUID();
+    const deviceId = randomUUID();
+    const sessionId = randomUUID();
+    const goalId = randomUUID();
+    const activeGoalRef = `codex-m2c-material-api-race-${goalId}`;
+    const authorityRevision = 7;
+    const keys = generateKeyPairSync("ed25519");
+    const now = new Date();
+
+    await db.logicalRepository.create({ data: {
+      id: repositoryId,
+      organizationId: owner.organizationId,
+      workspaceId: owner.workspaceId,
+      logicalKey: `material-api-race-${repositoryId}`,
+      displayName: "Material API race fixture",
+      normalizedRemoteIdentity: "https://example.test/material-api-race",
+      defaultBranch: "main",
+      status: "ACTIVE",
+    } });
+    await db.membershipRepositoryAssignment.create({ data: {
+      id: randomUUID(),
+      organizationId: owner.organizationId,
+      workspaceId: owner.workspaceId,
+      membershipId: owner.membershipId,
+      repositoryId,
+    } });
+    await db.device.create({ data: {
+      id: deviceId,
+      organizationId: owner.organizationId,
+      workspaceId: owner.workspaceId,
+      membershipId: owner.membershipId,
+      publicKeyPem: keys.publicKey.export({ type: "spki", format: "pem" }).toString(),
+      publicKeyHash: createHash("sha256").update(deviceId).digest("hex"),
+      status: "ACTIVE",
+      desktopLeaseExpiresAt: new Date(now.getTime() + 120_000),
+    } });
+    await db.deviceRepositoryLocation.create({ data: {
+      id: randomUUID(),
+      organizationId: owner.organizationId,
+      workspaceId: owner.workspaceId,
+      membershipId: owner.membershipId,
+      deviceId,
+      repositoryId,
+      canonicalRepoPathHash: createHash("sha256").update("material-api-race-path").digest("hex"),
+      observedAt: now,
+    } });
+    await db.goal.create({ data: {
+      id: goalId,
+      organizationId: owner.organizationId,
+      workspaceId: owner.workspaceId,
+      codexGoalId: activeGoalRef,
+      status: "ACTIVE",
+      createdByUserId: owner.userId,
+    } });
+    await db.controlSession.create({ data: {
+      id: sessionId,
+      organizationId: owner.organizationId,
+      workspaceId: owner.workspaceId,
+      deviceId,
+      membershipId: owner.membershipId,
+      repositoryId,
+      activeGoalRef,
+      authorityRevision,
+      status: "ACTIVE",
+      createdByUserId: owner.userId,
+    } });
+
+    const app = buildCloudApp({
+      providerStore: new InMemoryProviderCandidateStore([]),
+      deviceStore: new InMemoryDeviceStore(),
+      controlPlaneStore: new PrismaControlPlaneStore(db),
+      desktopConcurrencyStore: new PrismaDesktopConcurrencyStore(db),
+      goalBindingPrisma: db,
+      materialAuthorizationPrisma: db,
+      nativeHumanAuth: createNativeApiTestRuntime(owner.organizationId, {
+        userId: owner.userId,
+        membershipId: owner.membershipId,
+      }),
+      resolveMembership: async (identity: ValidatedCloudIdentity, candidateWorkspaceId: string) => ({
+        membershipActive: identity.organizationId === owner.organizationId && candidateWorkspaceId === owner.workspaceId,
+        membershipId: owner.membershipId,
+        userId: owner.userId,
+        role: "workspace_owner",
+      }),
+    } as any);
+    const bearer = await issueNativeApiTestBearer(owner.organizationId, owner.userId, { membershipId: owner.membershipId });
+    const headers = { authorization: `Bearer ${bearer}` };
+    const eventBody = {
+      sessionId,
+      deviceId,
+      repositoryId,
+      goalId,
+      operation: "SCHEMA_MIGRATION",
+      authorityRevision,
+      targetDescription: "isolated PostgreSQL integration database",
+      scopeDescription: "migration 0036 only",
+      planDescription: "approve once or cancel before execution",
+    };
+
+    try {
+      const created = await app.inject({
+        method: "POST",
+        url: `/v1/admin/workspaces/${owner.workspaceId}/material-operation-events`,
+        headers,
+        payload: eventBody,
+      });
+      expect(created.statusCode, created.body).toBe(201);
+      const event = created.json();
+      const approveBody = {
+        ...eventBody,
+        scopeDigest: event.scopeDigest,
+        targetDigest: event.targetDigest,
+        planDigest: event.planDigest,
+        confirmed: true,
+      };
+      const cancelBody = { sessionId, deviceId };
+      const [approved, cancelled] = await Promise.all([
+        app.inject({
+          method: "POST",
+          url: `/v1/admin/workspaces/${owner.workspaceId}/material-operation-events/${event.eventId}/approve`,
+          headers,
+          payload: approveBody,
+        }),
+        app.inject({
+          method: "POST",
+          url: `/v1/admin/workspaces/${owner.workspaceId}/material-operation-events/${event.eventId}/cancel`,
+          headers,
+          payload: cancelBody,
+        }),
+      ]);
+
+      expect([201, 409]).toContain(approved.statusCode);
+      expect([200, 409]).toContain(cancelled.statusCode);
+      expect(approved.statusCode === 201 || cancelled.statusCode === 200).toBe(true);
+      const terminalEvents = await db.auditEvent.findMany({
+        where: {
+          organizationId: owner.organizationId,
+          resourceType: "PENDING_MATERIAL_OPERATION",
+          resourceId: event.eventId,
+          action: { in: [PENDING_MATERIAL_OPERATION_ACTIONS.approved, PENDING_MATERIAL_OPERATION_ACTIONS.cancelled] },
+        },
+      });
+      expect(terminalEvents).toHaveLength(1);
+
+      if (approved.statusCode === 201) {
+        expect(cancelled.statusCode).toBe(409);
+        await expect(readMaterialAuthorization(db, owner.organizationId, event.eventId))
+          .resolves.toMatchObject({ status: "ACTIVE", replayPolicy: "SINGLE_USE" });
+      } else {
+        expect(cancelled.statusCode).toBe(200);
+        await expect(readMaterialAuthorization(db, owner.organizationId, event.eventId))
+          .rejects.toMatchObject({ code: "MATERIAL_AUTHORIZATION_NOT_FOUND" });
+      }
+    } finally {
+      await app.close();
+    }
   });
 });
