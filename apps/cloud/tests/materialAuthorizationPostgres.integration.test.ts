@@ -6,6 +6,7 @@ import { InMemoryDeviceStore } from "../src/deviceService.js";
 import { InMemoryProviderCandidateStore, type ValidatedCloudIdentity } from "../src/providerBinding.js";
 import { PrismaControlPlaneStore } from "../src/stores/prismaControlPlaneStore.js";
 import { PrismaDesktopConcurrencyStore } from "../src/stores/prismaDesktopConcurrencyStore.js";
+import { PrismaMembershipStore } from "../src/stores/prismaMembershipStore.js";
 import {
   consumeMaterialAuthorization,
   issueMaterialAuthorization,
@@ -20,7 +21,7 @@ import {
   markPendingMaterialOperationCancelled,
   PENDING_MATERIAL_OPERATION_ACTIONS,
 } from "../src/materialAuthorizationRequestService.js";
-import { cleanupPrismaFixture, createPrismaFixture, type PrismaFixture } from "./helpers/prismaFixtures.js";
+import { cleanupPrismaFixture, createPrismaFixture, TEST_SUBJECT_HASH_SECRET, type PrismaFixture } from "./helpers/prismaFixtures.js";
 import { freshPrismaTestDatabase } from "./helpers/freshPrismaTestDatabase.js";
 import { createNativeApiTestRuntime, issueNativeApiTestBearer } from "./helpers/nativeApiAuthFixture.js";
 
@@ -250,6 +251,7 @@ describe.skipIf(!databaseUrl)("Prisma material authorization request durability"
       createdByUserId: owner.userId,
     } });
 
+    const membershipStore = new PrismaMembershipStore(db, TEST_SUBJECT_HASH_SECRET);
     const app = buildCloudApp({
       providerStore: new InMemoryProviderCandidateStore([]),
       deviceStore: new InMemoryDeviceStore(),
@@ -261,12 +263,8 @@ describe.skipIf(!databaseUrl)("Prisma material authorization request durability"
         userId: owner.userId,
         membershipId: owner.membershipId,
       }),
-      resolveMembership: async (identity: ValidatedCloudIdentity, candidateWorkspaceId: string) => ({
-        membershipActive: identity.organizationId === owner.organizationId && candidateWorkspaceId === owner.workspaceId,
-        membershipId: owner.membershipId,
-        userId: owner.userId,
-        role: "workspace_owner",
-      }),
+      resolveMembership: (identity: ValidatedCloudIdentity, candidateWorkspaceId: string) =>
+        membershipStore.resolveMembership(identity, candidateWorkspaceId),
     } as any);
     const bearer = await issueNativeApiTestBearer(owner.organizationId, owner.userId, { membershipId: owner.membershipId });
     const headers = { authorization: `Bearer ${bearer}` };
@@ -314,8 +312,8 @@ describe.skipIf(!databaseUrl)("Prisma material authorization request durability"
         }),
       ]);
 
-      expect([201, 409]).toContain(approved.statusCode);
-      expect([200, 409]).toContain(cancelled.statusCode);
+      expect([201, 409], `approve response: ${approved.statusCode} ${approved.body}`).toContain(approved.statusCode);
+      expect([200, 409], `cancel response: ${cancelled.statusCode} ${cancelled.body}`).toContain(cancelled.statusCode);
       expect(approved.statusCode === 201 || cancelled.statusCode === 200).toBe(true);
       const terminalEvents = await db.auditEvent.findMany({
         where: {

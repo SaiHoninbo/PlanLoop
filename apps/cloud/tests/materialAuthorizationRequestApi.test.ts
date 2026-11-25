@@ -58,17 +58,19 @@ function materialLedger(session: any, ownerRole: string) {
     },
     $queryRawUnsafe: async (query: string) => query.includes('"Membership"')
       ? [{ id: membershipId, userId: actorUserId, workspaceId, role: ownerRole, status: "ACTIVE" }]
-      : [{
-        id: session.id,
-        organizationId: session.organizationId,
-        workspaceId: session.workspaceId,
-        deviceId: session.deviceId,
-        membershipId: session.membershipId,
-        repositoryId: session.repositoryId,
-        activeGoalRef: session.activeGoalRef,
-        authorityRevision: session.authorityRevision,
-        status: session.status,
-      }],
+      : query.includes('"Device"')
+        ? [{ id: deviceId, status: "ACTIVE", desktopLeaseExpiresAt: new Date("2099-01-01T00:00:00.000Z") }]
+        : [{
+          id: session.id,
+          organizationId: session.organizationId,
+          workspaceId: session.workspaceId,
+          deviceId: session.deviceId,
+          membershipId: session.membershipId,
+          repositoryId: session.repositoryId,
+          activeGoalRef: session.activeGoalRef,
+          authorityRevision: session.authorityRevision,
+          status: session.status,
+        }],
     rows,
   };
   return prisma;

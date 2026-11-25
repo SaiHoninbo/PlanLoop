@@ -875,6 +875,7 @@ async function requireMaterialOperationOwnerScope(
     repositoryId?: string;
     goalId?: string;
     authorityRevision?: number;
+    requireDesktopLease?: boolean;
   },
 ): Promise<{
   actorUserId: string;
@@ -905,12 +906,16 @@ async function requireMaterialOperationOwnerScope(
       || !(await store.isRepositoryDeclaredForDevice(membership.membershipId, session.repositoryId, session.workspaceId, session.deviceId))) {
     throw new CloudDomainError("REPOSITORY_DECLARATION_REQUIRED", "repository is not authorized for this active device session", 401);
   }
-  await requireActiveDesktopLease(dependencies, {
-    organizationId: session.organizationId,
-    workspaceId: session.workspaceId,
-    membershipId: membership.membershipId,
-    deviceId: session.deviceId,
-  });
+  // Mutation routes defer the lease lock/read to withMaterialOperationSessionLock
+  // so approval/cancel operations do not open an independent scope-lock transaction.
+  if (input.requireDesktopLease !== false) {
+    await requireActiveDesktopLease(dependencies, {
+      organizationId: session.organizationId,
+      workspaceId: session.workspaceId,
+      membershipId: membership.membershipId,
+      deviceId: session.deviceId,
+    });
+  }
   if (input.goalId !== undefined) {
     const goal = await (dependencies.goalBindingPrisma as any).goal.findUnique({
       where: {
@@ -944,38 +949,75 @@ async function withMaterialOperationSessionLock<T>(
   },
   work: (tx: any, lockedSession: NonNullable<Awaited<ReturnType<ControlPlaneStore["getSession"]>>>) => Promise<T>,
 ): Promise<T> {
-  return (prisma as any).$transaction(async (tx: any) => {
-    const memberships = await tx.$queryRawUnsafe(
-      'SELECT "id", "userId", "workspaceId", "role", "status" FROM "Membership" WHERE "id" = $1::uuid AND "workspaceId" = $2::uuid FOR UPDATE',
-      expected.membershipId,
-      expected.workspaceId,
-    );
-    if (!Array.isArray(memberships) || memberships.length !== 1
-        || memberships[0].userId !== expected.actorUserId
-        || memberships[0].role !== "workspace_owner"
-        || memberships[0].status !== "ACTIVE") {
-      throw new CloudDomainError("MATERIAL_OPERATION_OWNER_REQUIRED", "active workspace owner membership changed", 403);
+  const maxAttempts = 3;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      return await (prisma as any).$transaction(async (tx: any) => {
+        const memberships = await tx.$queryRawUnsafe(
+          'SELECT "id", "userId", "workspaceId", "role", "status" FROM "Membership" WHERE "id" = $1::uuid AND "workspaceId" = $2::uuid FOR UPDATE',
+          expected.membershipId,
+          expected.workspaceId,
+        );
+        if (!Array.isArray(memberships) || memberships.length !== 1
+            || memberships[0].userId !== expected.actorUserId
+            || memberships[0].role !== "workspace_owner"
+            || memberships[0].status !== "ACTIVE") {
+          throw new CloudDomainError("MATERIAL_OPERATION_OWNER_REQUIRED", "active workspace owner membership changed", 403);
+        }
+        const sessions = await tx.$queryRawUnsafe(
+          'SELECT "id", "organizationId", "workspaceId", "deviceId", "membershipId", "repositoryId", "activeGoalRef", "authorityRevision", "status" FROM "ControlSession" WHERE "id" = $1::uuid FOR UPDATE',
+          expected.sessionId,
+        );
+        if (!Array.isArray(sessions) || sessions.length !== 1) {
+          throw new CloudDomainError("MATERIAL_OPERATION_AUTHORITY_STALE", "active Cloud session was not found", 401);
+        }
+        const lockedSession = sessions[0];
+        if (lockedSession.status !== "ACTIVE"
+            || lockedSession.organizationId !== expected.organizationId
+            || lockedSession.workspaceId !== expected.workspaceId
+            || lockedSession.deviceId !== expected.deviceId
+            || lockedSession.membershipId !== expected.membershipId
+            || lockedSession.repositoryId !== expected.repositoryId
+            || lockedSession.activeGoalRef !== expected.activeGoalRef
+            || lockedSession.authorityRevision !== expected.authorityRevision) {
+          throw new CloudDomainError("MATERIAL_OPERATION_AUTHORITY_STALE", "Cloud session changed before material authorization", 401);
+        }
+        // Keep this lease check in the same transaction as the audit-ledger
+        // transition. A separate listDevices() transaction can deadlock against
+        // the membership/session locks when owner actions arrive concurrently.
+        const devices = await tx.$queryRawUnsafe(
+          'SELECT "id", "status", "desktopLeaseExpiresAt" FROM "Device" WHERE "id" = $1::uuid AND "organizationId" = $2::uuid AND "workspaceId" = $3::uuid AND "membershipId" = $4::uuid FOR UPDATE',
+          expected.deviceId,
+          expected.organizationId,
+          expected.workspaceId,
+          expected.membershipId,
+        );
+        if (!Array.isArray(devices) || devices.length !== 1
+            || devices[0].status !== "ACTIVE"
+            || !(devices[0].desktopLeaseExpiresAt instanceof Date)
+            || devices[0].desktopLeaseExpiresAt.getTime() <= Date.now()) {
+          throw new CloudDomainError("DESKTOP_LEASE_REQUIRED", "an active desktop lease is required", 409);
+        }
+        return work(tx, lockedSession);
+      }, { isolationLevel: "Serializable" });
+    } catch (error) {
+      const candidate = error as { code?: unknown; meta?: { code?: unknown } } | null;
+      const prismaCode = typeof candidate?.code === "string" ? candidate.code : "";
+      const databaseCode = typeof candidate?.meta?.code === "string" ? candidate.meta.code : "";
+      const isSerializationConflict = prismaCode === "P2034"
+        || (prismaCode === "P2010" && (databaseCode === "40001" || databaseCode === "40P01"));
+      if (!isSerializationConflict) throw error;
+      if (attempt === maxAttempts) {
+        throw new CloudDomainError(
+          "MATERIAL_OPERATION_CONCURRENT_CONFLICT",
+          "material operation changed concurrently; refresh Cloud state and retry",
+          409,
+        );
+      }
+      await new Promise(resolve => setTimeout(resolve, attempt * 10));
     }
-    const sessions = await tx.$queryRawUnsafe(
-      'SELECT "id", "organizationId", "workspaceId", "deviceId", "membershipId", "repositoryId", "activeGoalRef", "authorityRevision", "status" FROM "ControlSession" WHERE "id" = $1::uuid FOR UPDATE',
-      expected.sessionId,
-    );
-    if (!Array.isArray(sessions) || sessions.length !== 1) {
-      throw new CloudDomainError("MATERIAL_OPERATION_AUTHORITY_STALE", "active Cloud session was not found", 401);
-    }
-    const lockedSession = sessions[0];
-    if (lockedSession.status !== "ACTIVE"
-        || lockedSession.organizationId !== expected.organizationId
-        || lockedSession.workspaceId !== expected.workspaceId
-        || lockedSession.deviceId !== expected.deviceId
-        || lockedSession.membershipId !== expected.membershipId
-        || lockedSession.repositoryId !== expected.repositoryId
-        || lockedSession.activeGoalRef !== expected.activeGoalRef
-        || lockedSession.authorityRevision !== expected.authorityRevision) {
-      throw new CloudDomainError("MATERIAL_OPERATION_AUTHORITY_STALE", "Cloud session changed before material authorization", 401);
-    }
-    return work(tx, lockedSession);
-  }, { isolationLevel: "Serializable" });
+  }
+  throw new CloudDomainError("MATERIAL_OPERATION_CONCURRENT_CONFLICT", "material operation changed concurrently; refresh Cloud state and retry", 409);
 }
 
 /** Accepts the exact connector grant for PM or Projects. Desktop/device routes keep the human-bearer guard. */
@@ -2718,6 +2760,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         repositoryId: body.repositoryId,
         goalId: body.goalId,
         authorityRevision: body.authorityRevision,
+        requireDesktopLease: false,
       });
       const event = await withMaterialOperationSessionLock(dependencies.materialAuthorizationPrisma, {
         organizationId: session.organizationId, workspaceId: session.workspaceId, sessionId: session.id,
@@ -2772,6 +2815,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         repositoryId: body.repositoryId,
         goalId: body.goalId,
         authorityRevision: body.authorityRevision,
+        requireDesktopLease: false,
       });
       const grant = await withMaterialOperationSessionLock(dependencies.materialAuthorizationPrisma, {
         organizationId: session.organizationId, workspaceId: session.workspaceId, sessionId: session.id,
@@ -2852,6 +2896,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         repositoryId: event.repositoryId,
         goalId: event.goalId,
         authorityRevision: event.authorityRevision,
+        requireDesktopLease: false,
       });
       if (event.workspaceId !== session.workspaceId || event.sessionId !== session.id || event.deviceId !== session.deviceId) {
         throw new CloudDomainError("MATERIAL_OPERATION_REQUEST_SCOPE_MISMATCH", "event is outside the active owner session", 404);
@@ -2933,6 +2978,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         repositoryId: event.repositoryId,
         goalId: event.goalId,
         authorityRevision: event.authorityRevision,
+        requireDesktopLease: false,
       });
       if (event.workspaceId !== session.workspaceId || event.sessionId !== session.id || event.deviceId !== session.deviceId) {
         throw new CloudDomainError("MATERIAL_OPERATION_REQUEST_SCOPE_MISMATCH", "event is outside the active owner session", 404);
