@@ -68,7 +68,11 @@ describe("repository registry persistence", () => {
         upsert: async () => nextLocation,
       },
       deviceRepositoryLocationRevision: {
-        create: async ({ data }: { data: Record<string, unknown> }) => { snapshots.push(data); return data; },
+        createMany: async ({ data, skipDuplicates }: { data: Record<string, unknown>[]; skipDuplicates: boolean }) => {
+          expect(skipDuplicates).toBe(true);
+          snapshots.push(...data);
+          return { count: data.length };
+        },
       },
       auditEvent: { create: async () => ({ id: "00000000-0000-4000-8000-000000000008" }) },
     };

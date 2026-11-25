@@ -150,6 +150,32 @@ describe.skipIf(!databaseUrl)("Prisma Genesis admission durability", () => {
     })).rejects.toThrow();
   });
 
+  it("captures legacy current-location updates during the Railway pre-deploy overlap", async () => {
+    const state = await setup();
+    const nextPathHash = sha256("legacy-writer-rebound-path");
+    const nextObservedAt = new Date(Date.now() + 1_000);
+
+    // This deliberately performs the old app's write shape: update the
+    // mutable current row without calling the new revision persistence helper.
+    const [updated] = await prisma!.$queryRaw<Array<{ locationRevision: number; canonicalRepoPathHash: string }>>`
+      UPDATE "DeviceRepositoryLocation"
+      SET "canonicalRepoPathHash" = ${nextPathHash},
+          "observedAt" = ${nextObservedAt},
+          "locationRevision" = "locationRevision" + 1
+      WHERE "id" = ${state.request.deviceRepositoryLocationId}::uuid
+      RETURNING "locationRevision", "canonicalRepoPathHash"
+    `;
+
+    const revisions = await prisma!.deviceRepositoryLocationRevision.findMany({
+      where: { deviceRepositoryLocationId: state.request.deviceRepositoryLocationId },
+      orderBy: { locationRevision: "asc" },
+    });
+    expect(updated).toMatchObject({ locationRevision: state.request.deviceRepositoryLocationRevision + 1, canonicalRepoPathHash: nextPathHash });
+    expect(revisions).toHaveLength(2);
+    expect(revisions[1]).toMatchObject({ locationRevision: updated!.locationRevision, canonicalRepoPathHash: nextPathHash, observedAt: nextObservedAt });
+    expect(revisions[0]).toMatchObject({ locationRevision: state.request.deviceRepositoryLocationRevision, canonicalRepoPathHash: state.request.deviceRepositoryPathDigest });
+  });
+
   it("serializes concurrent admission into one winner", async () => {
     const state = await setup();
     const results = await Promise.allSettled([admitGenesis(prisma!, state.fixture.userId, state.request), admitGenesis(prisma!, state.fixture.userId, { ...state.request, operationId: randomUUID() })]);

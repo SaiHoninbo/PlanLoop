@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 
 const testsDir = dirname(fileURLToPath(import.meta.url));
 const migrationsDir = join(testsDir, "..", "prisma", "migrations");
+const cloudDir = join(testsDir, "..");
 const migrationName = "0036_device_repository_location_revision_history";
 const migrationSql = readFileSync(join(migrationsDir, migrationName, "migration.sql"), "utf8");
 
@@ -15,6 +16,24 @@ describe("0036 immutable device repository location revisions", () => {
     expect(migrations[migrationIndex - 1]).toBe("0035_allow_second_stage_unstarted_writer_lease");
     expect(migrationSql.startsWith("BEGIN;")).toBe(true);
     expect(migrationSql.trimEnd().endsWith("COMMIT;")).toBe(true);
+  });
+
+  it("ships the pinned Prisma migrate CLI in production dependencies", () => {
+    const packageManifest = JSON.parse(readFileSync(join(cloudDir, "package.json"), "utf8")) as {
+      dependencies: Record<string, string>;
+      devDependencies?: Record<string, string>;
+      scripts: Record<string, string>;
+    };
+    const lockfile = JSON.parse(readFileSync(join(cloudDir, "package-lock.json"), "utf8")) as {
+      packages: Record<string, { dependencies?: Record<string, string>; version?: string }>;
+    };
+    const pinnedVersion = "6.19.3";
+
+    expect(packageManifest.dependencies.prisma).toBe(pinnedVersion);
+    expect(packageManifest.devDependencies?.prisma).toBeUndefined();
+    expect(lockfile.packages[""]?.dependencies?.prisma).toBe(pinnedVersion);
+    expect(lockfile.packages["node_modules/prisma"]?.version).toBe(pinnedVersion);
+    expect(packageManifest.scripts["prisma:migrate:deploy"]).toBe("prisma migrate deploy");
   });
 
   it("backfills current and referenced historical snapshots before replacing exact-snapshot FKs", () => {
@@ -39,5 +58,15 @@ describe("0036 immutable device repository location revisions", () => {
     const oldConstraintDrop = migrationSql.indexOf("DROP CONSTRAINT \"GenesisBootstrap_location_fkey\"");
     expect(oldConstraintDrop).toBeGreaterThan(Math.max(...newConstraintOffsets));
     expect(migrationSql).not.toMatch(/UPDATE\s+\"(?:GenesisBootstrap|ProviderGoalBindingAttestation|GoalLifecycleCloseout)\"/);
+  });
+
+  it("captures legacy current-location writes before enforcing history foreign keys", () => {
+    const trigger = migrationSql.indexOf('CREATE TRIGGER "DeviceRepositoryLocation_capture_revision_trg"');
+    const firstHistoryConstraint = migrationSql.indexOf('ADD CONSTRAINT "GenesisBootstrap_location_revision_fkey"');
+    expect(trigger).toBeGreaterThan(0);
+    expect(firstHistoryConstraint).toBeGreaterThan(trigger);
+    expect(migrationSql).toContain('AFTER INSERT OR UPDATE ON "DeviceRepositoryLocation"');
+    expect(migrationSql).toContain('ON CONFLICT ("deviceRepositoryLocationId", "locationRevision") DO NOTHING');
+    expect(migrationSql).toContain("device repository location revision conflicts with immutable history");
   });
 });

@@ -78,9 +78,10 @@ function declarationFixture(repositoryOverrides: Record<string, unknown> = {}, a
       },
     },
     deviceRepositoryLocationRevision: {
-      create: async ({ data }: { data: Record<string, unknown> }) => {
-        locationRevisions.push(data);
-        return data;
+      createMany: async ({ data, skipDuplicates }: { data: Record<string, unknown>[]; skipDuplicates: boolean }) => {
+        expect(skipDuplicates).toBe(true);
+        locationRevisions.push(...data);
+        return { count: data.length };
       },
     },
     controlSession: { findMany: async () => [] },

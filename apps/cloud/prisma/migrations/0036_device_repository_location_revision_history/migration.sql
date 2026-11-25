@@ -72,6 +72,50 @@ SELECT
 FROM "GenesisBootstrap"
 ON CONFLICT ("deviceRepositoryLocationId", "locationRevision") DO NOTHING;
 
+-- Keep a deploy-time overlap with the previous Cloud image safe. Before this
+-- migration, the service wrote only the mutable current-location row. Once the
+-- new exact-snapshot foreign keys are installed, that writer must still create
+-- the corresponding immutable snapshot in the same database transaction.
+CREATE FUNCTION "captureDeviceRepositoryLocationRevision"()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  INSERT INTO "DeviceRepositoryLocationRevision" (
+    "id", "deviceRepositoryLocationId", "organizationId", "workspaceId", "membershipId", "deviceId", "repositoryId",
+    "canonicalRepoPathHash", "locationRevision", "observedAt"
+  ) VALUES (
+    gen_random_uuid(), NEW."id", NEW."organizationId", NEW."workspaceId", NEW."membershipId", NEW."deviceId", NEW."repositoryId",
+    NEW."canonicalRepoPathHash", NEW."locationRevision", NEW."observedAt"
+  )
+  ON CONFLICT ("deviceRepositoryLocationId", "locationRevision") DO NOTHING;
+
+  IF NOT EXISTS (
+    SELECT 1
+    FROM "DeviceRepositoryLocationRevision"
+    WHERE "deviceRepositoryLocationId" = NEW."id"
+      AND "organizationId" = NEW."organizationId"
+      AND "workspaceId" = NEW."workspaceId"
+      AND "membershipId" = NEW."membershipId"
+      AND "deviceId" = NEW."deviceId"
+      AND "repositoryId" = NEW."repositoryId"
+      AND "locationRevision" = NEW."locationRevision"
+      AND "canonicalRepoPathHash" = NEW."canonicalRepoPathHash"
+      AND "observedAt" = NEW."observedAt"
+  ) THEN
+    RAISE EXCEPTION 'device repository location revision conflicts with immutable history'
+      USING ERRCODE = '23505';
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER "DeviceRepositoryLocation_capture_revision_trg"
+AFTER INSERT OR UPDATE ON "DeviceRepositoryLocation"
+FOR EACH ROW
+EXECUTE FUNCTION "captureDeviceRepositoryLocationRevision"();
+
 -- Move all immutable evidence relationships from the mutable current row to the
 -- immutable revision row. Each replacement FK validates the backfill and fails
 -- the migration if any historical snapshot cannot be reconstructed exactly.
