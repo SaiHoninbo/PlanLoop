@@ -870,6 +870,21 @@ test("formal planloop_context_get consumes only validated Cloud runtime binding 
       },
     );
     assert.ok(pluginMcpOAuth);
+    const pmIntentId = "intent-single-plugin-readonly";
+    let pmBootstrapReads = 0;
+    const pmBootstrap = {
+      kind: "planloop.engineering-intent-pm-bootstrap",
+      version: 1,
+      identity: { role: "WEB_GPT_PM" },
+      intent: { id: pmIntentId, revision: 1, revisionId: "revision-1", state: "INTENT_DRAFT", payloadDigest: "a".repeat(64), payload: { engineeringQuestions: [], unresolvedMaterialDecisions: [] } },
+      goal: { id: null, relationship: "NONE", authority: "NOT_PROVEN" },
+      baton: { owner: "WEB_GPT_PM", state: "INTENT_DRAFT" },
+      nextAction: "CONTINUE_DRAFT",
+      responsibility: {},
+      unresolved: { engineeringQuestions: [], materialDecisions: [] },
+      provenance: { intent: "CLOUD_AUTHORITATIVE", goal: "NOT_PROVEN" },
+      authority: { executionAuthorized: false },
+    };
     const capabilityPolicyV2 = {
       snapshotVersion: 2 as const,
       sessionId,
@@ -898,6 +913,13 @@ test("formal planloop_context_get consumes only validated Cloud runtime binding 
       controlPlaneClient: {
         exchangePluginHumanBearer: async () => ({ exchangeVersion: 1, capabilityToken: VALID_TOKEN, expiresAt: "2099-01-01T00:00:00.000Z" }),
         introspectCapability: async () => authority,
+        getPmBootstrap: async (capability, requestedIntentId, requestedWorkspaceId) => {
+          pmBootstrapReads += 1;
+          assert.equal(capability, VALID_TOKEN);
+          assert.equal(requestedIntentId, pmIntentId);
+          assert.equal(requestedWorkspaceId, workspaceId);
+          return pmBootstrap as never;
+        },
         introspectManagedEndpointCapability: async (token: string, endpointIdentity: string) => {
           assert.equal(token, VALID_TOKEN);
           assert.equal(endpointIdentity, "endpoint_identity_123456");
@@ -931,6 +953,42 @@ test("formal planloop_context_get consumes only validated Cloud runtime binding 
       };
       assert.equal(payload.result?.structuredContent?.data?.engineering_goal_state_delivery?.runtimeSelection?.formal?.classification, "FORMAL_DESKTOP_PLUGIN");
       assert.equal(payload.result?.structuredContent?.data?.engineering_goal_state_delivery?.runtimeSelection?.formal?.formalEligible, true);
+      assert.equal(pmBootstrapReads, 0);
+
+      const pmResponse = await fetch(`http://127.0.0.1:${address.port}/mcp`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${VALID_TOKEN}`, accept: "application/json, text/event-stream", "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "formal-nested-pm-context",
+          method: "tools/call",
+          params: { name: "planloop_context_get", arguments: { repository_alias: "planloop", intent_id: pmIntentId, workspace_id: workspaceId } },
+        }),
+      });
+      const pmResponseBody = await pmResponse.text();
+      assert.equal(pmResponse.status, 200, pmResponseBody);
+      const pmDataLine = pmResponseBody.split(/\r?\n/).find(line => line.startsWith("data:"));
+      assert.ok(pmDataLine);
+      const pmPayload = JSON.parse(pmDataLine.slice("data:".length).trim()) as {
+        result?: { structuredContent?: { data?: { cloud_pm_context?: { intent?: { id?: string }; authority?: { executionAuthorized?: boolean } } } } };
+      };
+      assert.equal(pmPayload.result?.structuredContent?.data?.cloud_pm_context?.intent?.id, pmIntentId);
+      assert.equal(pmPayload.result?.structuredContent?.data?.cloud_pm_context?.authority?.executionAuthorized, false);
+      assert.equal(pmBootstrapReads, 1);
+
+      const mismatchedWorkspaceResponse = await fetch(`http://127.0.0.1:${address.port}/mcp`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${VALID_TOKEN}`, accept: "application/json, text/event-stream", "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "formal-nested-pm-context-mismatched-workspace",
+          method: "tools/call",
+          params: { name: "planloop_context_get", arguments: { repository_alias: "planloop", intent_id: pmIntentId, workspace_id: "99999999-9999-4999-8999-999999999999" } },
+        }),
+      });
+      assert.equal(mismatchedWorkspaceResponse.status, 401);
+      assert.deepEqual(await mismatchedWorkspaceResponse.json(), { error: "CAPABILITY_STALE" });
+      assert.equal(pmBootstrapReads, 1);
       const relay = (repository_alias: string) => fetch(`http://127.0.0.1:${address.port}/mcp`, {
         method: "POST",
         headers: { "x-planloop-repository-capability": VALID_TOKEN, accept: "application/json, text/event-stream", "content-type": "application/json" },
