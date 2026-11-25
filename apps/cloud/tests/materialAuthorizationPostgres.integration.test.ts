@@ -252,13 +252,33 @@ describe.skipIf(!databaseUrl)("Prisma material authorization request durability"
     } });
 
     const membershipStore = new PrismaMembershipStore(db, TEST_SUBJECT_HASH_SECRET);
+    let injectedSerializationConflict = false;
+    let materialTransactionAttempts = 0;
+    const materialAuthorizationPrisma = new Proxy(db as any, {
+      get(target, property) {
+        if (property === "$transaction") {
+          return async (...args: any[]) => {
+            materialTransactionAttempts += 1;
+            if (!injectedSerializationConflict) {
+              injectedSerializationConflict = true;
+              const conflict = new Error("synthetic PostgreSQL serialization conflict") as Error & { code?: string };
+              conflict.code = "P2034";
+              throw conflict;
+            }
+            return target.$transaction.apply(target, args);
+          };
+        }
+        const value = Reflect.get(target, property, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
     const app = buildCloudApp({
       providerStore: new InMemoryProviderCandidateStore([]),
       deviceStore: new InMemoryDeviceStore(),
       controlPlaneStore: new PrismaControlPlaneStore(db),
       desktopConcurrencyStore: new PrismaDesktopConcurrencyStore(db),
       goalBindingPrisma: db,
-      materialAuthorizationPrisma: db,
+      materialAuthorizationPrisma,
       nativeHumanAuth: createNativeApiTestRuntime(owner.organizationId, {
         userId: owner.userId,
         membershipId: owner.membershipId,
@@ -288,7 +308,17 @@ describe.skipIf(!databaseUrl)("Prisma material authorization request durability"
         payload: eventBody,
       });
       expect(created.statusCode, created.body).toBe(201);
+      expect(injectedSerializationConflict).toBe(true);
+      expect(materialTransactionAttempts).toBe(2);
       const event = created.json();
+      await expect(db.auditEvent.count({
+        where: {
+          organizationId: owner.organizationId,
+          resourceType: "PENDING_MATERIAL_OPERATION",
+          resourceId: event.eventId,
+          action: PENDING_MATERIAL_OPERATION_ACTIONS.requested,
+        },
+      })).resolves.toBe(1);
       const approveBody = {
         ...eventBody,
         scopeDigest: event.scopeDigest,
