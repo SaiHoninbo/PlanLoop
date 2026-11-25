@@ -848,6 +848,7 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
             throw MaterialApprovalContractError.readbackMismatch
         }
         return MaterialAuthorizationReadback(
+            contractVersion: grant.contractVersion,
             approvalRef: grant.approvalRef,
             goalId: grant.goalId,
             operation: operation,
@@ -858,6 +859,7 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
             approvedAt: grant.approvedAt,
             expiresAt: grant.expiresAt,
             status: status,
+            replayPolicy: grant.replayPolicy,
         )
     }
 

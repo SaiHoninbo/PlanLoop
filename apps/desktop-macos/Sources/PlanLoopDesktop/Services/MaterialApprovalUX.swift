@@ -382,6 +382,7 @@ enum MaterialAuthorizationStatus: String, Codable, Sendable {
 /// Readback returned by the authoritative adapter. Desktop accepts it only
 /// when all exact request bindings match; it never fabricates this record.
 struct MaterialAuthorizationReadback: Codable, Equatable, Sendable {
+    let contractVersion: Int
     let approvalRef: String
     let goalId: String
     let operation: MaterialApprovalOperation
@@ -392,9 +393,12 @@ struct MaterialAuthorizationReadback: Codable, Equatable, Sendable {
     let approvedAt: String
     let expiresAt: String?
     let status: MaterialAuthorizationStatus
+    let replayPolicy: OwnerCapabilityProtocolV1.MaterialAuthorizationGrant.ReplayPolicy
 
     func matches(_ event: PendingMaterialOperationEvent) -> Bool {
-        approvalRef == event.eventId
+        contractVersion == 1
+            && replayPolicy == .singleUse
+            && approvalRef == event.eventId
             && goalId == event.goalId
             && expiresAt == event.expiresAt
             && operation == event.operation
@@ -405,7 +409,7 @@ struct MaterialAuthorizationReadback: Codable, Equatable, Sendable {
     }
 
     func isReusable(at date: Date = Date()) -> Bool {
-        guard status == .active else { return false }
+        guard contractVersion == 1, replayPolicy == .singleUse, status == .active else { return false }
         guard let expiresAt else { return true }
         guard let expiry = PendingMaterialOperationEvent.parseTimestamp(expiresAt) else { return false }
         return expiry > date

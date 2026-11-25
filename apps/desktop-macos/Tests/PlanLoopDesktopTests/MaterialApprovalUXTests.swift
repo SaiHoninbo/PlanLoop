@@ -72,6 +72,7 @@ struct MaterialApprovalUXTests {
     func materialReadbackMustMatchTheCloudEventExpiryExactly() throws {
         let pending = try event()
         let readback = MaterialAuthorizationReadback(
+            contractVersion: 1,
             approvalRef: pending.eventId,
             goalId: pending.goalId,
             operation: pending.operation,
@@ -82,9 +83,28 @@ struct MaterialApprovalUXTests {
             approvedAt: pending.createdAt,
             expiresAt: pending.expiresAt,
             status: .active,
+            replayPolicy: .singleUse,
         )
         #expect(readback.matches(pending))
+        #expect(readback.isReusable())
+        let replayable = MaterialAuthorizationReadback(
+            contractVersion: 1,
+            approvalRef: pending.eventId,
+            goalId: pending.goalId,
+            operation: pending.operation,
+            scopeDigest: pending.scopeDigest,
+            targetDigest: pending.targetDigest,
+            planDigest: pending.planDigest,
+            authorityRevision: pending.authorityRevision,
+            approvedAt: pending.createdAt,
+            expiresAt: pending.expiresAt,
+            status: .active,
+            replayPolicy: .replayableUntilConsumed,
+        )
+        #expect(!replayable.matches(pending))
+        #expect(!replayable.isReusable())
         let drifted = MaterialAuthorizationReadback(
+            contractVersion: 1,
             approvalRef: pending.eventId,
             goalId: pending.goalId,
             operation: pending.operation,
@@ -95,6 +115,7 @@ struct MaterialApprovalUXTests {
             approvedAt: pending.createdAt,
             expiresAt: "2099-01-01T00:00:00Z",
             status: .active,
+            replayPolicy: .singleUse,
         )
         #expect(!drifted.matches(pending))
     }
@@ -272,6 +293,7 @@ private final class StubMaterialApprovalAdapter: MaterialApprovalAuthoritativeAd
 
     private func readback(for event: PendingMaterialOperationEvent) -> MaterialAuthorizationReadback {
         MaterialAuthorizationReadback(
+            contractVersion: 1,
             approvalRef: event.eventId,
             goalId: event.goalId,
             operation: event.operation,
@@ -282,6 +304,7 @@ private final class StubMaterialApprovalAdapter: MaterialApprovalAuthoritativeAd
             approvedAt: event.createdAt,
             expiresAt: event.expiresAt,
             status: .active,
+            replayPolicy: .singleUse,
         )
     }
 }
