@@ -1483,6 +1483,7 @@ test("Cloud execution admission supplies the initial fenced lease to the active 
   output.on("data", chunk => chunks.push(Buffer.from(chunk)));
   let constructions = 0;
   let executions = 0;
+  const protocolErrors: string[] = [];
   const executionAdmissionBinding = {
     contractVersion: 1,
     messageType: "execution.admission.binding",
@@ -1522,6 +1523,7 @@ test("Cloud execution admission supplies the initial fenced lease to the active 
       issuedAt,
       expiresAt,
     },
+    onProtocolError: error => protocolErrors.push(error.message),
     now: () => Date.parse("2099-01-01T00:01:00.000Z"),
     executeDirective: async context => {
       executions += 1;
@@ -1537,8 +1539,8 @@ test("Cloud execution admission supplies the initial fenced lease to the active 
   input.end();
   await process;
 
-  assert.equal(constructions, 1);
-  assert.equal(executions, 1);
+  assert.equal(constructions, 1, `runtime construction was skipped; protocol errors: ${protocolErrors.join(", ")}`);
+  assert.equal(executions, 1, `directive execution was skipped; protocol errors: ${protocolErrors.join(", ")}; output: ${Buffer.concat(chunks).toString("utf8")}`);
   const event = JSON.parse(Buffer.concat(chunks).toString("utf8"));
   assert.equal(event.messageType, "execution.event");
   assert.equal(event.executionRunId, executionAdmissionBinding.writerLease.executionRunId);
