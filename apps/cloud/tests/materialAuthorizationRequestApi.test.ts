@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { randomUUID } from "node:crypto";
 import { buildCloudApp } from "../src/app.js";
 import { InMemoryDeviceStore } from "../src/deviceService.js";
 import { InMemoryProviderCandidateStore } from "../src/providerBinding.js";
@@ -20,9 +21,12 @@ function materialLedger(session: any, ownerRole: string) {
   let transactionTail = Promise.resolve();
   const matches = (row: any, where: any) => {
     if (!where) return true;
+    if (Array.isArray(where.AND) && !where.AND.every((entry: any) => matches(row, entry))) return false;
     if (where.organizationId && row.organizationId !== where.organizationId) return false;
     if (where.resourceType && row.resourceType !== where.resourceType) return false;
-    if (where.resourceId && row.resourceId !== where.resourceId) return false;
+    if (typeof where.resourceId === "string" && row.resourceId !== where.resourceId) return false;
+    if (where.resourceId?.in && !where.resourceId.in.includes(row.resourceId)) return false;
+    if (where.createdAt?.gt && row.createdAt.getTime() <= new Date(where.createdAt.gt).getTime()) return false;
     if (where.metadata?.path) {
       const nested = where.metadata.path.reduce((value: any, key: string) => value?.[key], row.metadata);
       if (nested !== where.metadata.equals) return false;
@@ -35,7 +39,20 @@ function materialLedger(session: any, ownerRole: string) {
     auditEvent: {
       findMany: async ({ where, orderBy, take }: any = {}) => {
         const result = rows.filter(row => matches(row, where));
-        if (orderBy) result.sort((left, right) => left.createdAt.getTime() - right.createdAt.getTime());
+        if (orderBy) {
+          const orders = Array.isArray(orderBy) ? orderBy : [orderBy];
+          result.sort((left, right) => {
+            for (const order of orders) {
+              const [field, direction] = Object.entries(order)[0] ?? [];
+              if (typeof field !== "string") continue;
+              const comparison = field === "createdAt"
+                ? left.createdAt.getTime() - right.createdAt.getTime()
+                : String(left[field] ?? "").localeCompare(String(right[field] ?? ""));
+              if (comparison !== 0) return direction === "desc" ? -comparison : comparison;
+            }
+            return 0;
+          });
+        }
         return typeof take === "number" ? result.slice(0, take) : result;
       },
       create: async ({ data }: any) => {
@@ -129,7 +146,7 @@ function makeContext(role = "workspace_owner", identityOrganizationId = organiza
     nativeHumanAuth: createNativeApiTestRuntime(identityOrganizationId, { userId: actorUserId, membershipId }),
     resolveMembership: async () => ({ membershipActive: true, role, membershipId, userId: actorUserId }),
   } as any);
-  return { app, ledger };
+  return { app, ledger, session };
 }
 
 function requestBody() {
@@ -293,6 +310,154 @@ describe("Cloud owner material authorization request flow", () => {
       expect(audit.filter((row: any) => row.action === "MATERIAL_AUTHORIZATION_ISSUED")).toHaveLength(1);
       expect(audit.filter((row: any) => row.action === "MATERIAL_AUTHORIZATION_CONSUMED")).toHaveLength(1);
       expect(audit.find((row: any) => row.action === "MATERIAL_AUTHORIZATION_ISSUED").actorUserId).toBe(actorUserId);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("filters other sessions before the bounded inbox page and still blocks a duplicate request", async () => {
+    const { app, ledger } = makeContext();
+    const accessToken = await issueNativeApiTestBearer(organizationId, actorUserId, { membershipId });
+    const headers = { authorization: "Bearer " + accessToken };
+    try {
+      const created = await app.inject({
+        method: "POST",
+        url: "/v1/admin/workspaces/" + workspaceId + "/material-operation-events",
+        headers,
+        payload: requestBody(),
+      });
+      expect(created.statusCode).toBe(201);
+      const event = created.json();
+      const template = ledger.rows.find((row: any) => row.resourceId === event.eventId);
+      expect(template).toBeDefined();
+
+      // These newer workspace-wide requests must not crowd the owner session's
+      // one pending event out of the bounded query before session filtering.
+      for (let index = 0; index < 500; index += 1) {
+        const otherEventId = randomUUID();
+        const createdAt = new Date(template.createdAt.getTime() + index + 1);
+        ledger.rows.push({
+          ...template,
+          id: "other-session-request-" + index,
+          resourceId: otherEventId,
+          createdAt,
+          metadata: {
+            ...template.metadata,
+            eventId: otherEventId,
+            sessionId: randomUUID(),
+            deviceId: randomUUID(),
+            repositoryId: randomUUID(),
+            authorityRevision: authorityRevision + 1,
+            createdAt: createdAt.toISOString(),
+            expiresAt: new Date(createdAt.getTime() + 5 * 60_000).toISOString(),
+          },
+        });
+      }
+
+      const listed = await app.inject({
+        method: "GET",
+        url: "/v1/admin/workspaces/" + workspaceId + "/material-operation-events?sessionId=" + sessionId + "&deviceId=" + deviceId,
+        headers,
+      });
+      expect(listed.statusCode).toBe(200);
+      expect(listed.json().events).toEqual([event]);
+
+      const duplicate = await app.inject({
+        method: "POST",
+        url: "/v1/admin/workspaces/" + workspaceId + "/material-operation-events",
+        headers,
+        payload: requestBody(),
+      });
+      expect(duplicate.statusCode).toBe(409);
+      expect(duplicate.json()).toEqual({ error: "MATERIAL_OPERATION_ALREADY_PENDING" });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("scopes terminal status lookup to the selected request instead of workspace history", async () => {
+    const { app, ledger } = makeContext();
+    const accessToken = await issueNativeApiTestBearer(organizationId, actorUserId, { membershipId });
+    const headers = { authorization: "Bearer " + accessToken };
+    try {
+      const created = await app.inject({
+        method: "POST",
+        url: "/v1/admin/workspaces/" + workspaceId + "/material-operation-events",
+        headers,
+        payload: requestBody(),
+      });
+      expect(created.statusCode).toBe(201);
+      const event = created.json();
+      const cancelled = await app.inject({
+        method: "POST",
+        url: "/v1/admin/workspaces/" + workspaceId + "/material-operation-events/" + event.eventId + "/cancel",
+        headers,
+        payload: { sessionId, deviceId },
+      });
+      expect(cancelled.statusCode).toBe(200);
+      const terminalTemplate = ledger.rows.find((row: any) => row.resourceId === event.eventId && row.action === "MATERIAL_OPERATION_CANCELLED");
+      expect(terminalTemplate).toBeDefined();
+
+      // Unrelated terminal events must not truncate the cancellation record
+      // for the selected session's request.
+      for (let index = 0; index < 1_000; index += 1) {
+        const otherEventId = randomUUID();
+        const createdAt = new Date(terminalTemplate.createdAt.getTime() + index + 1);
+        ledger.rows.push({
+          id: "other-session-cancel-" + index,
+          organizationId,
+          actorUserId,
+          action: "MATERIAL_OPERATION_CANCELLED",
+          resourceType: "PENDING_MATERIAL_OPERATION",
+          resourceId: otherEventId,
+          metadata: { eventId: otherEventId, workspaceId, sessionId: randomUUID(), deviceId: randomUUID(), status: "CANCELLED" },
+          createdAt,
+        });
+      }
+
+      const listed = await app.inject({
+        method: "GET",
+        url: "/v1/admin/workspaces/" + workspaceId + "/material-operation-events?sessionId=" + sessionId + "&deviceId=" + deviceId,
+        headers,
+      });
+      expect(listed.statusCode).toBe(200);
+      expect(listed.json().events).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("does not let a superseded authority revision block a current request", async () => {
+    const { app, ledger, session } = makeContext();
+    const accessToken = await issueNativeApiTestBearer(organizationId, actorUserId, { membershipId });
+    const headers = { authorization: "Bearer " + accessToken };
+    try {
+      const stale = await app.inject({
+        method: "POST",
+        url: "/v1/admin/workspaces/" + workspaceId + "/material-operation-events",
+        headers,
+        payload: requestBody(),
+      });
+      expect(stale.statusCode).toBe(201);
+      session.authorityRevision += 1;
+
+      const listed = await app.inject({
+        method: "GET",
+        url: "/v1/admin/workspaces/" + workspaceId + "/material-operation-events?sessionId=" + sessionId + "&deviceId=" + deviceId,
+        headers,
+      });
+      expect(listed.statusCode).toBe(200);
+      expect(listed.json().events).toEqual([]);
+
+      const current = await app.inject({
+        method: "POST",
+        url: "/v1/admin/workspaces/" + workspaceId + "/material-operation-events",
+        headers,
+        payload: { ...requestBody(), authorityRevision: session.authorityRevision },
+      });
+      expect(current.statusCode).toBe(201);
+      expect(current.json().authorityRevision).toBe(session.authorityRevision);
+      expect(ledger.rows.filter((row: any) => row.action === "MATERIAL_OPERATION_REQUESTED")).toHaveLength(2);
     } finally {
       await app.close();
     }

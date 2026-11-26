@@ -2732,6 +2732,8 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
           workspaceId: session.workspaceId,
           sessionId: session.id,
           deviceId: session.deviceId,
+          repositoryId: session.repositoryId!,
+          authorityRevision: session.authorityRevision,
         }),
       });
     } catch (error) {
@@ -2772,6 +2774,8 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
           workspaceId: lockedSession.workspaceId,
           sessionId: lockedSession.id,
           deviceId: lockedSession.deviceId,
+          repositoryId: lockedSession.repositoryId!,
+          authorityRevision: lockedSession.authorityRevision,
         });
         if (pending.length > 0) {
           throw new CloudDomainError("MATERIAL_OPERATION_ALREADY_PENDING", "resolve the existing pending operation before creating another", 409);

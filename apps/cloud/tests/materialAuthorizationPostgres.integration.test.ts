@@ -68,7 +68,7 @@ describe.skipIf(!databaseUrl)("Prisma material authorization request durability"
     };
 
     const event = await createPendingMaterialOperation(db, scope);
-    await expect(listPendingMaterialOperations(db, { organizationId: owner.organizationId, workspaceId, sessionId, deviceId }))
+    await expect(listPendingMaterialOperations(db, { organizationId: owner.organizationId, workspaceId, sessionId, deviceId, repositoryId, authorityRevision: scope.authorityRevision }))
       .resolves.toEqual([event]);
 
     const issue = () => issueMaterialAuthorization(db, {
@@ -91,7 +91,7 @@ describe.skipIf(!databaseUrl)("Prisma material authorization request durability"
       eventId: event.eventId,
       actorUserId: owner.userId,
     });
-    await expect(listPendingMaterialOperations(db, { organizationId: owner.organizationId, workspaceId, sessionId, deviceId }))
+    await expect(listPendingMaterialOperations(db, { organizationId: owner.organizationId, workspaceId, sessionId, deviceId, repositoryId, authorityRevision: scope.authorityRevision }))
       .resolves.toEqual([event]);
     await expect(readMaterialAuthorization(db, owner.organizationId, event.eventId))
       .resolves.toMatchObject({ status: "ACTIVE", replayPolicy: "SINGLE_USE" });
@@ -115,7 +115,7 @@ describe.skipIf(!databaseUrl)("Prisma material authorization request durability"
     const consumeResults = await Promise.allSettled([consume("consume-a"), consume("consume-b")]);
     expect(consumeResults.filter(result => result.status === "fulfilled")).toHaveLength(1);
     await expect(readMaterialAuthorization(db, owner.organizationId, event.eventId)).resolves.toMatchObject({ status: "CONSUMED" });
-    await expect(listPendingMaterialOperations(db, { organizationId: owner.organizationId, workspaceId, sessionId, deviceId }))
+    await expect(listPendingMaterialOperations(db, { organizationId: owner.organizationId, workspaceId, sessionId, deviceId, repositoryId, authorityRevision: scope.authorityRevision }))
       .resolves.toEqual([]);
     await expect(db.auditEvent.count({
       where: { organizationId: owner.organizationId, action: MATERIAL_AUTHORIZATION_ACTIONS.consumed, resourceId: event.eventId },
@@ -131,7 +131,7 @@ describe.skipIf(!databaseUrl)("Prisma material authorization request durability"
       eventId: cancelledEvent.eventId,
       actorUserId: owner.userId,
     });
-    await expect(listPendingMaterialOperations(db, { organizationId: owner.organizationId, workspaceId, sessionId, deviceId }))
+    await expect(listPendingMaterialOperations(db, { organizationId: owner.organizationId, workspaceId, sessionId, deviceId, repositoryId, authorityRevision: scope.authorityRevision }))
       .resolves.toEqual([]);
 
     const revokeRaceApprovalRef = randomUUID();

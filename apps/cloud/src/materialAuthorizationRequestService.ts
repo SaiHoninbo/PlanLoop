@@ -203,6 +203,8 @@ export async function createPendingMaterialOperation(
       workspaceId,
       sessionId,
       deviceId,
+      repositoryId,
+      authorityRevision: input.authorityRevision,
       now: createdAt,
     });
     if (existing.length > 0) {
@@ -255,37 +257,66 @@ export async function readPendingMaterialOperation(
 
 export async function listPendingMaterialOperations(
   prisma: AuditEventPrisma,
-  input: { organizationId: string; workspaceId: string; sessionId: string; deviceId: string; now?: Date },
+  input: {
+    organizationId: string;
+    workspaceId: string;
+    sessionId: string;
+    deviceId: string;
+    repositoryId: string;
+    authorityRevision: number;
+    now?: Date;
+  },
 ): Promise<PendingMaterialOperation[]> {
   const organizationId = assertUuid(input.organizationId, "organizationId");
+  const workspaceId = assertUuid(input.workspaceId, "workspaceId");
+  const sessionId = assertUuid(input.sessionId, "sessionId");
+  const deviceId = assertUuid(input.deviceId, "deviceId");
+  const repositoryId = assertUuid(input.repositoryId, "repositoryId");
+  if (!Number.isSafeInteger(input.authorityRevision) || input.authorityRevision < 1) {
+    throw new CloudDomainError("MATERIAL_OPERATION_REQUEST_INVALID", "authorityRevision is invalid", 400);
+  }
+  const now = input.now ?? new Date();
   const rows = await (prisma.auditEvent as any).findMany({
     where: {
       organizationId,
       resourceType: PENDING_MATERIAL_OPERATION_RESOURCE_TYPE,
       action: PENDING_MATERIAL_OPERATION_ACTIONS.requested,
-      metadata: {
-        path: ["workspaceId"],
-        equals: input.workspaceId,
-      },
+      // Filter by the live authority scope before applying the bound. A
+      // workspace-wide page could otherwise hide an older request from this
+      // session behind requests belonging to other sessions/devices.
+      createdAt: { gt: new Date(now.getTime() - MAX_EVENT_TTL_MS) },
+      AND: [
+        { metadata: { path: ["workspaceId"], equals: workspaceId } },
+        { metadata: { path: ["sessionId"], equals: sessionId } },
+        { metadata: { path: ["deviceId"], equals: deviceId } },
+        { metadata: { path: ["repositoryId"], equals: repositoryId } },
+        { metadata: { path: ["authorityRevision"], equals: input.authorityRevision } },
+      ],
     },
     orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-    take: MAX_PENDING_READ,
+    take: MAX_PENDING_READ + 1,
   });
   if (!Array.isArray(rows)) throw new CloudDomainError("MATERIAL_OPERATION_REQUEST_UNAVAILABLE", "pending material operation source is unavailable", 503);
-  const terminalRows = await (prisma.auditEvent as any).findMany({
+  if (rows.length > MAX_PENDING_READ) {
+    throw new CloudDomainError("MATERIAL_OPERATION_REQUEST_UNAVAILABLE", "pending material operation scope exceeds the bounded read limit", 503);
+  }
+  const requestIds = rows
+    .map((row: { resourceId: string | null }) => row.resourceId)
+    .filter((resourceId: unknown): resourceId is string => typeof resourceId === "string");
+  const terminalRows = requestIds.length === 0 ? [] : await (prisma.auditEvent as any).findMany({
     where: {
       organizationId,
       resourceType: PENDING_MATERIAL_OPERATION_RESOURCE_TYPE,
+      resourceId: { in: requestIds },
       action: { in: [PENDING_MATERIAL_OPERATION_ACTIONS.approved, PENDING_MATERIAL_OPERATION_ACTIONS.cancelled] },
-      metadata: {
-        path: ["workspaceId"],
-        equals: input.workspaceId,
-      },
     },
     orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-    take: MAX_PENDING_READ * 2,
+    take: MAX_PENDING_READ * 2 + 1,
   });
   if (!Array.isArray(terminalRows)) throw new CloudDomainError("MATERIAL_OPERATION_REQUEST_UNAVAILABLE", "pending material operation status is unavailable", 503);
+  if (terminalRows.length > MAX_PENDING_READ * 2) {
+    throw new CloudDomainError("MATERIAL_OPERATION_REQUEST_UNAVAILABLE", "pending material operation status exceeds the bounded read limit", 503);
+  }
   const terminalActions = new Map<string, Set<string>>();
   for (const row of terminalRows) {
     if (typeof row.resourceId !== "string") continue;
@@ -293,19 +324,21 @@ export async function listPendingMaterialOperations(
     actions.add(row.action);
     terminalActions.set(row.resourceId, actions);
   }
-  const now = (input.now ?? new Date()).getTime();
+  const nowMs = now.getTime();
   const result: PendingMaterialOperation[] = [];
   for (const row of rows) {
     const event = parseEvent(row);
     const actions = terminalActions.get(event.eventId) ?? new Set<string>();
     if (actions.has(PENDING_MATERIAL_OPERATION_ACTIONS.cancelled)
-        || event.workspaceId !== input.workspaceId
-        || event.sessionId !== input.sessionId
-        || event.deviceId !== input.deviceId
-        || Date.parse(event.expiresAt) <= now) continue;
+        || event.workspaceId !== workspaceId
+        || event.sessionId !== sessionId
+        || event.deviceId !== deviceId
+        || event.repositoryId !== repositoryId
+        || event.authorityRevision !== input.authorityRevision
+        || Date.parse(event.expiresAt) <= nowMs) continue;
     if (actions.has(PENDING_MATERIAL_OPERATION_ACTIONS.approved)) {
       try {
-        const grant = await readMaterialAuthorization(prisma, organizationId, event.eventId, input.now ?? new Date());
+        const grant = await readMaterialAuthorization(prisma, organizationId, event.eventId, now);
         if (grant.status === "ACTIVE" && grant.replayPolicy === "SINGLE_USE") result.push(event);
       } catch (error) {
         if (!(error instanceof CloudDomainError) || error.code !== "MATERIAL_AUTHORIZATION_NOT_FOUND") throw error;
