@@ -10,6 +10,7 @@ import {
   type EngineeringIntentWorkspaceContext,
 } from "./engineeringIntentCloudClient.js";
 import { buildPmIntentWwwAuthenticate } from "./engineeringIntentOAuth.js";
+import { MCP_MAX_TOOL_INPUT_ELEMENTS } from "../mcpRequestLimits.js";
 
 export const PM_INTENT_MCP_PATH = "/pm/mcp";
 const serverInfo = { name: "planloop-engineering-intent", version: "1.0.0" };
@@ -285,13 +286,13 @@ export function registerPluginPmDraftCreateTool(server: McpServer, context: Plug
 }
 
 export function buildEngineeringIntentMcpServer(context: EngineeringIntentMcpContext): McpServer {
-  const server = new McpServer(serverInfo, { capabilities: { logging: {} } });
+  const server = new McpServer(serverInfo, { capabilities: { logging: {} }, maxToolInputElements: MCP_MAX_TOOL_INPUT_ELEMENTS });
   registerEngineeringIntentTools(server, context);
   return server;
 }
 
 export function buildModernEngineeringIntentMcpServer(context: EngineeringIntentMcpContext): ModernMcpServer {
-  const server = new ModernMcpServer(serverInfo, { capabilities: { logging: {} } });
+  const server = new ModernMcpServer(serverInfo, { capabilities: { logging: {} }, maxToolInputElements: MCP_MAX_TOOL_INPUT_ELEMENTS });
   // Both SDKs accept the same Zod tool registrations and enforce the same handlers.
   registerEngineeringIntentTools(server as unknown as McpServer, context);
   return server;

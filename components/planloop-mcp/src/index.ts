@@ -1,6 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { McpServer as ModernMcpServer } from "@modelcontextprotocol/server";
-import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js";
+import { createMcpExpressApp } from "@modelcontextprotocol/express";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { Request, Response } from "express";
 import type { Server as HttpServer } from "node:http";
@@ -10,6 +10,7 @@ import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { evaluateCapabilityPolicyV2, isManagedRepositoryTool, MANAGED_REPOSITORY_CAPABILITY_HEADER, requiredCapabilitiesForOperation, type ControlAuthoritySnapshot, type FormalRuntimeObservation } from "@planloop/shared-contracts";
 import { LEGACY_LOCAL_PORT, MANAGED_RUNTIME_PORT, parseConfig, type AppConfig } from "./config.js";
+import { MCP_EXPRESS_JSON_LIMIT, MCP_MAX_REQUEST_BODY_BYTES, MCP_MAX_TOOL_INPUT_ELEMENTS } from "./mcpRequestLimits.js";
 import {
   buildSafeDeviceRepoMappingsOverview,
 } from "./deviceRepoMappings.js";
@@ -623,6 +624,7 @@ function buildMcpServer(
       capabilities: {
         logging: {},
       },
+      maxToolInputElements: MCP_MAX_TOOL_INPUT_ELEMENTS,
     },
   );
 
@@ -665,6 +667,7 @@ function buildModernMcpServer(
       capabilities: {
         logging: {},
       },
+      maxToolInputElements: MCP_MAX_TOOL_INPUT_ELEMENTS,
     },
   );
 
@@ -832,7 +835,7 @@ export function createReadonlyApp(
   );
   const localhostHosts = ["127.0.0.1", "localhost", "[::1]"];
   const allowedHosts = [...new Set([...localhostHosts, ...config.allowedHosts])];
-  const app = createMcpExpressApp({ host: config.host, allowedHosts });
+  const app = createMcpExpressApp({ host: config.host, allowedHosts, jsonLimit: MCP_EXPRESS_JSON_LIMIT });
   const traceChannel = dependencies.traceChannel ?? createMcpTraceChannel();
 
   // mcp-local is intentionally a separate security lane from the managed
@@ -980,7 +983,10 @@ export function createReadonlyApp(
     try {
       const bearer = parseProjectsBearer(req.headers.authorization);
       const server = buildProjectsMcpServer({ cloudClient: projectsCloudClient, bearer, authorizeOperation: authorizeIndependentOperation });
-      const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+      const transport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: undefined,
+        maxRequestBodySize: MCP_MAX_REQUEST_BODY_BYTES,
+      });
       res.on("close", () => { void transport.close(); void server.close(); });
       await server.connect(transport);
       await transport.handleRequest(req, res, req.body);

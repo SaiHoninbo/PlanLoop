@@ -891,6 +891,7 @@ test("formal planloop_context_get consumes only validated Cloud runtime binding 
       ...pmBootstrap,
       intent: { ...pmBootstrap.intent, id: createdIntentId },
     };
+    let draftCreateCalls = 0;
     const capabilityPolicyV2 = {
       snapshotVersion: 2 as const,
       sessionId,
@@ -957,6 +958,7 @@ test("formal planloop_context_get consumes only validated Cloud runtime binding 
       } as never,
       engineeringIntentCloudClient: {
         createIntent: async (bearer: string, request: { organizationId: string; workspaceId: string; payload: unknown; payloadDigest: string }) => {
+          draftCreateCalls += 1;
           assert.equal(bearer, `Bearer ${VALID_TOKEN}`);
           assert.equal(request.organizationId, "33333333-3333-4333-8333-333333333333");
           assert.equal(request.workspaceId, workspaceId);
@@ -1119,6 +1121,55 @@ test("formal planloop_context_get consumes only validated Cloud runtime binding 
       assert.equal(modernDraftResult.result?.structuredContent?.pm_context?.intent?.id, createdIntentId);
       assert.equal(modernDraftResult.result?.structuredContent?.pm_context?.intent?.state, "INTENT_DRAFT");
       assert.equal(modernDraftResult.result?.structuredContent?.pm_context?.authority?.executionAuthorized, false);
+      assert.equal(draftCreateCalls, 2);
+
+      const oversizedDraftPayload = { ...draftPayload, values: Array.from({ length: 10_001 }, () => 0) };
+      const oversizedDraftArguments = {
+        repository_alias: "planloop",
+        organizationId: "33333333-3333-4333-8333-333333333333",
+        workspaceId,
+        payload: oversizedDraftPayload,
+        payloadDigest: "b".repeat(64),
+      };
+      const oversizedDraftWire = JSON.stringify({
+        jsonrpc: "2.0", id: "oversized-v1-pm-draft", method: "tools/call",
+        params: { name: "planloop_engineering_intent_create", arguments: oversizedDraftArguments },
+      });
+      assert.ok(Buffer.byteLength(oversizedDraftWire, "utf8") < 100 * 1024, "element-limit probe must fit under the HTTP parser ceiling");
+
+      const oversizedV1Response = await fetch(`http://127.0.0.1:${address.port}/mcp`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${VALID_TOKEN}`, accept: "application/json, text/event-stream", "content-type": "application/json" },
+        body: oversizedDraftWire,
+      });
+      assert.equal(oversizedV1Response.status, 200);
+      const oversizedV1Line = (await oversizedV1Response.text()).split(/\r?\n/u).find(line => line.startsWith("data:"));
+      assert.ok(oversizedV1Line);
+      const oversizedV1Result = JSON.parse(oversizedV1Line.slice("data:".length).trim()) as { result?: { isError?: boolean; content?: Array<{ text?: string }> } };
+      assert.equal(oversizedV1Result.result?.isError, true);
+      assert.match(oversizedV1Result.result?.content?.[0]?.text ?? "", /10,?000|element/iu);
+      assert.equal(draftCreateCalls, 2, "legacy SDK element guard must reject before the Cloud PM draft callback");
+
+      const oversizedModernResponse = await fetch(`http://127.0.0.1:${address.port}/mcp`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${VALID_TOKEN}`,
+          "mcp-protocol-version": "2026-07-28",
+          "mcp-method": "tools/call",
+          "mcp-name": "planloop_engineering_intent_create",
+          accept: "application/json, text/event-stream",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0", id: "oversized-modern-pm-draft", method: "tools/call",
+          params: { name: "planloop_engineering_intent_create", arguments: oversizedDraftArguments, _meta: modernMeta },
+        }),
+      });
+      assert.equal(oversizedModernResponse.status, 200);
+      const oversizedModernResult = (await oversizedModernResponse.json()) as { result?: { isError?: boolean; content?: Array<{ text?: string }> } };
+      assert.equal(oversizedModernResult.result?.isError, true);
+      assert.match(oversizedModernResult.result?.content?.[0]?.text ?? "", /10,?000|element/iu);
+      assert.equal(draftCreateCalls, 2, "modern SDK element guard must reject before the Cloud PM draft callback");
 
       const readyPayloadResponse = await fetch(`http://127.0.0.1:${address.port}/mcp`, {
         method: "POST",
