@@ -989,7 +989,7 @@ test("Desktop-owned process entrypoint defers runtime construction and does not 
   const promise = runCompanionProcess({
     createRuntime: owner => {
       constructions += 1;
-      assert.deepEqual(Object.keys(owner.materialAuthorization).sort(), ["consume", "read", "readContext"]);
+      assert.deepEqual(Object.keys(owner.materialAuthorization).sort(), ["consume", "read", "readContext", "request"]);
       assert.equal("kind" in owner.materialAuthorization, false);
       return runtime();
     },
@@ -1503,7 +1503,7 @@ test("Cloud execution admission supplies the initial fenced lease to the active 
   const process = runCompanionProcess({
     createRuntime: owner => {
       constructions += 1;
-      assert.deepEqual(Object.keys(owner.materialAuthorization).sort(), ["consume", "read", "readContext"]);
+      assert.deepEqual(Object.keys(owner.materialAuthorization).sort(), ["consume", "read", "readContext", "request"]);
       return runtime();
     },
     ownerBinding,
