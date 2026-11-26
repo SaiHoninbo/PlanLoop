@@ -56,6 +56,7 @@ function ownerInput() {
   };
   const materialAuthorization: AuthenticatedCloudMaterialAuthorizationTransport = {
     readContext: async () => context,
+    request: async () => { throw new Error("must not request during construction"); },
     read: async ({ grant }) => ({ ...grant, organizationId: context.organizationId }),
     consume: async () => { throw new Error("must not consume during construction"); },
   };
