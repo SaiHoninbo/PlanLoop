@@ -350,7 +350,7 @@ const capabilityPolicyUpdateSchema = z.object({
 }).strict();
 const capabilityPolicyQuerySchema = z.object({ organizationId: uuid }).strict();
 const goalVersionCreateSchema = z.object({ goalId: uuid, workspaceId: uuid, version: z.number().int().positive(), contractPayload: z.unknown(), contractSchemaVersion: z.number().int().positive(), status: z.enum(["DRAFT", "ACTIVE", "SUPERSEDED", "ARCHIVED"]).optional() }).strict();
-const goalBindingRequestSchema = z.object({ workspaceId: uuid, sessionId: uuid, goalId: uuid, goalVersionId: uuid, expectedAuthorityRevision: z.number().int().positive(), repositoryId: uuid, canonicalRemoteIdentity: z.string().min(1), branch: z.string().min(1), inheritedHead: z.string().min(1), inheritedStatusDigest: z.string().min(1) }).strict();
+const goalBindingRequestSchema = z.object({ workspaceId: uuid, sessionId: uuid, goalId: uuid, goalVersionId: uuid, expectedAuthorityRevision: z.number().int().positive(), repositoryId: uuid, canonicalRemoteIdentity: z.string().min(1), branch: z.string().min(1), inheritedHead: z.string().min(1), inheritedStatusDigest: z.string().min(1), predecessorBindingId: uuid.optional() }).strict();
 const executionScopeApprovalCreateSchema = z.object({
   workspaceId: uuid, goalVersionId: uuid, repositoryBindingId: uuid,
   planPayload: z.unknown(), allowedRelativePaths: z.array(z.string()).min(1).max(2_048),
@@ -4107,7 +4107,8 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       const identity = await validateHumanBearer(request, dependencies);
       const membership = await dependencies.resolveMembership(identity, body.workspaceId);
       if (!membership.membershipActive || !membership.userId || !["workspace_owner", "workspace_admin"].includes(membership.role)) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
-      const binding = await bindGoalRepository(dependencies.goalBindingPrisma, membership.userId, body);
+      const { predecessorBindingId, ...bindingInput } = body;
+      const binding = await bindGoalRepository(dependencies.goalBindingPrisma, membership.userId, bindingInput, predecessorBindingId);
       return reply.code(201).send(binding);
     } catch (error) {
       const domain = asCloudError(error, "GOAL_REPO_BINDING_REJECTED", 400);
@@ -4866,6 +4867,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
   });
 
   app.get<{ Params: { sessionId: string } }>("/v1/goal-repo-bindings/current/:sessionId", async (request, reply) => {
+    reply.header("cache-control", "no-store");
     try {
       if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "goal binding persistence is not configured", 503);
       const params = controlSessionPathSchema.parse(request.params);

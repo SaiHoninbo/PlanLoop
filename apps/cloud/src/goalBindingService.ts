@@ -59,7 +59,7 @@ function assertActorMembership(membership: any | null, workspaceId: string): voi
  * execute under a Goal row lock; bumping the same monotonic head makes those
  * mutations visible to a later closure CAS as well.
  */
-async function bumpGoalSemanticRevision(tx: any, goal: any, operation: string): Promise<void> {
+export async function bumpGoalSemanticRevision(tx: any, goal: any, operation: string): Promise<void> {
   if (!Number.isInteger(goal?.semanticRevision) || !tx.goal?.updateMany) {
     throw new CloudDomainError("GOAL_SEMANTIC_REVISION_UNAVAILABLE", `${operation} requires the Goal semanticRevision mutation primitive`, 503);
   }
@@ -233,6 +233,7 @@ export async function bindGoalRepository(
   prisma: PrismaClient,
   actorUserId: string,
   input: unknown,
+  predecessorBindingId?: string,
 ): Promise<GoalRepoBindingReadback> {
   const request = parseGoalVersionBindingRequest(input);
   const canonicalRemoteIdentity = normalizeRemoteIdentity(request.canonicalRemoteIdentity);
@@ -274,12 +275,61 @@ export async function bindGoalRepository(
     if (!repository.normalizedRemoteIdentity || !repository.defaultBranch) throw new CloudDomainError("REPOSITORY_IDENTITY_INCOMPLETE", "repository remote identity and default branch must be authoritative before binding", 409);
     if (repository.normalizedRemoteIdentity !== canonicalRemoteIdentity || repository.defaultBranch !== branch) throw new CloudDomainError("REPOSITORY_IDENTITY_MISMATCH", "repository identity does not match registry", 409);
     const current = lockedSession;
+    if (predecessorBindingId !== undefined) {
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(predecessorBindingId)) {
+        throw new CloudDomainError("GOAL_REPO_BINDING_PREDECESSOR_INVALID", "the predecessor binding identifier is invalid", 400);
+      }
+      await tx.$queryRaw`SELECT "id" FROM "GoalRepoBinding" WHERE "id" = ${predecessorBindingId}::uuid FOR UPDATE`;
+      const predecessor = await tx.goalRepoBinding.findUnique({ where: { id: predecessorBindingId } });
+      if (!predecessor
+          || current.currentGoalRepoBindingId !== predecessor.id
+          || current.currentGoalRepoBindingOrganizationId !== current.organizationId
+          || current.currentGoalRepoBindingWorkspaceId !== current.workspaceId
+          || predecessor.organizationId !== current.organizationId
+          || predecessor.workspaceId !== current.workspaceId
+          || predecessor.sessionId !== current.id
+          || predecessor.authorityRevision + 1 !== current.authorityRevision
+          || predecessor.goalId !== goal.id
+          || predecessor.goalVersionId !== version.id
+          || predecessor.goalVersion !== version.version
+          || predecessor.legacyActiveGoalRef !== current.activeGoalRef
+          || predecessor.legacyActiveGoalRef !== goal.codexGoalId
+          || predecessor.repositoryId !== repository.id
+          || predecessor.canonicalRemoteIdentity !== canonicalRemoteIdentity
+          || predecessor.branch !== branch
+          || predecessor.inheritedHead !== request.inheritedHead
+          || predecessor.inheritedStatusDigest !== request.inheritedStatusDigest
+          || current.repositoryId !== repository.id
+          || goal.status !== "ACTIVE") {
+        throw new CloudDomainError("GOAL_REPO_BINDING_PREDECESSOR_STALE", "the current formal Goal repository binding no longer matches the explicit successor request", 409);
+      }
+
+      // A successor repair is valid only after this same device has a newer,
+      // historically recorded repository location for the same logical Repo.
+      // The immediately preceding location revision must prove an actual path
+      // change; a caller cannot use this operation as a generic Goal rebind.
+      await tx.$queryRaw`SELECT "id" FROM "DeviceRepositoryLocation" WHERE "deviceId" = ${current.deviceId}::uuid AND "repositoryId" = ${repository.id}::uuid FOR UPDATE`;
+      const location = await tx.deviceRepositoryLocation.findUnique({ where: { deviceId_repositoryId: { deviceId: current.deviceId, repositoryId: repository.id } } });
+      const previousLocation = location && location.locationRevision > 1
+        ? await tx.deviceRepositoryLocationRevision.findUnique({ where: { deviceRepositoryLocationId_locationRevision: { deviceRepositoryLocationId: location.id, locationRevision: location.locationRevision - 1 } } })
+        : null;
+      if (!location
+          || location.organizationId !== current.organizationId
+          || location.workspaceId !== current.workspaceId
+          || location.membershipId !== current.membershipId
+          || location.deviceId !== current.deviceId
+          || location.repositoryId !== repository.id
+          || !previousLocation
+          || previousLocation.canonicalRepoPathHash === location.canonicalRepoPathHash) {
+        throw new CloudDomainError("GOAL_REPO_BINDING_LOCATION_CHANGE_REQUIRED", "a newer, different, recorded device repository location is required for this successor repair", 409);
+      }
+    }
     const nextAuthorityRevision = current.authorityRevision + 1;
     const binding = await tx.goalRepoBinding.create({ data: { id: randomUUID(), organizationId: current.organizationId, workspaceId: current.workspaceId, sessionId: current.id, goalId: goal.id, goalVersionId: version.id, goalVersion: version.version, legacyActiveGoalRef: goal.codexGoalId, repositoryId: repository.id, canonicalRemoteIdentity, branch, inheritedHead: request.inheritedHead, inheritedStatusDigest: request.inheritedStatusDigest, authorityRevision: nextAuthorityRevision, boundByUserId: actorUserId } });
     await bumpGoalSemanticRevision(tx, goal, "GoalRepoBinding creation");
     await tx.controlSession.update({ where: { id: current.id }, data: { currentGoalRepoBindingId: binding.id, currentGoalRepoBindingOrganizationId: binding.organizationId, currentGoalRepoBindingWorkspaceId: binding.workspaceId, repositoryId: repository.id, activeGoalRef: goal.codexGoalId, authorityRevision: { increment: 1 } } });
     await tx.readonlyCapability.updateMany({ where: { sessionId: current.id, revokedAt: null }, data: { revokedAt: new Date() } });
-    await tx.auditEvent.create({ data: { organizationId: current.organizationId, actorUserId, action: "GOAL_REPO_BINDING_CREATED", resourceType: "GOAL_REPO_BINDING", resourceId: binding.id, metadata: { authorityRevisionBefore: current.authorityRevision, authorityRevisionAfter: nextAuthorityRevision, goalVersion: version.version } } });
+    await tx.auditEvent.create({ data: { organizationId: current.organizationId, actorUserId, action: predecessorBindingId ? "GOAL_REPO_BINDING_SUCCESSOR_CREATED" : "GOAL_REPO_BINDING_CREATED", resourceType: "GOAL_REPO_BINDING", resourceId: binding.id, metadata: { predecessorBindingId: predecessorBindingId ?? null, authorityRevisionBefore: current.authorityRevision, authorityRevisionAfter: nextAuthorityRevision, goalVersion: version.version } } });
     return { bindingId: binding.id, workspaceId: binding.workspaceId, sessionId: binding.sessionId, goalId: binding.goalId, goalVersionId: binding.goalVersionId, goalVersion: binding.goalVersion, legacyActiveGoalRef: binding.legacyActiveGoalRef, repositoryId: binding.repositoryId, canonicalRemoteIdentity: binding.canonicalRemoteIdentity, branch: binding.branch, inheritedHead: binding.inheritedHead, inheritedStatusDigest: binding.inheritedStatusDigest, authorityRevision: binding.authorityRevision, boundAt: binding.boundAt.toISOString(), boundByUserId: binding.boundByUserId } satisfies GoalRepoBindingReadback;
   });
 }

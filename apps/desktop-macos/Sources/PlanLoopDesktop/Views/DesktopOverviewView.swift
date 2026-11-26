@@ -13,6 +13,10 @@ struct DesktopOverviewView: View {
     @State private var materialScope = ""
     @State private var materialPlan = ""
     @State private var materialRevokeReason = "Owner 在執行前取消"
+    @State private var goalRepoBindingRepairPreview: GoalRepoSessionBindingRepairPreview?
+    @State private var isConfirmingGoalRepoBindingRepair = false
+    @State private var goalRepoBindingRepairNotice: String?
+    @State private var goalRepoBindingRepairNoticeIsError = false
 
     private var usage: DesktopUsagePresentation {
         DesktopUsagePresentation(snapshot: usageProjection.snapshot.accountQuotaSnapshot)
@@ -75,6 +79,72 @@ struct DesktopOverviewView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 DesktopPageHeading(title: "概覽", english: "Overview", subtitle: "PlanLoop 狀態與資源一覽")
+
+                if let authority = store.identityLifecycleService.currentAuthority,
+                   authority.repositoryId != nil, authority.goalRepoBindingId != nil {
+                    DesktopCard {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("M2-C Goal／Repo 繫結").font(.headline)
+                            Text("唯讀檢查目前 Cloud GoalRepoBinding、Control Session revision、正式 Repo declaration 與本機 planloop 路徑。只有所有身分一致且 revision 差一時，才會提供一次明確的 successor 確認。")
+                                .font(.callout).foregroundStyle(DesktopPalette.muted)
+                                .fixedSize(horizontal: false, vertical: true)
+                            HStack {
+                                Button(store.identityLifecycleService.isPreparingGoalRepoBindingRepair ? "正在唯讀檢查…" : "唯讀檢查 Goal／Repo 繫結") {
+                                    prepareGoalRepoBindingRepair()
+                                }
+                                .disabled(store.identityLifecycleService.isPreparingGoalRepoBindingRepair || store.identityLifecycleService.isConfirmingGoalRepoBindingRepair)
+                                .accessibilityIdentifier("planloop.overview.goal-repo-binding.inspect")
+                                if goalRepoBindingRepairPreview != nil {
+                                    Button("確認繫結既有 Goal…") {
+                                        isConfirmingGoalRepoBindingRepair = true
+                                    }
+                                    .disabled(store.identityLifecycleService.isConfirmingGoalRepoBindingRepair)
+                                    .accessibilityIdentifier("planloop.overview.goal-repo-binding.confirm")
+                                }
+                            }
+                            if let goalRepoBindingRepairNotice {
+                                Label(goalRepoBindingRepairNotice, systemImage: goalRepoBindingRepairNoticeIsError ? "exclamationmark.circle" : "info.circle")
+                                    .font(.callout)
+                                    .foregroundStyle(goalRepoBindingRepairNoticeIsError ? DesktopPalette.warning : DesktopPalette.muted)
+                                    .textSelection(.enabled)
+                                    .accessibilityIdentifier("planloop.overview.goal-repo-binding.notice")
+                            }
+                            if let preview = goalRepoBindingRepairPreview {
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Text("Goal：\(preview.currentBinding.goalId) · v\(preview.currentBinding.goalVersion)")
+                                    Text("Repo：\(preview.currentBinding.repositoryId) · \(preview.currentBinding.branch)")
+                                    Text("本機路徑：\(preview.root.path)")
+                                    Text("Session authority revision：\(preview.sessionAuthorityRevision) → \(preview.successorAuthorityRevision)")
+                                    Text("Repo location revision：\(preview.deviceRepositoryLocationRevision) · registry \(preview.repositoryRegistryRevision)")
+                                    Text("保留原綁定的 inherited HEAD／status；本機目前 HEAD：\(preview.observedHead) · checkout：\(preview.checkoutBranch)")
+                                    Text("確認後 Cloud 會建立同一 Goal／Version／Repo 的 successor，並撤銷舊唯讀 capability。Session 讀回後 Desktop 可能重新啟動 8888 受管 runtime；若新唯讀 capability 未就緒，受管資料請求必須 fail closed。此操作不建立 Goal、不派發 Writer。")
+                                        .foregroundStyle(DesktopPalette.muted)
+                                }
+                                .font(.caption)
+                                .textSelection(.enabled)
+                                .accessibilityIdentifier("planloop.overview.goal-repo-binding.preview")
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(18)
+                    }
+                    .accessibilityIdentifier("planloop.overview.goal-repo-binding")
+                    .confirmationDialog(
+                        "將既有 M2-C Goal 繫結到目前 Control Session？",
+                        isPresented: $isConfirmingGoalRepoBindingRepair,
+                        titleVisibility: .visible,
+                    ) {
+                        Button(store.identityLifecycleService.isConfirmingGoalRepoBindingRepair ? "正在確認…" : "確認一次 successor 綁定") {
+                            confirmGoalRepoBindingRepair()
+                        }
+                        .disabled(store.identityLifecycleService.isConfirmingGoalRepoBindingRepair)
+                        Button("取消", role: .cancel) { isConfirmingGoalRepoBindingRepair = false }
+                    } message: {
+                        if let preview = goalRepoBindingRepairPreview {
+                            Text("只沿用 Cloud 讀回的 Goal \(preview.currentBinding.goalId)、Version \(preview.currentBinding.goalVersionId)、Repo \(preview.currentBinding.repositoryId) 與原 inherited HEAD/status。Session revision \(preview.sessionAuthorityRevision)；新 binding 預期為 \(preview.successorAuthorityRevision)。Cloud 會撤銷舊唯讀 capability；不建立 Goal、不執行 Writer、不重新宣告 Repo 位置。若結果不確定，Desktop 會清除舊 authority、停止 8888/tunnel，且不會自動重送。")
+                        }
+                    }
+                }
 
                 if let pending = store.pendingMaterialOperation {
                     let card = pending.card
@@ -418,6 +488,44 @@ struct DesktopOverviewView: View {
         .accessibilityIdentifier("planloop.overview")
         .task {
             await store.refreshPendingMaterialOperations()
+        }
+    }
+
+    private func prepareGoalRepoBindingRepair() {
+        guard let root = store.configuration.roots.first(where: { $0.alias == "planloop" }) else {
+            goalRepoBindingRepairPreview = nil
+            goalRepoBindingRepairNotice = "本機沒有唯一的 planloop Repo；未呼叫 Cloud。"
+            goalRepoBindingRepairNoticeIsError = true
+            return
+        }
+        goalRepoBindingRepairNotice = nil
+        goalRepoBindingRepairPreview = nil
+        Task { @MainActor in
+            do {
+                goalRepoBindingRepairPreview = try await store.identityLifecycleService.prepareGoalRepoSessionBindingRepair(root: root)
+                goalRepoBindingRepairNotice = "唯讀預檢通過。尚未修改 Cloud；只有下一步明確確認會建立 successor binding。"
+                goalRepoBindingRepairNoticeIsError = false
+            } catch {
+                goalRepoBindingRepairNotice = error.localizedDescription
+                goalRepoBindingRepairNoticeIsError = true
+            }
+        }
+    }
+
+    private func confirmGoalRepoBindingRepair() {
+        guard let preview = goalRepoBindingRepairPreview else { return }
+        isConfirmingGoalRepoBindingRepair = false
+        Task { @MainActor in
+            do {
+                let result = try await store.identityLifecycleService.confirmGoalRepoSessionBindingRepair(preview: preview)
+                goalRepoBindingRepairPreview = nil
+                goalRepoBindingRepairNotice = result.message
+                goalRepoBindingRepairNoticeIsError = !result.authorityRefreshed || !result.readonlyCapabilityReady
+            } catch {
+                goalRepoBindingRepairPreview = nil
+                goalRepoBindingRepairNotice = error.localizedDescription
+                goalRepoBindingRepairNoticeIsError = true
+            }
         }
     }
 

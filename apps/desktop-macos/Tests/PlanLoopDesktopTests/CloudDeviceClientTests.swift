@@ -2543,6 +2543,72 @@ struct CloudDeviceClientTests {
         }
     }
 
+    @Test
+    func goalRepoBindingSuccessorUsesExistingHumanBoundIdentityAndExactPredecessor() async throws {
+        let predecessorBindingId = "99999999-9999-4999-8999-999999999999"
+        let successorBindingId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        let workspaceId = "22222222-2222-4222-8222-222222222222"
+        let sessionId = "66666666-6666-4666-8666-666666666666"
+        let goalId = "33333333-3333-4333-8333-333333333333"
+        let goalVersionId = "44444444-4444-4444-8444-444444444444"
+        let repositoryId = "77777777-7777-4777-8777-777777777777"
+        let actorId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+        let inheritedHead = String(repeating: "a", count: 40)
+        let inheritedStatusDigest = String(repeating: "b", count: 64)
+        let readback: [String: Any] = [
+            "bindingId": successorBindingId,
+            "workspaceId": workspaceId,
+            "sessionId": sessionId,
+            "goalId": goalId,
+            "goalVersionId": goalVersionId,
+            "goalVersion": 1,
+            "legacyActiveGoalRef": "provider-goal-123",
+            "repositoryId": repositoryId,
+            "canonicalRemoteIdentity": "https://github.com/example/planloop.git",
+            "branch": "main",
+            "inheritedHead": inheritedHead,
+            "inheritedStatusDigest": inheritedStatusDigest,
+            "authorityRevision": 6,
+            "boundAt": "2026-11-27T00:00:00.000Z",
+            "boundByUserId": actorId,
+        ]
+        TraceURLProtocol.reset(statusCode: 201, payload: try JSONSerialization.data(withJSONObject: readback))
+        let client = traceClient(collector: LockedTraceCollector())
+        let input = GoalRepoBindingSuccessorRequest(
+            predecessorBindingId: predecessorBindingId,
+            workspaceId: workspaceId,
+            sessionId: sessionId,
+            goalId: goalId,
+            goalVersionId: goalVersionId,
+            expectedAuthorityRevision: 5,
+            repositoryId: repositoryId,
+            canonicalRemoteIdentity: "https://github.com/example/planloop.git",
+            branch: "main",
+            inheritedHead: inheritedHead,
+            inheritedStatusDigest: inheritedStatusDigest,
+        )
+
+        let result = try await client.createGoalRepoBindingSuccessor(accessToken: "human-token", input: input)
+
+        #expect(result.bindingId == successorBindingId)
+        #expect(result.authorityRevision == 6)
+        let request = try #require(TraceURLProtocol.lastRequest)
+        #expect(request.url?.path == "/v1/goal-repo-bindings")
+        #expect(request.httpMethod == "POST")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer human-token")
+        #expect(request.value(forHTTPHeaderField: "Cache-Control") == "no-store")
+        let body = try #require(TraceURLProtocol.lastRequestBody)
+        let object = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        #expect(Set(object.keys) == Set([
+            "predecessorBindingId", "workspaceId", "sessionId", "goalId", "goalVersionId",
+            "expectedAuthorityRevision", "repositoryId", "canonicalRemoteIdentity", "branch",
+            "inheritedHead", "inheritedStatusDigest",
+        ]))
+        #expect(object["predecessorBindingId"] as? String == predecessorBindingId)
+        #expect(object["expectedAuthorityRevision"] as? Int == 5)
+        #expect(object["writer"] == nil)
+    }
+
     private static func candidateVerifierAuthorityObject() -> [String: Any] {
         ["schemaVersion": 1, "organizationId": "11111111-1111-4111-8111-111111111111", "workspaceId": "22222222-2222-4222-8222-222222222222",
          "sessionId": "66666666-6666-4666-8666-666666666666", "membershipId": "88888888-8888-4888-8888-888888888888", "deviceId": "99999999-9999-4999-8999-999999999999",

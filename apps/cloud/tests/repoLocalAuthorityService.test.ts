@@ -15,7 +15,7 @@ const base = {
   canonicalRepoPathHash: "a".repeat(64),
 };
 
-function declarationFixture(repositoryOverrides: Record<string, unknown> = {}, assigned = true) {
+function declarationFixture(repositoryOverrides: Record<string, unknown> = {}, assigned = true, activeSessions: Record<string, any>[] = []) {
   const repository: Record<string, any> = {
     id: "00000000-0000-4000-8000-000000000007",
     organizationId: base.organizationId,
@@ -30,6 +30,35 @@ function declarationFixture(repositoryOverrides: Record<string, unknown> = {}, a
   const repositoryUpdates: unknown[] = [];
   const locations: Record<string, unknown>[] = [];
   const locationRevisions: Record<string, unknown>[] = [];
+  const capabilityRevocations: Record<string, unknown>[] = [];
+  const sessionUpdates: Record<string, unknown>[] = [];
+  const bindingCreates: Record<string, unknown>[] = [];
+  const auditEvents: Record<string, unknown>[] = [];
+  const goal = {
+    id: "00000000-0000-4000-8000-000000000011",
+    organizationId: base.organizationId,
+    workspaceId: base.workspaceId,
+    codexGoalId: "00000000-0000-4000-8000-000000000012",
+    status: "ACTIVE",
+    runtimeDisposition: null,
+    semanticRevision: 2,
+    updatedAt: new Date("2026-10-01T00:00:00.000Z"),
+  };
+  const goalVersion = {
+    id: "00000000-0000-4000-8000-000000000013",
+    goalId: goal.id,
+    organizationId: base.organizationId,
+    workspaceId: base.workspaceId,
+    version: 1,
+    status: "ACTIVE",
+  };
+  const formalBindings = new Map<string, Record<string, any>>();
+  const sessionById = new Map(activeSessions.map(session => [session.id, session]));
+  for (const session of activeSessions) {
+    if (session.currentGoalRepoBindingId && session.formalBinding) {
+      formalBindings.set(session.currentGoalRepoBindingId, session.formalBinding);
+    }
+  }
   let aliasMutationCount = 0;
   const aliases: Record<string, unknown>[] = [{
     id: "00000000-0000-4000-8000-000000000008",
@@ -71,9 +100,17 @@ function declarationFixture(repositoryOverrides: Record<string, unknown> = {}, a
     },
     deviceRepositoryLocation: {
       findUnique: async () => locations[0] ?? null,
-      upsert: async ({ create }: { create: Record<string, unknown> }) => {
-        const location = { ...create, id: "00000000-0000-4000-8000-000000000009", locationRevision: 1, observedAt: new Date("2026-10-02T00:00:00.000Z") };
-        locations.push(location);
+      upsert: async ({ create, update }: { create: Record<string, unknown>; update: Record<string, unknown> }) => {
+        const existing = locations[0];
+        const location = existing ? Object.assign(existing, update, {
+          locationRevision: Number(existing.locationRevision) + 1,
+        }) : {
+          ...create,
+          id: "00000000-0000-4000-8000-000000000009",
+          locationRevision: 1,
+          observedAt: new Date("2026-10-02T00:00:00.000Z"),
+        };
+        if (!existing) locations.push(location);
         return location;
       },
     },
@@ -84,11 +121,45 @@ function declarationFixture(repositoryOverrides: Record<string, unknown> = {}, a
         return { count: data.length };
       },
     },
-    controlSession: { findMany: async () => [] },
-    auditEvent: { create: async () => ({ id: "00000000-0000-4000-8000-000000000010" }) },
+    controlSession: {
+      findMany: async () => activeSessions,
+      update: async ({ where, data }: { where: { id: string }; data: Record<string, any> }) => {
+        const session = sessionById.get(where.id);
+        if (!session) throw new Error("missing control session fixture");
+        Object.assign(session, data);
+        sessionUpdates.push({ id: where.id, ...data });
+        return session;
+      },
+    },
+    readonlyCapability: {
+      updateMany: async ({ where, data }: { where: Record<string, unknown>; data: Record<string, unknown> }) => {
+        capabilityRevocations.push({ where, data });
+        return { count: 1 };
+      },
+    },
+    goalRepoBinding: {
+      findUnique: async ({ where }: { where: { id: string } }) => formalBindings.get(where.id) ?? null,
+      create: async ({ data }: { data: Record<string, any> }) => {
+        const binding = { ...data };
+        bindingCreates.push(binding);
+        formalBindings.set(binding.id, binding);
+        return binding;
+      },
+    },
+    goal: {
+      findUnique: async ({ where }: { where: { id: string } }) => where.id === goal.id ? goal : null,
+      updateMany: async ({ where, data }: { where: Record<string, any>; data: Record<string, any> }) => {
+        if (where.id !== goal.id || where.semanticRevision !== goal.semanticRevision || goal.status !== "ACTIVE") return { count: 0 };
+        goal.semanticRevision += data.semanticRevision.increment;
+        goal.updatedAt = data.updatedAt;
+        return { count: 1 };
+      },
+    },
+    goalVersion: { findUnique: async ({ where }: { where: { id: string } }) => where.id === goalVersion.id ? goalVersion : null },
+    auditEvent: { create: async ({ data }: { data: Record<string, unknown> }) => { auditEvents.push(data); return { id: "00000000-0000-4000-8000-000000000010" }; } },
   };
   const prisma = { $transaction: async (callback: (transaction: typeof tx) => Promise<unknown>) => callback(tx) };
-  return { prisma: prisma as never, repository, repositoryUpdates, locations, locationRevisions, aliases, get aliasMutationCount() { return aliasMutationCount; } };
+  return { prisma: prisma as never, repository, repositoryUpdates, locations, locationRevisions, aliases, capabilityRevocations, sessionUpdates, bindingCreates, auditEvents, goal, get aliasMutationCount() { return aliasMutationCount; } };
 }
 
 describe("repo-local authority service", () => {
@@ -107,6 +178,152 @@ describe("repo-local authority service", () => {
       locationRevision: 1,
       canonicalRepoPathHash: input.canonicalRepoPathHash,
     }]);
+  });
+
+  it("creates a successor formal GoalRepoBinding when a declared location advances session authority", async () => {
+    const sessionId = "00000000-0000-4000-8000-000000000014";
+    const previousBindingId = "00000000-0000-4000-8000-000000000015";
+    const session: Record<string, any> = {
+      id: sessionId,
+      organizationId: base.organizationId,
+      workspaceId: base.workspaceId,
+      membershipId: base.membershipId,
+      deviceId: base.deviceId,
+      repositoryId: "00000000-0000-4000-8000-000000000007",
+      activeGoalRef: "00000000-0000-4000-8000-000000000012",
+      authorityRevision: 4,
+      status: "ACTIVE",
+      currentGoalRepoBindingId: previousBindingId,
+      currentGoalRepoBindingOrganizationId: base.organizationId,
+      currentGoalRepoBindingWorkspaceId: base.workspaceId,
+    };
+    const previousBinding = {
+      id: previousBindingId,
+      organizationId: base.organizationId,
+      workspaceId: base.workspaceId,
+      sessionId,
+      goalId: "00000000-0000-4000-8000-000000000011",
+      goalVersionId: "00000000-0000-4000-8000-000000000013",
+      goalVersion: 1,
+      legacyActiveGoalRef: session.activeGoalRef,
+      repositoryId: session.repositoryId,
+      canonicalRemoteIdentity: "https://github.com/example/planloop",
+      branch: "main",
+      inheritedHead: "f".repeat(40),
+      inheritedStatusDigest: "e".repeat(64),
+      authorityRevision: 4,
+      boundAt: new Date("2026-10-01T00:00:00.000Z"),
+      boundByUserId: base.actorUserId,
+    };
+    const fixture = declarationFixture({ defaultBranch: "main" }, true, [{ ...session, formalBinding: previousBinding }]);
+    fixture.locations.push({
+      id: "00000000-0000-4000-8000-000000000016",
+      organizationId: base.organizationId,
+      workspaceId: base.workspaceId,
+      membershipId: base.membershipId,
+      deviceId: base.deviceId,
+      repositoryId: session.repositoryId,
+      canonicalRepoPathHash: "b".repeat(64),
+      locationRevision: 1,
+      observedAt: new Date("2026-10-01T00:00:00.000Z"),
+    });
+
+    const readback = await declareRepositoryForDevice(fixture.prisma, {
+      ...base,
+      repositoryId: session.repositoryId,
+      expectedRegistryRevision: 4,
+      expectedLocationRevision: 1,
+    });
+
+    expect(readback.locationRevision).toBe(2);
+    expect(fixture.bindingCreates).toHaveLength(1);
+    expect(fixture.bindingCreates[0]).toMatchObject({
+      organizationId: base.organizationId,
+      workspaceId: base.workspaceId,
+      sessionId,
+      goalId: previousBinding.goalId,
+      goalVersionId: previousBinding.goalVersionId,
+      goalVersion: previousBinding.goalVersion,
+      legacyActiveGoalRef: previousBinding.legacyActiveGoalRef,
+      repositoryId: session.repositoryId,
+      canonicalRemoteIdentity: previousBinding.canonicalRemoteIdentity,
+      branch: previousBinding.branch,
+      inheritedHead: previousBinding.inheritedHead,
+      inheritedStatusDigest: previousBinding.inheritedStatusDigest,
+      authorityRevision: 5,
+      boundByUserId: base.actorUserId,
+    });
+    expect(fixture.bindingCreates[0]!.id).not.toBe(previousBindingId);
+    expect(fixture.sessionUpdates).toEqual([expect.objectContaining({
+      id: sessionId,
+      currentGoalRepoBindingId: fixture.bindingCreates[0]!.id,
+      currentGoalRepoBindingOrganizationId: base.organizationId,
+      currentGoalRepoBindingWorkspaceId: base.workspaceId,
+      authorityRevision: 5,
+    })]);
+    expect(fixture.capabilityRevocations).toHaveLength(1);
+    expect(fixture.goal.semanticRevision).toBe(3);
+    expect(fixture.auditEvents.map(event => event.action))
+      .toContain("GOAL_REPO_BINDING_LOCATION_REVISION_ADVANCED");
+  });
+
+  it("fails closed when the active formal binding is already stale before a location declaration", async () => {
+    const sessionId = "00000000-0000-4000-8000-000000000024";
+    const previousBindingId = "00000000-0000-4000-8000-000000000025";
+    const session: Record<string, any> = {
+      id: sessionId,
+      organizationId: base.organizationId,
+      workspaceId: base.workspaceId,
+      membershipId: base.membershipId,
+      deviceId: base.deviceId,
+      repositoryId: "00000000-0000-4000-8000-000000000007",
+      activeGoalRef: "00000000-0000-4000-8000-000000000012",
+      authorityRevision: 5,
+      status: "ACTIVE",
+      currentGoalRepoBindingId: previousBindingId,
+      currentGoalRepoBindingOrganizationId: base.organizationId,
+      currentGoalRepoBindingWorkspaceId: base.workspaceId,
+    };
+    const staleBinding = {
+      id: previousBindingId,
+      organizationId: base.organizationId,
+      workspaceId: base.workspaceId,
+      sessionId,
+      goalId: "00000000-0000-4000-8000-000000000011",
+      goalVersionId: "00000000-0000-4000-8000-000000000013",
+      goalVersion: 1,
+      legacyActiveGoalRef: session.activeGoalRef,
+      repositoryId: session.repositoryId,
+      canonicalRemoteIdentity: "https://github.com/example/planloop",
+      branch: "main",
+      inheritedHead: "f".repeat(40),
+      inheritedStatusDigest: "e".repeat(64),
+      authorityRevision: 4,
+      boundAt: new Date("2026-10-01T00:00:00.000Z"),
+      boundByUserId: base.actorUserId,
+    };
+    const fixture = declarationFixture({ defaultBranch: "main" }, true, [{ ...session, formalBinding: staleBinding }]);
+    fixture.locations.push({
+      id: "00000000-0000-4000-8000-000000000026",
+      organizationId: base.organizationId,
+      workspaceId: base.workspaceId,
+      membershipId: base.membershipId,
+      deviceId: base.deviceId,
+      repositoryId: session.repositoryId,
+      canonicalRepoPathHash: "b".repeat(64),
+      locationRevision: 1,
+      observedAt: new Date("2026-10-01T00:00:00.000Z"),
+    });
+
+    await expect(declareRepositoryForDevice(fixture.prisma, {
+      ...base,
+      repositoryId: session.repositoryId,
+      expectedRegistryRevision: 4,
+      expectedLocationRevision: 1,
+    })).rejects.toMatchObject({ code: "ATTESTATION_STALE" });
+    expect(fixture.bindingCreates).toEqual([]);
+    expect(fixture.sessionUpdates).toEqual([]);
+    expect(fixture.auditEvents).toEqual([]);
   });
 
   it("rejects an initial location unless the assigned repository identity and registry revision match", async () => {

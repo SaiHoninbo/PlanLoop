@@ -3758,6 +3758,289 @@ struct DesktopIdentityLifecycleServiceTests {
     }
 
     @Test
+    func existingGoalRepoBindingRepairRequiresExactRevisionGapAndReissuesReadonlyCapability() async throws {
+        let root = try temporaryRepositoryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try initializeRebindRepository(at: root, remote: "https://github.com/example/planloop")
+        let configuration = Self.configuration(roots: [RepoRoot(
+            alias: "planloop",
+            path: root.path,
+            normalizedRemoteIdentity: "https://github.com/example/planloop",
+            defaultBranch: "main",
+        )])
+        let goalId = "10000000-0000-4000-8000-000000000021"
+        let goalVersionId = "10000000-0000-4000-8000-000000000022"
+        let providerGoalId = "10000000-0000-4000-8000-000000000023"
+        let previousBindingId = "10000000-0000-4000-8000-000000000024"
+        let successorBindingId = "10000000-0000-4000-8000-000000000025"
+        let head = String(decoding: try runGitFixture(["-C", root.path, "rev-parse", "HEAD"]), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let statusDigest = try DesktopStore.inheritedStatusDigest(for: root.path)
+        let remote = "https://github.com/example/planloop"
+        let repositoryId = "10000000-0000-4000-8000-000000000027"
+        let cloud = MockLifecycleCloudWithProviderAdoption()
+        cloud.sessionRepositoryId = repositoryId
+        cloud.sessionActiveGoalRef = providerGoalId
+        cloud.sessionAuthorityRevision = 5
+        cloud.sessionAdoptedGoalBinding = AdoptedGoalBindingReadback(
+            organizationId: configuration.organizationId,
+            workspaceId: configuration.workspaceId,
+            sessionId: MockLifecycleCloud.session,
+            repositoryId: repositoryId,
+            authorityRevision: 5,
+            codexGoalId: providerGoalId,
+            goalId: goalId,
+            goalVersionId: goalVersionId,
+            goalRepoBindingId: previousBindingId,
+        )
+        cloud.repositoryRegistryRevision = 8
+        cloud.repositoryDiscoveryEntries = [MockLifecycleCloud.discoveryEntry(
+            repositoryId: repositoryId,
+            alias: "planloop",
+            remote: remote,
+            pathHash: repositoryPathHash(root),
+            locationRevision: 2,
+        )]
+        cloud.currentGoalRepoBindingReadback = CurrentGoalRepoBindingReadback(
+            bindingId: previousBindingId,
+            workspaceId: configuration.workspaceId,
+            sessionId: MockLifecycleCloud.session,
+            goalId: goalId,
+            goalVersionId: goalVersionId,
+            goalVersion: 1,
+            legacyActiveGoalRef: providerGoalId,
+            repositoryId: repositoryId,
+            canonicalRemoteIdentity: remote,
+            branch: "main",
+            inheritedHead: head,
+            inheritedStatusDigest: statusDigest,
+            authorityRevision: 4,
+            boundAt: "2026-11-20T00:00:00.000Z",
+            boundByUserId: configuration.membershipId,
+        )
+        cloud.successorGoalRepoBindingReadback = CurrentGoalRepoBindingReadback(
+            bindingId: successorBindingId,
+            workspaceId: configuration.workspaceId,
+            sessionId: MockLifecycleCloud.session,
+            goalId: goalId,
+            goalVersionId: goalVersionId,
+            goalVersion: 1,
+            legacyActiveGoalRef: providerGoalId,
+            repositoryId: repositoryId,
+            canonicalRemoteIdentity: remote,
+            branch: "main",
+            inheritedHead: head,
+            inheritedStatusDigest: statusDigest,
+            authorityRevision: 6,
+            boundAt: "2026-11-27T00:01:00.000Z",
+            boundByUserId: configuration.membershipId,
+        )
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: try Self.boundTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            managedRuntimeStore: MockManagedRuntimeStore(),
+            runtimeLaunchMode: .m2cIdentityValidationNoWriter,
+            heartbeatIntervalNanoseconds: 10_000_000_000,
+        )
+        service.readBoundProviderGoal = { requestedGoalId, requestedProviderGoalId in
+            #expect(requestedGoalId == goalId)
+            #expect(requestedProviderGoalId == providerGoalId)
+            return DesktopCodexGoalReadback(
+                providerGoalId: providerGoalId,
+                providerThreadId: "10000000-0000-4000-8000-000000000026",
+                objective: "Existing M2-C Goal",
+                observedState: "ACTIVE",
+                observedAt: "2026-11-27T00:00:00.000Z",
+                providerEvidenceDigest: String(repeating: "c", count: 64),
+            )
+        }
+        defer { service.stop() }
+
+        service.start(configuration: configuration)
+        try await waitUntil { service.snapshot.state == .active }
+        #expect(service.currentAuthority?.authorityRevision == 5)
+        #expect(service.currentAuthority?.goalRepoBindingId == previousBindingId)
+
+        let preview = try await service.prepareGoalRepoSessionBindingRepair(root: configuration.roots[0])
+        #expect(preview.currentBinding.bindingId == previousBindingId)
+        #expect(preview.sessionAuthorityRevision == 5)
+        #expect(preview.successorAuthorityRevision == 6)
+        #expect(cloud.goalRepoBindingSuccessorCallCount == 0)
+
+        let observedAt = "2026-11-27T00:00:00.000Z"
+        let attestationObject: [String: Any] = [
+            "attestationId": "10000000-0000-4000-8000-000000000041",
+            "organizationId": configuration.organizationId,
+            "workspaceId": configuration.workspaceId,
+            "goalId": goalId,
+            "goalRepoBindingId": successorBindingId,
+            "providerThreadBindingId": "10000000-0000-4000-8000-000000000042",
+            "sessionId": MockLifecycleCloud.session,
+            "deviceId": FixedLifecycleIdentity.device,
+            "membershipId": configuration.membershipId,
+            "repositoryId": repositoryId,
+            "goalVersionId": goalVersionId,
+            "goalVersion": 1,
+            "goalContractDigest": String(repeating: "d", count: 64),
+            "providerGoalId": providerGoalId,
+            "providerThreadId": "10000000-0000-4000-8000-000000000026",
+            "objective": "Existing M2-C Goal",
+            "observedState": "ACTIVE",
+            "observedAt": observedAt,
+            "expiresAt": "2099-11-27T00:10:00.000Z",
+            "providerEvidenceDigest": String(repeating: "c", count: 64),
+            "canonicalRemoteIdentity": remote,
+            "branch": "main",
+            "inheritedHead": head,
+            "inheritedStatusDigest": statusDigest,
+            "authorityRevision": 6,
+            "deviceRepositoryLocationId": "00000000-0000-4000-8000-000000000005",
+            "deviceRepositoryLocationRevision": 2,
+            "deviceRepositoryPathDigest": repositoryPathHash(root),
+            "deviceRepositoryObservedAt": "2026-08-09T00:00:00.000Z",
+            "provenanceKind": "DEVICE_ATTESTED_PROVIDER_OBSERVATION",
+            "proofRequestId": "10000000-0000-4000-8000-000000000043",
+            "proofIssuedAt": observedAt,
+            "deviceProofDigest": String(repeating: "e", count: 64),
+            "attestedByUserId": configuration.membershipId,
+            "createdAt": observedAt,
+        ]
+        cloud.renewedAttestation = try JSONDecoder().decode(
+            ProviderGoalBindingAttestationWire.self,
+            from: JSONSerialization.data(withJSONObject: attestationObject),
+        )
+        let firstPostRepairCapabilityAttempt = cloud.readonlyCapabilityIssueCount + 1
+        cloud.readonlyCapabilityIssueFailures = [firstPostRepairCapabilityAttempt]
+        cloud.readonlyCapabilityIssueError = .rejectedWithCode(409, "FRESH_PROVIDER_ACTIVE_READBACK_REQUIRED")
+
+        let result = try await service.confirmGoalRepoSessionBindingRepair(preview: preview)
+
+        #expect(result.binding.bindingId == successorBindingId)
+        #expect(result.authorityRefreshed)
+        #expect(result.readonlyCapabilityReady)
+        #expect(cloud.goalRepoBindingSuccessorCallCount == 1)
+        #expect(cloud.lastGoalRepoBindingSuccessorRequest?.predecessorBindingId == previousBindingId)
+        #expect(cloud.createdSessionCount == 2)
+        #expect(cloud.renewalCount == 1)
+        #expect(cloud.readonlyCapabilityIssueCount == firstPostRepairCapabilityAttempt + 1)
+        #expect(service.currentAuthority?.goalId == goalId)
+        #expect(service.currentAuthority?.goalVersionId == goalVersionId)
+        #expect(service.currentAuthority?.goalRepoBindingId == successorBindingId)
+        #expect(service.currentAuthority?.authorityRevision == 6)
+        #expect(service.currentReadonlyCapabilityGrant()?.sessionId == MockLifecycleCloud.session)
+    }
+
+    @Test
+    func existingGoalRepoBindingRepairStopsBeforeMutationWhenPredecessorReadbackDrifts() async throws {
+        let root = try temporaryRepositoryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try initializeRebindRepository(at: root, remote: "https://github.com/example/planloop")
+        let configuration = Self.configuration(roots: [RepoRoot(
+            alias: "planloop",
+            path: root.path,
+            normalizedRemoteIdentity: "https://github.com/example/planloop",
+            defaultBranch: "main",
+        )])
+        let goalId = "10000000-0000-4000-8000-000000000031"
+        let goalVersionId = "10000000-0000-4000-8000-000000000032"
+        let providerGoalId = "10000000-0000-4000-8000-000000000033"
+        let previousBindingId = "10000000-0000-4000-8000-000000000034"
+        let repositoryId = "10000000-0000-4000-8000-000000000035"
+        let cloud = MockLifecycleCloud()
+        cloud.sessionRepositoryId = repositoryId
+        cloud.sessionActiveGoalRef = providerGoalId
+        cloud.sessionAuthorityRevision = 5
+        cloud.sessionAdoptedGoalBinding = AdoptedGoalBindingReadback(
+            organizationId: configuration.organizationId,
+            workspaceId: configuration.workspaceId,
+            sessionId: MockLifecycleCloud.session,
+            repositoryId: repositoryId,
+            authorityRevision: 5,
+            codexGoalId: providerGoalId,
+            goalId: goalId,
+            goalVersionId: goalVersionId,
+            goalRepoBindingId: previousBindingId,
+        )
+        cloud.repositoryDiscoveryEntries = [MockLifecycleCloud.discoveryEntry(
+            repositoryId: repositoryId,
+            alias: "planloop",
+            remote: "https://github.com/example/planloop",
+            pathHash: repositoryPathHash(root),
+            locationRevision: 2,
+        )]
+        let head = String(decoding: try runGitFixture(["-C", root.path, "rev-parse", "HEAD"]), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let statusDigest = try DesktopStore.inheritedStatusDigest(for: root.path)
+        cloud.currentGoalRepoBindingReadback = CurrentGoalRepoBindingReadback(
+            bindingId: previousBindingId,
+            workspaceId: configuration.workspaceId,
+            sessionId: MockLifecycleCloud.session,
+            goalId: goalId,
+            goalVersionId: goalVersionId,
+            goalVersion: 1,
+            legacyActiveGoalRef: providerGoalId,
+            repositoryId: repositoryId,
+            canonicalRemoteIdentity: "https://github.com/example/planloop",
+            branch: "main",
+            inheritedHead: head,
+            inheritedStatusDigest: statusDigest,
+            authorityRevision: 4,
+            boundAt: "2026-11-20T00:00:00.000Z",
+            boundByUserId: configuration.membershipId,
+        )
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: try Self.boundTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            managedRuntimeStore: MockManagedRuntimeStore(),
+            runtimeLaunchMode: .m2cIdentityValidationNoWriter,
+            heartbeatIntervalNanoseconds: 10_000_000_000,
+        )
+        service.readBoundProviderGoal = { goalId, providerGoalId in
+            DesktopCodexGoalReadback(
+                providerGoalId: providerGoalId,
+                providerThreadId: "10000000-0000-4000-8000-000000000036",
+                objective: "Existing M2-C Goal",
+                observedState: "ACTIVE",
+                observedAt: "2026-11-27T00:00:00.000Z",
+                providerEvidenceDigest: String(repeating: "c", count: 64),
+            )
+        }
+        defer { service.stop() }
+        service.start(configuration: configuration)
+        try await waitUntil { service.snapshot.state == .active }
+
+        let stalePreview = try await service.prepareGoalRepoSessionBindingRepair(root: configuration.roots[0])
+        cloud.currentGoalRepoBindingReadback = CurrentGoalRepoBindingReadback(
+            bindingId: previousBindingId,
+            workspaceId: configuration.workspaceId,
+            sessionId: MockLifecycleCloud.session,
+            goalId: goalId,
+            goalVersionId: goalVersionId,
+            goalVersion: 1,
+            legacyActiveGoalRef: providerGoalId,
+            repositoryId: repositoryId,
+            canonicalRemoteIdentity: "https://github.com/example/planloop",
+            branch: "main",
+            inheritedHead: head,
+            inheritedStatusDigest: statusDigest,
+            authorityRevision: 3,
+            boundAt: "2026-11-20T00:00:00.000Z",
+            boundByUserId: configuration.membershipId,
+        )
+
+        await #expect(throws: DesktopIdentityLifecycleError.goalRepoBindingRepairPreflightMismatch) {
+            _ = try await service.confirmGoalRepoSessionBindingRepair(preview: stalePreview)
+        }
+        #expect(cloud.goalRepoBindingSuccessorCallCount == 0)
+        #expect(service.currentAuthority?.goalRepoBindingId == previousBindingId)
+        #expect(service.currentAuthority?.authorityRevision == 5)
+    }
+
+    @Test
     func sessionRepositoryOutsideDiscoveryFailsClosedWithoutRebinding() async throws {
         let root = try temporaryRepositoryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -5429,7 +5712,7 @@ private final class UnusedOwnerCapabilityAuthorityFetcher: AuthoritySnapshotFetc
     }
 }
 
-private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI, DesktopRepoDiscoveryCloudAPI, DesktopRepositoryDeclarationCloudAPI, DesktopInitialRepositoryLocationCloudAPI, DesktopRepositoryBindingCloudAPI, DesktopGenesisAdmissionCloudAPI, DesktopFreshSessionWorkContextDiscoveryCloudAPI, DesktopReadonlyCapabilityIssuanceCloudAPI, DesktopMaterialAuthorizationCloudAPI, DesktopAuthoritativeEngineeringWorkStatusCloudAPI, DesktopWriterLeaseAuthorityCloudAPI, CloudDeviceClientTraceConfigurable, @unchecked Sendable {
+private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI, DesktopRepoDiscoveryCloudAPI, DesktopRepositoryDeclarationCloudAPI, DesktopInitialRepositoryLocationCloudAPI, DesktopRepositoryBindingCloudAPI, DesktopGoalRepoSessionBindingCloudAPI, DesktopGenesisAdmissionCloudAPI, DesktopFreshSessionWorkContextDiscoveryCloudAPI, DesktopReadonlyCapabilityIssuanceCloudAPI, DesktopMaterialAuthorizationCloudAPI, DesktopAuthoritativeEngineeringWorkStatusCloudAPI, DesktopWriterLeaseAuthorityCloudAPI, CloudDeviceClientTraceConfigurable, @unchecked Sendable {
     struct DeclarationCall: Equatable {
         let repositoryId: String?
         let canonicalAlias: String
@@ -5477,6 +5760,10 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
     var sessionAuthorityRevision = 1
     var sessionPendingProviderGenesis: PendingProviderGenesisReadback?
     var sessionAdoptedGoalBinding: AdoptedGoalBindingReadback?
+    var currentGoalRepoBindingReadback: CurrentGoalRepoBindingReadback?
+    var successorGoalRepoBindingReadback: CurrentGoalRepoBindingReadback?
+    var goalRepoBindingSuccessorCallCount = 0
+    var lastGoalRepoBindingSuccessorRequest: GoalRepoBindingSuccessorRequest?
     var genesisReceiptForResume: GenesisAdmissionResponse?
     var leaseAcquireCount = 0
     var leaseReleaseCount = 0
@@ -5785,6 +6072,59 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
     func registerEndpoint(accessToken: String, deviceId: String, endpointIdentity: String) async throws -> EndpointRegistrationResponse {
         endpointRegistrationCount += 1
         return EndpointRegistrationResponse(deviceId: deviceId, endpointIdentity: endpointIdentity, status: "ACTIVE", revokedAt: nil)
+    }
+
+    func fetchCurrentGoalRepoBinding(accessToken: String, sessionId: String) async throws -> CurrentGoalRepoBindingReadback {
+        guard sessionId == fixtureSessionId, let readback = currentGoalRepoBindingReadback else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        return readback
+    }
+
+    func createGoalRepoBindingSuccessor(
+        accessToken: String,
+        input: GoalRepoBindingSuccessorRequest,
+    ) async throws -> CurrentGoalRepoBindingReadback {
+        goalRepoBindingSuccessorCallCount += 1
+        lastGoalRepoBindingSuccessorRequest = input
+        guard let predecessor = currentGoalRepoBindingReadback,
+              predecessor.bindingId == input.predecessorBindingId,
+              predecessor.sessionId == input.sessionId else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        let successor = successorGoalRepoBindingReadback ?? CurrentGoalRepoBindingReadback(
+            bindingId: "10000000-0000-4000-8000-000000000099",
+            workspaceId: input.workspaceId,
+            sessionId: input.sessionId,
+            goalId: input.goalId,
+            goalVersionId: input.goalVersionId,
+            goalVersion: predecessor.goalVersion,
+            legacyActiveGoalRef: predecessor.legacyActiveGoalRef,
+            repositoryId: input.repositoryId,
+            canonicalRemoteIdentity: input.canonicalRemoteIdentity,
+            branch: input.branch,
+            inheritedHead: input.inheritedHead,
+            inheritedStatusDigest: input.inheritedStatusDigest,
+            authorityRevision: input.expectedAuthorityRevision + 1,
+            boundAt: "2026-11-27T00:00:00.000Z",
+            boundByUserId: "00000000-0000-4000-8000-000000000003",
+        )
+        currentGoalRepoBindingReadback = successor
+        sessionAuthorityRevision = successor.authorityRevision
+        sessionRepositoryId = successor.repositoryId
+        sessionActiveGoalRef = successor.legacyActiveGoalRef
+        sessionAdoptedGoalBinding = AdoptedGoalBindingReadback(
+            organizationId: "00000000-0000-0000-0000-000000000001",
+            workspaceId: successor.workspaceId,
+            sessionId: successor.sessionId,
+            repositoryId: successor.repositoryId,
+            authorityRevision: successor.authorityRevision,
+            codexGoalId: successor.legacyActiveGoalRef,
+            goalId: successor.goalId,
+            goalVersionId: successor.goalVersionId,
+            goalRepoBindingId: successor.bindingId,
+        )
+        return successor
     }
 
     func acquireDesktopLease(accessToken: String, deviceId: String, organizationId: String, workspaceId: String, membershipId: String) async throws -> DesktopLeaseResponse {

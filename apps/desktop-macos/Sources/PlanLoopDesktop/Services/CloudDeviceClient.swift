@@ -1777,6 +1777,8 @@ private enum CloudRequestOperation {
     case runtimeBuildIdentityReadback
     case repositoryDeclaration
     case repositoryDiscovery
+    case currentGoalRepoBinding
+    case goalRepoBindingSuccessor
     case candidateVerifierAuthority
     case candidateIntegrityEvidence
     case repositoryBinding
@@ -1825,6 +1827,8 @@ private enum CloudRequestOperation {
         case .runtimeBuildIdentityReadback: return "runtimeBuildIdentityReadback"
         case .repositoryDeclaration: return "repositoryDeclaration"
         case .repositoryDiscovery: return "repositoryDiscovery"
+        case .currentGoalRepoBinding: return "currentGoalRepoBinding"
+        case .goalRepoBindingSuccessor: return "goalRepoBindingSuccessor"
         case .candidateVerifierAuthority: return "candidateVerifierAuthority"
         case .candidateIntegrityEvidence: return "candidateIntegrityEvidence"
         case .repositoryBinding: return "repositoryBinding"
@@ -1875,6 +1879,8 @@ private enum CloudRequestOperation {
         case .runtimeBuildIdentityReadback: return "/v1/admin/runtime/readback"
         case .repositoryDeclaration: return "/v1/repositories/declarations"
         case .repositoryDiscovery: return "/v1/repositories/discovery"
+        case .currentGoalRepoBinding: return "/v1/goal-repo-bindings/current/:sessionId"
+        case .goalRepoBindingSuccessor: return "/v1/goal-repo-bindings"
         case .candidateVerifierAuthority: return "/v1/control-capabilities/goal-repo-bindings/current/:sessionId/candidate-verifier"
         case .candidateIntegrityEvidence: return "/v1/goals/:goalId/candidate-integrity-evidence"
         case .repositoryBinding: return "/v1/repositories/bind"
@@ -4110,6 +4116,68 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
         request.httpMethod = "GET"
         request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
         return try await execute(request, operation: .repositoryDiscovery)
+    }
+
+    func fetchCurrentGoalRepoBinding(
+        accessToken: String,
+        sessionId: String,
+    ) async throws -> CurrentGoalRepoBindingReadback {
+        guard UUID(uuidString: sessionId) != nil else { throw CloudDeviceClientError.invalidResponse }
+        var request = bearerRequest(
+            path: "v1/goal-repo-bindings/current/\(sessionId)",
+            accessToken: accessToken,
+        )
+        request.httpMethod = "GET"
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        let response: CurrentGoalRepoBindingReadback = try await execute(
+            request,
+            operation: .currentGoalRepoBinding,
+            redactingCredential: accessToken,
+        )
+        guard response.isValid(), response.sessionId == sessionId else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        return response
+    }
+
+    func createGoalRepoBindingSuccessor(
+        accessToken: String,
+        input: GoalRepoBindingSuccessorRequest,
+    ) async throws -> CurrentGoalRepoBindingReadback {
+        let identifiers = [input.predecessorBindingId, input.workspaceId, input.sessionId, input.goalId, input.goalVersionId, input.repositoryId]
+        guard identifiers.allSatisfy({ UUID(uuidString: $0) != nil }),
+              input.expectedAuthorityRevision > 0,
+              input.inheritedHead.range(of: "^[a-f0-9]{40}$", options: .regularExpression) != nil,
+              input.inheritedStatusDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              !input.canonicalRemoteIdentity.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !input.branch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        var request = bearerRequest(path: "v1/goal-repo-bindings", accessToken: accessToken)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        request.httpBody = try JSONEncoder().encode(input)
+        let response: CurrentGoalRepoBindingReadback = try await execute(
+            request,
+            operation: .goalRepoBindingSuccessor,
+            redactingCredential: accessToken,
+        )
+        guard response.isValid(),
+              response.bindingId != input.predecessorBindingId,
+              response.workspaceId == input.workspaceId,
+              response.sessionId == input.sessionId,
+              response.goalId == input.goalId,
+              response.goalVersionId == input.goalVersionId,
+              response.repositoryId == input.repositoryId,
+              response.canonicalRemoteIdentity == input.canonicalRemoteIdentity,
+              response.branch == input.branch,
+              response.inheritedHead == input.inheritedHead,
+              response.inheritedStatusDigest == input.inheritedStatusDigest,
+              response.authorityRevision == input.expectedAuthorityRevision + 1 else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        return response
     }
 
     func bindDeclaredRepository(accessToken: String, input: RepositoryBindingBody) async throws -> DeviceRepositoryBindingResponse {
