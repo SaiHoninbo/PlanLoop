@@ -511,7 +511,7 @@ test("http app exposes compatible /health and extended /status endpoints", async
       assert.match(consoleHtml, /Tool count/);
       assert.match(consoleHtml, /Local only/);
       assert.match(consoleHtml, /Metadata only/);
-      assert.match(consoleHtml, /No execution authority/i);
+      assert.match(consoleHtml, /No Writer or execution authority/i);
       assert.match(consoleHtml, /No approval authority/i);
       assert.match(consoleHtml, /No root management controls/i);
       assert.equal(consoleHtml.includes(rootPath), false);
