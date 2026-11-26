@@ -36,8 +36,8 @@
       "packages/planloop-review-skills",
       "packages/shared-contracts"
     ],
-    "source_commit": "c818c9c9062a8418b1a66c9226548c2d318c791a",
-    "source_tree": "795b456a73519bcb721452759a842cf9d6382ef6",
+    "source_commit": "0c2ab1db822f2f6554bf28bd4b05bf153884e815",
+    "source_tree": "76772baab93c081342ec0702949acaa4de2cae53",
     "package_lock_sha256": "093cd8a5dfbc9063f58512afb4beae9ca34acfd3c294bc2c2a68d7b9c4e1c3fd",
     "artifact_sha256": "46d2700f964a8f1c61334711709bd9b756c2aa008d79a95fb7cc0b5c89e72b8b",
     "runtime_module_graph_digest": "9f0da3df59b918f170171938c0f6091e10d7b2b0918d5fb4cf84d00e888facd2"
