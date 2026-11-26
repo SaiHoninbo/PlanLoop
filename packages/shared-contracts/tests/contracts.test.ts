@@ -228,6 +228,23 @@ describe("provider-neutral contract v1.1", () => {
   });
 
   it("rejects exchange version, token, and unknown-field drift", () => {
+    const capabilityPolicyV2 = {
+      snapshotVersion: 2,
+      sessionId: "session-1",
+      workspaceId: "workspace-1",
+      deviceId: "device-1",
+      repositoryId: "repo-1",
+      canonicalAlias: "planloop",
+      canonicalRepoPathHash: "a".repeat(64),
+      locationRevision: 1,
+      registryRevision: 1,
+      activeGoalRef: "goal-1",
+      authorityRevision: 3,
+      defaultEffect: "DENY",
+      capabilities: [],
+      issuedAt: "2099-07-19T00:00:00.000Z",
+      expiresAt: "2099-07-19T00:04:00.000Z",
+    } as const;
     expect(() => parseControlAccessExchangeRequest({ exchangeVersion: 2, endpointIdentity: "endpoint_identity_123456" })).toThrow();
     expect(() => parseControlAccessExchangeRequest({ exchangeVersion: 1, endpointIdentity: "short" })).toThrow();
     expect(() => parseControlAccessExchangeRequest({ exchangeVersion: 1, endpointIdentity: "endpoint_identity_123456", email: "authority@example.com" })).toThrow();
