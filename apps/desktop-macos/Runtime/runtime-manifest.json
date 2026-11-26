@@ -57,8 +57,8 @@
   "companion": {
     "source_identity_type": "GIT_EXACT_HEAD",
     "source_head_context": "e4a43742399ec2a63896aadd5277fe7552cd0f1c",
-    "source_commit": "32703f97afb7b8bb59af29bb9eee0454d2f3597c",
-    "source_tree": "ad4d7ae67188eb9c44c8a3b9ee080b21957e4f40",
+    "source_commit": "f2abe804a2a3e798d83608f98b048c6a71d9215e",
+    "source_tree": "94de8659901d3e783e9e71a8a83aa12ee4b1774e",
     "package_lock_sha256": "fab9450a293ce4df9dee01084267cd96e616bf6f75438c7c04e3b53d714623a5",
     "closure_paths": [
       "runtimes/codex-companion"
