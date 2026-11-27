@@ -46,13 +46,15 @@
     "node": ">=20"
   },
   "dependencies": {
-    "@modelcontextprotocol/node": "2.0.0",
-    "@modelcontextprotocol/server": "2.0.0",
-    "@modelcontextprotocol/sdk": "^1.29.0",
+    "@modelcontextprotocol/express": "2.0.2",
+    "@modelcontextprotocol/node": "2.1.2",
+    "@modelcontextprotocol/server": "2.4.0",
+    "@modelcontextprotocol/sdk": "^1.32.0",
     "@planloop/review-skills": "file:../../packages/planloop-review-skills",
     "@planloop/shared-contracts": "file:../../packages/shared-contracts",
+    "express": "^5.2.1",
     "minimatch": "^10.2.5",
-    "zod": "^4.4.3"
+    "zod": "^4.6.6"
   },
   "devDependencies": {
     "@types/express": "^5.0.6",

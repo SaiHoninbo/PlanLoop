@@ -79,7 +79,14 @@ import { createGoalContinuationSuccessorForCurrentSession, type GoalContinuation
 import { buildExecutionRunRecoveryReadback, type ExecutionRunRecoverySnapshot } from "./executionRunRecoveryService.js";
 import { MAX_REQUESTED_PATHS, projectTrustedExecutionIntent } from "./trustedExecutionIntentProjection.js";
 import { resolveFreshSessionWorkContextDiscovery, type FreshSessionRepositoryResolution, type FreshSessionWorkspaceResolution } from "./freshSessionWorkContextDiscoveryService.js";
-import { consumeMaterialAuthorization, readMaterialAuthorization } from "./materialAuthorizationService.js";
+import { consumeMaterialAuthorization, issueMaterialAuthorization, isMaterialAuthorizationOperation, readMaterialAuthorization, revokeMaterialAuthorization } from "./materialAuthorizationService.js";
+import {
+  createPendingMaterialOperation,
+  listPendingMaterialOperations,
+  markPendingMaterialOperationApproved,
+  markPendingMaterialOperationCancelled,
+  readPendingMaterialOperation,
+} from "./materialAuthorizationRequestService.js";
 import { issueManagedTransportBootstrap, type ManagedTransportBootstrapRuntime } from "./managedTransportBootstrapService.js";
 import { callManagedRepositoryTool, type ManagedRepositoryTransport } from "./managedRepositoryTools.js";
 import { MANAGED_REPOSITORY_TOOLS } from "@planloop/shared-contracts";
@@ -287,6 +294,40 @@ const materialAuthorizationConsumeSchema = z.object({
   consumedBy: z.string().trim().min(1).max(256),
   consumptionRef: z.string().trim().min(1).max(256),
 }).strict();
+const materialOperationEventPathSchema = z.object({ workspaceId: uuid, eventId: uuid }).strict();
+const materialOperationEventListQuerySchema = z.object({ sessionId: uuid, deviceId: uuid }).strict();
+const materialOperationEventRequestSchema = z.object({
+  sessionId: uuid,
+  deviceId: uuid,
+  repositoryId: uuid,
+  goalId: uuid,
+  operation: z.string().trim().min(1).max(256),
+  authorityRevision: z.coerce.number().int().positive(),
+  targetDescription: z.string().trim().min(1).max(2048),
+  scopeDescription: z.string().trim().min(1).max(2048),
+  planDescription: z.string().trim().min(1).max(2048),
+}).strict();
+const materialOperationEventApprovalSchema = z.object({
+  sessionId: uuid,
+  deviceId: uuid,
+  repositoryId: uuid,
+  goalId: uuid,
+  operation: z.string().trim().min(1).max(256),
+  scopeDigest: z.string().regex(/^[a-f0-9]{64}$/iu),
+  targetDigest: z.string().regex(/^[a-f0-9]{64}$/iu),
+  planDigest: z.string().regex(/^[a-f0-9]{64}$/iu),
+  authorityRevision: z.coerce.number().int().positive(),
+  targetDescription: z.string().trim().min(1).max(2048),
+  scopeDescription: z.string().trim().min(1).max(2048),
+  planDescription: z.string().trim().min(1).max(2048),
+  confirmed: z.literal(true),
+}).strict();
+const materialOperationEventSessionSchema = z.object({ sessionId: uuid, deviceId: uuid }).strict();
+const materialOperationEventRevokeSchema = z.object({
+  sessionId: uuid,
+  deviceId: uuid,
+  reason: z.string().trim().min(1).max(256),
+}).strict();
 const capabilityPathSchema = z.object({ capabilityId: uuid }).strict();
 const controlSessionCreateSchema = z.object({ deviceId: uuid, workspaceId: uuid, projectRef: z.string().trim().min(1).max(256) }).strict();
 const projectRefSchema = z.object({ projectRef: z.string().trim().min(1).max(256) }).strict();
@@ -309,7 +350,7 @@ const capabilityPolicyUpdateSchema = z.object({
 }).strict();
 const capabilityPolicyQuerySchema = z.object({ organizationId: uuid }).strict();
 const goalVersionCreateSchema = z.object({ goalId: uuid, workspaceId: uuid, version: z.number().int().positive(), contractPayload: z.unknown(), contractSchemaVersion: z.number().int().positive(), status: z.enum(["DRAFT", "ACTIVE", "SUPERSEDED", "ARCHIVED"]).optional() }).strict();
-const goalBindingRequestSchema = z.object({ workspaceId: uuid, sessionId: uuid, goalId: uuid, goalVersionId: uuid, expectedAuthorityRevision: z.number().int().positive(), repositoryId: uuid, canonicalRemoteIdentity: z.string().min(1), branch: z.string().min(1), inheritedHead: z.string().min(1), inheritedStatusDigest: z.string().min(1) }).strict();
+const goalBindingRequestSchema = z.object({ workspaceId: uuid, sessionId: uuid, goalId: uuid, goalVersionId: uuid, expectedAuthorityRevision: z.number().int().positive(), repositoryId: uuid, canonicalRemoteIdentity: z.string().min(1), branch: z.string().min(1), inheritedHead: z.string().min(1), inheritedStatusDigest: z.string().min(1), predecessorBindingId: uuid.optional() }).strict();
 const executionScopeApprovalCreateSchema = z.object({
   workspaceId: uuid, goalVersionId: uuid, repositoryBindingId: uuid,
   planPayload: z.unknown(), allowedRelativePaths: z.array(z.string()).min(1).max(2_048),
@@ -817,6 +858,166 @@ async function validateHumanBearer(
     throw new CloudDomainError("HUMAN_AUTH_NATIVE_REQUIRED", "PlanLoop native human authentication is required", 503);
   }
   return validateNativePlanLoopHumanBearer(token, dependencies.nativeHumanAuth);
+}
+
+type MaterialOperationOwnerDependencies = Pick<
+  CloudAppDependencies,
+  "controlPlaneStore" | "goalBindingPrisma" | "desktopConcurrencyStore" | "resolveMembership"
+>;
+
+async function requireMaterialOperationOwnerScope(
+  identity: ValidatedCloudIdentity,
+  dependencies: MaterialOperationOwnerDependencies,
+  input: {
+    workspaceId: string;
+    sessionId: string;
+    deviceId: string;
+    repositoryId?: string;
+    goalId?: string;
+    authorityRevision?: number;
+    requireDesktopLease?: boolean;
+  },
+): Promise<{
+  actorUserId: string;
+  membershipId: string;
+  session: NonNullable<Awaited<ReturnType<ControlPlaneStore["getSession"]>>>;
+}> {
+  const store = dependencies.controlPlaneStore;
+  if (!store || !dependencies.goalBindingPrisma) {
+    throw new CloudDomainError("RUNTIME_NOT_READY", "material operation authority is not configured", 503);
+  }
+  const membership = await dependencies.resolveMembership(identity, input.workspaceId);
+  if (!identity.organizationId || !membership.membershipActive || !membership.membershipId
+      || !membership.userId || membership.role !== "workspace_owner") {
+    throw new CloudDomainError("MATERIAL_OPERATION_OWNER_REQUIRED", "an active workspace owner is required", 403);
+  }
+  const session = await store.getSession(input.sessionId);
+  if (!session || session.status !== "ACTIVE" || session.organizationId !== identity.organizationId
+      || session.workspaceId !== input.workspaceId || session.deviceId !== input.deviceId
+      || session.membershipId !== membership.membershipId || !session.repositoryId || !session.activeGoalRef
+      || (input.repositoryId !== undefined && session.repositoryId !== input.repositoryId)
+      || (input.authorityRevision !== undefined && session.authorityRevision !== input.authorityRevision)) {
+    throw new CloudDomainError("MATERIAL_OPERATION_AUTHORITY_STALE", "material operation does not match the active Cloud session", 401);
+  }
+  if (store.isDeviceActive && !(await store.isDeviceActive(session.deviceId, session.workspaceId))) {
+    throw new CloudDomainError("DEVICE_NOT_ACTIVE", "device is not active", 401);
+  }
+  if (!(await store.isRepositoryAssignedToMembership(membership.membershipId, session.repositoryId, session.workspaceId))
+      || !(await store.isRepositoryDeclaredForDevice(membership.membershipId, session.repositoryId, session.workspaceId, session.deviceId))) {
+    throw new CloudDomainError("REPOSITORY_DECLARATION_REQUIRED", "repository is not authorized for this active device session", 401);
+  }
+  // Mutation routes defer the lease lock/read to withMaterialOperationSessionLock
+  // so approval/cancel operations do not open an independent scope-lock transaction.
+  if (input.requireDesktopLease !== false) {
+    await requireActiveDesktopLease(dependencies, {
+      organizationId: session.organizationId,
+      workspaceId: session.workspaceId,
+      membershipId: membership.membershipId,
+      deviceId: session.deviceId,
+    });
+  }
+  if (input.goalId !== undefined) {
+    const goal = await (dependencies.goalBindingPrisma as any).goal.findUnique({
+      where: {
+        id_organizationId_workspaceId: {
+          id: input.goalId,
+          organizationId: session.organizationId,
+          workspaceId: session.workspaceId,
+        },
+      },
+      select: { id: true, codexGoalId: true, status: true },
+    });
+    if (!goal || goal.id !== input.goalId || goal.status !== "ACTIVE" || goal.codexGoalId !== session.activeGoalRef) {
+      throw new CloudDomainError("MATERIAL_OPERATION_GOAL_MISMATCH", "material operation Goal is outside the active Cloud session", 401);
+    }
+  }
+  return { actorUserId: membership.userId, membershipId: membership.membershipId, session };
+}
+
+async function withMaterialOperationSessionLock<T>(
+  prisma: PrismaClient,
+  expected: {
+    organizationId: string;
+    workspaceId: string;
+    sessionId: string;
+    deviceId: string;
+    membershipId: string;
+    actorUserId: string;
+    repositoryId: string;
+    activeGoalRef: string;
+    authorityRevision: number;
+  },
+  work: (tx: any, lockedSession: NonNullable<Awaited<ReturnType<ControlPlaneStore["getSession"]>>>) => Promise<T>,
+): Promise<T> {
+  const maxAttempts = 3;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      return await (prisma as any).$transaction(async (tx: any) => {
+        const memberships = await tx.$queryRawUnsafe(
+          'SELECT "id", "userId", "workspaceId", "role", "status" FROM "Membership" WHERE "id" = $1::uuid AND "workspaceId" = $2::uuid FOR UPDATE',
+          expected.membershipId,
+          expected.workspaceId,
+        );
+        if (!Array.isArray(memberships) || memberships.length !== 1
+            || memberships[0].userId !== expected.actorUserId
+            || memberships[0].role !== "workspace_owner"
+            || memberships[0].status !== "ACTIVE") {
+          throw new CloudDomainError("MATERIAL_OPERATION_OWNER_REQUIRED", "active workspace owner membership changed", 403);
+        }
+        const sessions = await tx.$queryRawUnsafe(
+          'SELECT "id", "organizationId", "workspaceId", "deviceId", "membershipId", "repositoryId", "activeGoalRef", "authorityRevision", "status" FROM "ControlSession" WHERE "id" = $1::uuid FOR UPDATE',
+          expected.sessionId,
+        );
+        if (!Array.isArray(sessions) || sessions.length !== 1) {
+          throw new CloudDomainError("MATERIAL_OPERATION_AUTHORITY_STALE", "active Cloud session was not found", 401);
+        }
+        const lockedSession = sessions[0];
+        if (lockedSession.status !== "ACTIVE"
+            || lockedSession.organizationId !== expected.organizationId
+            || lockedSession.workspaceId !== expected.workspaceId
+            || lockedSession.deviceId !== expected.deviceId
+            || lockedSession.membershipId !== expected.membershipId
+            || lockedSession.repositoryId !== expected.repositoryId
+            || lockedSession.activeGoalRef !== expected.activeGoalRef
+            || lockedSession.authorityRevision !== expected.authorityRevision) {
+          throw new CloudDomainError("MATERIAL_OPERATION_AUTHORITY_STALE", "Cloud session changed before material authorization", 401);
+        }
+        // Keep this lease check in the same transaction as the audit-ledger
+        // transition. A separate listDevices() transaction can deadlock against
+        // the membership/session locks when owner actions arrive concurrently.
+        const devices = await tx.$queryRawUnsafe(
+          'SELECT "id", "status", "desktopLeaseExpiresAt" FROM "Device" WHERE "id" = $1::uuid AND "organizationId" = $2::uuid AND "workspaceId" = $3::uuid AND "membershipId" = $4::uuid FOR UPDATE',
+          expected.deviceId,
+          expected.organizationId,
+          expected.workspaceId,
+          expected.membershipId,
+        );
+        if (!Array.isArray(devices) || devices.length !== 1
+            || devices[0].status !== "ACTIVE"
+            || !(devices[0].desktopLeaseExpiresAt instanceof Date)
+            || devices[0].desktopLeaseExpiresAt.getTime() <= Date.now()) {
+          throw new CloudDomainError("DESKTOP_LEASE_REQUIRED", "an active desktop lease is required", 409);
+        }
+        return work(tx, lockedSession);
+      }, { isolationLevel: "Serializable" });
+    } catch (error) {
+      const candidate = error as { code?: unknown; meta?: { code?: unknown } } | null;
+      const prismaCode = typeof candidate?.code === "string" ? candidate.code : "";
+      const databaseCode = typeof candidate?.meta?.code === "string" ? candidate.meta.code : "";
+      const isSerializationConflict = prismaCode === "P2034"
+        || (prismaCode === "P2010" && (databaseCode === "40001" || databaseCode === "40P01"));
+      if (!isSerializationConflict) throw error;
+      if (attempt === maxAttempts) {
+        throw new CloudDomainError(
+          "MATERIAL_OPERATION_CONCURRENT_CONFLICT",
+          "material operation changed concurrently; refresh Cloud state and retry",
+          409,
+        );
+      }
+      await new Promise(resolve => setTimeout(resolve, attempt * 10));
+    }
+  }
+  throw new CloudDomainError("MATERIAL_OPERATION_CONCURRENT_CONFLICT", "material operation changed concurrently; refresh Cloud state and retry", 409);
 }
 
 /** Accepts the exact connector grant for PM or Projects. Desktop/device routes keep the human-bearer guard. */
@@ -2510,6 +2711,309 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     }
   });
 
+  app.get<{ Params: { workspaceId: string } }>("/v1/admin/workspaces/:workspaceId/material-operation-events", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.materialAuthorizationPrisma) {
+        throw new CloudDomainError("RUNTIME_NOT_READY", "material operation event source is not configured", 503);
+      }
+      const params = z.object({ workspaceId: uuid }).strict().parse(request.params);
+      const query = materialOperationEventListQuerySchema.parse(request.query);
+      const identity = await validateHumanBearer(request, dependencies);
+      const { session } = await requireMaterialOperationOwnerScope(identity, dependencies, {
+        workspaceId: params.workspaceId,
+        sessionId: query.sessionId,
+        deviceId: query.deviceId,
+      });
+      return reply.send({
+        source: "CLOUD_AUTHORITATIVE",
+        events: await listPendingMaterialOperations(dependencies.materialAuthorizationPrisma, {
+          organizationId: session.organizationId,
+          workspaceId: session.workspaceId,
+          sessionId: session.id,
+          deviceId: session.deviceId,
+          repositoryId: session.repositoryId!,
+          authorityRevision: session.authorityRevision,
+        }),
+      });
+    } catch (error) {
+      const domain = asCloudError(error, "MATERIAL_OPERATION_EVENT_READ_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post<{ Params: { workspaceId: string } }>("/v1/admin/workspaces/:workspaceId/material-operation-events", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.materialAuthorizationPrisma) {
+        throw new CloudDomainError("RUNTIME_NOT_READY", "material operation event source is not configured", 503);
+      }
+      assertCloudAdministrationMutationOrigin(request);
+      const params = z.object({ workspaceId: uuid }).strict().parse(request.params);
+      const body = materialOperationEventRequestSchema.parse(request.body);
+      if (!isMaterialAuthorizationOperation(body.operation) || body.operation === "WRITER_RECOVERY_STAGE_2") {
+        throw new CloudDomainError("MATERIAL_AUTHORIZATION_OPERATION_REJECTED", "operation is not available in the owner approval inbox", 400);
+      }
+      const identity = await validateHumanBearer(request, dependencies);
+      const { actorUserId, membershipId, session } = await requireMaterialOperationOwnerScope(identity, dependencies, {
+        workspaceId: params.workspaceId,
+        sessionId: body.sessionId,
+        deviceId: body.deviceId,
+        repositoryId: body.repositoryId,
+        goalId: body.goalId,
+        authorityRevision: body.authorityRevision,
+        requireDesktopLease: false,
+      });
+      const event = await withMaterialOperationSessionLock(dependencies.materialAuthorizationPrisma, {
+        organizationId: session.organizationId, workspaceId: session.workspaceId, sessionId: session.id,
+        deviceId: session.deviceId, membershipId, actorUserId, repositoryId: session.repositoryId!,
+        activeGoalRef: session.activeGoalRef!, authorityRevision: session.authorityRevision,
+      }, async (tx, lockedSession) => {
+        const pending = await listPendingMaterialOperations(tx, {
+          organizationId: lockedSession.organizationId,
+          workspaceId: lockedSession.workspaceId,
+          sessionId: lockedSession.id,
+          deviceId: lockedSession.deviceId,
+          repositoryId: lockedSession.repositoryId!,
+          authorityRevision: lockedSession.authorityRevision,
+        });
+        if (pending.length > 0) {
+          throw new CloudDomainError("MATERIAL_OPERATION_ALREADY_PENDING", "resolve the existing pending operation before creating another", 409);
+        }
+        return createPendingMaterialOperation(tx, {
+          organizationId: lockedSession.organizationId,
+          workspaceId: lockedSession.workspaceId,
+          sessionId: lockedSession.id,
+          deviceId: lockedSession.deviceId,
+          repositoryId: lockedSession.repositoryId!,
+          goalId: body.goalId,
+          operation: body.operation,
+          authorityRevision: lockedSession.authorityRevision,
+          targetDescription: body.targetDescription,
+          scopeDescription: body.scopeDescription,
+          planDescription: body.planDescription,
+          actorUserId,
+        });
+      });
+      return reply.code(201).send(event);
+    } catch (error) {
+      const domain = asCloudError(error, "MATERIAL_OPERATION_EVENT_CREATE_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post<{ Params: { workspaceId: string; eventId: string } }>("/v1/admin/workspaces/:workspaceId/material-operation-events/:eventId/approve", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.materialAuthorizationPrisma) {
+        throw new CloudDomainError("RUNTIME_NOT_READY", "material authorization issue path is not configured", 503);
+      }
+      assertCloudAdministrationMutationOrigin(request);
+      const params = materialOperationEventPathSchema.parse(request.params);
+      const body = materialOperationEventApprovalSchema.parse(request.body);
+      const identity = await validateHumanBearer(request, dependencies);
+      const { actorUserId, membershipId, session } = await requireMaterialOperationOwnerScope(identity, dependencies, {
+        workspaceId: params.workspaceId,
+        sessionId: body.sessionId,
+        deviceId: body.deviceId,
+        repositoryId: body.repositoryId,
+        goalId: body.goalId,
+        authorityRevision: body.authorityRevision,
+        requireDesktopLease: false,
+      });
+      const grant = await withMaterialOperationSessionLock(dependencies.materialAuthorizationPrisma, {
+        organizationId: session.organizationId, workspaceId: session.workspaceId, sessionId: session.id,
+        deviceId: session.deviceId, membershipId, actorUserId, repositoryId: session.repositoryId!,
+        activeGoalRef: session.activeGoalRef!, authorityRevision: session.authorityRevision,
+      }, async (tx, lockedSession) => {
+        const event = await readPendingMaterialOperation(tx, lockedSession.organizationId, params.eventId);
+        if (event.workspaceId !== lockedSession.workspaceId || event.sessionId !== lockedSession.id || event.deviceId !== lockedSession.deviceId
+            || event.repositoryId !== lockedSession.repositoryId || event.goalId !== body.goalId || event.operation !== body.operation
+            || event.scopeDigest !== body.scopeDigest.toLowerCase() || event.targetDigest !== body.targetDigest.toLowerCase()
+            || event.planDigest !== body.planDigest.toLowerCase() || event.authorityRevision !== body.authorityRevision
+            || event.targetDescription !== body.targetDescription || event.scopeDescription !== body.scopeDescription
+            || event.planDescription !== body.planDescription) {
+          throw new CloudDomainError("MATERIAL_OPERATION_CONFIRMATION_MISMATCH", "approval confirmation does not match the exact Cloud event", 409);
+        }
+        const approvedAt = new Date();
+        const expiresAt = new Date(event.expiresAt);
+        if (expiresAt.getTime() <= approvedAt.getTime()) {
+          throw new CloudDomainError("MATERIAL_OPERATION_REQUEST_EXPIRED", "material operation request has expired", 409);
+        }
+        const issued = await issueMaterialAuthorization(tx, {
+          organizationId: lockedSession.organizationId,
+          approvalRef: event.eventId,
+          goalId: event.goalId,
+          operation: event.operation,
+          scopeDigest: event.scopeDigest,
+          targetDigest: event.targetDigest,
+          planDigest: event.planDigest,
+          authorityRevision: event.authorityRevision,
+          approvedAt,
+          expiresAt,
+          replayPolicy: "SINGLE_USE",
+          actorUserId,
+        });
+        if (issued.status !== "ACTIVE" || issued.replayPolicy !== "SINGLE_USE"
+            || issued.expiresAt !== event.expiresAt || issued.approvalRef !== event.eventId) {
+          throw new CloudDomainError("MATERIAL_AUTHORIZATION_NOT_ACTIVE", "material authorization is no longer active", 409);
+        }
+        await markPendingMaterialOperationApproved(tx, {
+          organizationId: lockedSession.organizationId,
+          eventId: event.eventId,
+          actorUserId,
+          approvedAt,
+        });
+        const readback = await readMaterialAuthorization(tx, lockedSession.organizationId, event.eventId, approvedAt);
+        if (readback.status !== "ACTIVE" || readback.replayPolicy !== "SINGLE_USE"
+            || readback.expiresAt !== event.expiresAt || readback.approvalRef !== event.eventId
+            || readback.goalId !== event.goalId || readback.operation !== event.operation
+            || readback.scopeDigest !== event.scopeDigest || readback.targetDigest !== event.targetDigest
+            || readback.planDigest !== event.planDigest || readback.authorityRevision !== event.authorityRevision
+            || issued.status !== readback.status) {
+          throw new CloudDomainError("MATERIAL_AUTHORIZATION_READBACK_INVALID", "exact Cloud authorization readback did not match the issued grant", 409);
+        }
+        return readback;
+      });
+      return reply.code(201).send(grant);
+    } catch (error) {
+      const domain = asCloudError(error, "MATERIAL_OPERATION_APPROVAL_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post<{ Params: { workspaceId: string; eventId: string } }>("/v1/admin/workspaces/:workspaceId/material-operation-events/:eventId/cancel", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.materialAuthorizationPrisma) {
+        throw new CloudDomainError("RUNTIME_NOT_READY", "material operation event source is not configured", 503);
+      }
+      assertCloudAdministrationMutationOrigin(request);
+      const params = materialOperationEventPathSchema.parse(request.params);
+      const body = materialOperationEventSessionSchema.parse(request.body);
+      const identity = await validateHumanBearer(request, dependencies);
+      const event = await readPendingMaterialOperation(dependencies.materialAuthorizationPrisma, identity.organizationId, params.eventId);
+      const { actorUserId, membershipId, session } = await requireMaterialOperationOwnerScope(identity, dependencies, {
+        workspaceId: params.workspaceId,
+        sessionId: body.sessionId,
+        deviceId: body.deviceId,
+        repositoryId: event.repositoryId,
+        goalId: event.goalId,
+        authorityRevision: event.authorityRevision,
+        requireDesktopLease: false,
+      });
+      if (event.workspaceId !== session.workspaceId || event.sessionId !== session.id || event.deviceId !== session.deviceId) {
+        throw new CloudDomainError("MATERIAL_OPERATION_REQUEST_SCOPE_MISMATCH", "event is outside the active owner session", 404);
+      }
+      await withMaterialOperationSessionLock(dependencies.materialAuthorizationPrisma, {
+        organizationId: session.organizationId, workspaceId: session.workspaceId, sessionId: session.id,
+        deviceId: session.deviceId, membershipId, actorUserId, repositoryId: session.repositoryId!,
+        activeGoalRef: session.activeGoalRef!, authorityRevision: session.authorityRevision,
+      }, async (tx, lockedSession) => {
+        const current = await readPendingMaterialOperation(tx, lockedSession.organizationId, event.eventId);
+        try {
+          await readMaterialAuthorization(tx, lockedSession.organizationId, current.eventId);
+          throw new CloudDomainError("MATERIAL_OPERATION_REQUEST_NOT_PENDING", "an issued authorization cannot be cancelled", 409);
+        } catch (error) {
+          if (!(error instanceof CloudDomainError) || error.code !== "MATERIAL_AUTHORIZATION_NOT_FOUND") throw error;
+        }
+        await markPendingMaterialOperationCancelled(tx, {
+          organizationId: lockedSession.organizationId,
+          eventId: current.eventId,
+          actorUserId,
+        });
+      });
+      return reply.send({ eventId: event.eventId, status: "CANCELLED" });
+    } catch (error) {
+      const domain = asCloudError(error, "MATERIAL_OPERATION_EVENT_CANCEL_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.get<{ Params: { workspaceId: string; eventId: string } }>("/v1/admin/workspaces/:workspaceId/material-operation-events/:eventId/authorization", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.materialAuthorizationPrisma) {
+        throw new CloudDomainError("RUNTIME_NOT_READY", "material authorization readback is not configured", 503);
+      }
+      const params = materialOperationEventPathSchema.parse(request.params);
+      const query = materialOperationEventListQuerySchema.parse(request.query);
+      const identity = await validateHumanBearer(request, dependencies);
+      const event = await readPendingMaterialOperation(dependencies.materialAuthorizationPrisma, identity.organizationId, params.eventId);
+      const { session } = await requireMaterialOperationOwnerScope(identity, dependencies, {
+        workspaceId: params.workspaceId,
+        sessionId: query.sessionId,
+        deviceId: query.deviceId,
+        repositoryId: event.repositoryId,
+        goalId: event.goalId,
+        authorityRevision: event.authorityRevision,
+      });
+      if (event.workspaceId !== session.workspaceId || event.sessionId !== session.id || event.deviceId !== session.deviceId) {
+        throw new CloudDomainError("MATERIAL_OPERATION_REQUEST_SCOPE_MISMATCH", "event is outside the active owner session", 404);
+      }
+      const grant = await readMaterialAuthorization(dependencies.materialAuthorizationPrisma, session.organizationId, event.eventId);
+      if (grant.goalId !== event.goalId || grant.operation !== event.operation || grant.scopeDigest !== event.scopeDigest
+          || grant.targetDigest !== event.targetDigest || grant.planDigest !== event.planDigest
+          || grant.authorityRevision !== event.authorityRevision) {
+        throw new CloudDomainError("MATERIAL_AUTHORIZATION_SCOPE_MISMATCH", "authorization does not match the exact Cloud event", 409);
+      }
+      return reply.send(grant);
+    } catch (error) {
+      const domain = asCloudError(error, "MATERIAL_AUTHORIZATION_READ_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post<{ Params: { workspaceId: string; eventId: string } }>("/v1/admin/workspaces/:workspaceId/material-operation-events/:eventId/revoke", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.materialAuthorizationPrisma) {
+        throw new CloudDomainError("RUNTIME_NOT_READY", "material authorization revoke path is not configured", 503);
+      }
+      assertCloudAdministrationMutationOrigin(request);
+      const params = materialOperationEventPathSchema.parse(request.params);
+      const body = materialOperationEventRevokeSchema.parse(request.body);
+      const identity = await validateHumanBearer(request, dependencies);
+      const event = await readPendingMaterialOperation(dependencies.materialAuthorizationPrisma, identity.organizationId, params.eventId);
+      const { actorUserId, membershipId, session } = await requireMaterialOperationOwnerScope(identity, dependencies, {
+        workspaceId: params.workspaceId,
+        sessionId: body.sessionId,
+        deviceId: body.deviceId,
+        repositoryId: event.repositoryId,
+        goalId: event.goalId,
+        authorityRevision: event.authorityRevision,
+        requireDesktopLease: false,
+      });
+      if (event.workspaceId !== session.workspaceId || event.sessionId !== session.id || event.deviceId !== session.deviceId) {
+        throw new CloudDomainError("MATERIAL_OPERATION_REQUEST_SCOPE_MISMATCH", "event is outside the active owner session", 404);
+      }
+      const grant = await withMaterialOperationSessionLock(dependencies.materialAuthorizationPrisma, {
+        organizationId: session.organizationId, workspaceId: session.workspaceId, sessionId: session.id,
+        deviceId: session.deviceId, membershipId, actorUserId, repositoryId: session.repositoryId!,
+        activeGoalRef: session.activeGoalRef!, authorityRevision: session.authorityRevision,
+      }, async (tx, lockedSession) => {
+        await revokeMaterialAuthorization(tx, {
+          organizationId: lockedSession.organizationId,
+          approvalRef: event.eventId,
+          revokedBy: actorUserId,
+          actorUserId,
+          reason: body.reason,
+        });
+        const readback = await readMaterialAuthorization(tx, lockedSession.organizationId, event.eventId);
+        if (readback.status !== "REVOKED" || readback.revokedBy !== actorUserId
+            || readback.revocationReason !== body.reason) {
+          throw new CloudDomainError("MATERIAL_AUTHORIZATION_READBACK_INVALID", "exact Cloud revocation readback did not match the request", 409);
+        }
+        return readback;
+      },
+      );
+      return reply.send(grant);
+    } catch (error) {
+      const domain = asCloudError(error, "MATERIAL_AUTHORIZATION_REVOKE_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
   // Material authorization readback is Cloud-owned and append-only. Issue,
   // consume, and revoke remain service-level operations behind their own
   // material policy; this capability route only proves the exact grant that a
@@ -3603,7 +4107,8 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       const identity = await validateHumanBearer(request, dependencies);
       const membership = await dependencies.resolveMembership(identity, body.workspaceId);
       if (!membership.membershipActive || !membership.userId || !["workspace_owner", "workspace_admin"].includes(membership.role)) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
-      const binding = await bindGoalRepository(dependencies.goalBindingPrisma, membership.userId, body);
+      const { predecessorBindingId, ...bindingInput } = body;
+      const binding = await bindGoalRepository(dependencies.goalBindingPrisma, membership.userId, bindingInput, predecessorBindingId);
       return reply.code(201).send(binding);
     } catch (error) {
       const domain = asCloudError(error, "GOAL_REPO_BINDING_REJECTED", 400);
@@ -4362,6 +4867,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
   });
 
   app.get<{ Params: { sessionId: string } }>("/v1/goal-repo-bindings/current/:sessionId", async (request, reply) => {
+    reply.header("cache-control", "no-store");
     try {
       if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "goal binding persistence is not configured", 503);
       const params = controlSessionPathSchema.parse(request.params);

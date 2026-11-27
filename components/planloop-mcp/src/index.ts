@@ -1,6 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { McpServer as ModernMcpServer } from "@modelcontextprotocol/server";
-import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js";
+import { createMcpExpressApp } from "@modelcontextprotocol/express";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { Request, Response } from "express";
 import type { Server as HttpServer } from "node:http";
@@ -10,6 +10,7 @@ import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { evaluateCapabilityPolicyV2, isManagedRepositoryTool, MANAGED_REPOSITORY_CAPABILITY_HEADER, requiredCapabilitiesForOperation, type ControlAuthoritySnapshot, type FormalRuntimeObservation } from "@planloop/shared-contracts";
 import { LEGACY_LOCAL_PORT, MANAGED_RUNTIME_PORT, parseConfig, type AppConfig } from "./config.js";
+import { MCP_EXPRESS_JSON_LIMIT, MCP_MAX_REQUEST_BODY_BYTES, MCP_MAX_TOOL_INPUT_ELEMENTS } from "./mcpRequestLimits.js";
 import {
   buildSafeDeviceRepoMappingsOverview,
 } from "./deviceRepoMappings.js";
@@ -53,7 +54,7 @@ import { buildProjectsMcpServer, parseProjectsBearer, PROJECTS_MCP_PATH } from "
 import { ProjectsCloudClient, ProjectsCloudError } from "./projects/projectsCloudClient.js";
 import { EngineeringIntentCloudClient, EngineeringIntentCloudError } from "./pm/engineeringIntentCloudClient.js";
 import { createCloudflareAccessEngineeringIntentClient } from "./pm/cloudflareAccessEngineeringIntentClient.js";
-import { ENGINEERING_INTENT_TOOL_NAMES, registerEngineeringIntentTools, type EngineeringIntentMcpContext } from "./pm/engineeringIntentMcp.js";
+import { ENGINEERING_INTENT_TOOL_NAMES, PLUGIN_PM_DRAFT_CREATE_OPERATION, PLUGIN_PM_DRAFT_CREATE_TOOL_NAME, registerEngineeringIntentTools, registerPluginPmDraftCreateTool, type EngineeringIntentMcpContext, type PluginPmDraftCreateContext } from "./pm/engineeringIntentMcp.js";
 import { mountEngineeringIntentRoutes } from "./pm/engineeringIntentHttp.js";
 import { resolveEngineeringIntentMcpOAuth, type EngineeringIntentMcpOAuthConfig } from "./pm/engineeringIntentOAuth.js";
 import { createLegacyProtocolAdapter } from "./protocolAdapter.js";
@@ -164,7 +165,10 @@ export function enforceFormalCapabilityPolicy(
     return;
   }
   if (!toolName) throw new PolicyError("CAPABILITY_OPERATION_UNMAPPED", "Formal managed MCP requests require a valid mapped operation.");
-  const requiredCapabilities = requiredCapabilitiesForOperation(`mcp.${toolName}`);
+  const operation = toolName === PLUGIN_PM_DRAFT_CREATE_TOOL_NAME
+    ? PLUGIN_PM_DRAFT_CREATE_OPERATION
+    : `mcp.${toolName}`;
+  const requiredCapabilities = requiredCapabilitiesForOperation(operation);
   if (!requiredCapabilities) {
     throw new PolicyError("CAPABILITY_OPERATION_UNMAPPED", `Formal managed MCP operation is not mapped: ${toolName}.`);
   }
@@ -199,6 +203,22 @@ export function enforceFormalCapabilityPolicy(
       `Formal managed MCP request denied by authoritative capability policy (${denied.reason}).`,
     );
   }
+}
+
+function requestCapabilityAllows(context: RequestPolicyContext, operation: string): boolean {
+  const requiredCapabilities = requiredCapabilitiesForOperation(operation);
+  const policy = context.capabilityPolicyV2;
+  const authority = context.authority;
+  if (!requiredCapabilities || !policy || !authority) return false;
+  const requestIdentity = {
+    workspaceId: authority.workspaceId,
+    sessionId: authority.sessionId,
+    deviceId: authority.deviceId,
+    repositoryId: authority.repositoryId,
+    goalRef: authority.activeGoalRef,
+    authorityRevision: authority.authorityRevision,
+  };
+  return requiredCapabilities.every(capabilityId => evaluateCapabilityPolicyV2(policy, { capabilityId, ...requestIdentity }).allowed);
 }
 
 /**
@@ -359,8 +379,9 @@ async function renderReadonlyConsole(
   ];
   const boundaryItems = [
     "Localhost-only surface",
-    "Readonly mode only",
-    "No execution authority",
+    "Filesystem and context tools remain readonly",
+    "The optional Cloud PM tool creates INTENT_DRAFT only",
+    "No Writer or execution authority",
     "No approval authority",
     "No root management controls",
   ];
@@ -392,6 +413,8 @@ async function renderReadonlyConsole(
     ["Descriptor digest", status.tool_surface.descriptor_fingerprint.digest],
     ["Tool count", String(status.tool_surface.descriptor_fingerprint.tool_count)],
     ["Readonly annotations", "read-only / non-destructive / idempotent / closed-world"],
+    ["Cloud PM draft tool", status.tool_surface.pm_write_surface.configured ? PLUGIN_PM_DRAFT_CREATE_TOOL_NAME : "not configured"],
+    ["PM draft grants execution", String(status.tool_surface.pm_write_surface.grants_execution)],
     ["Project targets", status.runtime_diagnosis.project_targets_state],
   ];
   const modePillMarkup = modePills
@@ -585,7 +608,13 @@ function runtimeObservationForContext(policyContext: RequestPolicyContext): {
   };
 }
 
-function buildMcpServer(policyContext: RequestPolicyContext, controlPlaneClient?: ControlPlaneClient, traceContext?: McpTraceContext, localPm?: EngineeringIntentMcpContext): McpServer {
+function buildMcpServer(
+  policyContext: RequestPolicyContext,
+  controlPlaneClient?: ControlPlaneClient,
+  traceContext?: McpTraceContext,
+  localPm?: EngineeringIntentMcpContext,
+  pmDraftCreate?: PluginPmDraftCreateContext,
+): McpServer {
   const server = new McpServer(
     {
       name: SERVER_NAME,
@@ -595,6 +624,7 @@ function buildMcpServer(policyContext: RequestPolicyContext, controlPlaneClient?
       capabilities: {
         logging: {},
       },
+      maxToolInputElements: MCP_MAX_TOOL_INPUT_ELEMENTS,
     },
   );
 
@@ -616,11 +646,18 @@ function buildMcpServer(policyContext: RequestPolicyContext, controlPlaneClient?
   registerPmInteractiveSurface(server);
   applyReadonlyToolContract(server);
   if (localPm) registerEngineeringIntentTools(server, localPm);
+  if (pmDraftCreate && !localPm) registerPluginPmDraftCreateTool(server, pmDraftCreate);
 
   return server;
 }
 
-function buildModernMcpServer(policyContext: RequestPolicyContext, controlPlaneClient?: ControlPlaneClient, traceContext?: McpTraceContext, localPm?: EngineeringIntentMcpContext): ModernMcpServer {
+function buildModernMcpServer(
+  policyContext: RequestPolicyContext,
+  controlPlaneClient?: ControlPlaneClient,
+  traceContext?: McpTraceContext,
+  localPm?: EngineeringIntentMcpContext,
+  pmDraftCreate?: PluginPmDraftCreateContext,
+): ModernMcpServer {
   const server = new ModernMcpServer(
     {
       name: SERVER_NAME,
@@ -630,6 +667,7 @@ function buildModernMcpServer(policyContext: RequestPolicyContext, controlPlaneC
       capabilities: {
         logging: {},
       },
+      maxToolInputElements: MCP_MAX_TOOL_INPUT_ELEMENTS,
     },
   );
 
@@ -692,6 +730,7 @@ function buildModernMcpServer(policyContext: RequestPolicyContext, controlPlaneC
     tool.execution = { taskSupport: "forbidden" };
   }
   if (localPm) registerEngineeringIntentTools(compatibleServer, localPm);
+  if (pmDraftCreate && !localPm) registerPluginPmDraftCreateTool(compatibleServer, pmDraftCreate);
 
   return server;
 }
@@ -749,9 +788,6 @@ export function createReadonlyApp(
   dependencies: ReadonlyAppDependencies = {},
 ) {
   const { config } = policyContext;
-  // Build one disconnected registry solely for status/console readback. It
-  // never receives a request or creates a transport/authority surface.
-  const statusToolSurface = buildToolSurfaceStatusReadback(buildMcpServer(policyContext));
   const controlPlaneClient = dependencies.controlPlaneClient ?? (
     config.controlPlaneUrl
       ? new HttpControlPlaneClient(config.controlPlaneUrl, config.controlPlaneTimeoutMs)
@@ -767,6 +803,11 @@ export function createReadonlyApp(
       ? new EngineeringIntentCloudClient({ baseUrl: config.controlPlaneUrl, timeoutMs: config.controlPlaneTimeoutMs })
       : undefined
   );
+  // Build one disconnected readonly registry solely for status/console readback.
+  // PM draft creation is a separate write surface and is excluded from the frozen readonly fingerprint.
+  const statusToolSurface = buildToolSurfaceStatusReadback(buildMcpServer(policyContext), {
+    includePluginPmDraftCreate: Boolean(config.pluginMcpOAuth && engineeringIntentCloudClient),
+  });
   const engineeringIntentMcpOAuth = dependencies.engineeringIntentMcpOAuth ?? resolveEngineeringIntentMcpOAuth(config);
   const modernRuntimeEnabled = dependencies.modernRuntimeEnabled ?? isModernRuntimeEnabled();
   // The independent Projects/PM routes do not share the formal /mcp
@@ -794,7 +835,7 @@ export function createReadonlyApp(
   );
   const localhostHosts = ["127.0.0.1", "localhost", "[::1]"];
   const allowedHosts = [...new Set([...localhostHosts, ...config.allowedHosts])];
-  const app = createMcpExpressApp({ host: config.host, allowedHosts });
+  const app = createMcpExpressApp({ host: config.host, allowedHosts, jsonLimit: MCP_EXPRESS_JSON_LIMIT });
   const traceChannel = dependencies.traceChannel ?? createMcpTraceChannel();
 
   // mcp-local is intentionally a separate security lane from the managed
@@ -942,7 +983,10 @@ export function createReadonlyApp(
     try {
       const bearer = parseProjectsBearer(req.headers.authorization);
       const server = buildProjectsMcpServer({ cloudClient: projectsCloudClient, bearer, authorizeOperation: authorizeIndependentOperation });
-      const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+      const transport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: undefined,
+        maxRequestBodySize: MCP_MAX_REQUEST_BODY_BYTES,
+      });
       res.on("close", () => { void transport.close(); void server.close(); });
       await server.connect(transport);
       await transport.handleRequest(req, res, req.body);
@@ -975,6 +1019,7 @@ export function createReadonlyApp(
   app.post(config.mcpPath, async (req: Request, res: Response) => {
     let requestPolicyContext = policyContext;
     const localPm = res.locals.localWorkspacePm as EngineeringIntentMcpContext | undefined;
+    let requestPmDraftCreateContext: PluginPmDraftCreateContext | undefined;
     const requestId = randomUUID();
     const toolCallTrace = extractToolCallTraceContext(req.body);
     const pmBootstrapRequest = extractPmBootstrapRequest(req.body);
@@ -1076,8 +1121,9 @@ export function createReadonlyApp(
         if (!controlPlaneClient) {
           throw new ControlledAuthorityError("CONTROL_PLANE_UNAVAILABLE", "Control authority is unavailable.", 503);
         }
-        if (pmBootstrapRequest) {
-          throw new ControlledAuthorityError("PM_BOOTSTRAP_UNAVAILABLE", "Plugin human-bearer mode does not grant PM bootstrap authority.", 503);
+        const getPmBootstrap = controlPlaneClient.getPmBootstrap;
+        if (pmBootstrapRequest && typeof getPmBootstrap !== "function") {
+          throw new ControlledAuthorityError("PM_BOOTSTRAP_UNAVAILABLE", "Cloud PM bootstrap readback is unavailable.", 503);
         }
         if (!config.endpointIdentity) {
           throw new ControlledAuthorityError("CONTROL_PLANE_UNAVAILABLE", "Control authority is unavailable.", 503);
@@ -1101,11 +1147,50 @@ export function createReadonlyApp(
         );
         const authority = await controlPlaneClient.introspectCapability(exchange.capabilityToken, traceContext);
         try {
-          const policyConfig = exchange.capabilityPolicyV2
+          // Managed requests must use the policy returned by this Cloud
+          // exchange. Never let a process-wide snapshot authorize a newer
+          // request when Cloud omits the request-scoped policy.
+          const policyConfig = config.port === MANAGED_RUNTIME_PORT
             ? { ...config, capabilityPolicyV2: exchange.capabilityPolicyV2 }
             : config;
           requestPolicyContext = await createControlledPolicyContext(policyConfig, authority, policyContext.searchEngine);
           requestPolicyContext = { ...requestPolicyContext, capabilityToken: exchange.capabilityToken };
+          if (engineeringIntentCloudClient && requestCapabilityAllows(requestPolicyContext, PLUGIN_PM_DRAFT_CREATE_OPERATION)) {
+            requestPmDraftCreateContext = {
+              cloudClient: engineeringIntentCloudClient,
+              bearer,
+              authorizeDraftCreate: ({ repositoryAlias: requestedAlias, workspaceId: requestedWorkspaceId }) => {
+                const currentAuthority = requestPolicyContext.authority;
+                return Boolean(
+                  currentAuthority &&
+                  currentAuthority.workspaceId === requestedWorkspaceId &&
+                  currentAuthority.canonicalAlias.toLowerCase() === requestedAlias.trim().toLowerCase() &&
+                  requestCapabilityAllows(requestPolicyContext, PLUGIN_PM_DRAFT_CREATE_OPERATION)
+                );
+              },
+            };
+          }
+          if (pmBootstrapRequest) {
+            if (authority.workspaceId !== pmBootstrapRequest.workspaceId) {
+              throw new ControlledAuthorityError("CAPABILITY_STALE", "PM bootstrap workspace does not match the exchanged capability.", 401);
+            }
+            // Authorize the existing readonly MCP operation before asking Cloud
+            // for PM data. Cloud independently checks that this capability is
+            // live, workspace-scoped, and carries readonly_filesystem scope.
+            enforceFormalCapabilityPolicy(req.body, requestPolicyContext, toolCallTrace.toolName);
+            const bootstrap = await getPmBootstrap!.call(
+              controlPlaneClient,
+              exchange.capabilityToken,
+              pmBootstrapRequest.intentId,
+              pmBootstrapRequest.workspaceId,
+              traceContext,
+            );
+            if (bootstrap.intent.id !== pmBootstrapRequest.intentId) {
+              throw new ControlledAuthorityError("PM_BOOTSTRAP_RESPONSE_INVALID", "Cloud PM bootstrap returned a different Intent.", 503);
+            }
+            requestPolicyContext = { ...requestPolicyContext, authoritativePmBootstrap: bootstrap };
+            traceChannel.write({ request_id: requestId, stage: "pm.bootstrap.readback", pm_bootstrap_available: true, authority_fields_complete: true });
+          }
           requestPolicyContext = await attachAuthoritativeGoalReadback(
             requestPolicyContext,
             controlPlaneClient,
@@ -1321,14 +1406,14 @@ export function createReadonlyApp(
 
         const modernHandler = createModernProtocolHandler(
           requestPolicyContext,
-          context => buildModernMcpServer(context, controlPlaneClient, traceContext, localPm),
+          context => buildModernMcpServer(context, controlPlaneClient, traceContext, localPm, requestPmDraftCreateContext),
         );
         await modernHandler.handle(req, res, req.body);
         return;
       }
 
       enforceFormalCapabilityPolicy(req.body, requestPolicyContext, toolCallTrace.toolName);
-      const server = buildMcpServer(requestPolicyContext, controlPlaneClient, traceContext, localPm);
+      const server = buildMcpServer(requestPolicyContext, controlPlaneClient, traceContext, localPm, requestPmDraftCreateContext);
       const protocolAdapter = createLegacyProtocolAdapter();
       const protocolHeader = req.headers["mcp-protocol-version"];
       const protocolVersion = Array.isArray(protocolHeader) ? protocolHeader[0] : protocolHeader;

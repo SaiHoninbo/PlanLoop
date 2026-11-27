@@ -81,6 +81,12 @@ const UNAVAILABLE_TOOL_SURFACE: ToolSurfaceStatusReadback = {
   },
   readonly_annotations: READONLY_TOOL_ANNOTATIONS,
   tools: [],
+  pm_write_surface: {
+    configured: false,
+    authorization: "request_bound_CLOUD_SYNC_capability_and_native_human_workspace_membership",
+    grants_execution: false,
+    tools: [],
+  },
 };
 
 export function buildStatusPayload(context: PolicyContext, toolSurface: ToolSurfaceStatusReadback = UNAVAILABLE_TOOL_SURFACE): StatusPayload {

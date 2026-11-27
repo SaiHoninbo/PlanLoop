@@ -192,6 +192,7 @@ struct GoalGitCustodyPushMaterialAuthorizationV1Tests {
         planDigest: String? = nil,
     ) -> MaterialAuthorizationReadback {
         MaterialAuthorizationReadback(
+            contractVersion: 1,
             approvalRef: "approval-push-1",
             goalId: goalId,
             operation: operation,
@@ -202,6 +203,7 @@ struct GoalGitCustodyPushMaterialAuthorizationV1Tests {
             approvedAt: timestamp(now),
             expiresAt: expiresAt ?? timestamp(now.addingTimeInterval(600)),
             status: status,
+            replayPolicy: .singleUse,
         )
     }
 

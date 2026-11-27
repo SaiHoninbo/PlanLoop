@@ -17,6 +17,7 @@ enum OwnerCapabilityProtocolV1 {
         "material.authorization.context.read",
         "material.authorization.read",
         "material.authorization.consume",
+        "material.authorization.request",
     ]
 
     enum RejectionCode: String, CaseIterable {
@@ -163,12 +164,14 @@ enum OwnerCapabilityProtocolV1 {
         case contextRead(RequestEnvelope)
         case read(RequestEnvelope, MaterialAuthorizationGrant)
         case consume(RequestEnvelope, MaterialAuthorizationGrant, consumptionRef: String, consumedBy: String, consumedAt: String)
+        case request(RequestEnvelope, MaterialOperationProposal)
     }
 
     enum Response: Equatable {
         case contextRead(requestId: String, MaterialAuthorizationContext)
         case read(requestId: String, MaterialAuthorizationGrant)
         case consume(requestId: String, MaterialAuthorizationGrant)
+        case request(requestId: String, PendingMaterialOperationEvent)
         case rejected(requestId: String, operation: String, code: RejectionCode)
     }
 
@@ -190,6 +193,7 @@ enum OwnerCapabilityProtocolV1 {
             case result
             case context
             case grant
+            case event
             case errorCode
         }
 
@@ -215,6 +219,11 @@ enum OwnerCapabilityProtocolV1 {
                 try container.encode("material.authorization.consume", forKey: .operation)
                 try container.encode("OK", forKey: .result)
                 try container.encode(grant, forKey: .grant)
+            case let .request(requestId, event):
+                try container.encode(requestId, forKey: .requestId)
+                try container.encode("material.authorization.request", forKey: .operation)
+                try container.encode("OK", forKey: .result)
+                try container.encode(event, forKey: .event)
             case let .rejected(requestId, operation, code):
                 try container.encode(requestId, forKey: .requestId)
                 try container.encode(operation, forKey: .operation)
@@ -263,6 +272,7 @@ enum OwnerCapabilityProtocolV1 {
         if operation == "material.authorization.consume" {
             expectedKeys.formUnion(["grant", "consumptionRef", "consumedBy", "consumedAt"])
         }
+        if operation == "material.authorization.request" { expectedKeys.insert("materialOperation") }
         try exactKeys(object, expected: expectedKeys)
         let envelope = try parseEnvelope(object)
         guard try timestamp(envelope.requestExpiresAt).date > now else { throw rejected(.requestExpired) }
@@ -281,6 +291,8 @@ enum OwnerCapabilityProtocolV1 {
                 consumedBy: try identifier(required("consumedBy", from: object)),
                 consumedAt: try timestamp(required("consumedAt", from: object)).value
             )
+        case "material.authorization.request":
+            return .request(envelope, try parseProposal(required("materialOperation", from: object)))
         default:
             throw rejected(.unsupportedOperation)
         }
@@ -313,6 +325,9 @@ enum OwnerCapabilityProtocolV1 {
         case "material.authorization.consume":
             try exactKeys(object, expected: ["protocolVersion", "requestId", "operation", "result", "grant"])
             return .consume(requestId: requestId, try parseGrant(required("grant", from: object)))
+        case "material.authorization.request":
+            try exactKeys(object, expected: ["protocolVersion", "requestId", "operation", "result", "event"])
+            return .request(requestId: requestId, try parseEvent(required("event", from: object)))
         default:
             throw rejected(.unsupportedOperation)
         }
@@ -379,6 +394,41 @@ enum OwnerCapabilityProtocolV1 {
             consumedBy: consumedBy,
             consumptionRef: consumptionRef
         )
+    }
+
+    private static func parseProposal(_ value: Any) throws -> MaterialOperationProposal {
+        guard let object = value as? [String: Any] else { throw rejected(.invalidRequest) }
+        try exactKeys(object, expected: ["operation", "targetDescription", "scopeDescription", "planDescription"])
+        guard let operation = MaterialApprovalOperation(rawValue: try string(required("operation", from: object))) else {
+            throw rejected(.invalidRequest)
+        }
+        let target = try string(required("targetDescription", from: object))
+        let scope = try string(required("scopeDescription", from: object))
+        let plan = try string(required("planDescription", from: object))
+        guard [target, scope, plan].allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.count <= 2_048 }) else {
+            throw rejected(.invalidRequest)
+        }
+        return MaterialOperationProposal(
+            operation: operation,
+            targetDescription: target,
+            scopeDescription: scope,
+            planDescription: plan,
+        )
+    }
+
+    private static func parseEvent(_ value: Any) throws -> PendingMaterialOperationEvent {
+        guard let object = value as? [String: Any] else { throw rejected(.invalidRequest) }
+        try exactKeys(object, expected: [
+            "eventId", "organizationId", "workspaceId", "sessionId", "deviceId", "repositoryId", "goalId",
+            "operation", "scopeDigest", "targetDigest", "planDigest", "authorityRevision",
+            "targetDescription", "scopeDescription", "planDescription", "createdAt", "expiresAt", "source",
+        ])
+        do {
+            let data = try JSONSerialization.data(withJSONObject: object)
+            return try JSONDecoder().decode(PendingMaterialOperationEvent.self, from: data)
+        } catch {
+            throw rejected(.invalidRequest)
+        }
     }
 
     private static func parseContext(_ value: Any) throws -> MaterialAuthorizationContext {

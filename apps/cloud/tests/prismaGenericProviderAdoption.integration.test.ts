@@ -8,6 +8,7 @@ import {
   type ProviderGoalBindingAttestationRequest,
 } from "@planloop/shared-contracts";
 import { admitGenesis, canonicalGenesisDeviceProofBytes, type GenesisAdmissionRequest } from "../src/genesisService.js";
+import { recordDeviceRepositoryLocationRevision } from "../src/deviceRepositoryLocationRevisionPersistence.js";
 import { adoptGenericProviderGoal } from "../src/lifecycleResolverService.js";
 import { createPrismaFixture } from "./helpers/prismaFixtures.js";
 
@@ -92,7 +93,7 @@ describe.skipIf(!databaseUrl)("Prisma generic provider adoption successor bindin
         repositoryId,
       },
     });
-    await prisma.deviceRepositoryLocation.create({
+    const location = await prisma.deviceRepositoryLocation.create({
       data: {
         id: locationId,
         organizationId: fixture.organizationId,
@@ -104,6 +105,7 @@ describe.skipIf(!databaseUrl)("Prisma generic provider adoption successor bindin
         observedAt: locationObservedAt,
       },
     });
+    await recordDeviceRepositoryLocationRevision(prisma, location);
     await prisma.controlSession.create({
       data: {
         id: sessionId,

@@ -98,4 +98,11 @@ test("status readback derives a bounded descriptor and human metadata fingerprin
     idempotentHint: true,
     openWorldHint: false,
   });
+  assert.equal(readback.pm_write_surface.configured, false);
+  const withPmDraft = buildToolSurfaceStatusReadback(server, { includePluginPmDraftCreate: true });
+  assert.equal(withPmDraft.descriptor_fingerprint.tool_count, 20, "supplemental PM writes do not alter the frozen readonly fingerprint");
+  assert.equal(withPmDraft.pm_write_surface.configured, true);
+  assert.equal(withPmDraft.pm_write_surface.grants_execution, false);
+  assert.deepEqual(withPmDraft.pm_write_surface.tools.map(tool => tool.name), ["planloop_engineering_intent_create"]);
+  assert.equal(withPmDraft.pm_write_surface.tools[0]?.annotations.readOnlyHint, false);
 });

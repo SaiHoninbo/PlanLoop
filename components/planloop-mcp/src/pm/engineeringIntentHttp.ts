@@ -2,6 +2,7 @@ import { toNodeHandler } from "@modelcontextprotocol/node";
 import { createMcpHandler } from "@modelcontextprotocol/server";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { Express, Request, Response } from "express";
+import { MCP_MAX_REQUEST_BODY_BYTES } from "../mcpRequestLimits.js";
 import { isModernProtocolRequest, validateProtocolVersionHeader, writeProtocolVersionHeaderError } from "../modernProtocolAdapter.js";
 import { EngineeringIntentCloudError, type EngineeringIntentWorkspaceContext } from "./engineeringIntentCloudClient.js";
 import {
@@ -111,9 +112,9 @@ export function mountEngineeringIntentRoutes(
         }
         if (await isModernProtocolRequest(req, req.body)) {
           const handler = createMcpHandler(() => buildModernEngineeringIntentMcpServer(context), {
-            legacy: "reject", responseMode: "json",
+            legacy: "reject", responseMode: "json", maxRequestBodySize: MCP_MAX_REQUEST_BODY_BYTES,
           });
-          const handle = toNodeHandler(handler);
+          const handle = toNodeHandler(handler, { maxRequestBodySize: MCP_MAX_REQUEST_BODY_BYTES });
           try {
             await handleEngineeringIntentToolsListRequest(req, res, oauth?.oauthScopes, () => handle(req, res, req.body));
           } finally {
@@ -124,7 +125,10 @@ export function mountEngineeringIntentRoutes(
       }
 
       const server = buildEngineeringIntentMcpServer(context);
-      const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+      const transport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: undefined,
+        maxRequestBodySize: MCP_MAX_REQUEST_BODY_BYTES,
+      });
       res.on("close", () => { void transport.close(); void server.close(); });
       await server.connect(transport);
       await handleEngineeringIntentToolsListRequest(req, res, oauth?.oauthScopes, async () => await transport.handleRequest(req, res, req.body));

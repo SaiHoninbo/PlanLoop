@@ -155,6 +155,37 @@ describe("Goal lifecycle HTTP boundary", () => {
     await server.close();
   });
 
+  it("marks human GoalRepoBinding readback as non-cacheable", async () => {
+    const server = app();
+    const response = await server.inject({ method: "GET", url: `/v1/goal-repo-bindings/current/${sessionId}` });
+    expect(response.statusCode).toBe(503);
+    expect(response.headers["cache-control"]).toBe("no-store");
+    await server.close();
+  });
+
+  it("accepts only a UUID predecessorBindingId at the explicit GoalRepoBinding request boundary", async () => {
+    const server = app(true);
+    const body = {
+      workspaceId,
+      sessionId,
+      goalId,
+      goalVersionId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      expectedAuthorityRevision: 5,
+      repositoryId,
+      canonicalRemoteIdentity: "https://github.com/SaiHoninbo/PlanLoop.git",
+      branch: "main",
+      inheritedHead: "89bdfe05ce105a5711c707ab605d84777018feb1",
+      inheritedStatusDigest: "e3b0c44298fc1c149baf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      predecessorBindingId: bindingId,
+    };
+    const valid = await server.inject({ method: "POST", url: "/v1/goal-repo-bindings", payload: body });
+    expect(valid.statusCode).toBe(401);
+    const invalid = await server.inject({ method: "POST", url: "/v1/goal-repo-bindings", payload: { ...body, predecessorBindingId: "not-a-uuid" } });
+    expect(invalid.statusCode).toBe(400);
+    expect(invalid.json()).toEqual({ error: "INVALID_REQUEST" });
+    await server.close();
+  });
+
   it("rejects a capability scoped to a different session before reading authority", async () => {
     const server = buildCloudApp({ providerStore: new InMemoryProviderCandidateStore([]), deviceStore: new InMemoryDeviceStore(), controlPlaneStore: { introspectCapability: async () => ({ sessionId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", workspaceId, deviceId, repositoryId, activeGoalRef: providerGoalId, authorityRevision: 1, scope: ["readonly_filesystem"], expiresAt: "2099-07-19T00:05:00.000Z" }) } as any, goalBindingPrisma: {} as any, resolveMembership: async () => ({ membershipActive: true, role: "workspace_admin", userId: actorUserId }) });
     const response = await server.inject({ method: "GET", url: `/v1/control-capabilities/goal-repo-bindings/current/${sessionId}`, headers: { authorization: "Bearer capability-token-1234567890" } });

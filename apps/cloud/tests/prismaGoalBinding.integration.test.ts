@@ -30,8 +30,118 @@ async function bindCase(state: Awaited<ReturnType<typeof setup>>) {
   return bindGoalRepository(prisma!, state.fixture.userId, { workspaceId: state.fixture.workspaceId, sessionId: state.sessionId, goalId: state.goalId, goalVersionId: state.goalVersionId, expectedAuthorityRevision: 1, repositoryId: state.repositoryId, canonicalRemoteIdentity: "https://example.com/v4-r2", branch: "main", inheritedHead: digest("head"), inheritedStatusDigest: digest("status") });
 }
 
+async function recordMovedDeviceLocation(state: Awaited<ReturnType<typeof setup>>, samePath = false) {
+  const firstObservedAt = new Date("2026-11-25T00:00:00.000Z");
+  const location = await prisma!.deviceRepositoryLocation.create({ data: {
+    id: randomUUID(), organizationId: state.fixture.organizationId, workspaceId: state.fixture.workspaceId,
+    membershipId: state.fixture.membershipId, deviceId: state.deviceId, repositoryId: state.repositoryId,
+    canonicalRepoPathHash: "a".repeat(64), locationRevision: 1, observedAt: firstObservedAt,
+  } });
+  const nextPathHash = samePath ? "a".repeat(64) : "b".repeat(64);
+  const secondObservedAt = new Date("2026-11-26T00:00:00.000Z");
+  await prisma!.deviceRepositoryLocation.update({ where: { deviceId_repositoryId: { deviceId: state.deviceId, repositoryId: state.repositoryId } }, data: {
+    canonicalRepoPathHash: nextPathHash, locationRevision: 2, observedAt: secondObservedAt,
+  } });
+  return location;
+}
+
 describe.skipIf(!databaseUrl)("V4 Goal binding authority revalidation", () => {
   afterAll(async () => { await prisma?.$disconnect(); prisma = null; });
+
+  it("repairs only the same current Goal/Version/Repo after a recorded device path move", async () => {
+    const state = await setup();
+    try {
+      const predecessor = await bindCase(state);
+      await recordMovedDeviceLocation(state);
+      await prisma!.controlSession.update({ where: { id: state.sessionId }, data: { authorityRevision: 3 } });
+
+      const successor = await bindGoalRepository(prisma!, state.fixture.userId, {
+        workspaceId: state.fixture.workspaceId,
+        sessionId: state.sessionId,
+        goalId: state.goalId,
+        goalVersionId: state.goalVersionId,
+        expectedAuthorityRevision: 3,
+        repositoryId: state.repositoryId,
+        canonicalRemoteIdentity: "https://example.com/v4-r2",
+        branch: "main",
+        inheritedHead: predecessor.inheritedHead,
+        inheritedStatusDigest: predecessor.inheritedStatusDigest,
+      }, predecessor.bindingId);
+
+      expect(successor.bindingId).not.toBe(predecessor.bindingId);
+      expect(successor).toMatchObject({
+        sessionId: state.sessionId,
+        goalId: state.goalId,
+        goalVersionId: state.goalVersionId,
+        repositoryId: state.repositoryId,
+        inheritedHead: predecessor.inheritedHead,
+        inheritedStatusDigest: predecessor.inheritedStatusDigest,
+        authorityRevision: 4,
+      });
+      await expect(prisma!.controlSession.findUnique({ where: { id: state.sessionId } })).resolves.toMatchObject({
+        currentGoalRepoBindingId: successor.bindingId,
+        currentGoalRepoBindingOrganizationId: state.fixture.organizationId,
+        currentGoalRepoBindingWorkspaceId: state.fixture.workspaceId,
+        authorityRevision: 4,
+      });
+      await expect(prisma!.auditEvent.findFirst({ where: { resourceId: successor.bindingId, action: "GOAL_REPO_BINDING_SUCCESSOR_CREATED" } }))
+        .resolves.toMatchObject({ action: "GOAL_REPO_BINDING_SUCCESSOR_CREATED" });
+    } finally { await cleanupPrismaFixture(prisma!, state.fixture); }
+  });
+
+  it("rejects a successor when the recorded location did not actually change", async () => {
+    const state = await setup();
+    try {
+      const predecessor = await bindCase(state);
+      await recordMovedDeviceLocation(state, true);
+      await prisma!.controlSession.update({ where: { id: state.sessionId }, data: { authorityRevision: 3 } });
+
+      await expect(bindGoalRepository(prisma!, state.fixture.userId, {
+        workspaceId: state.fixture.workspaceId,
+        sessionId: state.sessionId,
+        goalId: state.goalId,
+        goalVersionId: state.goalVersionId,
+        expectedAuthorityRevision: 3,
+        repositoryId: state.repositoryId,
+        canonicalRemoteIdentity: "https://example.com/v4-r2",
+        branch: "main",
+        inheritedHead: predecessor.inheritedHead,
+        inheritedStatusDigest: predecessor.inheritedStatusDigest,
+      }, predecessor.bindingId)).rejects.toMatchObject({ code: "GOAL_REPO_BINDING_LOCATION_CHANGE_REQUIRED" });
+      await expect(prisma!.goalRepoBinding.count({ where: { sessionId: state.sessionId } })).resolves.toBe(1);
+      await expect(prisma!.controlSession.findUnique({ where: { id: state.sessionId } })).resolves.toMatchObject({
+        currentGoalRepoBindingId: predecessor.bindingId,
+        authorityRevision: 3,
+      });
+    } finally { await cleanupPrismaFixture(prisma!, state.fixture); }
+  });
+
+  it("rejects a stale predecessor identity without changing the current binding", async () => {
+    const state = await setup();
+    try {
+      const predecessor = await bindCase(state);
+      await recordMovedDeviceLocation(state);
+      await prisma!.controlSession.update({ where: { id: state.sessionId }, data: { authorityRevision: 3 } });
+
+      await expect(bindGoalRepository(prisma!, state.fixture.userId, {
+        workspaceId: state.fixture.workspaceId,
+        sessionId: state.sessionId,
+        goalId: state.goalId,
+        goalVersionId: state.goalVersionId,
+        expectedAuthorityRevision: 3,
+        repositoryId: state.repositoryId,
+        canonicalRemoteIdentity: "https://example.com/v4-r2",
+        branch: "main",
+        inheritedHead: "wrong-head",
+        inheritedStatusDigest: predecessor.inheritedStatusDigest,
+      }, predecessor.bindingId)).rejects.toMatchObject({ code: "GOAL_REPO_BINDING_PREDECESSOR_STALE" });
+      await expect(prisma!.goalRepoBinding.count({ where: { sessionId: state.sessionId } })).resolves.toBe(1);
+      await expect(prisma!.controlSession.findUnique({ where: { id: state.sessionId } })).resolves.toMatchObject({
+        currentGoalRepoBindingId: predecessor.bindingId,
+        authorityRevision: 3,
+      });
+    } finally { await cleanupPrismaFixture(prisma!, state.fixture); }
+  });
 
   it("rejects suspended membership without mutation", async () => {
     const state = await setup();

@@ -17,6 +17,7 @@ export const OWNER_CAPABILITY_MATERIAL_AUTHORIZATION_OPERATIONS = [
   "material.authorization.context.read",
   "material.authorization.read",
   "material.authorization.consume",
+  "material.authorization.request",
 ] as const;
 
 export type OwnerCapabilityMaterialAuthorizationOperation =
@@ -88,6 +89,30 @@ export interface MaterialAuthorizationGrant {
   readonly consumptionRef: string | null;
 }
 
+export interface MaterialOperationProposal {
+  readonly operation: Exclude<typeof MATERIAL_AUTHORIZATION_OPERATIONS[number], "WRITER_RECOVERY_STAGE_2">;
+  readonly targetDescription: string;
+  readonly scopeDescription: string;
+  readonly planDescription: string;
+}
+
+export interface PendingMaterialOperationEvent extends MaterialOperationProposal {
+  readonly eventId: string;
+  readonly organizationId: string;
+  readonly workspaceId: string;
+  readonly sessionId: string;
+  readonly deviceId: string;
+  readonly repositoryId: string;
+  readonly goalId: string;
+  readonly scopeDigest: string;
+  readonly targetDigest: string;
+  readonly planDigest: string;
+  readonly authorityRevision: number;
+  readonly createdAt: string;
+  readonly expiresAt: string;
+  readonly source: "CLOUD_AUTHORITATIVE";
+}
+
 export interface OwnerCapabilityRequestEnvelope {
   readonly protocolVersion: 1;
   /** Correlates one IPC exchange; it is not the Cloud consume idempotency key. */
@@ -121,6 +146,10 @@ export type OwnerCapabilityRequest =
       readonly consumedBy: string;
       /** Companion-side consume intent time, not Cloud ledger consumedAt. */
       readonly consumedAt: string;
+    })
+  | (OwnerCapabilityRequestEnvelope & {
+      readonly operation: "material.authorization.request";
+      readonly materialOperation: MaterialOperationProposal;
     });
 
 export interface OwnerCapabilityMaterialAuthorizationContext {
@@ -158,6 +187,11 @@ export type OwnerCapabilitySuccessResponse =
       readonly result: "OK";
       /** Contains Cloud ledger state, including its authoritative consumedAt. */
       readonly grant: MaterialAuthorizationGrant;
+    })
+  | (OwnerCapabilityResponseEnvelope & {
+      readonly operation: "material.authorization.request";
+      readonly result: "OK";
+      readonly event: PendingMaterialOperationEvent;
     });
 
 export type OwnerCapabilityRejectedResponse = {
@@ -192,6 +226,13 @@ const GRANT_KEYS = [
   "authorityRevision", "approvedAt", "expiresAt", "status", "replayPolicy", "replayCount",
   "lastReplayedAt", "consumedAt", "consumedBy", "consumptionRef",
 ] as const;
+const MATERIAL_PROPOSAL_KEYS = ["operation", "targetDescription", "scopeDescription", "planDescription"] as const;
+const MATERIAL_EVENT_KEYS = [
+  "eventId", "organizationId", "workspaceId", "sessionId", "deviceId", "repositoryId", "goalId", "operation",
+  "scopeDigest", "targetDigest", "planDigest", "authorityRevision", "targetDescription", "scopeDescription",
+  "planDescription", "createdAt", "expiresAt", "source",
+] as const;
+const MATERIAL_REQUEST_OPERATIONS = MATERIAL_AUTHORIZATION_OPERATIONS;
 const CONTEXT_KEYS = [
   "authenticated", "organizationId", "workspaceId", "sessionId", "deviceId", "repositoryId", "goalId",
   "authorityRevision", "contextExpiresAt", "capabilityReference",
@@ -284,6 +325,55 @@ function parseGrant(value: unknown): MaterialAuthorizationGrant {
   };
 }
 
+function materialDescription(value: unknown): string {
+  if (typeof value !== "string" || value.trim().length === 0 || value.length > 2_048
+      || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(value)) fail("INVALID_REQUEST");
+  return value.trim();
+}
+
+function parseMaterialOperationProposal(value: unknown): MaterialOperationProposal {
+  if (!isRecord(value)) fail("INVALID_REQUEST");
+  exactKeys(value, MATERIAL_PROPOSAL_KEYS);
+  return {
+    operation: oneOf(required(value, "operation"), MATERIAL_REQUEST_OPERATIONS),
+    targetDescription: materialDescription(required(value, "targetDescription")),
+    scopeDescription: materialDescription(required(value, "scopeDescription")),
+    planDescription: materialDescription(required(value, "planDescription")),
+  };
+}
+
+function parsePendingMaterialOperationEvent(value: unknown): PendingMaterialOperationEvent {
+  if (!isRecord(value)) fail("INVALID_REQUEST");
+  exactKeys(value, MATERIAL_EVENT_KEYS);
+  const source = required(value, "source");
+  if (source !== "CLOUD_AUTHORITATIVE") fail("INVALID_REQUEST");
+  const createdAt = timestamp(required(value, "createdAt"));
+  const expiresAt = timestamp(required(value, "expiresAt"));
+  if (Date.parse(expiresAt) <= Date.parse(createdAt) || Date.parse(expiresAt) - Date.parse(createdAt) > 5 * 60_000) {
+    fail("INVALID_REQUEST");
+  }
+  return {
+    eventId: identifier(required(value, "eventId")),
+    organizationId: identifier(required(value, "organizationId")),
+    workspaceId: identifier(required(value, "workspaceId")),
+    sessionId: identifier(required(value, "sessionId")),
+    deviceId: identifier(required(value, "deviceId")),
+    repositoryId: identifier(required(value, "repositoryId")),
+    goalId: identifier(required(value, "goalId")),
+    operation: oneOf(required(value, "operation"), MATERIAL_REQUEST_OPERATIONS),
+    scopeDigest: digest(required(value, "scopeDigest"), false) as string,
+    targetDigest: digest(required(value, "targetDigest"), false) as string,
+    planDigest: digest(required(value, "planDigest"), false) as string,
+    authorityRevision: integer(required(value, "authorityRevision"), 1),
+    targetDescription: materialDescription(required(value, "targetDescription")),
+    scopeDescription: materialDescription(required(value, "scopeDescription")),
+    planDescription: materialDescription(required(value, "planDescription")),
+    createdAt,
+    expiresAt,
+    source,
+  };
+}
+
 function parseContext(value: unknown): OwnerCapabilityMaterialAuthorizationContext {
   if (!isRecord(value)) fail("INVALID_REQUEST");
   exactKeys(value, CONTEXT_KEYS);
@@ -339,13 +429,18 @@ export function parseOwnerCapabilityRequest(value: unknown, now: Date): OwnerCap
       ? REQUEST_ENVELOPE_KEYS
       : operation === "material.authorization.read"
         ? [...REQUEST_ENVELOPE_KEYS, "grant"]
-        : [...REQUEST_ENVELOPE_KEYS, "grant", "consumptionRef", "consumedBy", "consumedAt"]
+        : operation === "material.authorization.consume"
+          ? [...REQUEST_ENVELOPE_KEYS, "grant", "consumptionRef", "consumedBy", "consumedAt"]
+          : [...REQUEST_ENVELOPE_KEYS, "materialOperation"]
     : REQUEST_ENVELOPE_KEYS;
   exactKeys(value, expectedKeys);
   const envelope = parseRequestEnvelope(value);
   if (Date.parse(envelope.requestExpiresAt) <= now.getTime()) fail("REQUEST_EXPIRED");
   if (!knownOperation) fail("UNSUPPORTED_OPERATION");
   if (operation === "material.authorization.context.read") return { ...envelope, operation };
+  if (operation === "material.authorization.request") {
+    return { ...envelope, operation, materialOperation: parseMaterialOperationProposal(required(value, "materialOperation")) };
+  }
   const grant = parseGrant(required(value, "grant"));
   if (operation === "material.authorization.read") return { ...envelope, operation, grant };
   const consumedAt = timestamp(required(value, "consumedAt"));
@@ -387,6 +482,16 @@ export function parseOwnerCapabilityResponse(value: unknown): OwnerCapabilityRes
       operation,
       result,
       context: parseContext(required(value, "context")),
+    };
+  }
+  if (operation === "material.authorization.request") {
+    exactKeys(value, ["protocolVersion", "requestId", "operation", "result", "event"]);
+    return {
+      protocolVersion: OWNER_CAPABILITY_PROTOCOL_VERSION,
+      requestId,
+      operation,
+      result: "OK",
+      event: parsePendingMaterialOperationEvent(required(value, "event")),
     };
   }
   exactKeys(value, ["protocolVersion", "requestId", "operation", "result", "grant"]);

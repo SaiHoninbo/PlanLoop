@@ -1,4 +1,4 @@
-import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js";
+import { createMcpExpressApp } from "@modelcontextprotocol/express";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { Request, Response } from "express";
@@ -17,6 +17,7 @@ import {
 } from "./modernProtocolAdapter.js";
 import { buildModernProjectsMcpServer, buildProjectsMcpServer, normalizeProjectsToolsListWireBody, parseProjectsBearer } from "./projects/projectsMcp.js";
 import { ProjectsCloudClient, ProjectsCloudError, type ProjectsCloudClientOptions } from "./projects/projectsCloudClient.js";
+import { MCP_EXPRESS_JSON_LIMIT, MCP_MAX_REQUEST_BODY_BYTES } from "./mcpRequestLimits.js";
 
 /** Configuration for the standalone Projects product runtime.
  *
@@ -256,7 +257,7 @@ export function createProjectsApp(config: ProjectsRuntimeConfig, dependencies: P
   const publicHostname = new URL(config.publicOrigin).hostname;
   const legacyPmHostname = pmOAuth && workspaceMcp ? new URL(pmOAuth.publicOrigin).hostname : publicHostname;
   const allowedHosts = [...new Set([...LOOPBACK_HOSTS, publicHostname, legacyPmHostname, ...(config.allowedHosts ?? [])])];
-  const app = createMcpExpressApp({ host: config.host, allowedHosts });
+  const app = createMcpExpressApp({ host: config.host, allowedHosts, jsonLimit: MCP_EXPRESS_JSON_LIMIT });
   const resourceUri = `${config.publicOrigin}${PROJECTS_RUNTIME_MCP_PATH}`;
   const resourceMetadataUri = `${config.publicOrigin}${PROJECTS_RESOURCE_METADATA_PATH}`;
 
@@ -352,7 +353,10 @@ export function createProjectsApp(config: ProjectsRuntimeConfig, dependencies: P
 
       const server = buildProjectsMcpServer(context);
       registerWorkspaceTools(server);
-      const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+      const transport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: undefined,
+        maxRequestBodySize: MCP_MAX_REQUEST_BODY_BYTES,
+      });
       res.on("close", () => { void transport.close(); void server.close(); });
       await server.connect(transport);
       await handleProjectsMcpRequest(req, res, async () => await transport.handleRequest(req, res, req.body), scopes);

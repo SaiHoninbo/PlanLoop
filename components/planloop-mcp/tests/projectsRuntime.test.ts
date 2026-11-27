@@ -10,7 +10,13 @@ import { ProjectsCloudError } from "../src/projects/projectsCloudClient.js";
 import { PROJECTS_TOOL_NAMES, PROJECTS_TOOL_SECURITY_SCHEMES } from "../src/projects/projectsMcp.js";
 import { EngineeringIntentCloudClient } from "../src/pm/engineeringIntentCloudClient.js";
 import { PM_INTENT_OAUTH_SCOPE, WORKSPACE_MCP_OAUTH_SCOPE } from "../src/pm/engineeringIntentOAuth.js";
-import { MANAGED_REPOSITORY_TOOLS } from "@planloop/shared-contracts";
+import {
+  ENGINEERING_INTENT_KIND,
+  ENGINEERING_INTENT_VERSION_V2,
+  engineeringIntentDigest,
+  MANAGED_REPOSITORY_TOOLS,
+  parseEngineeringIntentV2,
+} from "@planloop/shared-contracts";
 
 const fakeClient = {
   validateHumanIdentity: async () => undefined,
@@ -27,6 +33,13 @@ function parseEvents(body: string): Array<Record<string, unknown>> {
     if (!line.startsWith("data:")) return [];
     try { const parsed = JSON.parse(line.slice(5).trim()); return parsed && typeof parsed === "object" ? [parsed as Record<string, unknown>] : []; } catch { return []; }
   });
+}
+
+function countMcpInputElements(value: unknown): number {
+  if (Array.isArray(value)) return value.length + value.reduce((sum, item) => sum + countMcpInputElements(item), 0);
+  if (!value || typeof value !== "object") return 0;
+  const entries = Object.entries(value as Record<string, unknown>);
+  return entries.length + entries.reduce((sum, [, item]) => sum + countMcpInputElements(item), 0);
 }
 
 async function withApp(run: (baseUrl: string) => Promise<void>): Promise<void> {
@@ -72,6 +85,25 @@ async function withConfiguredApp(
   try { await run(`http://127.0.0.1:${address.port}`); } finally { await new Promise<void>(resolve => server.close(() => resolve())); }
 }
 
+test("MCP Express parser rejects oversized JSON before bearer authentication", async () => {
+  let identityValidationCalls = 0;
+  const client = {
+    ...fakeClient,
+    validateHumanIdentity: async () => { identityValidationCalls += 1; },
+  };
+  await withConfiguredApp({ host: "127.0.0.1", port: 0, publicOrigin: "http://127.0.0.1:8790" }, client, async baseUrl => {
+    const oversizedJson = JSON.stringify({ padding: "x".repeat(100 * 1024) });
+    assert.ok(Buffer.byteLength(oversizedJson, "utf8") > 100 * 1024);
+    const response = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: oversizedJson,
+    });
+    assert.equal(response.status, 413);
+    assert.equal(identityValidationCalls, 0, "oversized body must be rejected by the bounded parser before auth or MCP dispatch");
+  });
+});
+
 test("the existing Cloud-native runtime presents PM and Projects at one workspace-authorized MCP resource", async () => {
   const issuer = "https://planloop-cloud.example.test";
   const publicOrigin = "https://workspace-mcp.example.test";
@@ -82,6 +114,7 @@ test("the existing Cloud-native runtime presents PM and Projects at one workspac
     membershipId: "00000000-0000-4000-8000-000000000007",
     role: "workspace_owner", displayName: "Company",
   }];
+  let pmIntentCreateCalls = 0;
   const pmClient = new EngineeringIntentCloudClient({
     baseUrl: issuer,
     fetchImpl: async (url, init) => {
@@ -94,6 +127,10 @@ test("the existing Cloud-native runtime presents PM and Projects at one workspac
           workspaceId, repositoryAlias: "planloop", tool: "read_file", arguments: { relative_path: "README.md" },
         });
         return Response.json({ content: [{ type: "text", text: "bound repository text" }] });
+      }
+      if (request.pathname === "/v1/engineering-intents") {
+        pmIntentCreateCalls += 1;
+        return Response.json({ error: "unexpected PM draft write in element-limit test" }, { status: 400 });
       }
       assert.equal(request.pathname, "/v1/pm/bootstrap");
       const expected = request.searchParams.has("workspaceMcp") ? "Bearer workspace-test" : "Bearer pm-test";
@@ -158,6 +195,27 @@ test("the existing Cloud-native runtime presents PM and Projects at one workspac
     assert.equal(read.status, 200);
     assert.deepEqual((await read.json()).result.content, [{ type: "text", text: "bound repository text" }]);
 
+    const oversizedIntentArgs = {
+      organizationId: workspaces[0]!.organizationId,
+      workspaceId,
+      payload: { values: Array.from({ length: 10_001 }, () => 0) },
+      payloadDigest: "a".repeat(64),
+    };
+    const oversizedIntentWire = JSON.stringify({
+      jsonrpc: "2.0", id: 77, method: "tools/call",
+      params: { name: "planloop_engineering_intent_create", arguments: oversizedIntentArgs,
+        _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {} } },
+    });
+    assert.ok(Buffer.byteLength(oversizedIntentWire, "utf8") < 100 * 1024, "element-limit probe must remain under the HTTP byte limit");
+    const oversizedIntent = await modern("/mcp", "Bearer workspace-test", "tools/call", {
+      name: "planloop_engineering_intent_create", arguments: oversizedIntentArgs,
+    });
+    assert.equal(oversizedIntent.status, 200, await oversizedIntent.clone().text());
+    const oversizedIntentResult = (await oversizedIntent.json()).result as { isError?: boolean; content?: Array<{ text?: string }> };
+    assert.equal(oversizedIntentResult.isError, true);
+    assert.match(oversizedIntentResult.content?.[0]?.text ?? "", /10,?000|element/iu);
+    assert.equal(pmIntentCreateCalls, 0, "oversized tool arguments must be rejected before Cloud PM draft creation");
+
     const pm = await modern("/pm/mcp", "Bearer pm-test", "tools/list");
     assert.equal(pm.status, 200);
     assert.equal((await pm.json()).result.tools.length, 3);
@@ -168,6 +226,92 @@ test("the existing Cloud-native runtime presents PM and Projects at one workspac
     const legacyTools = (parseEvents(await legacy.text())[0]?.result as { tools: Array<{ name: string }> }).tools;
     assert.deepEqual(legacyTools.map(tool => tool.name).sort(), tools.map(tool => tool.name).sort());
   }, pmClient);
+});
+
+test("MCP input cap admits a schema-maximum V2 Intent below the HTTP body ceiling", async () => {
+  const organizationId = "00000000-0000-4000-8000-000000000002";
+  const membershipId = "00000000-0000-4000-8000-000000000007";
+  const workspaces = [{ organizationId, workspaceId, membershipId, role: "workspace_owner", displayName: "Company" }];
+  const criterion = (index: number) => ({
+    criterionId: `criterion-${index}`,
+    description: `Maximum supported acceptance criterion ${index}`,
+    required: true,
+    verification: {
+      verifierId: "planloop.verifier",
+      verifierVersion: "1",
+      verifierPolicyVersion: "1",
+      typedParameters: { mode: "bounded" },
+      expectedResult: { outcome: "PASS" },
+      freeFormCommand: false,
+    },
+  });
+  const payload = parseEngineeringIntentV2({
+    kind: ENGINEERING_INTENT_KIND,
+    version: ENGINEERING_INTENT_VERSION_V2,
+    intentId: "intent-max-contract-capacity",
+    state: "INTENT_DRAFT",
+    originalHumanIntentReference: "maximum-valid-contract-fixture",
+    problem: "A bounded PM Intent must cross the single MCP resource.",
+    desiredOutcome: "Every schema-valid bounded Intent remains admissible.",
+    currentReality: "Input limits protect the MCP runtime.",
+    targetCapability: "Cloud-authoritative PM Intent draft creation.",
+    engineeringDelta: "Exercise the maximum current schema cardinalities.",
+    requestedPaths: Array.from({ length: 64 }, (_, index) => `src/module-${index}.ts`),
+    nonGoals: Array.from({ length: 64 }, (_, index) => `non-goal-${index}`),
+    acceptance: Array.from({ length: 128 }, (_, index) => criterion(index)),
+    assumptions: Array.from({ length: 64 }, (_, index) => `assumption-${index}`),
+    unresolvedMaterialDecisions: Array.from({ length: 64 }, (_, index) => ({
+      decisionId: `decision-${index}`, question: `Question ${index}`, impact: `Impact ${index}`,
+    })),
+    engineeringQuestions: Array.from({ length: 64 }, (_, index) => ({
+      questionId: `engineering-question-${index}`, question: `Engineering question ${index}`,
+    })),
+    revisionIdentity: { revisionId: "revision-max-contract-capacity", revisionNumber: 1, reason: "HUMAN_REQUIREMENT_CHANGED" },
+    semanticRequirements: Array.from({ length: 256 }, (_, index) => ({
+      semanticId: `semantic-${index}`, statement: `Semantic requirement ${index}`, semanticClass: "INVARIANT", closureBlocking: false,
+    })),
+  });
+  const payloadDigest = engineeringIntentDigest(payload);
+  const intentArguments = { organizationId, workspaceId, payload, payloadDigest };
+  const wireBody = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: {
+    name: "planloop_engineering_intent_create", arguments: intentArguments,
+  } });
+  assert.ok(Buffer.byteLength(wireBody, "utf8") < 100 * 1024, "maximum-valid V2 Intent fixture must fit the retained parser bound");
+  assert.ok(countMcpInputElements(intentArguments) < 10_000, "maximum-valid V2 Intent fixture must fit the element guard");
+
+  let createCalls = 0;
+  const pmClient = {
+    readWorkspaceContext: async (bearer: string) => {
+      assert.equal(bearer, "Bearer workspace-test");
+      return { authority: "CLOUD_AUTHORITATIVE" as const, source: "CLOUD_CONTROL_PLANE" as const, executionAuthorized: false as const, workspaces };
+    },
+    createIntent: async (bearer: string, input: { organizationId: string; workspaceId: string; payload: unknown; payloadDigest: string }) => {
+      assert.equal(bearer, "Bearer workspace-test");
+      assert.equal(engineeringIntentDigest(parseEngineeringIntentV2(input.payload)), input.payloadDigest);
+      createCalls += 1;
+      return { intentId: payload.intentId, revision: 1, authority: "CLOUD_AUTHORITATIVE" };
+    },
+  };
+  await withConfiguredApp({
+    host: "127.0.0.1", port: 0, profile: "cloud_native", publicOrigin: "https://workspace-mcp.example.test",
+    projectsCloudUrl: "https://planloop-cloud.example.test", oauthIssuer: "https://planloop-cloud.example.test",
+    oauthScopes: [WORKSPACE_MCP_OAUTH_SCOPE],
+  }, fakeClient, async baseUrl => {
+    const response = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        accept: "application/json", "content-type": "application/json", authorization: "Bearer workspace-test",
+        "mcp-protocol-version": "2026-07-28", "mcp-method": "tools/call", "mcp-name": "planloop_engineering_intent_create",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: {
+        name: "planloop_engineering_intent_create", arguments: intentArguments,
+        _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {} },
+      } }),
+    });
+    assert.equal(response.status, 200, await response.clone().text());
+    assert.notEqual((await response.json()).result?.isError, true);
+  }, pmClient as never);
+  assert.equal(createCalls, 1, "the max-cardinality valid Intent must reach the mocked Cloud write/read path");
 });
 
 test("standalone Projects runtime exposes health and exactly five bearer-gated tools without a filesystem root", async () => {

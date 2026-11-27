@@ -75,6 +75,11 @@ protocol DesktopMaterialAuthorizationCloudAPI: Sendable {
 final class DesktopOwnerCapabilityService: @unchecked Sendable {
     typealias CurrentOwnerBinding = @Sendable () async -> DesktopCompanionOwnerBinding?
     typealias CurrentReadonlyCapabilityGrant = @Sendable () async -> DesktopReadonlyCapabilityGrant?
+    typealias MaterialOperationRequester = @Sendable (
+        OwnerCapabilityProtocolV1.RequestEnvelope,
+        MaterialOperationProposal,
+    ) async throws -> PendingMaterialOperationEvent
+    typealias PendingMaterialOperationObserver = @Sendable (PendingMaterialOperationEvent) async -> Void
 
     private struct Rejection: Error {
         let code: OwnerCapabilityProtocolV1.RejectionCode
@@ -104,6 +109,8 @@ final class DesktopOwnerCapabilityService: @unchecked Sendable {
     private let currentReadonlyCapabilityGrant: CurrentReadonlyCapabilityGrant
     private let runAuthorityVerifier: any AuthoritySnapshotFetching
     private let materialAuthorizationBackend: any DesktopMaterialAuthorizationCloudAPI
+    private let requestMaterialOperation: MaterialOperationRequester
+    private let observePendingMaterialOperation: PendingMaterialOperationObserver
     private let now: @Sendable () -> Date
 
     init(
@@ -111,12 +118,18 @@ final class DesktopOwnerCapabilityService: @unchecked Sendable {
         currentReadonlyCapabilityGrant: @escaping CurrentReadonlyCapabilityGrant,
         runAuthorityVerifier: any AuthoritySnapshotFetching,
         materialAuthorizationBackend: any DesktopMaterialAuthorizationCloudAPI,
+        requestMaterialOperation: @escaping MaterialOperationRequester = { _, _ in
+            throw MaterialApprovalContractError.approvalUnavailable
+        },
+        observePendingMaterialOperation: @escaping PendingMaterialOperationObserver = { _ in },
         now: @escaping @Sendable () -> Date = Date.init,
     ) {
         self.currentOwnerBinding = currentOwnerBinding
         self.currentReadonlyCapabilityGrant = currentReadonlyCapabilityGrant
         self.runAuthorityVerifier = runAuthorityVerifier
         self.materialAuthorizationBackend = materialAuthorizationBackend
+        self.requestMaterialOperation = requestMaterialOperation
+        self.observePendingMaterialOperation = observePendingMaterialOperation
         self.now = now
     }
 
@@ -262,6 +275,26 @@ final class DesktopOwnerCapabilityService: @unchecked Sendable {
                 throw Rejection(.ownerNotReady)
             }
             return .consume(requestId: requestEnvelope.requestId, consumedGrant)
+
+        case let .request(requestEnvelope, proposal):
+            let event = try await requestMaterialOperation(requestEnvelope, proposal)
+            try await ensureStillCurrent(envelope, authorized: authorized)
+            guard event.source == .cloudAuthoritative,
+                  event.organizationId == authorized.binding.organizationId,
+                  event.workspaceId == authorized.binding.workspaceId,
+                  event.sessionId == authorized.binding.sessionId,
+                  event.deviceId == authorized.binding.deviceId,
+                  event.repositoryId == authorized.binding.repositoryId,
+                  event.goalId == authorized.binding.goalId,
+                  event.authorityRevision == authorized.binding.authorityRevision,
+                  event.operation == proposal.operation,
+                  event.targetDescription == proposal.targetDescription,
+                  event.scopeDescription == proposal.scopeDescription,
+                  event.planDescription == proposal.planDescription else {
+                throw Rejection(.bindingMismatch)
+            }
+            await observePendingMaterialOperation(event)
+            return .request(requestId: requestEnvelope.requestId, event)
         }
     }
 
@@ -431,6 +464,8 @@ final class DesktopOwnerCapabilityService: @unchecked Sendable {
             return RequestIdentity(envelope: envelope, operation: "material.authorization.read")
         case .consume(let envelope, _, _, _, _):
             return RequestIdentity(envelope: envelope, operation: "material.authorization.consume")
+        case .request(let envelope, _):
+            return RequestIdentity(envelope: envelope, operation: "material.authorization.request")
         }
     }
 
@@ -471,6 +506,9 @@ final class DesktopOwnerCapabilityService: @unchecked Sendable {
         case let .consume(id, _):
             requestId = id
             operation = "material.authorization.consume"
+        case let .request(id, _):
+            requestId = id
+            operation = "material.authorization.request"
         case let .rejected(id, value, _):
             requestId = id
             operation = value

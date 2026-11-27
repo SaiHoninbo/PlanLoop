@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { PM_INTERACTIVE_SURFACE_URI } from "./apps/pmInteractiveSurface.js";
+import { PLUGIN_PM_DRAFT_CREATE_METADATA, PLUGIN_PM_DRAFT_CREATE_INPUT_SCHEMA, PLUGIN_PM_DRAFT_CREATE_OUTPUT_SCHEMA } from "./pm/engineeringIntentMcp.js";
 
 /** The descriptor fingerprint is deliberately independent of transport. */
 export const TOOL_SURFACE_ALGORITHM = "PLANLOOP_MCP_TOOL_SURFACE_V1" as const;
@@ -272,6 +273,16 @@ export interface HumanReadableToolMetadata {
   readonly output?: ReturnType<typeof summarizeOutputSchema>;
 }
 
+export interface SupplementalPmWriteToolMetadata {
+  readonly name: string;
+  readonly title: string;
+  readonly description: string;
+  readonly when_to_use: string;
+  readonly annotations: typeof PLUGIN_PM_DRAFT_CREATE_METADATA.annotations;
+  readonly input?: ReturnType<typeof summarizeInputSchema>;
+  readonly output?: ReturnType<typeof summarizeOutputSchema>;
+}
+
 export interface ToolSurfaceStatusReadback {
   readonly descriptor_fingerprint: {
     readonly algorithm: typeof TOOL_SURFACE_ALGORITHM;
@@ -283,6 +294,13 @@ export interface ToolSurfaceStatusReadback {
   readonly human_metadata_fingerprint: { algorithm: typeof HUMAN_TOOL_SURFACE_METADATA_ALGORITHM; digest: string };
   readonly readonly_annotations: typeof READONLY_TOOL_ANNOTATIONS;
   readonly tools: HumanReadableToolMetadata[];
+  /** Supplemental write lane; intentionally excluded from the frozen readonly fingerprint. */
+  readonly pm_write_surface: {
+    readonly configured: boolean;
+    readonly authorization: "request_bound_CLOUD_SYNC_capability_and_native_human_workspace_membership";
+    readonly grants_execution: false;
+    readonly tools: SupplementalPmWriteToolMetadata[];
+  };
 }
 
 function registryFor(server: unknown): Record<string, ToolRegistryEntry> {
@@ -312,7 +330,10 @@ function descriptorFor(name: FrozenToolName, tool: ToolRegistryEntry): Record<st
 }
 
 /** Build bounded human metadata and the actual wire descriptor fingerprint. */
-export function buildToolSurfaceStatusReadback(server: unknown): ToolSurfaceStatusReadback {
+export function buildToolSurfaceStatusReadback(
+  server: unknown,
+  options: { includePluginPmDraftCreate?: boolean } = {},
+): ToolSurfaceStatusReadback {
   const registry = registryFor(server);
   const descriptors = FROZEN_TOOL_NAMES.map(name => descriptorFor(name, registry[name]));
   const descriptorFingerprint = fingerprintToolSurface({ tools: descriptors });
@@ -336,6 +357,15 @@ export function buildToolSurfaceStatusReadback(server: unknown): ToolSurfaceStat
     } satisfies HumanReadableToolMetadata;
   });
   const humanProjection = tools.map(tool => ({ ...tool }));
+  const pmWriteTools: SupplementalPmWriteToolMetadata[] = options.includePluginPmDraftCreate ? [{
+    name: PLUGIN_PM_DRAFT_CREATE_METADATA.name,
+    title: PLUGIN_PM_DRAFT_CREATE_METADATA.title,
+    description: PLUGIN_PM_DRAFT_CREATE_METADATA.description,
+    when_to_use: PLUGIN_PM_DRAFT_CREATE_METADATA.when_to_use,
+    annotations: PLUGIN_PM_DRAFT_CREATE_METADATA.annotations,
+    input: summarizeInputSchema(PLUGIN_PM_DRAFT_CREATE_INPUT_SCHEMA),
+    output: summarizeOutputSchema(PLUGIN_PM_DRAFT_CREATE_OUTPUT_SCHEMA),
+  }] : [];
   return {
     descriptor_fingerprint: {
       algorithm: descriptorFingerprint.algorithm,
@@ -350,6 +380,12 @@ export function buildToolSurfaceStatusReadback(server: unknown): ToolSurfaceStat
     },
     readonly_annotations: READONLY_TOOL_ANNOTATIONS,
     tools,
+    pm_write_surface: {
+      configured: pmWriteTools.length > 0,
+      authorization: "request_bound_CLOUD_SYNC_capability_and_native_human_workspace_membership",
+      grants_execution: false,
+      tools: pmWriteTools,
+    },
   };
 }
 

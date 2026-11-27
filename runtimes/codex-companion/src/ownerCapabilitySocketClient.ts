@@ -25,6 +25,8 @@ import {
   type ExecutionOwnerV2Request,
   type ExecutionOwnerV2Response,
   type CandidateIntegrityRunEvidenceReadbackV1,
+  type MaterialOperationProposal,
+  type PendingMaterialOperationEvent,
 } from "@planloop/shared-contracts";
 import type {
   AuthenticatedCloudMaterialAuthorizationContext,
@@ -123,13 +125,14 @@ export class OwnerCapabilitySocketClient implements AuthenticatedCloudMaterialAu
   asTransport(): AuthenticatedCloudMaterialAuthorizationTransport {
     return Object.freeze({
       readContext: () => this.readContext(),
+      request: (input: Parameters<AuthenticatedCloudMaterialAuthorizationChannel["request"]>[0]) => this.request(input),
       read: (input: Parameters<AuthenticatedCloudMaterialAuthorizationChannel["read"]>[0]) => this.read(input),
       consume: (input: Parameters<AuthenticatedCloudMaterialAuthorizationChannel["consume"]>[0]) => this.consume(input),
     });
   }
 
   async readContext(): Promise<AuthenticatedCloudMaterialAuthorizationContext> {
-    const request = this.request("material.authorization.context.read");
+    const request = this.buildRequest("material.authorization.context.read");
     const response = await this.exchange(request);
     if (response.result !== "OK" || response.operation !== "material.authorization.context.read") {
       throw new OwnerCapabilitySocketClientError("INVALID_RESPONSE");
@@ -153,7 +156,7 @@ export class OwnerCapabilitySocketClient implements AuthenticatedCloudMaterialAu
 
   async read(input: Parameters<AuthenticatedCloudMaterialAuthorizationChannel["read"]>[0]): Promise<unknown> {
     this.assertCurrentContext(input.context);
-    const request = this.request("material.authorization.read", { grant: input.grant });
+    const request = this.buildRequest("material.authorization.read", { grant: input.grant });
     const response = await this.exchange(request);
     if (response.result !== "OK" || response.operation !== "material.authorization.read") {
       throw new OwnerCapabilitySocketClientError("INVALID_RESPONSE");
@@ -161,9 +164,45 @@ export class OwnerCapabilitySocketClient implements AuthenticatedCloudMaterialAu
     return response.grant;
   }
 
+  async requestMaterialOperation(proposal: MaterialOperationProposal): Promise<PendingMaterialOperationEvent> {
+    const request = this.buildRequest("material.authorization.request", { materialOperation: proposal });
+    const response = await this.exchange(request);
+    if (response.result !== "OK" || response.operation !== "material.authorization.request") {
+      throw new OwnerCapabilitySocketClientError("INVALID_RESPONSE");
+    }
+    const event = response.event;
+    const binding = this.currentBinding(this.now());
+    const createdAt = Date.parse(event.createdAt);
+    const expiresAt = Date.parse(event.expiresAt);
+    if (event.source !== "CLOUD_AUTHORITATIVE"
+      || event.organizationId !== binding.organizationId
+      || event.workspaceId !== binding.workspaceId
+      || event.sessionId !== binding.sessionId
+      || event.deviceId !== binding.deviceId
+      || event.repositoryId !== binding.repositoryId
+      || event.goalId !== binding.goalId
+      || event.authorityRevision !== binding.authorityRevision
+      || event.operation !== proposal.operation
+      || event.targetDescription !== proposal.targetDescription
+      || event.scopeDescription !== proposal.scopeDescription
+      || event.planDescription !== proposal.planDescription
+      || !Number.isFinite(createdAt) || !Number.isFinite(expiresAt)
+      || createdAt > this.now() + 5_000 || expiresAt <= this.now() || expiresAt - createdAt > 5 * 60_000) {
+      throw new OwnerCapabilitySocketClientError("BINDING_MISMATCH");
+    }
+    return event;
+  }
+
+  async request(
+    input: Parameters<AuthenticatedCloudMaterialAuthorizationChannel["request"]>[0],
+  ): Promise<PendingMaterialOperationEvent> {
+    this.assertCurrentContext(input.context);
+    return this.requestMaterialOperation(input.proposal);
+  }
+
   async consume(input: Parameters<AuthenticatedCloudMaterialAuthorizationChannel["consume"]>[0]): Promise<unknown> {
     this.assertCurrentContext(input.context);
-    const request = this.request("material.authorization.consume", {
+    const request = this.buildRequest("material.authorization.consume", {
       grant: input.grant,
       consumptionRef: input.consumptionRef,
       consumedBy: input.consumedBy,
@@ -176,7 +215,7 @@ export class OwnerCapabilitySocketClient implements AuthenticatedCloudMaterialAu
     return response.grant;
   }
 
-  private request(
+  private buildRequest(
     operation: OwnerCapabilityRequest["operation"],
     operationFields: Record<string, unknown> = {},
   ): OwnerCapabilityRequest {

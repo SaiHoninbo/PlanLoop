@@ -63,7 +63,7 @@ export function createAuthenticatedCloudRuntimeChannels(
   const runtime = requireTransport(input?.runtime, "trusted operator runtime");
   const materialAuthorization = requireTransport(input?.materialAuthorization, "material authorization");
   requireMethods(runtime, ["readContext", "provision", "readiness", "execute", "reconcileExecution", "retire"], "trusted operator runtime");
-  requireMethods(materialAuthorization, ["readContext", "read", "consume"], "material authorization");
+  requireMethods(materialAuthorization, ["readContext", "request", "read", "consume"], "material authorization");
 
   return Object.freeze({
     runtimeChannel: Object.freeze({
@@ -78,6 +78,7 @@ export function createAuthenticatedCloudRuntimeChannels(
     materialAuthorizationChannel: Object.freeze({
       kind: AUTHENTICATED_CLOUD_MATERIAL_AUTHORIZATION_CHANNEL_KIND,
       readContext: materialAuthorization.readContext as AuthenticatedCloudMaterialAuthorizationChannel["readContext"],
+      request: materialAuthorization.request as AuthenticatedCloudMaterialAuthorizationChannel["request"],
       read: materialAuthorization.read as AuthenticatedCloudMaterialAuthorizationChannel["read"],
       consume: materialAuthorization.consume as AuthenticatedCloudMaterialAuthorizationChannel["consume"],
     }),

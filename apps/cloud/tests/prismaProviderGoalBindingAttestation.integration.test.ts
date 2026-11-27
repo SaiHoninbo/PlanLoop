@@ -4,6 +4,7 @@ import type { PrismaClient } from "@prisma/client";
 import { PROVIDER_GOAL_BINDING_ATTESTATION_PATH, canonicalProviderGoalBindingAttestationRequestBytes, digestProviderGoalReadback, type ProviderGoalBindingAttestationRequest } from "@planloop/shared-contracts";
 import { bindGoalRepository, createGoalVersion, transitionGoalVersion } from "../src/goalBindingService.js";
 import { attestProviderGoalBinding } from "../src/providerGoalBindingAttestationService.js";
+import { recordDeviceRepositoryLocationRevision } from "../src/deviceRepositoryLocationRevisionPersistence.js";
 import { introspectReadonlyCapability, issueReadonlyCapability } from "../src/controlPlaneService.js";
 import { PrismaControlPlaneStore } from "../src/stores/prismaControlPlaneStore.js";
 import { createPrismaFixture } from "./helpers/prismaFixtures.js";
@@ -46,7 +47,8 @@ async function setup(bindingTime?: number) {
   } });
   await client.repositoryAlias.create({ data: { id: randomUUID(), organizationId: fixture.organizationId, workspaceId: fixture.workspaceId, repositoryId, alias: "planloop", normalizedAlias: "planloop", kind: "CANONICAL" } });
   await client.membershipRepositoryAssignment.create({ data: { id: randomUUID(), organizationId: fixture.organizationId, workspaceId: fixture.workspaceId, membershipId: fixture.membershipId, repositoryId } });
-  await client.deviceRepositoryLocation.create({ data: { id: randomUUID(), organizationId: fixture.organizationId, workspaceId: fixture.workspaceId, membershipId: fixture.membershipId, deviceId, repositoryId, canonicalRepoPathHash: sha256(`/tmp/${repositoryId}`), observedAt: new Date() } });
+  const location = await client.deviceRepositoryLocation.create({ data: { id: randomUUID(), organizationId: fixture.organizationId, workspaceId: fixture.workspaceId, membershipId: fixture.membershipId, deviceId, repositoryId, canonicalRepoPathHash: sha256(`/tmp/${repositoryId}`), observedAt: new Date() } });
+  await recordDeviceRepositoryLocationRevision(client, location);
   await client.controlSession.create({ data: { id: sessionId, organizationId: fixture.organizationId, workspaceId: fixture.workspaceId, deviceId, membershipId: fixture.membershipId, authorityRevision: 1, status: "ACTIVE" } });
   await client.goal.create({ data: { id: goalId, organizationId: fixture.organizationId, workspaceId: fixture.workspaceId, codexGoalId: providerGoalId, status: "ACTIVE", createdByUserId: fixture.userId } });
   const version = await createGoalVersion(client, { goalId, workspaceId: fixture.workspaceId, actorUserId: fixture.userId, version: 1, contractSchemaVersion: 1, contractPayload: { objective, acceptanceCriteria: [{ criterionId: "attestation", description: "provider Goal binding is attested", required: true, verification: { verifierId: "provider-attestation", verifierVersion: "1", verifierPolicyVersion: "1", typedParameters: {}, expectedResult: {}, freeFormCommand: false } }], constraints: [], nonGoals: [], stopConditions: [], verificationPolicy: {} } });
@@ -185,10 +187,11 @@ describe.skipIf(!databaseUrl)("Prisma provider Goal binding attestation durabili
     const state = await setup();
     const now = Date.now();
     await attestProviderGoalBinding(prisma!, state.fixture.userId, request(state, now), now);
-    await prisma!.deviceRepositoryLocation.update({
+    const changedLocation = await prisma!.deviceRepositoryLocation.update({
       where: { deviceId_repositoryId: { deviceId: state.deviceId, repositoryId: state.repositoryId } },
       data: { locationRevision: { increment: 1 }, canonicalRepoPathHash: sha256("changed-path"), observedAt: new Date(now + 1_000) },
     });
+    await recordDeviceRepositoryLocationRevision(prisma!, changedLocation);
     await expect(attestProviderGoalBinding(prisma!, state.fixture.userId, request(state, now + 1_000, null), now + 1_000)).rejects.toMatchObject({ code: "ATTESTATION_STALE" });
     await expect(prisma!.providerGoalBindingAttestation.count({ where: { goalId: state.goalId } })).resolves.toBe(1);
     await expect(prisma!.providerGoalBindingAttestationNonce.count({ where: { deviceId: state.deviceId } })).resolves.toBe(1);

@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import type { PrismaClient } from "@prisma/client";
 import { CloudDomainError } from "./errors.js";
+import { bumpGoalSemanticRevision } from "./goalBindingService.js";
+import { recordDeviceRepositoryLocationRevision } from "./deviceRepositoryLocationRevisionPersistence.js";
 import { issueDeviceRepoDiscoveryExchange } from "./workspaceRepoDiscoveryService.js";
 import { normalizeRepositoryRemoteIdentity, type RepoLocalAuthorityBinding, type DeclaredRepositoryLocation } from "@planloop/shared-contracts";
 
@@ -140,14 +142,94 @@ export async function declareRepositoryForDevice(prisma: PrismaClient, input: De
         || existingLocation.canonicalRepoPathHash !== previousPathHash || pathHash === previousPathHash)) {
       throw new CloudDomainError("STALE_REPOSITORY_LOCATION_HASH", "the declared repository location hash changed", 409);
     }
-    const sessions = await tx.controlSession.findMany({ where: { organizationId: input.organizationId, workspaceId: input.workspaceId, membershipId: input.membershipId, deviceId: input.deviceId, repositoryId: repository.id, status: "ACTIVE" }, select: { id: true, authorityRevision: true } });
+    const sessions = await tx.controlSession.findMany({ where: { organizationId: input.organizationId, workspaceId: input.workspaceId, membershipId: input.membershipId, deviceId: input.deviceId, repositoryId: repository.id, status: "ACTIVE" }, select: {
+      id: true,
+      organizationId: true,
+      workspaceId: true,
+      membershipId: true,
+      deviceId: true,
+      repositoryId: true,
+      activeGoalRef: true,
+      authorityRevision: true,
+      currentGoalRepoBindingId: true,
+      currentGoalRepoBindingOrganizationId: true,
+      currentGoalRepoBindingWorkspaceId: true,
+    } });
     if (previousPathHash !== undefined && sessions.length !== 0) {
       throw new CloudDomainError("REPOSITORY_LOCATION_IN_USE", "the path digest can only be repaired before a control session is active", 409);
     }
     const location = await tx.deviceRepositoryLocation.upsert({ where: { deviceId_repositoryId: { deviceId: input.deviceId, repositoryId: repository.id } }, update: { organizationId: input.organizationId, workspaceId: input.workspaceId, membershipId: input.membershipId, canonicalRepoPathHash: pathHash, observedAt: input.observedAt ?? new Date(), locationRevision: { increment: 1 } }, create: { id: randomUUID(), organizationId: input.organizationId, workspaceId: input.workspaceId, membershipId: input.membershipId, deviceId: input.deviceId, repositoryId: repository.id, canonicalRepoPathHash: pathHash, observedAt: input.observedAt ?? new Date() } });
+    await recordDeviceRepositoryLocationRevision(tx, location);
     for (const session of sessions) {
       await tx.readonlyCapability.updateMany({ where: { sessionId: session.id, revokedAt: null }, data: { revokedAt: new Date() } });
-      await tx.controlSession.update({ where: { id: session.id }, data: { authorityRevision: { increment: 1 } } });
+      const nextAuthorityRevision = session.authorityRevision + 1;
+      if (session.currentGoalRepoBindingId) {
+        const binding = await tx.goalRepoBinding.findUnique({ where: { id: session.currentGoalRepoBindingId } });
+        if (!binding
+            || binding.organizationId !== session.organizationId
+            || binding.workspaceId !== session.workspaceId
+            || binding.sessionId !== session.id
+            || binding.repositoryId !== repository.id
+            || binding.legacyActiveGoalRef !== session.activeGoalRef
+            || binding.authorityRevision !== session.authorityRevision
+            || session.currentGoalRepoBindingOrganizationId !== session.organizationId
+            || session.currentGoalRepoBindingWorkspaceId !== session.workspaceId
+            || binding.canonicalRemoteIdentity !== remote
+            || binding.branch !== defaultBranch) {
+          throw new CloudDomainError("ATTESTATION_STALE", "the formal Goal repository binding is stale for this repository location", 409);
+        }
+        const goal = await tx.goal.findUnique({ where: { id: binding.goalId } });
+        const version = await tx.goalVersion.findUnique({ where: { id: binding.goalVersionId } });
+        if (!goal || goal.status !== "ACTIVE" || goal.organizationId !== session.organizationId
+            || goal.workspaceId !== session.workspaceId || goal.codexGoalId !== binding.legacyActiveGoalRef
+            || !version || version.goalId !== goal.id || version.organizationId !== session.organizationId
+            || version.workspaceId !== session.workspaceId || version.version !== binding.goalVersion
+            || version.status !== "ACTIVE") {
+          throw new CloudDomainError("ATTESTATION_STALE", "the formal Goal or GoalVersion is no longer active", 409);
+        }
+        await bumpGoalSemanticRevision(tx, goal, "Repository location binding revision");
+        const successorBinding = await tx.goalRepoBinding.create({ data: {
+          id: randomUUID(),
+          organizationId: binding.organizationId,
+          workspaceId: binding.workspaceId,
+          sessionId: binding.sessionId,
+          goalId: binding.goalId,
+          goalVersionId: binding.goalVersionId,
+          goalVersion: binding.goalVersion,
+          legacyActiveGoalRef: binding.legacyActiveGoalRef,
+          repositoryId: binding.repositoryId,
+          canonicalRemoteIdentity: binding.canonicalRemoteIdentity,
+          branch: binding.branch,
+          inheritedHead: binding.inheritedHead,
+          inheritedStatusDigest: binding.inheritedStatusDigest,
+          authorityRevision: nextAuthorityRevision,
+          boundAt: new Date(),
+          boundByUserId: input.actorUserId,
+        } });
+        const updatedSession = await tx.controlSession.update({ where: { id: session.id }, data: {
+          currentGoalRepoBindingId: successorBinding.id,
+          currentGoalRepoBindingOrganizationId: successorBinding.organizationId,
+          currentGoalRepoBindingWorkspaceId: successorBinding.workspaceId,
+          authorityRevision: nextAuthorityRevision,
+        } });
+        await tx.auditEvent.create({ data: {
+          organizationId: session.organizationId,
+          actorUserId: input.actorUserId,
+          action: "GOAL_REPO_BINDING_LOCATION_REVISION_ADVANCED",
+          resourceType: "GOAL_REPO_BINDING",
+          resourceId: successorBinding.id,
+          metadata: {
+            previousBindingId: binding.id,
+            sessionId: session.id,
+            authorityRevisionBefore: session.authorityRevision,
+            authorityRevisionAfter: updatedSession.authorityRevision,
+            deviceRepositoryLocationId: location.id,
+            deviceRepositoryLocationRevision: location.locationRevision,
+          },
+        } });
+      } else {
+        await tx.controlSession.update({ where: { id: session.id }, data: { authorityRevision: nextAuthorityRevision } });
+      }
     }
     const updatedWorkspace = await tx.workspace.update({ where: { id: input.workspaceId }, data: { registryRevision: { increment: 1 } } });
     await tx.auditEvent.create({ data: { organizationId: input.organizationId, actorUserId: input.actorUserId, action: "DEVICE_REPOSITORY_DECLARED", resourceType: "DEVICE_REPOSITORY_LOCATION", resourceId: location.id, metadata: { repositoryId: repository.id, deviceId: input.deviceId, locationRevision: location.locationRevision, registryRevision: updatedWorkspace.registryRevision, capabilitiesRevoked: sessions.length > 0 } } });

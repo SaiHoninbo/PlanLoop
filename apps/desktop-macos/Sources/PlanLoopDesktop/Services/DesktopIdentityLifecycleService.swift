@@ -125,6 +125,20 @@ protocol DesktopRepositoryBindingCloudAPI: Sendable {
     ) async throws -> DeviceRepositoryBindingResponse
 }
 
+/// Explicit owner operation for advancing a stale active GoalRepoBinding after
+/// a confirmed same-identity repository location change. This is separate from
+/// readonly discovery and never creates a Goal or dispatches a Writer.
+protocol DesktopGoalRepoSessionBindingCloudAPI: Sendable {
+    func fetchCurrentGoalRepoBinding(
+        accessToken: String,
+        sessionId: String,
+    ) async throws -> CurrentGoalRepoBindingReadback
+    func createGoalRepoBindingSuccessor(
+        accessToken: String,
+        input: GoalRepoBindingSuccessorRequest,
+    ) async throws -> CurrentGoalRepoBindingReadback
+}
+
 /// Execution admission is invoked only by an explicit Desktop execution
 /// request. OAuth credentials remain private to this lifecycle owner, while a
 /// prepared signed observation can be retained token-free for exact retry.
@@ -247,6 +261,7 @@ extension CloudDeviceClient: DesktopProviderGoalAdoptionCloudAPI {}
 extension CloudDeviceClient: DesktopProviderGoalAttestationCloudAPI {}
 extension CloudDeviceClient: DesktopGenesisAdmissionCloudAPI {}
 extension CloudDeviceClient: DesktopRepositoryBindingCloudAPI {}
+extension CloudDeviceClient: DesktopGoalRepoSessionBindingCloudAPI {}
 extension CloudDeviceClient: DesktopLeaseCloudAPI {}
 extension CloudDeviceClient: DesktopRepoDiscoveryCloudAPI {}
 extension CloudDeviceClient: DesktopInitialRepositoryLocationCloudAPI {}
@@ -368,6 +383,10 @@ enum DesktopIdentityLifecycleError: LocalizedError, Equatable {
     case genesisAdmissionUnavailable
     case genesisLoginExpired
     case repositoryBindingUnavailable
+    case goalRepoBindingRepairUnavailable
+    case goalRepoBindingRepairNotRequired
+    case goalRepoBindingRepairPreflightMismatch
+    case goalRepoBindingRepairResultUnverified
     case authoritativeReadbackUnavailable
     case freshSessionDiscoveryUnavailable
     case preAuthorityCredentialUnavailable
@@ -394,6 +413,10 @@ enum DesktopIdentityLifecycleError: LocalizedError, Equatable {
         case .genesisAdmissionUnavailable: return "目前 Cloud client 未提供明確的 zero-to-one Genesis admission operation"
         case .genesisLoginExpired: return "PlanLoop 登入已到期。請到「帳號」登出後重新登入，再確認建立目標。"
         case .repositoryBindingUnavailable: return "目前 Cloud client 未提供明確的 repository binding operation"
+        case .goalRepoBindingRepairUnavailable: return "目前沒有可安全使用的正式 Cloud／Repo／Goal 綁定讀回；未執行綁定修復"
+        case .goalRepoBindingRepairNotRequired: return "Cloud 讀回的 GoalRepoBinding 與 Control Session revision 已一致，沒有執行修復"
+        case .goalRepoBindingRepairPreflightMismatch: return "Goal／Repo 綁定修復預檢與目前 Cloud 或本機 Repo 不一致；未寫入 Cloud"
+        case .goalRepoBindingRepairResultUnverified: return "Cloud 綁定操作結果無法確認。請先重新讀取狀態，不要重複送出綁定操作"
         case .authoritativeReadbackUnavailable: return "目前沒有 active Cloud authority 的工程工作狀態 readback"
         case .freshSessionDiscoveryUnavailable: return "目前沒有可用的 OAuth credential／Cloud client 供 fresh-session discovery readback"
         case .preAuthorityCredentialUnavailable: return "目前沒有可安全重用的 bound OAuth credential；未開啟瀏覽器登入"
@@ -545,12 +568,14 @@ enum DesktopRepositoryDiscoveryValidator {
 }
 
 @MainActor
-final class DesktopIdentityLifecycleService: ObservableObject {
+final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalAuthoritativeAdapter {
     private static let readonlyCapabilityRenewalLeadTime: TimeInterval = 60
 
     @Published private(set) var snapshot = DesktopIdentityLifecycleSnapshot()
     @Published private(set) var isApprovingPendingEnrollment = false
     @Published private(set) var isRegisteringFirstWorkDevice = false
+    @Published private(set) var isPreparingGoalRepoBindingRepair = false
+    @Published private(set) var isConfirmingGoalRepoBindingRepair = false
 
     var hasPendingEnrollmentApproval: Bool { pendingEnrollmentContext != nil }
     var canAttachInitialRepository: Bool {
@@ -695,6 +720,498 @@ final class DesktopIdentityLifecycleService: ObservableObject {
     func currentMaterialAuthorizationCloudAPI() -> (any DesktopMaterialAuthorizationCloudAPI)? {
         guard activeAuthority != nil else { return nil }
         return activeCloud as? any DesktopMaterialAuthorizationCloudAPI
+    }
+
+    func listPendingMaterialOperations() async throws -> [PendingMaterialOperationEvent] {
+        let (cloud, accessToken, context, authority) = try currentMaterialApprovalSession()
+        let events = try await cloud.listPendingMaterialOperations(accessToken: accessToken, context: context)
+        guard activeAuthority == authority, activeCredential?.tokens.accessToken == accessToken,
+              events.allSatisfy({ Self.materialEvent($0, matches: context) }) else {
+            throw MaterialApprovalContractError.readbackMismatch
+        }
+        return events
+    }
+
+    func requestMaterialOperation(_ proposal: MaterialOperationProposal) async throws -> PendingMaterialOperationEvent {
+        let (cloud, accessToken, context, authority) = try currentMaterialApprovalSession()
+        let event = try await cloud.createPendingMaterialOperation(
+            accessToken: accessToken,
+            context: context,
+            proposal: proposal,
+        )
+        guard activeAuthority == authority, activeCredential?.tokens.accessToken == accessToken,
+              Self.materialEvent(event, matches: context),
+              event.operation == proposal.operation,
+              event.targetDescription == proposal.targetDescription,
+              event.scopeDescription == proposal.scopeDescription,
+              event.planDescription == proposal.planDescription else {
+            throw MaterialApprovalContractError.readbackMismatch
+        }
+        return event
+    }
+
+    func requestMaterialOperation(
+        _ proposal: MaterialOperationProposal,
+        matching envelope: OwnerCapabilityProtocolV1.RequestEnvelope,
+    ) async throws -> PendingMaterialOperationEvent {
+        let (_, _, context, _) = try currentMaterialApprovalSession()
+        guard envelope.sessionId == context.sessionId,
+              envelope.repositoryId == context.repositoryId,
+              envelope.goalId == context.goalId,
+              envelope.authorityRevision == context.authorityRevision else {
+            throw MaterialApprovalContractError.readbackMismatch
+        }
+        return try await requestMaterialOperation(proposal)
+    }
+
+    func approveMaterialOperation(_ event: PendingMaterialOperationEvent) async throws -> MaterialAuthorizationReadback {
+        let (cloud, accessToken, context, authority) = try currentMaterialApprovalSession()
+        guard Self.materialEvent(event, matches: context) else { throw MaterialApprovalContractError.readbackMismatch }
+        let grant = try await cloud.approveMaterialOperation(accessToken: accessToken, context: context, event: event)
+        guard activeAuthority == authority, activeCredential?.tokens.accessToken == accessToken else {
+            throw MaterialApprovalContractError.readbackMismatch
+        }
+        let readback = try Self.materialReadback(grant)
+        guard readback.matches(event), readback.isReusable() else {
+            throw MaterialApprovalContractError.readbackMismatch
+        }
+        return readback
+    }
+
+    func readMaterialAuthorization(for event: PendingMaterialOperationEvent) async throws -> MaterialAuthorizationReadback? {
+        let (cloud, accessToken, context, authority) = try currentMaterialApprovalSession()
+        guard Self.materialEvent(event, matches: context) else { throw MaterialApprovalContractError.readbackMismatch }
+        guard let grant = try await cloud.readMaterialAuthorization(accessToken: accessToken, context: context, event: event) else {
+            return nil
+        }
+        guard activeAuthority == authority, activeCredential?.tokens.accessToken == accessToken else {
+            throw MaterialApprovalContractError.readbackMismatch
+        }
+        let readback = try Self.materialReadback(grant)
+        guard readback.matches(event) else { throw MaterialApprovalContractError.readbackMismatch }
+        return readback
+    }
+
+    func cancelMaterialOperation(_ event: PendingMaterialOperationEvent) async throws {
+        let (cloud, accessToken, context, authority) = try currentMaterialApprovalSession()
+        guard Self.materialEvent(event, matches: context) else { throw MaterialApprovalContractError.readbackMismatch }
+        try await cloud.cancelMaterialOperation(accessToken: accessToken, context: context, event: event)
+        guard activeAuthority == authority, activeCredential?.tokens.accessToken == accessToken else {
+            throw MaterialApprovalContractError.readbackMismatch
+        }
+    }
+
+    func revokeMaterialAuthorization(
+        for event: PendingMaterialOperationEvent,
+        reason: String,
+    ) async throws -> MaterialAuthorizationReadback {
+        let (cloud, accessToken, context, authority) = try currentMaterialApprovalSession()
+        guard Self.materialEvent(event, matches: context) else { throw MaterialApprovalContractError.readbackMismatch }
+        let grant = try await cloud.revokeMaterialAuthorization(
+            accessToken: accessToken,
+            context: context,
+            event: event,
+            reason: reason,
+        )
+        guard activeAuthority == authority, activeCredential?.tokens.accessToken == accessToken else {
+            throw MaterialApprovalContractError.readbackMismatch
+        }
+        let readback = try Self.materialReadback(grant)
+        guard readback.matches(event), readback.status == .revoked else {
+            throw MaterialApprovalContractError.readbackMismatch
+        }
+        return readback
+    }
+
+    private func currentMaterialApprovalSession() throws -> (
+        any DesktopMaterialApprovalCloudAPI,
+        String,
+        MaterialApprovalCloudContext,
+        DesktopIdentityAuthority
+    ) {
+        guard let authority = activeAuthority,
+              authority.deviceStatus == "ACTIVE",
+              authority.sessionStatus == "ACTIVE",
+              let repositoryId = authority.repositoryId,
+              let goalId = authority.goalId,
+              let credential = activeCredential,
+              credential.isReusable(),
+              let cloud = activeCloud as? any DesktopMaterialApprovalCloudAPI else {
+            throw MaterialApprovalContractError.approvalUnavailable
+        }
+        let context = MaterialApprovalCloudContext(
+            organizationId: authority.organizationId,
+            workspaceId: authority.workspaceId,
+            sessionId: authority.sessionId,
+            deviceId: authority.deviceId,
+            repositoryId: repositoryId,
+            goalId: goalId,
+            authorityRevision: authority.authorityRevision,
+        )
+        return (cloud, credential.tokens.accessToken, context, authority)
+    }
+
+    private static func materialEvent(
+        _ event: PendingMaterialOperationEvent,
+        matches context: MaterialApprovalCloudContext,
+    ) -> Bool {
+        event.source == .cloudAuthoritative
+            && event.organizationId == context.organizationId.lowercased()
+            && event.workspaceId == context.workspaceId.lowercased()
+            && event.sessionId == context.sessionId.lowercased()
+            && event.deviceId == context.deviceId.lowercased()
+            && event.repositoryId == context.repositoryId.lowercased()
+            && event.goalId == context.goalId.lowercased()
+            && event.authorityRevision == context.authorityRevision
+    }
+
+    private static func materialReadback(
+        _ grant: OwnerCapabilityProtocolV1.MaterialAuthorizationGrant,
+    ) throws -> MaterialAuthorizationReadback {
+        guard let operation = MaterialApprovalOperation(rawValue: grant.operation),
+              let status = MaterialAuthorizationStatus(rawValue: grant.status.rawValue) else {
+            throw MaterialApprovalContractError.readbackMismatch
+        }
+        return MaterialAuthorizationReadback(
+            contractVersion: grant.contractVersion,
+            approvalRef: grant.approvalRef,
+            goalId: grant.goalId,
+            operation: operation,
+            scopeDigest: grant.scopeDigest,
+            targetDigest: grant.targetDigest,
+            planDigest: grant.planDigest,
+            authorityRevision: grant.authorityRevision,
+            approvedAt: grant.approvedAt,
+            expiresAt: grant.expiresAt,
+            status: status,
+            replayPolicy: grant.replayPolicy,
+        )
+    }
+
+    /// Read-only preflight for the one known authority gap left by the earlier
+    /// repository-location declaration: the active session revision is one
+    /// ahead of its current formal GoalRepoBinding. No Cloud mutation occurs.
+    func prepareGoalRepoSessionBindingRepair(root: RepoRoot) async throws -> GoalRepoSessionBindingRepairPreview {
+        guard !isPreparingGoalRepoBindingRepair, !isConfirmingGoalRepoBindingRepair else {
+            throw DesktopIdentityLifecycleError.goalRepoBindingRepairUnavailable
+        }
+        isPreparingGoalRepoBindingRepair = true
+        defer { isPreparingGoalRepoBindingRepair = false }
+        return try await readGoalRepoSessionBindingRepairPreview(root: root)
+    }
+
+    /// Owner-confirmed repair of the existing Goal/GoalVersion/Repo binding.
+    /// It never creates a Goal, dispatches a Writer, or retries an uncertain
+    /// Cloud write. The old readonly capability is closed before the refreshed
+    /// session and a fresh capability are read back.
+    func confirmGoalRepoSessionBindingRepair(
+        preview: GoalRepoSessionBindingRepairPreview,
+    ) async throws -> GoalRepoSessionBindingRepairResult {
+        guard !isPreparingGoalRepoBindingRepair, !isConfirmingGoalRepoBindingRepair else {
+            throw DesktopIdentityLifecycleError.goalRepoBindingRepairUnavailable
+        }
+        isConfirmingGoalRepoBindingRepair = true
+        defer { isConfirmingGoalRepoBindingRepair = false }
+
+        let latest = try await readGoalRepoSessionBindingRepairPreview(root: preview.root)
+        guard latest == preview else {
+            trace(
+                "goalRepoBindingRepair.preflight.changed",
+                detail: "binding=\(latest.currentBinding == preview.currentBinding); sessionRevision=\(latest.sessionAuthorityRevision == preview.sessionAuthorityRevision); root=\(latest.root == preview.root); checkout=\(latest.checkoutBranch == preview.checkoutBranch); head=\(latest.observedHead == preview.observedHead); status=\(latest.observedStatusDigest == preview.observedStatusDigest); location=\(latest.deviceRepositoryLocationId == preview.deviceRepositoryLocationId && latest.deviceRepositoryLocationRevision == preview.deviceRepositoryLocationRevision); registry=\(latest.repositoryRegistryRevision == preview.repositoryRegistryRevision)",
+            )
+            throw DesktopIdentityLifecycleError.goalRepoBindingRepairPreflightMismatch
+        }
+        guard let authority = activeAuthority,
+              let credential = activeCredential, credential.isReusable(),
+              let configuration = activeLifecycleConfiguration,
+              let cloud = activeCloud,
+              let bindingCloud = cloud as? any DesktopGoalRepoSessionBindingCloudAPI else {
+            throw DesktopIdentityLifecycleError.goalRepoBindingRepairUnavailable
+        }
+
+        let current = preview.currentBinding
+        let request = GoalRepoBindingSuccessorRequest(
+            predecessorBindingId: current.bindingId,
+            workspaceId: current.workspaceId,
+            sessionId: current.sessionId,
+            goalId: current.goalId,
+            goalVersionId: current.goalVersionId,
+            expectedAuthorityRevision: preview.sessionAuthorityRevision,
+            repositoryId: current.repositoryId,
+            canonicalRemoteIdentity: current.canonicalRemoteIdentity,
+            branch: current.branch,
+            inheritedHead: current.inheritedHead,
+            inheritedStatusDigest: current.inheritedStatusDigest,
+        )
+
+        let successor: CurrentGoalRepoBindingReadback
+        do {
+            let posted = try await bindingCloud.createGoalRepoBindingSuccessor(
+                accessToken: credential.tokens.accessToken,
+                input: request,
+            )
+            guard Self.isExpectedGoalRepoBindingSuccessor(posted, preview: preview) else {
+                invalidateAuthorityAfterGoalRepoBindingMutation()
+                failClosed("Cloud 已回應，但 GoalRepoBinding successor 與預檢不一致")
+                snapshot.state = .failed
+                snapshot.message = "Cloud 綁定操作已送出，但讀回不一致；舊 8888 權限已關閉。請先重新讀取，不要重試。"
+                throw DesktopIdentityLifecycleError.goalRepoBindingRepairResultUnverified
+            }
+            let fresh = try await bindingCloud.fetchCurrentGoalRepoBinding(
+                accessToken: credential.tokens.accessToken,
+                sessionId: current.sessionId,
+            )
+            guard fresh == posted, Self.isExpectedGoalRepoBindingSuccessor(fresh, preview: preview) else {
+                invalidateAuthorityAfterGoalRepoBindingMutation()
+                failClosed("Cloud GoalRepoBinding successor 尚未通過新鮮讀回")
+                snapshot.state = .failed
+                snapshot.message = "Cloud 已更新 GoalRepoBinding，但新鮮讀回不一致；舊 8888 權限已關閉。請先重新讀取，不要重試。"
+                throw DesktopIdentityLifecycleError.goalRepoBindingRepairResultUnverified
+            }
+            successor = fresh
+        } catch let error as DesktopIdentityLifecycleError {
+            throw error
+        } catch {
+            // A timeout can occur after the transaction committed. Read once
+            // before deciding whether the operation was rejected or applied.
+            // Never send the POST a second time from this recovery path.
+            let postError = error
+            let currentReadback: CurrentGoalRepoBindingReadback
+            do {
+                currentReadback = try await bindingCloud.fetchCurrentGoalRepoBinding(
+                    accessToken: credential.tokens.accessToken,
+                    sessionId: current.sessionId,
+                )
+            } catch {
+                invalidateAuthorityAfterGoalRepoBindingMutation()
+                failClosed("Cloud 綁定操作結果無法讀回")
+                snapshot.state = .failed
+                snapshot.message = "Cloud 綁定結果無法確認；舊 8888 權限已關閉。請先重新讀取，不要重試。"
+                throw DesktopIdentityLifecycleError.goalRepoBindingRepairResultUnverified
+            }
+            if currentReadback == current { throw postError }
+            guard Self.isExpectedGoalRepoBindingSuccessor(currentReadback, preview: preview) else {
+                invalidateAuthorityAfterGoalRepoBindingMutation()
+                failClosed("Cloud 綁定操作結果與預檢不一致")
+                snapshot.state = .failed
+                snapshot.message = "Cloud 綁定結果不確定；舊 8888 權限已關閉。請先重新讀取，不要重試。"
+                throw DesktopIdentityLifecycleError.goalRepoBindingRepairResultUnverified
+            }
+            successor = currentReadback
+        }
+
+        invalidateAuthorityAfterGoalRepoBindingMutation()
+        snapshot.state = .authenticating
+        snapshot.message = "既有 GoalRepoBinding 已讀回；正在重新確認 Control Session 與唯讀能力…"
+        do {
+            let provider = try await cloud.discoverPlanLoopHumanAuth()
+            guard provider.pkceMethod == "S256", !provider.canonicalAudience.isEmpty,
+                  credentialMatches(credential, provider: provider, organizationId: configuration.organizationId),
+                  credential.isReusable() else {
+                throw DesktopIdentityLifecycleError.oauthCredentialInvalid
+            }
+            try await establishActiveAuthorityWithStageTrace(
+                cloud: cloud,
+                accessToken: credential.tokens.accessToken,
+                deviceId: authority.deviceId,
+                deviceStatus: authority.deviceStatus,
+                configuration: configuration,
+                provider: provider,
+                repositoryOperation: .establishExistingAuthority,
+            )
+            guard let refreshed = activeAuthority,
+                  refreshed.sessionId == successor.sessionId,
+                  refreshed.workspaceId == successor.workspaceId,
+                  refreshed.repositoryId == successor.repositoryId,
+                  refreshed.activeGoalRef == successor.legacyActiveGoalRef,
+                  refreshed.goalId == successor.goalId,
+                  refreshed.goalVersionId == successor.goalVersionId,
+                  refreshed.goalRepoBindingId == successor.bindingId,
+                  refreshed.authorityRevision == successor.authorityRevision else {
+                throw DesktopIdentityLifecycleError.responseBindingMismatch
+            }
+            let capabilityReady = currentReadonlyCapabilityGrant() != nil
+            return GoalRepoSessionBindingRepairResult(
+                binding: successor,
+                authorityRefreshed: true,
+                readonlyCapabilityReady: capabilityReady,
+                message: capabilityReady
+                    ? "既有 Goal、Repo 與 Session 已重新核對；唯讀能力已恢復，未授予 Writer。"
+                    : "既有 Goal、Repo 與 Session 已核對；唯讀 capability 尚未恢復，M2-C 工程讀取仍未就緒。8888 受管 runtime 可能已重新啟動，但無 capability 時須拒絕受管資料請求。未授予 Writer。",
+            )
+        } catch {
+            failClosed("GoalRepoBinding 已更新，但 Session／唯讀能力重新讀回失敗")
+            snapshot.state = .failed
+            snapshot.message = "GoalRepoBinding 已更新；Control Session 或唯讀能力尚未確認，Managed 8888 保持關閉。請勿再次建立 successor。"
+            return GoalRepoSessionBindingRepairResult(
+                binding: successor,
+                authorityRefreshed: false,
+                readonlyCapabilityReady: false,
+                message: snapshot.message,
+            )
+        }
+    }
+
+    private func readGoalRepoSessionBindingRepairPreview(
+        root: RepoRoot,
+    ) async throws -> GoalRepoSessionBindingRepairPreview {
+        guard let authority = activeAuthority,
+              let credential = activeCredential, credential.isReusable(),
+              let configuration = activeLifecycleConfiguration,
+              let cloud = activeCloud,
+              let bindingCloud = cloud as? any DesktopGoalRepoSessionBindingCloudAPI,
+              let repositoryCloud = cloud as? any DesktopRepoDiscoveryCloudAPI,
+              let repositoryId = authority.repositoryId,
+              let goalId = authority.goalId,
+              let goalVersionId = authority.goalVersionId,
+              let currentBindingId = authority.goalRepoBindingId,
+              let activeGoalRef = authority.activeGoalRef,
+              let lease = activeDesktopLease,
+              lease.deviceId == authority.deviceId,
+              lease.organizationId == authority.organizationId,
+              lease.workspaceId == authority.workspaceId,
+              lease.membershipId == authority.membershipId,
+              root.alias == "planloop" else {
+            throw goalRepoBindingRepairPreflightFailure("active-cloud-authority-or-lease")
+        }
+        let configuredRoots = configuration.configuration.roots.filter { $0.alias == "planloop" }
+        guard configuredRoots.count == 1 else { throw goalRepoBindingRepairPreflightFailure("configured-root-count") }
+        guard configuredRoots[0].id == root.id else { throw goalRepoBindingRepairPreflightFailure("configured-root-id") }
+        guard let configuredCanonicalPath = BundleRuntimeLocator.canonicalFilesystemPath(configuredRoots[0].path),
+              let selectedCanonicalPath = BundleRuntimeLocator.canonicalFilesystemPath(root.path),
+              configuredCanonicalPath == selectedCanonicalPath else {
+            throw goalRepoBindingRepairPreflightFailure("configured-root-path")
+        }
+        guard UUID(uuidString: authority.sessionId) != nil, authority.sessionStatus == "ACTIVE" else {
+            throw goalRepoBindingRepairPreflightFailure("session-id-or-status")
+        }
+
+        let freshRoot = try DesktopStore.materializeRepositoryRoot(alias: "planloop", path: configuredRoots[0].path, id: root.id)
+        guard let normalizedRemote = freshRoot.normalizedRemoteIdentity,
+              let defaultBranch = freshRoot.defaultBranch,
+              let pathDigest = Self.repositoryPathDigest(path: freshRoot.path),
+              let observedHead = freshRoot.observedHead,
+              let observedStatusDigest = freshRoot.observedStatusDigest else {
+            throw goalRepoBindingRepairPreflightFailure("local-repository-observation")
+        }
+        let checkoutBranch = try Self.readCheckoutBranch(path: freshRoot.path)
+        let binding = try await bindingCloud.fetchCurrentGoalRepoBinding(
+            accessToken: credential.tokens.accessToken,
+            sessionId: authority.sessionId,
+        )
+        guard binding.isValid(),
+              binding.bindingId == currentBindingId,
+              binding.workspaceId == authority.workspaceId,
+              binding.sessionId == authority.sessionId,
+              binding.goalId == goalId,
+              binding.goalVersionId == goalVersionId,
+              binding.legacyActiveGoalRef == activeGoalRef,
+              binding.repositoryId == repositoryId,
+              binding.authorityRevision + 1 == authority.authorityRevision,
+              binding.canonicalRemoteIdentity == normalizedRemote,
+              binding.branch == defaultBranch else {
+            if binding.authorityRevision == authority.authorityRevision {
+                throw DesktopIdentityLifecycleError.goalRepoBindingRepairNotRequired
+            }
+            throw goalRepoBindingRepairPreflightFailure("current-binding-identity-or-revision")
+        }
+
+        let discovery = try DesktopRepositoryDiscoveryValidator.validate(
+            try await repositoryCloud.discoverDeclaredRepositories(
+                accessToken: credential.tokens.accessToken,
+                workspaceId: authority.workspaceId,
+                deviceId: authority.deviceId,
+            ),
+            workspaceId: authority.workspaceId,
+            deviceId: authority.deviceId,
+            membershipId: authority.membershipId,
+        )
+        let repositories = discovery.projection.repositories.filter { $0.canonicalAlias == "planloop" }
+        guard repositories.count == 1,
+              let repository = repositories.first,
+              repository.logicalRepositoryId == repositoryId,
+              repository.normalizedRemoteIdentity == normalizedRemote,
+              repository.defaultBranch == defaultBranch,
+              repository.location.canonicalRepoPathHash == pathDigest,
+              UUID(uuidString: repository.location.deviceRepositoryLocationId) != nil,
+              repository.location.locationRevision > 1,
+              discovery.projection.registryRevision > 0 else {
+            throw goalRepoBindingRepairPreflightFailure("fresh-repository-discovery")
+        }
+        guard let readBoundProviderGoal,
+              try await readBoundProviderGoal(goalId, activeGoalRef).matchesActiveProviderGoal(activeGoalRef) else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+        guard activeAuthority == authority,
+              activeCredential?.tokens.accessToken == credential.tokens.accessToken else {
+            throw goalRepoBindingRepairPreflightFailure("authority-changed-during-readback")
+        }
+        return GoalRepoSessionBindingRepairPreview(
+            currentBinding: binding,
+            sessionAuthorityRevision: authority.authorityRevision,
+            root: freshRoot,
+            checkoutBranch: checkoutBranch,
+            observedHead: observedHead,
+            observedStatusDigest: observedStatusDigest,
+            deviceRepositoryLocationId: repository.location.deviceRepositoryLocationId,
+            deviceRepositoryLocationRevision: repository.location.locationRevision,
+            repositoryRegistryRevision: discovery.projection.registryRevision,
+        )
+    }
+
+    private func goalRepoBindingRepairPreflightFailure(_ reason: String) -> DesktopIdentityLifecycleError {
+        trace("goalRepoBindingRepair.preflight.rejected", detail: reason)
+        return .goalRepoBindingRepairPreflightMismatch
+    }
+
+    private func invalidateAuthorityAfterGoalRepoBindingMutation() {
+        heartbeatTask?.cancel()
+        heartbeatTask = nil
+        pendingExecutionAdmission = nil
+        activeReadonlyCapabilityGrant = nil
+        activeAuthority = nil
+        onAuthorityChanged?(nil)
+        onManagedTransportBootstrapReady?(nil)
+    }
+
+    private static func isExpectedGoalRepoBindingSuccessor(
+        _ binding: CurrentGoalRepoBindingReadback,
+        preview: GoalRepoSessionBindingRepairPreview,
+    ) -> Bool {
+        let predecessor = preview.currentBinding
+        return binding.isValid()
+            && binding.bindingId != predecessor.bindingId
+            && binding.workspaceId == predecessor.workspaceId
+            && binding.sessionId == predecessor.sessionId
+            && binding.goalId == predecessor.goalId
+            && binding.goalVersionId == predecessor.goalVersionId
+            && binding.goalVersion == predecessor.goalVersion
+            && binding.legacyActiveGoalRef == predecessor.legacyActiveGoalRef
+            && binding.repositoryId == predecessor.repositoryId
+            && binding.canonicalRemoteIdentity == predecessor.canonicalRemoteIdentity
+            && binding.branch == predecessor.branch
+            && binding.inheritedHead == predecessor.inheritedHead
+            && binding.inheritedStatusDigest == predecessor.inheritedStatusDigest
+            && binding.authorityRevision == preview.sessionAuthorityRevision + 1
+    }
+
+    private static func readCheckoutBranch(path: String) throws -> String {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        process.arguments = ["--no-pager", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", path, "symbolic-ref", "--quiet", "--short", "HEAD"]
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = Pipe()
+        try process.run()
+        let bytes = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0,
+              let value = String(data: bytes, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !value.isEmpty,
+              value.rangeOfCharacter(from: .controlCharacters) == nil else {
+            throw DesktopIdentityLifecycleError.goalRepoBindingRepairPreflightMismatch
+        }
+        return value
     }
 
     /// The existing lifecycle owner keeps both OAuth and capability credentials

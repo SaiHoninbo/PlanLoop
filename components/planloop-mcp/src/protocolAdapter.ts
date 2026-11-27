@@ -1,4 +1,5 @@
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { MCP_MAX_REQUEST_BODY_BYTES } from "./mcpRequestLimits.js";
 
 /** The protocol version implemented by the installed v1 SDK lane. */
 export const LEGACY_PROTOCOL_VERSION = "2025-11-25" as const;
@@ -64,6 +65,7 @@ export function createLegacyProtocolAdapter(): ProtocolAdapter {
       void classification;
       return new StreamableHTTPServerTransport({
         sessionIdGenerator: undefined,
+        maxRequestBodySize: MCP_MAX_REQUEST_BODY_BYTES,
       });
     },
   };

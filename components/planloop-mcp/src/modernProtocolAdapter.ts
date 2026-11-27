@@ -9,6 +9,7 @@ import {
   type NodeIncomingMessageLike,
   type NodeServerResponseLike,
 } from "@modelcontextprotocol/node";
+import { MCP_MAX_REQUEST_BODY_BYTES } from "./mcpRequestLimits.js";
 
 export const MODERN_RUNTIME_ENABLEMENT_ENV = "PLANLOOP_MCP_MODERN_RUNTIME_ENABLED" as const;
 /**
@@ -142,9 +143,9 @@ export function createModernProtocolHandler<Context>(
 } {
   const handler = createMcpHandler(
     () => buildServer(context),
-    { legacy: "reject", responseMode: "json" },
+    { legacy: "reject", responseMode: "json", maxRequestBodySize: MCP_MAX_REQUEST_BODY_BYTES },
   );
-  const nodeHandler = toNodeHandler(handler);
+  const nodeHandler = toNodeHandler(handler, { maxRequestBodySize: MCP_MAX_REQUEST_BODY_BYTES });
 
   return {
     async handle(request, response, parsedBody) {
