@@ -149,6 +149,7 @@ describe("Goal runtime lifecycle", () => {
     const result = await terminalizeBlockedGoal(prisma, ids.actorUserId, ids.goalId, terminalInput);
     expect(result.planloopDisposition).toBe("BLOCKED_MATERIAL");
     expect(result.providerState).toBe("BLOCKED");
+    expect(result.goalStatus).toBe("BLOCKED");
     expect(result.providerThreadReusable).toBe(false);
     expect(result.terminalIdempotencyKey).toBe("terminal-once");
     expect(() => assertGoalIsResumable({ status: "BLOCKED", runtimeDisposition: "BLOCKED_MATERIAL" })).toThrowError(/terminal/);

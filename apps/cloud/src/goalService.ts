@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { PrismaClient } from "@prisma/client";
 import {
-  parseGoalCanonicalState,
+  parseGoalLifecycleStatus,
   parseGoalRuntimeDisposition,
   parseGoalSuccessorRequest,
   parseProviderGoalState,
@@ -165,7 +165,7 @@ async function readback(tx: Tx, goalId: string): Promise<GoalLifecycleReadback> 
   } : null;
   return {
     goalId: goal.id,
-    goalStatus: parseGoalCanonicalState(goal.status),
+    goalStatus: parseGoalLifecycleStatus(goal.status),
     workspaceId: goal.workspaceId,
     organizationId: goal.organizationId,
     codexGoalId: goal.codexGoalId,

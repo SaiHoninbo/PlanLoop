@@ -2,7 +2,7 @@ import * as z from "zod";
 import { McpServer as ModernMcpServer } from "@modelcontextprotocol/server";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { GOAL_CANONICAL_STATES, GOAL_RUNTIME_DISPOSITIONS, PROVIDER_GOAL_STATES } from "@planloop/shared-contracts";
+import { GOAL_LIFECYCLE_STATUSES, GOAL_RUNTIME_DISPOSITIONS, PROVIDER_GOAL_STATES } from "@planloop/shared-contracts";
 import {
   EngineeringIntentCloudClient,
   EngineeringIntentCloudError,
@@ -90,7 +90,7 @@ const goalLifecycleOutput = z.object({
     workspaceId: uuid,
     organizationId: uuid,
     codexGoalId: z.string().max(256).nullable(),
-    goalStatus: z.enum(GOAL_CANONICAL_STATES),
+    goalStatus: z.enum(GOAL_LIFECYCLE_STATUSES),
     planloopDisposition: z.enum(GOAL_RUNTIME_DISPOSITIONS).nullable(),
     providerState: z.enum(PROVIDER_GOAL_STATES).nullable(),
   }).strict(),

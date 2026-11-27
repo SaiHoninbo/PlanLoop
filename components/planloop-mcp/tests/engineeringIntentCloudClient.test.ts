@@ -181,7 +181,7 @@ test("Engineering Intent Cloud client reads the exact Cloud Goal lifecycle with 
       workspaceId,
       organizationId,
       codexGoalId: "provider-goal-m2c",
-      goalStatus: "ACTIVE",
+      goalStatus: "BLOCKED",
       planloopDisposition: null,
       providerState: null,
       closeout: { closeoutActorUserId: "must-not-be-projected" },
@@ -193,7 +193,7 @@ test("Engineering Intent Cloud client reads the exact Cloud Goal lifecycle with 
     workspaceId,
     organizationId,
     codexGoalId: "provider-goal-m2c",
-    goalStatus: "ACTIVE",
+    goalStatus: "BLOCKED",
     planloopDisposition: null,
     providerState: null,
   });

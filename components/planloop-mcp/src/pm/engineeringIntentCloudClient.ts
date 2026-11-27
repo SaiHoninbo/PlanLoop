@@ -1,11 +1,11 @@
 import {
-  GOAL_CANONICAL_STATES,
+  GOAL_LIFECYCLE_STATUSES,
   GOAL_RUNTIME_DISPOSITIONS,
   PROVIDER_GOAL_STATES,
   engineeringIntentDigest,
   parseEngineeringIntentByVersion,
   parseEngineeringIntentBootstrap,
-  type GoalCanonicalState,
+  type GoalLifecycleStatus,
   type GoalRuntimeDisposition,
   type ProviderGoalState,
   type EngineeringIntentPayload,
@@ -47,7 +47,7 @@ const goalLifecycleStatusReadbackSchema = z.object({
   workspaceId: z.string().regex(UUID),
   organizationId: z.string().regex(UUID),
   codexGoalId: z.string().max(256).nullable(),
-  goalStatus: z.enum(GOAL_CANONICAL_STATES),
+  goalStatus: z.enum(GOAL_LIFECYCLE_STATUSES),
   planloopDisposition: z.enum(GOAL_RUNTIME_DISPOSITIONS).nullable(),
   providerState: z.enum(PROVIDER_GOAL_STATES).nullable(),
 }).strip();
@@ -72,7 +72,7 @@ export interface GoalLifecycleStatusReadback {
   workspaceId: string;
   organizationId: string;
   codexGoalId: string | null;
-  goalStatus: GoalCanonicalState;
+  goalStatus: GoalLifecycleStatus;
   planloopDisposition: GoalRuntimeDisposition | null;
   providerState: ProviderGoalState | null;
 }
