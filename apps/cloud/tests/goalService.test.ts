@@ -134,7 +134,7 @@ describe("getGoalLifecycle", () => {
   it("rejects an unsupported persisted Goal status in the authoritative readback", async () => {
     const prisma: any = fakePrisma();
     prisma._state.goal.status = "PAUSED";
-    await expect(getGoalLifecycle(prisma, ids.goalId, ids.workspaceId)).rejects.toThrow(/unsupported Goal canonical state/);
+    await expect(getGoalLifecycle(prisma, ids.goalId, ids.workspaceId)).rejects.toThrow(/unsupported Goal lifecycle status/);
   });
 });
 
