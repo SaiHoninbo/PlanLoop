@@ -67,7 +67,7 @@ async function cloudflareAssertion(audience = cloudflareProvider.canonicalAudien
 function persistence() {
   const state: any = {
     heads: new Map<string, any>(), revisions: new Map<string, any>(), decisions: new Map<string, any>(), audits: [] as any[], goals: new Map<string, any>(),
-    goalVersions: new Map<string, any>(), controlSessions: [] as any[], goalRepoBindings: new Map<string, any>(), devices: new Map<string, any>(), executionJobs: new Map<string, any>(),
+    goalVersions: new Map<string, any>(), goalLifecycleDispositions: new Map<string, any>(), controlSessions: [] as any[], goalRepoBindings: new Map<string, any>(), devices: new Map<string, any>(), executionJobs: new Map<string, any>(),
   };
   const tx: any = {
     organization: { findUnique: async () => ({ id: organizationId, active: true }) },
@@ -76,6 +76,8 @@ function persistence() {
     engineeringIntentRevision: { findUnique: async ({ where }: any) => state.revisions.get(`${where.intentId_revisionNumber.intentId}:${where.intentId_revisionNumber.revisionNumber}`) ?? null, create: async ({ data }: any) => { state.revisions.set(`${data.intentId}:${data.revisionNumber}`, { ...data }); return data; } },
     engineeringProposalDecision: { findFirst: async ({ where }: any) => [...state.decisions.values()].find((row: any) => row.intentId === where.intentId && row.intentRevision === where.intentRevision) ?? null, create: async ({ data }: any) => { state.decisions.set(data.id, { ...data }); return data; } },
     goal: { findUnique: async ({ where }: any) => state.goals.get(where.id) ?? null },
+    goalLifecycleDisposition: { findUnique: async ({ where }: any) => state.goalLifecycleDispositions.get(where.goalId_organizationId_workspaceId.goalId) ?? null },
+    goalSuccession: { findUnique: async () => null },
     goalVersion: { findFirst: async ({ where }: any) => [...state.goalVersions.values()].find((row: any) => row.goalId === where.goalId && row.organizationId === where.organizationId && row.workspaceId === where.workspaceId && row.status === where.status) ?? null },
     controlSession: { findMany: async ({ where }: any) => state.controlSessions.filter((row: any) => row.organizationId === where.organizationId && row.workspaceId === where.workspaceId && row.membershipId === where.membershipId && row.projectRef === where.projectRef && row.status === where.status && row.currentGoalRepoBindingId !== null) },
     device: { findUnique: async ({ where }: any) => state.devices.get(where.id) ?? null },
@@ -371,6 +373,44 @@ describe("Engineering Intent Cloud API", () => {
       expect((await readWith(workspaceGrant.access_token, "/v1/account")).statusCode).toBe(401);
       expect((await readWith(workspaceGrant.access_token, "/v1/pm/bootstrap?intentId=" + payload.intentId + "&workspaceId=" + workspaceId)).statusCode).toBe(200);
       const workspaceHeaders = { authorization: "Bearer " + workspaceGrant.access_token };
+      const lifecycleGoalId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+      const lifecycleProviderGoalId = "provider-goal-m2c-lifecycle";
+      const lifecycleProviderThreadId = "provider-thread-m2c-lifecycle";
+      store.state.goals.set(lifecycleGoalId, {
+        id: lifecycleGoalId, organizationId, workspaceId, codexGoalId: lifecycleProviderGoalId,
+        status: "BLOCKED", runtimeDisposition: "BLOCKED_MATERIAL", createdByUserId: actorUserId,
+      });
+      store.state.goalLifecycleDispositions.set(lifecycleGoalId, {
+        id: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee", goalId: lifecycleGoalId, organizationId, workspaceId,
+        disposition: "BLOCKED_MATERIAL", providerState: "BLOCKED", providerGoalId: lifecycleProviderGoalId,
+        providerThreadId: lifecycleProviderThreadId, providerThreadReusable: false, actorUserId,
+        reason: "M2-C lifecycle fixture", idempotencyKey: "m2c-lifecycle-once", requestDigest: "a".repeat(64),
+        terminalAt: new Date(clock.now),
+      });
+      const lifecycleUrl = `/v1/goals/${lifecycleGoalId}/lifecycle?workspaceId=${workspaceId}`;
+      const connectorLifecycleRead = await app.inject({ method: "GET", url: lifecycleUrl, headers: workspaceHeaders });
+      expect(connectorLifecycleRead.statusCode).toBe(200);
+      expect(connectorLifecycleRead.headers["cache-control"]).toBe("no-store");
+      expect(connectorLifecycleRead.json()).toMatchObject({
+        goalId: lifecycleGoalId, workspaceId, organizationId, codexGoalId: lifecycleProviderGoalId,
+        goalStatus: "BLOCKED", planloopDisposition: "BLOCKED_MATERIAL", providerState: "BLOCKED",
+        providerGoalId: lifecycleProviderGoalId, providerThreadId: lifecycleProviderThreadId, providerThreadReusable: false,
+      });
+      const connectorWrongWorkspace = await app.inject({
+        method: "GET", url: `/v1/goals/${lifecycleGoalId}/lifecycle?workspaceId=${otherMembershipId}`, headers: workspaceHeaders,
+      });
+      expect(connectorWrongWorkspace.statusCode).toBe(403);
+      expect(connectorWrongWorkspace.json()).toEqual({ error: "MEMBERSHIP_NOT_AUTHORIZED" });
+      const wrongResourceToken = await app.inject({
+        method: "GET", url: lifecycleUrl, headers: { authorization: "Bearer " + beforePasswordChange.access_token },
+      });
+      expect(wrongResourceToken.statusCode).toBe(401);
+      expect(wrongResourceToken.json()).toEqual({ error: "ACCESS_TOKEN_NOT_AUTHORIZED" });
+      clock.now += 601_000;
+      const expiredConnectorToken = await app.inject({ method: "GET", url: lifecycleUrl, headers: workspaceHeaders });
+      expect(expiredConnectorToken.statusCode).toBe(401);
+      expect(expiredConnectorToken.json()).toEqual({ error: "ACCESS_TOKEN_NOT_AUTHORIZED" });
+      clock.now -= 601_000;
       expect((await app.inject({ method: "POST", url: "/v1/projects", headers: workspaceHeaders, payload: { workspaceId, name: "Scoped Project" } })).statusCode).toBe(201);
       expect(projects).toHaveLength(1);
       expect((await app.inject({
