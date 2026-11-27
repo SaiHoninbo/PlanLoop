@@ -16,7 +16,7 @@
     "start": "node dist/server.js",
     "operator:fixture": "tsx src/operatorDisposableFixtureCli.ts",
     "operator:native-owner-authority-reconcile": "node dist/nativeOwnerAuthorityReconciliationCommand.js reconcile",
-    "prisma:generate": "prisma generate",
+    "prisma:generate": "npx --yes --package=prisma@6.19.3 prisma generate",
     "prisma:validate": "prisma validate",
     "prisma:migrate:status": "prisma migrate status",
     "prisma:migrate:deploy": "prisma migrate deploy",
@@ -25,10 +25,9 @@
   "dependencies": {
     "@planloop/shared-contracts": "file:../../packages/shared-contracts",
     "@prisma/client": "^6.15.0",
-    "fastify": "^5.4.0",
+    "fastify": "^5.12.5",
     "jose": "^6.0.10",
-    "prisma": "6.19.3",
-    "zod": "^4.0.0"
+    "zod": "^4.6.6"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
