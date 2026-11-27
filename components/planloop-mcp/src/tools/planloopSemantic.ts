@@ -394,6 +394,12 @@ export function registerPlanloopSemanticTools(server: McpServer, context: Policy
       description: "Get bounded local PlanLoop semantic context, or an explicitly requested nested Cloud PM bootstrap. Cloud PM data remains request-scoped and never grants execution permission.",
       inputSchema: contextInputSchema,
       outputSchema: envelopeSchema,
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
     },
     async ({ repository_alias, intent_id, workspace_id }) => {
       if (intent_id !== undefined || workspace_id !== undefined) {

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { assertGoalIsResumable, createGoalSuccessor, terminalizeBlockedGoal } from "../src/goalService.js";
+import { assertGoalIsResumable, createGoalSuccessor, getGoalLifecycle, terminalizeBlockedGoal } from "../src/goalService.js";
 
 const ids = {
   organizationId: "11111111-1111-4111-8111-111111111111",
@@ -118,6 +118,26 @@ const terminalInput = {
   idempotencyKey: "terminal-once",
 };
 
+describe("getGoalLifecycle", () => {
+  it("returns the current canonical Cloud Goal status instead of only its Intent link", async () => {
+    const prisma: any = fakePrisma();
+    const active = await getGoalLifecycle(prisma, ids.goalId, ids.workspaceId);
+    expect(active.goalId).toBe(ids.goalId);
+    expect(active.workspaceId).toBe(ids.workspaceId);
+    expect(active.goalStatus).toBe("ACTIVE");
+
+    prisma._state.goal.status = "CLOSED_PASS";
+    const closed = await getGoalLifecycle(prisma, ids.goalId, ids.workspaceId);
+    expect(closed.goalStatus).toBe("CLOSED_PASS");
+  });
+
+  it("rejects an unsupported persisted Goal status in the authoritative readback", async () => {
+    const prisma: any = fakePrisma();
+    prisma._state.goal.status = "PAUSED";
+    await expect(getGoalLifecycle(prisma, ids.goalId, ids.workspaceId)).rejects.toThrow(/unsupported Goal lifecycle status/);
+  });
+});
+
 function legacyRequestDigest(value: Record<string, unknown>): string {
   const serialized = `{${Object.entries(value).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([key, item]) => `${JSON.stringify(key)}:${JSON.stringify(item)}`).join(",")}}`;
   return createHash("sha256").update(serialized).digest("hex");
@@ -129,6 +149,7 @@ describe("Goal runtime lifecycle", () => {
     const result = await terminalizeBlockedGoal(prisma, ids.actorUserId, ids.goalId, terminalInput);
     expect(result.planloopDisposition).toBe("BLOCKED_MATERIAL");
     expect(result.providerState).toBe("BLOCKED");
+    expect(result.goalStatus).toBe("BLOCKED");
     expect(result.providerThreadReusable).toBe(false);
     expect(result.terminalIdempotencyKey).toBe("terminal-once");
     expect(() => assertGoalIsResumable({ status: "BLOCKED", runtimeDisposition: "BLOCKED_MATERIAL" })).toThrowError(/terminal/);

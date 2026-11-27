@@ -5,6 +5,18 @@ import { GOAL_CANONICAL_STATES, type GoalCanonicalState } from "./goalOperabilit
 export { GOAL_CANONICAL_STATES } from "./goalOperability.js";
 export type { GoalCanonicalState } from "./goalOperability.js";
 
+// A persisted lifecycle readback can also represent the runtime's terminal
+// BLOCKED state, which is distinct from canonical closeout states.
+export const GOAL_LIFECYCLE_STATUSES = [...GOAL_CANONICAL_STATES, "BLOCKED"] as const;
+export type GoalLifecycleStatus = typeof GOAL_LIFECYCLE_STATUSES[number];
+
+export function parseGoalLifecycleStatus(value: unknown): GoalLifecycleStatus {
+  if (typeof value !== "string" || !(GOAL_LIFECYCLE_STATUSES as readonly string[]).includes(value)) {
+    throw new Error("unsupported Goal lifecycle status");
+  }
+  return value as GoalLifecycleStatus;
+}
+
 export const GOAL_RUNTIME_DISPOSITIONS = ["BLOCKED_MATERIAL"] as const;
 export type GoalRuntimeDisposition = typeof GOAL_RUNTIME_DISPOSITIONS[number];
 
@@ -66,6 +78,7 @@ export interface GoalSuccessorRequest {
 
 export interface GoalLifecycleReadback {
   goalId: string;
+  goalStatus: GoalLifecycleStatus;
   workspaceId: string;
   organizationId: string;
   codexGoalId: string;

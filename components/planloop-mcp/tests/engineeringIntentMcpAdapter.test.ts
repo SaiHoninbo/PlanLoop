@@ -63,6 +63,15 @@ const bootstrap = {
   provenance: { intent: "CLOUD_AUTHORITATIVE" as const, goal: "NOT_PROVEN" as const },
   authority: { executionAuthorized: false as const },
 };
+const goalLifecycle = {
+  goalId: "00000000-0000-4000-8000-000000000099",
+  workspaceId,
+  organizationId,
+  codexGoalId: "provider-goal-m2c",
+  goalStatus: "ACTIVE",
+  planloopDisposition: null,
+  providerState: null,
+};
 
 function parseEvents(body: string): Array<Record<string, unknown>> {
   return body.split(/\r?\n/).flatMap(line => {
@@ -122,6 +131,11 @@ const fakeClient = {
     assert.equal(requestedWorkspaceId, workspaceId);
     return bootstrap;
   },
+  readGoalLifecycle: async (_bearer: string, requestedGoalId: string, requestedWorkspaceId: string) => {
+    assert.equal(requestedGoalId, goalLifecycle.goalId);
+    assert.equal(requestedWorkspaceId, workspaceId);
+    return goalLifecycle;
+  },
   createIntent: async (_bearer: string, input: unknown) => { assert.ok(input); return bootstrap; },
   appendRevision: async (_bearer: string, input: unknown) => { assert.ok(input); return bootstrap; },
 };
@@ -138,7 +152,8 @@ test("PM Intent write lane is bearer-gated and remains separate from readonly /m
     assert.deepEqual(tools.map(tool => tool.name), ENGINEERING_INTENT_TOOL_NAMES);
     assert.ok(tools.every(tool => !(FROZEN_TOOL_NAMES as readonly string[]).includes(String(tool.name))));
     assert.deepEqual(tools[0]?.annotations, { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
-    for (const tool of tools.slice(1)) assert.deepEqual(tool.annotations, { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false });
+    assert.deepEqual(tools[1]?.annotations, { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
+    for (const tool of tools.slice(2)) assert.deepEqual(tool.annotations, { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false });
 
     const read = await post(baseUrl, PM_INTENT_MCP_PATH, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "planloop_pm_context_get", arguments: { intentId: intent.intentId, workspaceId } } });
     assert.equal(read.status, 200);
@@ -149,6 +164,18 @@ test("PM Intent write lane is bearer-gated and remains separate from readonly /m
     assert.equal(readResult?.structuredContent?.baton.owner, "WEB_GPT_PM");
     assert.equal(readResult?.structuredContent?.nextAction, "CONTINUE_DRAFT");
     assert.equal(readResult?.structuredContent?.authority.executionAuthorized, false);
+
+    const lifecycle = await post(baseUrl, PM_INTENT_MCP_PATH, {
+      jsonrpc: "2.0", id: 31, method: "tools/call",
+      params: { name: "planloop_goal_lifecycle_get", arguments: { goalId: goalLifecycle.goalId, workspaceId } },
+    });
+    assert.equal(lifecycle.status, 200);
+    assert.deepEqual((parseEvents(lifecycle.body)[0]?.result as { structuredContent: unknown }).structuredContent, {
+      goal_lifecycle: goalLifecycle,
+      authority: "CLOUD_AUTHORITATIVE",
+      source: "CLOUD_CONTROL_PLANE",
+      executionAuthorized: false,
+    });
 
     const created = await post(baseUrl, PM_INTENT_MCP_PATH, { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "planloop_engineering_intent_create", arguments: { organizationId, workspaceId, payload: intent, payloadDigest: engineeringIntentDigest(intent) } } });
     assert.equal(created.status, 200);
@@ -320,7 +347,7 @@ test("cloud-native PM authenticates before MCP, discovers an empty workspace, an
     for (let index = 0; index < pmTools.length; index += 1) {
       assert.deepEqual(modernTools[index].securitySchemes, pmTools[index]!.securitySchemes);
       assert.deepEqual(modernTools[index]._meta.securitySchemes, pmTools[index]!.securitySchemes);
-      assert.equal(modernTools[index].annotations.readOnlyHint, index === 0);
+      assert.equal(modernTools[index].annotations.readOnlyHint, index < 2);
       assert.equal(modernTools[index].inputSchema.type, "object");
       assert.equal(modernTools[index].outputSchema.type, "object");
     }

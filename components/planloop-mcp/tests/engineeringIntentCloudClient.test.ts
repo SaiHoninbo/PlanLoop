@@ -125,3 +125,104 @@ test("Engineering Intent Cloud client fails closed when the authoritative bootst
     (error: unknown) => error instanceof EngineeringIntentCloudError && error.code === "CLOUD_RESPONSE_INVALID",
   );
 });
+
+test("Engineering Intent Cloud client reads exact Goal lifecycle state through the existing Cloud human-bearer boundary", async () => {
+  const goalId = "00000000-0000-4000-8000-000000000099";
+  const calls: Array<{ url: string; method: string; authorization: string | null }> = [];
+  const client = new EngineeringIntentCloudClient({ baseUrl: "https://cloud.example", fetchImpl: async (url, init) => {
+    calls.push({ url: String(url), method: String(init?.method), authorization: new Headers(init?.headers).get("authorization") });
+    return jsonResponse({
+      goalId, workspaceId, organizationId, codexGoalId: "provider-goal-m2c", goalStatus: "ACTIVE",
+      planloopDisposition: null, providerState: null, terminalAt: null, closeout: { privateDetail: "not projected" },
+    });
+  } });
+  const result = await client.readGoalLifecycle("Bearer human-token", goalId, workspaceId);
+  assert.deepEqual(result, {
+    goalId, workspaceId, organizationId, codexGoalId: "provider-goal-m2c", goalStatus: "ACTIVE",
+    planloopDisposition: null, providerState: null,
+  });
+  assert.deepEqual(calls, [{
+    url: `https://cloud.example/v1/goals/${goalId}/lifecycle?workspaceId=${workspaceId}`,
+    method: "GET",
+    authorization: "Bearer human-token",
+  }]);
+});
+
+test("Engineering Intent Cloud client rejects a mismatched Goal or workspace lifecycle response", async () => {
+  const goalId = "00000000-0000-4000-8000-000000000099";
+  const lifecycle = {
+    goalId, workspaceId, organizationId, codexGoalId: "provider-goal-m2c", goalStatus: "ACTIVE",
+    planloopDisposition: null, providerState: null,
+  };
+  const mismatchedGoal = new EngineeringIntentCloudClient({ baseUrl: "https://cloud.example", fetchImpl: async () => jsonResponse({ ...lifecycle, goalId: "00000000-0000-4000-8000-000000000098" }) });
+  await assert.rejects(
+    () => mismatchedGoal.readGoalLifecycle("Bearer human-token", goalId, workspaceId),
+    (error: unknown) => error instanceof EngineeringIntentCloudError && error.code === "CLOUD_RESPONSE_INVALID",
+  );
+  const mismatchedWorkspace = new EngineeringIntentCloudClient({ baseUrl: "https://cloud.example", fetchImpl: async () => jsonResponse({ ...lifecycle, workspaceId: "00000000-0000-4000-8000-000000000098" }) });
+  await assert.rejects(
+    () => mismatchedWorkspace.readGoalLifecycle("Bearer human-token", goalId, workspaceId),
+    (error: unknown) => error instanceof EngineeringIntentCloudError && error.code === "CLOUD_RESPONSE_INVALID",
+  );
+  const unsupportedStatus = new EngineeringIntentCloudClient({ baseUrl: "https://cloud.example", fetchImpl: async () => jsonResponse({ ...lifecycle, goalStatus: "PAUSED" }) });
+  await assert.rejects(
+    () => unsupportedStatus.readGoalLifecycle("Bearer human-token", goalId, workspaceId),
+    (error: unknown) => error instanceof EngineeringIntentCloudError && error.code === "CLOUD_RESPONSE_INVALID",
+  );
+});
+
+test("Engineering Intent Cloud client reads the exact Cloud Goal lifecycle with a bounded status projection", async () => {
+  const goalId = "00000000-0000-4000-8000-000000000099";
+  const calls: Array<{ url: string; method: string; authorization: string | null }> = [];
+  const client = new EngineeringIntentCloudClient({ baseUrl: "https://cloud.example", fetchImpl: async (url, init) => {
+    calls.push({ url: String(url), method: String(init?.method), authorization: new Headers(init?.headers).get("authorization") });
+    return jsonResponse({
+      goalId,
+      workspaceId,
+      organizationId,
+      codexGoalId: "provider-goal-m2c",
+      goalStatus: "BLOCKED",
+      planloopDisposition: null,
+      providerState: null,
+      closeout: { closeoutActorUserId: "must-not-be-projected" },
+    });
+  } });
+  const result = await client.readGoalLifecycle("Bearer human-token", goalId, workspaceId);
+  assert.deepEqual(result, {
+    goalId,
+    workspaceId,
+    organizationId,
+    codexGoalId: "provider-goal-m2c",
+    goalStatus: "BLOCKED",
+    planloopDisposition: null,
+    providerState: null,
+  });
+  assert.deepEqual(calls, [{
+    url: `https://cloud.example/v1/goals/${goalId}/lifecycle?workspaceId=${workspaceId}`,
+    method: "GET",
+    authorization: "Bearer human-token",
+  }]);
+});
+
+test("Engineering Intent Cloud client fails closed when Goal lifecycle identity or status is mismatched", async () => {
+  const goalId = "00000000-0000-4000-8000-000000000099";
+  const lifecycle = {
+    goalId,
+    workspaceId,
+    organizationId,
+    codexGoalId: "provider-goal-m2c",
+    goalStatus: "ACTIVE",
+    planloopDisposition: null,
+    providerState: null,
+  };
+  const mismatchedGoal = new EngineeringIntentCloudClient({ baseUrl: "https://cloud.example", fetchImpl: async () => jsonResponse({ ...lifecycle, goalId: "00000000-0000-4000-8000-000000000098" }) });
+  await assert.rejects(
+    () => mismatchedGoal.readGoalLifecycle("Bearer human-token", goalId, workspaceId),
+    (error: unknown) => error instanceof EngineeringIntentCloudError && error.code === "CLOUD_RESPONSE_INVALID",
+  );
+  const unsupportedStatus = new EngineeringIntentCloudClient({ baseUrl: "https://cloud.example", fetchImpl: async () => jsonResponse({ ...lifecycle, goalStatus: "PAUSED" }) });
+  await assert.rejects(
+    () => unsupportedStatus.readGoalLifecycle("Bearer human-token", goalId, workspaceId),
+    (error: unknown) => error instanceof EngineeringIntentCloudError && error.code === "CLOUD_RESPONSE_INVALID",
+  );
+});

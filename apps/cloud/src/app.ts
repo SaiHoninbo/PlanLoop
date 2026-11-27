@@ -4668,11 +4668,12 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
   });
 
   app.get<{ Params: { goalId: string } }>("/v1/goals/:goalId/lifecycle", async (request, reply) => {
+    reply.header("cache-control", "no-store");
     try {
       if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "goal lifecycle persistence is not configured", 503);
       const params = goalLifecyclePathSchema.parse(request.params);
       const query = goalLifecycleQuerySchema.parse(request.query);
-      const identity = await validateHumanBearer(request, dependencies);
+      const identity = await validateHumanOrConnectorBearer(request, dependencies, WORKSPACE_MCP_OAUTH_SCOPE);
       const membership = await dependencies.resolveMembership(identity, query.workspaceId);
       if (!membership.membershipActive) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active membership is required", 403);
       const result = await getGoalLifecycle(dependencies.goalBindingPrisma, params.goalId, query.workspaceId);

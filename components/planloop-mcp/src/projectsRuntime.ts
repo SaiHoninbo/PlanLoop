@@ -286,7 +286,7 @@ export function createProjectsApp(config: ProjectsRuntimeConfig, dependencies: P
       status: "ok",
       service: config.profile === "cloud_native" ? "planloop-cloud-native-mcp" : "planloop-projects",
       endpoint: PROJECTS_RUNTIME_MCP_PATH,
-      toolCount: workspaceMcp ? 8 + MANAGED_REPOSITORY_TOOLS.length : 5,
+      toolCount: workspaceMcp ? 9 + MANAGED_REPOSITORY_TOOLS.length : 5,
       ...(config.profile === "cloud_native" ? { profile: "cloud_native" } : {}),
     });
   });
