@@ -2,11 +2,13 @@ import * as z from "zod";
 import { McpServer as ModernMcpServer } from "@modelcontextprotocol/server";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { GOAL_CANONICAL_STATES, GOAL_RUNTIME_DISPOSITIONS, PROVIDER_GOAL_STATES } from "@planloop/shared-contracts";
 import {
   EngineeringIntentCloudClient,
   EngineeringIntentCloudError,
   type EngineeringIntentCreateRequest,
   type EngineeringIntentRevisionAppendRequest,
+  type GoalLifecycleStatusReadback,
   type EngineeringIntentWorkspaceContext,
 } from "./engineeringIntentCloudClient.js";
 import { buildPmIntentWwwAuthenticate } from "./engineeringIntentOAuth.js";
@@ -16,6 +18,7 @@ export const PM_INTENT_MCP_PATH = "/pm/mcp";
 const serverInfo = { name: "planloop-engineering-intent", version: "1.0.0" };
 export const ENGINEERING_INTENT_TOOL_NAMES = [
   "planloop_pm_context_get",
+  "planloop_goal_lifecycle_get",
   "planloop_engineering_intent_create",
   "planloop_engineering_intent_revision_append",
 ] as const;
@@ -75,11 +78,26 @@ const uuid = z.string().uuid();
 const intentId = z.string().trim().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u);
 const digest = z.string().regex(/^[a-f0-9]{64}$/iu);
 const contextGetInput = z.object({ intentId, workspaceId: uuid }).strict();
+const goalLifecycleInput = z.object({ goalId: uuid, workspaceId: uuid }).strict();
 const createInput = z.object({ organizationId: uuid, workspaceId: uuid, payload: z.unknown(), payloadDigest: digest }).strict();
 export const PLUGIN_PM_DRAFT_CREATE_INPUT_SCHEMA = createInput.extend({ repository_alias: z.string().trim().min(1).max(128) }).strict();
 const appendInput = z.object({ intentId, organizationId: uuid, workspaceId: uuid, expectedCurrentRevision: z.number().int().positive(), payload: z.unknown(), payloadDigest: digest }).strict();
 const output = z.object({ pm_context: z.unknown() }).strict();
 export const PLUGIN_PM_DRAFT_CREATE_OUTPUT_SCHEMA = output;
+const goalLifecycleOutput = z.object({
+  goal_lifecycle: z.object({
+    goalId: uuid,
+    workspaceId: uuid,
+    organizationId: uuid,
+    codexGoalId: z.string().max(256).nullable(),
+    goalStatus: z.enum(GOAL_CANONICAL_STATES),
+    planloopDisposition: z.enum(GOAL_RUNTIME_DISPOSITIONS).nullable(),
+    providerState: z.enum(PROVIDER_GOAL_STATES).nullable(),
+  }).strict(),
+  authority: z.literal("CLOUD_AUTHORITATIVE"),
+  source: z.literal("CLOUD_CONTROL_PLANE"),
+  executionAuthorized: z.literal(false),
+}).strict();
 const workspaceContextOutput = z.object({
   authority: z.literal("CLOUD_AUTHORITATIVE"),
   source: z.literal("CLOUD_CONTROL_PLANE"),
@@ -215,6 +233,28 @@ export function registerEngineeringIntentTools(server: McpServer, context: Engin
       }
       const bootstrap = await requireClient(context).readBootstrap(context.bearer, intentId, workspaceId);
       return { structuredContent: bootstrap as unknown as Record<string, unknown>, content: [{ type: "text", text: JSON.stringify(bootstrap) }] };
+    } catch (error) {
+      return safeErrorResponse(error, context);
+    }
+  });
+
+  server.registerTool("planloop_goal_lifecycle_get", {
+    description: "Read the persisted Cloud-authoritative lifecycle status for one exact Goal in an authorized workspace. Read-only; this does not authorize Goal execution or change lifecycle state.",
+    inputSchema: goalLifecycleInput,
+    outputSchema: goalLifecycleOutput,
+    ...metadata(true, true, context.oauthScopes),
+  }, async ({ goalId, workspaceId }) => {
+    try {
+      // Reuse the existing readonly PM-context capability; Cloud also validates workspace membership.
+      await requireCapability(context, "pm.planloop_pm_context_get");
+      const goalLifecycle: GoalLifecycleStatusReadback = await requireClient(context).readGoalLifecycle(context.bearer, goalId, workspaceId);
+      const result = {
+        goal_lifecycle: goalLifecycle,
+        authority: "CLOUD_AUTHORITATIVE" as const,
+        source: "CLOUD_CONTROL_PLANE" as const,
+        executionAuthorized: false as const,
+      };
+      return { structuredContent: result, content: [{ type: "text", text: JSON.stringify(result) }] };
     } catch (error) {
       return safeErrorResponse(error, context);
     }

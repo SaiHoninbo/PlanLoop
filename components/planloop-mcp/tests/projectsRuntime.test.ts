@@ -27,6 +27,15 @@ const fakeClient = {
   batchDeleteProjectCards: async () => ({ projectId: "00000000-0000-4000-8000-000000000001", workspaceId: "00000000-0000-4000-8000-000000000003", deletedCount: 1, cardIds: ["00000000-0000-4000-8000-000000000005"] }),
 };
 const workspaceId = "00000000-0000-4000-8000-000000000003";
+const goalLifecycle = {
+  goalId: "00000000-0000-4000-8000-000000000099",
+  workspaceId,
+  organizationId: "00000000-0000-4000-8000-000000000002",
+  codexGoalId: "provider-goal-m2c",
+  goalStatus: "ACTIVE",
+  planloopDisposition: null,
+  providerState: null,
+};
 
 function parseEvents(body: string): Array<Record<string, unknown>> {
   return body.split(/\r?\n/).flatMap(line => {
@@ -115,6 +124,7 @@ test("the existing Cloud-native runtime presents PM and Projects at one workspac
     role: "workspace_owner", displayName: "Company",
   }];
   let pmIntentCreateCalls = 0;
+  let lifecycleReadCount = 0;
   const pmClient = new EngineeringIntentCloudClient({
     baseUrl: issuer,
     fetchImpl: async (url, init) => {
@@ -131,6 +141,12 @@ test("the existing Cloud-native runtime presents PM and Projects at one workspac
       if (request.pathname === "/v1/engineering-intents") {
         pmIntentCreateCalls += 1;
         return Response.json({ error: "unexpected PM draft write in element-limit test" }, { status: 400 });
+      }
+      if (request.pathname === `/v1/goals/${goalLifecycle.goalId}/lifecycle`) {
+        assert.equal(init?.method, "GET");
+        if (request.searchParams.get("workspaceId") !== workspaceId) return Response.json({ error: "GOAL_NOT_FOUND" }, { status: 404 });
+        lifecycleReadCount += 1;
+        return Response.json({ ...goalLifecycle, terminalAt: null, closeout: null });
       }
       assert.equal(request.pathname, "/v1/pm/bootstrap");
       const expected = request.searchParams.has("workspaceMcp") ? "Bearer workspace-test" : "Bearer pm-test";
@@ -175,9 +191,9 @@ test("the existing Cloud-native runtime presents PM and Projects at one workspac
     const list = await modern("/mcp", "Bearer workspace-test", "tools/list");
     assert.equal(list.status, 200, await list.clone().text());
     const tools = (await list.json()).result.tools as Array<{ name: string; securitySchemes: unknown }>;
-    assert.equal(tools.length, 8 + MANAGED_REPOSITORY_TOOLS.length);
+    assert.equal(tools.length, 9 + MANAGED_REPOSITORY_TOOLS.length);
     assert.deepEqual(tools.map(tool => tool.name).sort(), [
-      ...PROJECTS_TOOL_NAMES, "planloop_pm_context_get", "planloop_engineering_intent_create", "planloop_engineering_intent_revision_append",
+      ...PROJECTS_TOOL_NAMES, "planloop_pm_context_get", "planloop_goal_lifecycle_get", "planloop_engineering_intent_create", "planloop_engineering_intent_revision_append",
       ...MANAGED_REPOSITORY_TOOLS,
     ].sort());
     for (const tool of tools) {
@@ -188,6 +204,19 @@ test("the existing Cloud-native runtime presents PM and Projects at one workspac
     const workspace = await call("planloop_pm_context_get", {});
     assert.equal(workspace.status, 200);
     assert.deepEqual((await workspace.json()).result.structuredContent.workspaces, workspaces);
+    const goal = await call("planloop_goal_lifecycle_get", { goalId: goalLifecycle.goalId, workspaceId });
+    assert.equal(goal.status, 200);
+    assert.deepEqual((await goal.json()).result.structuredContent, {
+      goal_lifecycle: goalLifecycle,
+      authority: "CLOUD_AUTHORITATIVE",
+      source: "CLOUD_CONTROL_PLANE",
+      executionAuthorized: false,
+    });
+    assert.equal(lifecycleReadCount, 1);
+    const wrongWorkspace = await call("planloop_goal_lifecycle_get", { goalId: goalLifecycle.goalId, workspaceId: "00000000-0000-4000-8000-000000000098" });
+    assert.equal(wrongWorkspace.status, 200);
+    assert.equal((await wrongWorkspace.json()).result.isError, true);
+    assert.equal(lifecycleReadCount, 1);
     const project = await call("projects_list", { workspaceId });
     assert.equal(project.status, 200);
     assert.deepEqual((await project.json()).result.structuredContent, { projects: [] });
@@ -218,7 +247,7 @@ test("the existing Cloud-native runtime presents PM and Projects at one workspac
 
     const pm = await modern("/pm/mcp", "Bearer pm-test", "tools/list");
     assert.equal(pm.status, 200);
-    assert.equal((await pm.json()).result.tools.length, 3);
+    assert.equal((await pm.json()).result.tools.length, 4);
     const legacy = await postWithHeaders(baseUrl, { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }, {
       accept: "application/json, text/event-stream", "content-type": "application/json", authorization: "Bearer workspace-test",
     });

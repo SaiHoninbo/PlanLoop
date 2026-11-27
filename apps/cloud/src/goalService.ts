@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { PrismaClient } from "@prisma/client";
 import {
+  parseGoalCanonicalState,
   parseGoalRuntimeDisposition,
   parseGoalSuccessorRequest,
   parseProviderGoalState,
@@ -164,6 +165,7 @@ async function readback(tx: Tx, goalId: string): Promise<GoalLifecycleReadback> 
   } : null;
   return {
     goalId: goal.id,
+    goalStatus: parseGoalCanonicalState(goal.status),
     workspaceId: goal.workspaceId,
     organizationId: goal.organizationId,
     codexGoalId: goal.codexGoalId,
@@ -329,6 +331,7 @@ export interface OrphanedGoalReadback {
   };
   lifecycle: {
     goalId: string;
+    goalStatus: GoalLifecycleReadback["goalStatus"];
     workspaceId: string;
     organizationId: string;
     codexGoalId: string | null;
@@ -511,6 +514,7 @@ export async function readGoalLifecycleByProviderIdentity(
       },
       lifecycle: {
         goalId: fullLifecycle.goalId,
+        goalStatus: fullLifecycle.goalStatus,
         workspaceId: fullLifecycle.workspaceId,
         organizationId: fullLifecycle.organizationId,
         codexGoalId: fullLifecycle.codexGoalId,

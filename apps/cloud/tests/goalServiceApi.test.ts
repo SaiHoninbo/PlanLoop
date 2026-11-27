@@ -146,6 +146,51 @@ describe("Goal lifecycle HTTP boundary", () => {
     await server.close();
   });
 
+  it("returns the current canonical Goal status through the authenticated no-store lifecycle route", async () => {
+    const prisma = recoveryPrisma({ goalStatus: "ACTIVE" });
+    const server = buildCloudApp({
+      nativeHumanAuth: createNativeApiTestRuntime(recoveryProvider.organizationId),
+      providerStore: new InMemoryProviderCandidateStore([recoveryProvider]),
+      deviceStore: new InMemoryDeviceStore(),
+      goalBindingPrisma: prisma as any,
+      resolveMembership: async () => ({ membershipActive: true, role: "workspace_member", membershipId, userId: actorUserId }),
+    });
+    const response = await server.inject({
+      method: "GET",
+      url: `/v1/goals/${goalId}/lifecycle?workspaceId=${workspaceId}`,
+      headers: { authorization: `Bearer ${await recoveryToken()}` },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.headers["cache-control"]).toBe("no-store");
+    expect(response.json()).toMatchObject({
+      goalId,
+      workspaceId,
+      organizationId,
+      codexGoalId: providerGoalId,
+      goalStatus: "ACTIVE",
+      planloopDisposition: null,
+      providerState: null,
+    });
+    expect(response.json()).not.toHaveProperty("createdByUserId");
+    await server.close();
+
+    const wrongWorkspaceServer = buildCloudApp({
+      nativeHumanAuth: createNativeApiTestRuntime(recoveryProvider.organizationId),
+      providerStore: new InMemoryProviderCandidateStore([recoveryProvider]),
+      deviceStore: new InMemoryDeviceStore(),
+      goalBindingPrisma: recoveryPrisma() as any,
+      resolveMembership: async () => ({ membershipActive: true, role: "workspace_member", membershipId, userId: actorUserId }),
+    });
+    const wrongWorkspace = await wrongWorkspaceServer.inject({
+      method: "GET",
+      url: `/v1/goals/${goalId}/lifecycle?workspaceId=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa`,
+      headers: { authorization: `Bearer ${await recoveryToken()}` },
+    });
+    expect(wrongWorkspace.statusCode).toBe(404);
+    expect(wrongWorkspace.headers["cache-control"]).toBe("no-store");
+    await wrongWorkspaceServer.close();
+  });
+
   it("fails closed for the authoritative binding bridge when persistence is unavailable", async () => {
     const server = app();
     const response = await server.inject({ method: "GET", url: `/v1/control-capabilities/goal-repo-bindings/current/${sessionId}`, headers: { authorization: "Bearer missing" } });

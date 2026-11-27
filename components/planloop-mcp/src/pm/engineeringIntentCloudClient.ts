@@ -1,7 +1,13 @@
 import {
+  GOAL_CANONICAL_STATES,
+  GOAL_RUNTIME_DISPOSITIONS,
+  PROVIDER_GOAL_STATES,
   engineeringIntentDigest,
   parseEngineeringIntentByVersion,
   parseEngineeringIntentBootstrap,
+  type GoalCanonicalState,
+  type GoalRuntimeDisposition,
+  type ProviderGoalState,
   type EngineeringIntentPayload,
   type EngineeringIntentBootstrapContext,
   type ManagedRepositoryTool,
@@ -36,6 +42,16 @@ const managedRepositoryToolResult = z.object({
   isError: z.boolean().optional(),
 }).strict();
 
+const goalLifecycleStatusReadbackSchema = z.object({
+  goalId: z.string().regex(UUID),
+  workspaceId: z.string().regex(UUID),
+  organizationId: z.string().regex(UUID),
+  codexGoalId: z.string().max(256).nullable(),
+  goalStatus: z.enum(GOAL_CANONICAL_STATES),
+  planloopDisposition: z.enum(GOAL_RUNTIME_DISPOSITIONS).nullable(),
+  providerState: z.enum(PROVIDER_GOAL_STATES).nullable(),
+}).strip();
+
 export interface EngineeringIntentCreateRequest {
   organizationId: string;
   workspaceId: string;
@@ -49,6 +65,16 @@ export interface EngineeringIntentRevisionAppendRequest {
   expectedCurrentRevision: number;
   payload: unknown;
   payloadDigest: string;
+}
+
+export interface GoalLifecycleStatusReadback {
+  goalId: string;
+  workspaceId: string;
+  organizationId: string;
+  codexGoalId: string | null;
+  goalStatus: GoalCanonicalState;
+  planloopDisposition: GoalRuntimeDisposition | null;
+  providerState: ProviderGoalState | null;
 }
 
 export type EngineeringIntentCloudErrorCode =
@@ -239,6 +265,22 @@ export class EngineeringIntentCloudClient {
     } catch {
       throw new EngineeringIntentCloudError("CLOUD_RESPONSE_INVALID", "Cloud PM bootstrap response is malformed.", 502);
     }
+  }
+
+  async readGoalLifecycle(bearer: string, goalId: string, workspaceId: string): Promise<GoalLifecycleStatusReadback> {
+    validateUuid(goalId, "goalId");
+    validateUuid(workspaceId, "workspaceId");
+    const query = new URLSearchParams({ workspaceId });
+    const payload = await this.request(
+      bearer,
+      `/v1/goals/${encodeURIComponent(goalId)}/lifecycle?${query.toString()}`,
+      { method: "GET" },
+    );
+    const parsed = goalLifecycleStatusReadbackSchema.safeParse(payload);
+    if (!parsed.success || parsed.data.goalId !== goalId || parsed.data.workspaceId !== workspaceId) {
+      throw new EngineeringIntentCloudError("CLOUD_RESPONSE_INVALID", "Cloud Goal lifecycle readback is malformed or mismatched.", 502);
+    }
+    return parsed.data;
   }
 
   async createIntent(bearer: string, input: EngineeringIntentCreateRequest): Promise<EngineeringIntentBootstrapContext> {

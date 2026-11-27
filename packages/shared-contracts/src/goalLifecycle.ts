@@ -66,6 +66,7 @@ export interface GoalSuccessorRequest {
 
 export interface GoalLifecycleReadback {
   goalId: string;
+  goalStatus: GoalCanonicalState;
   workspaceId: string;
   organizationId: string;
   codexGoalId: string;

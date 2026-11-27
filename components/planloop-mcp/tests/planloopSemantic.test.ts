@@ -10,6 +10,7 @@ import { LocalArtifactSemanticProvider } from "../src/semantic/localArtifactSema
 import { parseConfig } from "../src/config.js";
 import { createPolicyContext } from "../src/policy.js";
 import { createReadonlyApp } from "../src/index.js";
+import { registerPlanloopSemanticTools } from "../src/tools/planloopSemantic.js";
 
 async function withTempRoot<T>(run: (root: string) => Promise<T>): Promise<T> {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-semantic-"));
@@ -42,6 +43,27 @@ function git(repositoryRoot: string, args: string[]): void {
 function gitOutput(repositoryRoot: string, args: string[]): string {
   return execFileSync("git", args, { cwd: repositoryRoot, encoding: "utf8" }).trim();
 }
+
+test("planloop_context_get is explicitly advertised as readonly", async () => {
+  await withTempRoot(async root => {
+    const context = await createPolicyContext(parseConfig(["--root", root, "--port", "18887"]));
+    const registrations = new Map<string, Record<string, unknown>>();
+    const server = {
+      registerTool(name: string, definition: Record<string, unknown>) {
+        registrations.set(name, definition);
+      },
+    };
+
+    registerPlanloopSemanticTools(server as never, context);
+
+    assert.deepEqual(registrations.get("planloop_context_get")?.annotations, {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    });
+  });
+});
 
 const AUTHORITATIVE_GOAL_ID = "11111111-1111-4111-8111-111111111111";
 const AUTHORITATIVE_WORKSPACE_ID = "22222222-2222-4222-8222-222222222222";

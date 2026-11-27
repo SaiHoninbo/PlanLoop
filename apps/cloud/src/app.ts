@@ -4668,6 +4668,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
   });
 
   app.get<{ Params: { goalId: string } }>("/v1/goals/:goalId/lifecycle", async (request, reply) => {
+    reply.header("cache-control", "no-store");
     try {
       if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "goal lifecycle persistence is not configured", 503);
       const params = goalLifecyclePathSchema.parse(request.params);
