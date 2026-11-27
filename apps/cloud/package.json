@@ -17,9 +17,9 @@
     "operator:fixture": "tsx src/operatorDisposableFixtureCli.ts",
     "operator:native-owner-authority-reconcile": "node dist/nativeOwnerAuthorityReconciliationCommand.js reconcile",
     "prisma:generate": "npx --yes --package=prisma@6.19.3 prisma generate",
-    "prisma:validate": "prisma validate",
-    "prisma:migrate:status": "prisma migrate status",
-    "prisma:migrate:deploy": "prisma migrate deploy",
+    "prisma:validate": "npx --yes --package=prisma@6.19.3 prisma validate",
+    "prisma:migrate:status": "npx --yes --package=prisma@6.19.3 prisma migrate status",
+    "prisma:migrate:deploy": "npx --yes --package=prisma@6.19.3 prisma migrate deploy",
     "test:integration": "vitest run tests/prismaDeviceLifecycle.integration.test.ts tests/prismaProviderMembership.integration.test.ts tests/prismaStores.integration.test.ts tests/prismaAuthoritySnapshot.integration.test.ts tests/prismaGenesis.integration.test.ts tests/materialAuthorizationPostgres.integration.test.ts"
   },
   "dependencies": {

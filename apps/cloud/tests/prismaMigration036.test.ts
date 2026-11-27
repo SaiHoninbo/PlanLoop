@@ -18,7 +18,7 @@ describe("0036 immutable device repository location revisions", () => {
     expect(migrationSql.trimEnd().endsWith("COMMIT;")).toBe(true);
   });
 
-  it("ships the pinned Prisma migrate CLI in production dependencies", () => {
+  it("keeps the pinned Prisma CLI available to maintenance scripts without shipping it in production", () => {
     const packageManifest = JSON.parse(readFileSync(join(cloudDir, "package.json"), "utf8")) as {
       dependencies: Record<string, string>;
       devDependencies?: Record<string, string>;
@@ -29,11 +29,17 @@ describe("0036 immutable device repository location revisions", () => {
     };
     const pinnedVersion = "6.19.3";
 
-    expect(packageManifest.dependencies.prisma).toBe(pinnedVersion);
+    const pinnedCli = `npx --yes --package=prisma@${pinnedVersion} prisma`;
+
+    expect(packageManifest.dependencies.prisma).toBeUndefined();
     expect(packageManifest.devDependencies?.prisma).toBeUndefined();
-    expect(lockfile.packages[""]?.dependencies?.prisma).toBe(pinnedVersion);
-    expect(lockfile.packages["node_modules/prisma"]?.version).toBe(pinnedVersion);
-    expect(packageManifest.scripts["prisma:migrate:deploy"]).toBe("prisma migrate deploy");
+    expect(lockfile.packages[""]?.dependencies?.prisma).toBeUndefined();
+    expect(lockfile.packages["node_modules/prisma"]).toBeUndefined();
+    expect(lockfile.packages["node_modules/@prisma/config"]).toBeUndefined();
+    expect(packageManifest.scripts["prisma:generate"]).toBe(`${pinnedCli} generate`);
+    expect(packageManifest.scripts["prisma:validate"]).toBe(`${pinnedCli} validate`);
+    expect(packageManifest.scripts["prisma:migrate:status"]).toBe(`${pinnedCli} migrate status`);
+    expect(packageManifest.scripts["prisma:migrate:deploy"]).toBe(`${pinnedCli} migrate deploy`);
   });
 
   it("backfills current and referenced historical snapshots before replacing exact-snapshot FKs", () => {
