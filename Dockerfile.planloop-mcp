@@ -20,6 +20,11 @@ RUN npm run build --prefix packages/planloop-review-skills
 RUN npm ci --prefix components/planloop-mcp
 RUN npm run build --prefix components/planloop-mcp
 
+# Keep build/test tooling out of the shipped single-stage runtime image.
+RUN npm prune --omit=dev --prefix packages/shared-contracts
+RUN npm prune --omit=dev --prefix packages/planloop-review-skills
+RUN npm prune --omit=dev --prefix components/planloop-mcp
+
 ENV NODE_ENV=production
 
 EXPOSE 8080
