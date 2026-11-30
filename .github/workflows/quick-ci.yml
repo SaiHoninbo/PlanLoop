@@ -1,0 +1,69 @@
+name: Quick CI
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quick-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quick-verification:
+    name: Quick verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out pull request
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            packages/shared-contracts/package-lock.json
+            packages/planloop-review-skills/package-lock.json
+            components/planloop-mcp/package-lock.json
+
+      - name: Install shared-contracts dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefix packages/shared-contracts
+
+      - name: Check and test shared contracts
+        run: |
+          npm --prefix packages/shared-contracts run check
+          npm --prefix packages/shared-contracts run test
+          npm --prefix packages/shared-contracts run build
+
+      - name: Install review-skills dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefix packages/planloop-review-skills
+
+      - name: Check and test review skills
+        run: |
+          npm --prefix packages/planloop-review-skills run check
+          npm --prefix packages/planloop-review-skills run test
+          npm --prefix packages/planloop-review-skills run build
+
+      - name: Install MCP dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefix components/planloop-mcp
+
+      - name: Check and build MCP
+        run: |
+          npm --prefix components/planloop-mcp run check
+          npm --prefix components/planloop-mcp run build
+
+      - name: Run focused MCP regression tests
+        working-directory: components/planloop-mcp
+        run: >-
+          npm exec -- tsx --test
+          tests/planloopSemantic.test.ts
+          tests/appsPmInteractiveSurface.test.ts
+          tests/readFiles.test.ts
+          tests/searchEngine.test.ts
+          tests/d11Diagnostics.test.ts
+          tests/capabilityPolicyV2Runtime.test.ts
+          tests/capability-confinement.test.ts
+          tests/hostile-environment-engineering.test.ts
