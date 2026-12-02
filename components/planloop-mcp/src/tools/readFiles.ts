@@ -4,6 +4,7 @@ import { projectBoundedText } from "../boundedTextRead.js";
 import type { PolicyContext, ResolvedPath } from "../policy.js";
 import {
   PolicyError,
+  MAX_BOUNDED_READ_SOURCE_BYTES,
   createToolState,
   formatScopedPath,
   isMultiRoot,
@@ -92,6 +93,7 @@ const readFilesOutputSchema = z.object({
         observed_at: z.string(),
         observation_id: z.string().nullable(),
         observation_coherence: z.enum(["COHERENT", "PARTIAL", "NOT_PROVEN"]),
+        git_probe_status: z.enum(["COMPLETE", "TIMED_OUT", "FAILED", "NOT_A_REPOSITORY", "NOT_ATTEMPTED"]),
         head_anchor: z.string().nullable(),
         status_digest: z.string().nullable(),
         worktree_identity: z.object({
@@ -144,6 +146,7 @@ type ReadFilesItemResult = {
     observed_at: string;
     observation_id: string | null;
     observation_coherence: "COHERENT" | "PARTIAL" | "NOT_PROVEN";
+    git_probe_status: "COMPLETE" | "TIMED_OUT" | "FAILED" | "NOT_A_REPOSITORY" | "NOT_ATTEMPTED";
     head_anchor: string | null;
     status_digest: string | null;
     worktree_identity: {
@@ -179,6 +182,7 @@ function emptyItem(requestedPath: string, errors: ErrorEnvelope[] = []): ReadFil
       observed_at: new Date().toISOString(),
       observation_id: null,
       observation_coherence: "NOT_PROVEN",
+      git_probe_status: "NOT_ATTEMPTED",
       head_anchor: null,
       status_digest: null,
       worktree_identity: { status: "NOT_PROVEN", path_digest: null, device: null, inode: null },
@@ -336,7 +340,10 @@ export function registerReadFilesTool(server: McpServer, context: PolicyContext)
             if (!resolved) throw new PolicyError("not_found", "Path could not be resolved.");
             let readResultPromise = chainReadCache.get(resolved.realPath);
             if (!readResultPromise) {
-              readResultPromise = readTextFile(context, resolved);
+              // Every read_files item has a hard 16 KiB projection ceiling,
+              // so a source slightly larger than the ordinary whole-file
+              // limit can be inspected without widening the response budget.
+              readResultPromise = readTextFile(context, resolved, { allowBoundedLargeFile: true });
               chainReadCache.set(resolved.realPath, readResultPromise);
             }
             const readResult = await readResultPromise;
@@ -356,6 +363,17 @@ export function registerReadFilesTool(server: McpServer, context: PolicyContext)
               ? [{ code: "bounded_read_truncated", message: `Read projection capped at ${maxBytes} bytes or the requested line range.` }]
               : [];
             const observation = readResult.readObservation;
+            if (observation.gitProbeStatus === "TIMED_OUT") {
+              warnings.push({
+                code: "git_probe_timeout",
+                message: "File content was read under path and descriptor checks, but a bounded Git HEAD/status probe timed out; worktree coherence is partial.",
+              });
+            } else if (observation.gitProbeStatus === "FAILED") {
+              warnings.push({
+                code: "git_probe_failed",
+                message: "File content was read under path and descriptor checks, but a Git HEAD/status probe failed; worktree coherence is partial.",
+              });
+            }
             return {
               requested_path: item.relative_path,
               path: formatScopedPath(context, resolved.alias, resolved.relativePath),
@@ -382,6 +400,7 @@ export function registerReadFilesTool(server: McpServer, context: PolicyContext)
                 observed_at: observation.observedAt,
                 observation_id: observation.observationId,
                 observation_coherence: observation.observationCoherence,
+                git_probe_status: observation.gitProbeStatus,
                 head_anchor: observation.headAnchor,
                 status_digest: observation.statusDigest,
                 worktree_identity: {
@@ -413,7 +432,10 @@ export function registerReadFilesTool(server: McpServer, context: PolicyContext)
         const maxInFlightBytes = Math.max(MAX_IN_FLIGHT_BYTES, context.config.maxFileBytes);
         const reserveFor = (entry: PreparedRead): number => Math.max(
           1,
-          Math.min(context.config.maxFileBytes, entry.resolved?.stat.size ?? 1),
+          Math.min(
+            Math.max(context.config.maxFileBytes, MAX_BOUNDED_READ_SOURCE_BYTES),
+            entry.resolved?.stat.size ?? 1,
+          ),
         );
         const launch = (index: number): Promise<void> => {
           const entry = prepared[index]!;
@@ -436,8 +458,9 @@ export function registerReadFilesTool(server: McpServer, context: PolicyContext)
           }
           if (active.size > 0) await Promise.race(active);
           else if (pending.length > 0) {
-            // A single item is always <= HARD_ITEM_MAX_BYTES, so this branch
-            // only occurs when the configured budget is unusually small.
+            // A single bounded projection may read one source up to the
+            // segmented-source ceiling. Run that item alone if it exceeds the
+            // ordinary in-flight budget; never overlap another large source.
             const nextIndex = pending.shift()!;
             const task = launch(nextIndex);
             active.add(task);

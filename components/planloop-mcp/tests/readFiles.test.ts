@@ -61,6 +61,63 @@ test("read_file supports additive range, preview, and byte metadata", async () =
   });
 });
 
+test("bounded read_file and read_files can slice a large text file without widening whole-file reads", async () => {
+  await withRoot(async root => {
+    const relativePath = "app/Http/Controllers/LargeController.php";
+    const absolutePath = path.join(root, relativePath);
+    const content = Array.from({ length: 30_000 }, (_, index) => "controller-line-" + (index + 1) + ": 12345678").join("\n") + "\n";
+    assert.ok(Buffer.byteLength(content, "utf8") > 256 * 1024);
+    assert.ok(Buffer.byteLength(content, "utf8") < 1024 * 1024);
+    await fs.mkdir(path.dirname(absolutePath), { recursive: true });
+    await fs.writeFile(absolutePath, content, "utf8");
+
+    const context = await createPolicyContext(parseConfig(["--root", root]));
+    const readFile = capture(registerReadFileTool, context);
+    const readFiles = capture(registerReadFilesTool, context);
+
+    const unbounded = await readFile({ relative_path: relativePath });
+    assert.equal(unbounded.isError, true);
+    assert.equal(unbounded.structuredContent.errors[0]?.code, "file_too_large");
+
+    const ranged = await readFile({ relative_path: relativePath, start_line: 29_999, max_lines: 2, max_bytes: 64 });
+    assert.equal(ranged.isError, undefined);
+    assert.equal(ranged.structuredContent.data.content, "controller-line-29999: 12345678\ncontroller-line-30000: 12345678\n");
+    assert.equal(ranged.structuredContent.data.byte_length, Buffer.byteLength(content, "utf8"));
+    assert.ok(ranged.structuredContent.data.returned_byte_length <= 64);
+    assert.deepEqual(ranged.structuredContent.data.range, {
+      requested_start_line: 29_999,
+      requested_max_lines: 2,
+      returned_start_line: 29_999,
+      returned_end_line: 30_000,
+    });
+    const crypto = await import("node:crypto");
+    assert.equal(ranged.structuredContent.data.full_source_content_digest, crypto.createHash("sha256").update(content).digest("hex"));
+
+    const batch = await readFiles({ requests: [{
+      relative_path: relativePath,
+      start_line: 30_000,
+      max_lines: 1,
+      max_bytes: 64,
+    }] });
+    const item = batch.structuredContent.data.items[0]!;
+    assert.deepEqual(batch.structuredContent.errors, []);
+    assert.equal(item.content, "controller-line-30000: 12345678\n");
+    assert.equal(item.byte_length, Buffer.byteLength(content, "utf8"));
+    assert.ok(item.returned_byte_length <= 64);
+
+    const overLimitPath = path.join(root, "over-limit.txt");
+    await fs.writeFile(overLimitPath, Buffer.alloc(1024 * 1024 + 1, 0x61));
+    const overLimit = await readFile({
+      relative_path: "over-limit.txt",
+      start_line: 1,
+      max_lines: 1,
+      max_bytes: 64,
+    });
+    assert.equal(overLimit.isError, true);
+    assert.equal(overLimit.structuredContent.errors[0]?.code, "file_too_large");
+  });
+});
+
 test("read_file exposes complete-source and returned-projection identities without conflating them", async () => {
   await withRoot(async root => {
     const source = "第一行\n第二行\n第三行\n";

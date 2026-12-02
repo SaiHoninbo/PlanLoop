@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { execFile } from "node:child_process";
+import { performance } from "node:perf_hooks";
 import { promisify } from "node:util";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -181,13 +182,43 @@ function isInside(parent: string, candidate: string): boolean {
   return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
 }
 
-async function gitValue(cwd: string, args: string[]): Promise<string | undefined> {
+export type GitProbeStatus = "VALUE" | "EMPTY" | "NONZERO_EXIT" | "TIMED_OUT" | "SPAWN_FAILED" | "FAILED";
+export interface GitProbeResult {
+  status: GitProbeStatus;
+  value?: string;
+  elapsedMs: number;
+}
+export type GitValueProbe = (cwd: string, args: string[]) => Promise<GitProbeResult>;
+export type GitIdentityProbeState = "VERIFIED" | "NOT_REPOSITORY" | "PARTIAL" | "UNPROVEN" | "NOT_PROBED";
+export interface GitIdentityResult {
+  isRepository: boolean;
+  probeState: GitIdentityProbeState;
+  reason?: string;
+  identity?: ProjectIdentity;
+  gitCommonDir?: string;
+  probeDurationMs: number;
+}
+
+export function classifyGitProbeFailure(error: unknown): GitProbeStatus {
+  const failure = error as NodeJS.ErrnoException & { killed?: boolean; signal?: NodeJS.Signals | null };
+  if (failure.code === "ETIMEDOUT" || (failure.killed === true && failure.signal !== null && failure.signal !== undefined)) return "TIMED_OUT";
+  if (failure.code === "ENOENT" || typeof failure.errno === "number") return "SPAWN_FAILED";
+  if (typeof failure.code === "number") return "NONZERO_EXIT";
+  return "FAILED";
+}
+
+async function gitValue(cwd: string, args: string[]): Promise<GitProbeResult> {
+  const startedAt = performance.now();
   try {
     const result = await execFileAsync("git", ["-C", cwd, ...args], { timeout: 2_000, maxBuffer: 16 * 1024 });
     const value = String(result.stdout).trim();
-    return value || undefined;
-  } catch {
-    return undefined;
+    return {
+      status: value ? "VALUE" : "EMPTY",
+      ...(value ? { value } : {}),
+      elapsedMs: performance.now() - startedAt,
+    };
+  } catch (error) {
+    return { status: classifyGitProbeFailure(error), elapsedMs: performance.now() - startedAt };
   }
 }
 
@@ -214,40 +245,80 @@ export function sanitizeRemoteIdentity(raw: string | undefined): string | undefi
   }
 }
 
-async function gitIdentity(candidate: string): Promise<{ isRepository: boolean; identity?: ProjectIdentity; gitCommonDir?: string }> {
-  const topLevel = await gitValue(candidate, ["rev-parse", "--show-toplevel"]);
-  if (!topLevel) return { isRepository: false };
+export async function inspectGitIdentity(
+  candidate: string,
+  probe: GitValueProbe = gitValue,
+): Promise<GitIdentityResult> {
+  const startedAt = performance.now();
+  const topLevel = await probe(candidate, ["rev-parse", "--show-toplevel"]);
+  if (topLevel.status !== "VALUE") {
+    const expectedAbsence = topLevel.status === "NONZERO_EXIT";
+    const reason = topLevel.status === "TIMED_OUT"
+      ? "GIT_PROBE_TIMEOUT"
+      : topLevel.status === "SPAWN_FAILED"
+        ? "GIT_PROBE_START_FAILED"
+        : topLevel.status === "FAILED" || topLevel.status === "EMPTY"
+          ? "GIT_PROBE_FAILED"
+          : undefined;
+    return {
+      isRepository: false,
+      probeState: expectedAbsence ? "NOT_REPOSITORY" : "UNPROVEN",
+      ...(reason ? { reason } : {}),
+      probeDurationMs: performance.now() - startedAt,
+    };
+  }
   let topReal: string;
   try {
-    topReal = await fs.realpath(topLevel);
+    topReal = await fs.realpath(topLevel.value!);
   } catch {
-    return { isRepository: false };
+    return { isRepository: false, probeState: "UNPROVEN", reason: "GIT_TOP_LEVEL_UNAVAILABLE", probeDurationMs: performance.now() - startedAt };
   }
   let candidateReal: string;
   try {
     candidateReal = await fs.realpath(candidate);
   } catch {
-    return { isRepository: false };
+    return { isRepository: false, probeState: "UNPROVEN", reason: "GIT_CANDIDATE_UNAVAILABLE", probeDurationMs: performance.now() - startedAt };
   }
-  if (topReal !== candidateReal) return { isRepository: false };
-  const remote = sanitizeRemoteIdentity(await gitValue(candidate, ["config", "--get", "remote.origin.url"]));
-  const defaultBranch = await gitValue(candidate, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])
-    ?? await gitValue(candidate, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
+  if (topReal !== candidateReal) {
+    return { isRepository: false, probeState: "NOT_REPOSITORY", probeDurationMs: performance.now() - startedAt };
+  }
+  // These probes are independent once Git has confirmed the top-level. Run
+  // them concurrently so a slow SMB metadata read does not add several
+  // sequential two-second waits. A missing origin/HEAD is ordinary absence;
+  // the current branch is deliberately not substituted as repository identity.
+  const [remoteProbe, defaultBranchProbe, rawCommonDirProbe] = await Promise.all([
+    probe(candidate, ["config", "--get", "remote.origin.url"]),
+    probe(candidate, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]),
+    probe(candidate, ["rev-parse", "--git-common-dir"]),
+  ]);
+  const failedOptionalProbe = [remoteProbe, defaultBranchProbe, rawCommonDirProbe]
+    .find(result => result.status === "TIMED_OUT" || result.status === "SPAWN_FAILED" || result.status === "FAILED" || result.status === "EMPTY");
+  const reason = failedOptionalProbe?.status === "TIMED_OUT"
+    ? "GIT_PROBE_TIMEOUT"
+    : failedOptionalProbe?.status === "SPAWN_FAILED"
+      ? "GIT_PROBE_START_FAILED"
+      : failedOptionalProbe
+        ? "GIT_PROBE_FAILED"
+        : undefined;
+  const remote = sanitizeRemoteIdentity(remoteProbe.status === "VALUE" ? remoteProbe.value : undefined);
+  const defaultBranch = defaultBranchProbe.status === "VALUE" ? defaultBranchProbe.value : undefined;
   let stat: Awaited<ReturnType<typeof fs.stat>> | undefined;
   try { stat = await fs.stat(candidate); } catch { /* identity remains path based */ }
   let gitCommonDir: string | undefined;
-  const rawCommonDir = await gitValue(candidate, ["rev-parse", "--git-common-dir"]);
-  if (rawCommonDir) {
-    try { gitCommonDir = await fs.realpath(path.isAbsolute(rawCommonDir) ? rawCommonDir : path.resolve(candidate, rawCommonDir)); } catch { /* transient signal is optional */ }
+  if (rawCommonDirProbe.status === "VALUE" && rawCommonDirProbe.value) {
+    try { gitCommonDir = await fs.realpath(path.isAbsolute(rawCommonDirProbe.value) ? rawCommonDirProbe.value : path.resolve(candidate, rawCommonDirProbe.value)); } catch { /* transient signal is optional */ }
   }
   return {
     isRepository: true,
+    probeState: reason ? "PARTIAL" : "VERIFIED",
+    ...(reason ? { reason } : {}),
     identity: {
       ...(remote ? { remote: remote.slice(0, 512) } : {}),
       ...(defaultBranch ? { default_branch: defaultBranch.replace(/^origin\//, "").slice(0, 128) } : {}),
       ...(stat ? { filesystem_device: String(stat.dev), filesystem_inode: String(stat.ino) } : {}),
     },
     ...(gitCommonDir ? { gitCommonDir } : {}),
+    probeDurationMs: performance.now() - startedAt,
   };
 }
 
@@ -392,12 +463,25 @@ async function inspectCandidate(
   if (isDangerousRootCandidate(canonicalPath)) {
     return { project_identity: `path:${digest(canonicalPath)}`, display_name: safeDisplayName(name), selected_parent: parent, kind: "excluded", status: "REJECTED", canonical_path: canonicalPath, canonical_path_digest: digest(canonicalPath), scan_depth: depth, scan_status: "ERROR", reason: "DANGEROUS_PATH", discovered_at: new Date().toISOString() };
   }
-  const git = scanStatus === "SCANNED" ? await gitIdentity(canonicalPath) : { isRepository: false };
+  const git: GitIdentityResult = scanStatus === "SCANNED"
+    ? await inspectGitIdentity(canonicalPath)
+    : { isRepository: false, probeState: "NOT_PROBED", probeDurationMs: 0 };
+  if (git.probeState === "UNPROVEN") {
+    scanStatus = "ERROR";
+    reason = git.reason ?? "GIT_PROBE_FAILED";
+  } else if (git.reason) {
+    reason = git.reason;
+  }
   let kind: ProjectTargetKind;
   let classificationBasis: ProjectClassificationBasis;
   if (git.isRepository) {
     kind = "repository";
     classificationBasis = "git_top_level";
+  } else if (git.probeState === "UNPROVEN") {
+    // A timed-out Git probe is not evidence that this is a non-Git folder.
+    // Keep the target rejected and surface the exact probe state for retry.
+    kind = "excluded";
+    classificationBasis = "unknown";
   } else if (evidenceSignal(name)) {
     kind = "evidence";
     classificationBasis = "evidence_signal";

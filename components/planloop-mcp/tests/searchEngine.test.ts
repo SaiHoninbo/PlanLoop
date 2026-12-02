@@ -147,6 +147,34 @@ test("search_text uses the bounded filesystem fallback when startup has no rg", 
   });
 });
 
+test("search_text searches an explicitly selected large text file within the bounded single-file cap", async () => {
+  await withExecutable(async root => {
+    const relativePath = "app/Http/Controllers/LargeController.php";
+    const absolutePath = path.join(root, relativePath);
+    const lines = Array.from({ length: 30_000 }, (_, index) => "controller-line-" + (index + 1) + ": 12345678");
+    lines[24_999] = "payment-provider-binding-marker";
+    const content = lines.join("\n") + "\n";
+    assert.ok(Buffer.byteLength(content, "utf8") > 256 * 1024);
+    assert.ok(Buffer.byteLength(content, "utf8") < 1024 * 1024);
+    await fs.mkdir(path.dirname(absolutePath), { recursive: true });
+    await fs.writeFile(absolutePath, content, "utf8");
+    const context = await createPolicyContext(parseConfig(["--root", root]));
+    let handler: ((input: { query: string; relative_path?: string }) => Promise<{ structuredContent: { data: { matches: Array<{ line: number; content_digest?: string | null }>; total_matches: number; scope_complete: boolean; scope_content_identity: string; scope_content_digest: string | null }; truncated: boolean } }>) | undefined;
+    const server = { registerTool(_name: string, _definition: unknown, callback: typeof handler): void { handler = callback; } };
+    registerSearchTextTool(server as never, context);
+    assert.ok(handler);
+
+    const result = await handler({ query: "payment-provider-binding-marker", relative_path: relativePath });
+    assert.equal(result.structuredContent.data.matches.length, 1);
+    assert.equal(result.structuredContent.data.matches[0]?.line, 25_000);
+    assert.equal(result.structuredContent.data.total_matches, 1);
+    assert.equal(result.structuredContent.data.scope_complete, true);
+    assert.equal(result.structuredContent.data.scope_content_identity, "PROVEN");
+    assert.match(result.structuredContent.data.matches[0]?.content_digest ?? "", /^[a-f0-9]{64}$/u);
+    assert.match(result.structuredContent.data.scope_content_digest ?? "", /^[a-f0-9]{64}$/u);
+  });
+});
+
 test("search_text zero hits remain informational without complete scope content identity", async () => {
   await withExecutable(async root => {
     await fs.writeFile(path.join(root, "quiet.txt"), "no matching term\n", "utf8");

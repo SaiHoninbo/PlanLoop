@@ -128,6 +128,18 @@ export interface ReadTextFileResult {
   readObservation: ReadObservationAnchors;
 }
 
+/**
+ * A bounded projection may inspect a source larger than the normal whole-file
+ * limit, while retaining a separate hard cap on the bytes buffered per read.
+ * This is deliberately not a config override and is only used by tools whose
+ * request/output is already bounded.
+ */
+export const MAX_BOUNDED_READ_SOURCE_BYTES = 1024 * 1024;
+
+export interface ReadTextFileOptions {
+  allowBoundedLargeFile?: boolean;
+}
+
 export function sha256Text(value: string): string {
   return createHash("sha256").update(Buffer.from(value, "utf8")).digest("hex");
 }
@@ -548,11 +560,15 @@ async function resolvePathWithinRoot(
 export async function readTextFile(
   context: PolicyContext,
   resolved: ResolvedPath,
+  options: ReadTextFileOptions = {},
 ): Promise<ReadTextFileResult> {
-  if (resolved.stat.size > context.config.maxFileBytes) {
+  const sourceByteLimit = options.allowBoundedLargeFile
+    ? Math.max(context.config.maxFileBytes, MAX_BOUNDED_READ_SOURCE_BYTES)
+    : context.config.maxFileBytes;
+  if (resolved.stat.size > sourceByteLimit) {
     throw new PolicyError(
       "file_too_large",
-      `File exceeds max size of ${context.config.maxFileBytes} bytes.`,
+      `File exceeds max size of ${sourceByteLimit} bytes.`,
     );
   }
 
@@ -570,8 +586,8 @@ export async function readTextFile(
       handle = await fs.open(resolved.realPath, "r");
       const before = await handle.stat({ bigint: true });
       if (!before.isFile()) throw new PolicyError("not_file", "Target path is not a regular file.");
-      if (before.size > BigInt(context.config.maxFileBytes)) {
-        throw new PolicyError("file_too_large", `File exceeds max size of ${context.config.maxFileBytes} bytes.`);
+      if (before.size > BigInt(sourceByteLimit)) {
+        throw new PolicyError("file_too_large", `File exceeds max size of ${sourceByteLimit} bytes.`);
       }
       // The path was resolved before the descriptor was opened.  Reject a
       // same-size replacement at that boundary so a stable read of a new
