@@ -1,9 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
-import { execFile } from "node:child_process";
-import { createRequire } from "node:module";
 import type { PrismaClient } from "@prisma/client";
-import { promisify } from "node:util";
 import { canonicalProviderGoalBindingAttestationRequestBytes, digestProviderGoalReadback, PROVIDER_GOAL_BINDING_ATTESTATION_PATH, type ProviderGoalBindingAttestationRequest } from "@planloop/shared-contracts";
 import { admitGenesis } from "../src/genesisService.js";
 import { attestProviderGoalBinding } from "../src/providerGoalBindingAttestationService.js";
@@ -11,13 +8,11 @@ import { recordDeviceRepositoryLocationRevision } from "../src/deviceRepositoryL
 import { upsertRepositoryRegistry } from "../src/repositoryRegistryPersistence.js";
 import { bindGoalRepository, createGoalVersion, transitionGoalVersion } from "../src/goalBindingService.js";
 import { createPrismaFixture } from "./helpers/prismaFixtures.js";
-import { freshPrismaTestDatabase } from "./helpers/freshPrismaTestDatabase.js";
+import { freshPrismaTestDatabase, runPrismaMigrateDeploy } from "./helpers/freshPrismaTestDatabase.js";
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
 let prisma: PrismaClient | null = null;
 const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
-const exec = promisify(execFile);
-const prismaCli = createRequire(import.meta.url).resolve("prisma/build/index.js");
 
 async function setup() {
   const client = prisma!;
@@ -344,10 +339,7 @@ describe.skipIf(!databaseUrl)("Prisma Genesis admission durability", () => {
     const [databaseRow] = await prisma!.$queryRaw<Array<{ databaseName: string }>>`SELECT current_database() AS "databaseName"`;
     const childDatabaseUrl = new URL(databaseUrl!);
     childDatabaseUrl.pathname = `/${databaseRow.databaseName}`;
-    await exec(process.execPath, [prismaCli, "migrate", "deploy"], {
-      env: { ...process.env, DATABASE_URL: childDatabaseUrl.toString(), TEST_DATABASE_URL: childDatabaseUrl.toString() },
-      timeout: 120_000,
-    });
+    await runPrismaMigrateDeploy(childDatabaseUrl.toString(), 120_000);
 
     const beforeRebind = await prisma!.deviceRepositoryLocationRevision.findMany({
       where: { deviceRepositoryLocationId: state.request.deviceRepositoryLocationId },

@@ -639,6 +639,8 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
     /// Short-lived Cloud capability held only while its exact authenticated
     /// authority session is active. It is never persisted or sent to a child.
     private var activeReadonlyCapabilityGrant: DesktopReadonlyCapabilityGrant?
+    private var readonlyCapabilityIssuanceAuthority: DesktopIdentityAuthority?
+    private var readonlyCapabilityIssuanceGeneration: UInt64 = 0
     private var activeLifecycleConfiguration: DesktopIdentityLifecycleConfiguration?
     private struct ConfirmedFirstWork {
         let intentDigest: String
@@ -4999,6 +5001,16 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
         accessToken: String,
         authority: DesktopIdentityAuthority,
     ) async {
+        guard readonlyCapabilityIssuanceAuthority != authority else { return }
+        readonlyCapabilityIssuanceGeneration &+= 1
+        let issueGeneration = readonlyCapabilityIssuanceGeneration
+        readonlyCapabilityIssuanceAuthority = authority
+        defer {
+            if readonlyCapabilityIssuanceGeneration == issueGeneration {
+                readonlyCapabilityIssuanceAuthority = nil
+            }
+        }
+
         if activeReadonlyCapabilityGrant?.sessionId != authority.sessionId {
             activeReadonlyCapabilityGrant = nil
         }

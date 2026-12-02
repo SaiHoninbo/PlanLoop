@@ -1,11 +1,24 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { createRequire } from "node:module";
+import { dirname, resolve } from "node:path";
 import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
 import { PrismaClient } from "@prisma/client";
 
 const exec = promisify(execFile);
-const prismaCli = createRequire(import.meta.url).resolve("prisma/build/index.js");
+const cloudPackageDirectory = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+
+export async function runPrismaMigrateDeploy(databaseUrl: string, timeout = 15_000): Promise<void> {
+  const npmExecPath = process.env.npm_execpath;
+  const command = npmExecPath ? process.execPath : process.platform === "win32" ? "npm.cmd" : "npm";
+  const args = npmExecPath
+    ? [npmExecPath, "--prefix", cloudPackageDirectory, "run", "prisma:migrate:deploy"]
+    : ["--prefix", cloudPackageDirectory, "run", "prisma:migrate:deploy"];
+  await exec(command, args, {
+    env: { ...process.env, DATABASE_URL: databaseUrl, TEST_DATABASE_URL: databaseUrl },
+    timeout,
+  });
+}
 
 export async function freshPrismaTestDatabase(databaseUrl: string): Promise<PrismaClient> {
   const url = new URL(databaseUrl);
@@ -25,9 +38,6 @@ export async function freshPrismaTestDatabase(databaseUrl: string): Promise<Pris
   }
   url.pathname = "/" + name;
   const childUrl = url.toString();
-  await exec(process.execPath, [prismaCli, "migrate", "deploy"], {
-    env: { ...process.env, DATABASE_URL: childUrl, TEST_DATABASE_URL: childUrl },
-    timeout: 15_000,
-  });
+  await runPrismaMigrateDeploy(childUrl);
   return new PrismaClient({ datasources: { db: { url: childUrl } } });
 }

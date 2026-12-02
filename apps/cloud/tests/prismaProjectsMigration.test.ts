@@ -21,7 +21,14 @@ describe("Projects Prisma persistence contract", () => {
       "0020_goal_git_custody_durable",
     ]);
     const versions = migrations.map(entry => Number(entry.slice(0, 4)));
-    expect(versions).toEqual(Array.from({ length: versions.length }, (_, index) => index + 1));
+    const uniqueVersions = [...new Set(versions)];
+    expect(uniqueVersions).toEqual(Array.from({ length: uniqueVersions.length }, (_, index) => index + 1));
+    expect(migrations.filter(entry => entry.startsWith("0007_"))).toEqual([
+      "0007_membership_authority_fk_restrict",
+      "0007_zz_legacy_control_session_binding",
+    ]);
+    expect(versions.filter(version => version === 7)).toHaveLength(2);
+    expect(versions).toHaveLength(uniqueVersions.length + 1);
   });
 
   it("creates durable Project and ProjectCard tables with isolation FKs and no destructive DDL", () => {

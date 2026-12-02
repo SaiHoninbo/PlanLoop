@@ -1480,6 +1480,7 @@ struct DesktopIdentityLifecycleServiceTests {
             cloud.readonlyCapabilityIssueCount >= 2
                 && cloud.readonlyCapabilityIssueCompletedCount == 1
         }
+        #expect(cloud.readonlyCapabilityIssueCount == 2)
 
         let retainedWhilePending = try #require(service.currentReadonlyCapabilityGrant())
         #expect(retainedWhilePending.capabilityId == initialGrant.capabilityId)
