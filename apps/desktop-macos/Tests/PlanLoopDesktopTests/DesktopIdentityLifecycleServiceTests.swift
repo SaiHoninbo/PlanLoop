@@ -1429,36 +1429,88 @@ struct DesktopIdentityLifecycleServiceTests {
     @Test
     func failedReadonlyCapabilityRenewalRetainsStillValidGrant() async throws {
         let cloud = MockLifecycleCloud()
+        let now = Date()
+        cloud.readonlyCapabilityNow = { now }
+        let nextAttempt = LifecycleResponseGate()
+        defer { nextAttempt.release() }
         cloud.readonlyCapabilityExpiryOffsets = [30]
         cloud.readonlyCapabilityTokenOverrides = ["still-valid-capability-token"]
         cloud.readonlyCapabilityIssueFailures = [2]
+        cloud.readonlyCapabilityIssueGates = [3: nextAttempt]
         let service = DesktopIdentityLifecycleService(
             identity: FixedLifecycleIdentity(),
             tokenStore: try Self.boundTokenStore(),
             cloudFactory: { _, _ in cloud },
             oauthFactory: { _ in MockLifecycleOAuth() },
             heartbeatIntervalNanoseconds: 10_000_000,
+            readonlyCapabilityNow: { now },
         )
         defer { service.stop() }
 
         service.start(configuration: Self.configuration())
         try await waitUntil {
             service.snapshot.state == .active
-                && cloud.readonlyCapabilityIssueCount >= 2
-                && service.currentReadonlyCapabilityGrant()?.token == "still-valid-capability-token"
+                && nextAttempt.isWaiting
         }
 
         let retained = try #require(service.currentReadonlyCapabilityGrant())
+        #expect(retained.token == "still-valid-capability-token")
         #expect(retained.sessionId == MockLifecycleCloud.session)
-        #expect(retained.expiresAt > Date())
+        #expect(retained.expiresAt > now)
+        #expect(service.currentReadonlyCapabilityGrant(now: retained.expiresAt) == nil)
     }
 
     @Test
     func readonlyCapabilityRenewalRetainsCurrentGrantWhileReplacementIsPending() async throws {
         let cloud = MockLifecycleCloud()
+        let now = Date()
+        cloud.readonlyCapabilityNow = { now }
+        let replacement = LifecycleResponseGate()
+        defer { replacement.release() }
         cloud.readonlyCapabilityExpiryOffsets = [30, 300]
         cloud.readonlyCapabilityTokenOverrides = ["initial-capability-token", "replacement-capability-token"]
-        cloud.readonlyCapabilityIssueDelaysNanoseconds = [2: 250_000_000]
+        cloud.readonlyCapabilityIssueGates = [2: replacement]
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: try Self.boundTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            heartbeatIntervalNanoseconds: 10_000_000,
+            readonlyCapabilityNow: { now },
+        )
+        defer { service.stop() }
+
+        service.start(configuration: Self.configuration())
+        try await waitUntil {
+            service.snapshot.state == .active
+                && service.currentReadonlyCapabilityGrant()?.token == "initial-capability-token"
+        }
+        let initialGrant = try #require(service.currentReadonlyCapabilityGrant())
+        try await waitUntil { replacement.isWaiting }
+        #expect(cloud.readonlyCapabilityIssueCount == 2)
+        #expect(cloud.readonlyCapabilityIssueCompletedCount == 1)
+
+        let retainedWhilePending = try #require(service.currentReadonlyCapabilityGrant())
+        #expect(retainedWhilePending.capabilityId == initialGrant.capabilityId)
+        #expect(retainedWhilePending.token == initialGrant.token)
+        #expect(retainedWhilePending.expiresAt == initialGrant.expiresAt)
+        #expect(retainedWhilePending.expiresAt > now)
+
+        replacement.release()
+        try await waitUntil {
+            cloud.readonlyCapabilityIssueCompletedCount >= 2
+                && service.currentReadonlyCapabilityGrant()?.token == "replacement-capability-token"
+        }
+    }
+
+    @Test
+    func staleReadonlyCapabilityResponseCannotReplaceGrantAfterAuthorityRestart() async throws {
+        let cloud = MockLifecycleCloud()
+        let stale = LifecycleResponseGate()
+        defer { stale.release() }
+        cloud.readonlyCapabilityExpiryOffsets = [30, 300]
+        cloud.readonlyCapabilityTokenOverrides = ["stale-capability-token", "current-capability-token"]
+        cloud.readonlyCapabilityIssueGates = [1: stale]
         let service = DesktopIdentityLifecycleService(
             identity: FixedLifecycleIdentity(),
             tokenStore: try Self.boundTokenStore(),
@@ -1469,29 +1521,57 @@ struct DesktopIdentityLifecycleServiceTests {
         defer { service.stop() }
 
         service.start(configuration: Self.configuration())
+        try await waitUntil { stale.isWaiting }
+        service.stop()
+        #expect(service.currentReadonlyCapabilityGrant() == nil)
+        service.start(configuration: Self.configuration())
+
         try await waitUntil {
             service.snapshot.state == .active
-                && cloud.readonlyCapabilityIssueCount >= 1
-                && service.currentReadonlyCapabilityGrant()?.token == "initial-capability-token"
+                && cloud.readonlyCapabilityIssueCount == 2
+                && service.currentReadonlyCapabilityGrant()?.token == "current-capability-token"
         }
-        let initialGrant = try #require(service.currentReadonlyCapabilityGrant())
+        stale.release()
+        try await waitUntil { service.traceEvents.contains { $0.stage == "readonlyCapability.staleResponse" } }
+        #expect(service.currentReadonlyCapabilityGrant()?.token == "current-capability-token")
+        #expect(service.currentReadonlyCapabilityGrant()?.capabilityId == "readonly-capability-2")
+        #expect(service.snapshot.state == .active)
+    }
 
-        try await waitUntil {
-            cloud.readonlyCapabilityIssueCount >= 2
-                && cloud.readonlyCapabilityIssueCompletedCount == 1
+    @Test
+    func engineeringWorkStatusDiscardsReadbackFromPriorAuthorityGeneration() async throws {
+        let cloud = MockLifecycleCloud()
+        let response = LifecycleResponseGate()
+        let configuration = Self.configuration()
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: try Self.boundTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+        )
+        defer { service.stop() }
+        service.start(configuration: configuration)
+        try await waitUntil { service.snapshot.state == .active }
+        let authority = try #require(service.currentAuthority)
+        cloud.engineeringWorkStatusReadback = makeEngineeringWorkStatusReadback(authority: authority, now: Date())
+        cloud.engineeringWorkStatusReadbackGate = response
+
+        let pending = Task {
+            try await service.fetchAuthoritativeEngineeringWorkStatus(
+                currentBranch: nil, currentHead: nil, currentStatusDigest: nil,
+            )
         }
-        #expect(cloud.readonlyCapabilityIssueCount == 2)
+        defer { response.release() }
+        try await waitUntil { response.isWaiting }
+        service.start(configuration: configuration)
+        try await waitUntil { service.snapshot.state == .active }
+        #expect(service.currentAuthority == authority)
 
-        let retainedWhilePending = try #require(service.currentReadonlyCapabilityGrant())
-        #expect(retainedWhilePending.capabilityId == initialGrant.capabilityId)
-        #expect(retainedWhilePending.token == initialGrant.token)
-        #expect(retainedWhilePending.expiresAt == initialGrant.expiresAt)
-        #expect(retainedWhilePending.expiresAt > Date())
-
-        try await waitUntil {
-            cloud.readonlyCapabilityIssueCompletedCount >= 2
-                && service.currentReadonlyCapabilityGrant()?.token == "replacement-capability-token"
+        response.release()
+        await #expect(throws: DesktopIdentityLifecycleError.authoritativeReadbackUnavailable) {
+            _ = try await pending.value
         }
+        #expect(service.snapshot.state == .active)
     }
 
     @Test
@@ -3783,17 +3863,8 @@ struct DesktopIdentityLifecycleServiceTests {
         cloud.sessionRepositoryId = repositoryId
         cloud.sessionActiveGoalRef = providerGoalId
         cloud.sessionAuthorityRevision = 5
-        cloud.sessionAdoptedGoalBinding = AdoptedGoalBindingReadback(
-            organizationId: configuration.organizationId,
-            workspaceId: configuration.workspaceId,
-            sessionId: MockLifecycleCloud.session,
-            repositoryId: repositoryId,
-            authorityRevision: 5,
-            codexGoalId: providerGoalId,
-            goalId: goalId,
-            goalVersionId: goalVersionId,
-            goalRepoBindingId: previousBindingId,
-        )
+        // The real Control Session response omits the adopted Goal projection
+        // when the authority revisions do not match.
         cloud.repositoryRegistryRevision = 8
         cloud.repositoryDiscoveryEntries = [MockLifecycleCloud.discoveryEntry(
             repositoryId: repositoryId,
@@ -3862,7 +3933,7 @@ struct DesktopIdentityLifecycleServiceTests {
         service.start(configuration: configuration)
         try await waitUntil { service.snapshot.state == .active }
         #expect(service.currentAuthority?.authorityRevision == 5)
-        #expect(service.currentAuthority?.goalRepoBindingId == previousBindingId)
+        #expect(service.currentAuthority?.goalRepoBindingId == nil)
 
         let preview = try await service.prepareGoalRepoSessionBindingRepair(root: configuration.roots[0])
         #expect(preview.currentBinding.bindingId == previousBindingId)
@@ -5703,7 +5774,38 @@ struct DesktopIdentityLifecycleServiceTests {
             if predicate() { return }
             try await Task.sleep(nanoseconds: 5_000_000)
         }
-        Issue.record("Timed out waiting for lifecycle state")
+        try #require(predicate(), "Timed out waiting for lifecycle state")
+    }
+}
+
+/// Controls when a mock response completes even if its caller is cancelled.
+private final class LifecycleResponseGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var released = false
+    private var waiter: CheckedContinuation<Void, Never>?
+
+    var isWaiting: Bool { lock.withLock { waiter != nil } }
+
+    func wait() async {
+        await withCheckedContinuation { continuation in
+            let alreadyReleased = lock.withLock {
+                if released { return true }
+                precondition(waiter == nil)
+                waiter = continuation
+                return false
+            }
+            if alreadyReleased { continuation.resume() }
+        }
+    }
+
+    func release() {
+        let pending = lock.withLock {
+            released = true
+            let pending = waiter
+            waiter = nil
+            return pending
+        }
+        pending?.resume()
     }
 }
 
@@ -5798,16 +5900,25 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
     var bindingResponseLocationRevisionOverride: Int?
     var bindingResponseRegistryRevisionOverride: Int?
     var bindingResponseWorkspaceIdOverride: String?
-    var readonlyCapabilityIssueCount = 0
+    private let readonlyCapabilityIssueStateLock = NSLock()
+    private var readonlyCapabilityIssueCountStorage = 0
+    private var readonlyCapabilityIssueCompletedCountStorage = 0
+    var readonlyCapabilityIssueCount: Int {
+        withReadonlyCapabilityIssueStateLock { readonlyCapabilityIssueCountStorage }
+    }
     var lastReadonlyCapabilitySessionId: String?
     var lastReadonlyCapabilityAccessToken: String?
     var readonlyCapabilityExpiryOffsets: [TimeInterval] = []
+    var readonlyCapabilityNow: @Sendable () -> Date = Date.init
     var readonlyCapabilityTokenOverrides: [String] = []
     var readonlyCapabilityIssueFailures: Set<Int> = []
     var readonlyCapabilityIssueError: CloudDeviceClientError = .invalidResponse
-    var readonlyCapabilityIssueDelaysNanoseconds: [Int: UInt64] = [:]
-    var readonlyCapabilityIssueCompletedCount = 0
+    var readonlyCapabilityIssueGates: [Int: LifecycleResponseGate] = [:]
+    var readonlyCapabilityIssueCompletedCount: Int {
+        withReadonlyCapabilityIssueStateLock { readonlyCapabilityIssueCompletedCountStorage }
+    }
     var engineeringWorkStatusReadback: EngineeringWorkStatusCloudReadback?
+    var engineeringWorkStatusReadbackGate: LifecycleResponseGate?
     var requireCompleteEngineeringWorkStatusObservation = false
     var lastEngineeringWorkStatusBranch: String?
     var lastEngineeringWorkStatusHead: String?
@@ -5867,17 +5978,20 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
         sessionId: String,
         ttlSeconds: Int?,
     ) async throws -> DesktopReadonlyCapabilityGrant {
-        readonlyCapabilityIssueCount += 1
-        if readonlyCapabilityIssueFailures.contains(readonlyCapabilityIssueCount) {
+        let issueNumber = withReadonlyCapabilityIssueStateLock {
+            readonlyCapabilityIssueCountStorage += 1
+            return readonlyCapabilityIssueCountStorage
+        }
+        if readonlyCapabilityIssueFailures.contains(issueNumber) {
             throw readonlyCapabilityIssueError
         }
-        if let delay = readonlyCapabilityIssueDelaysNanoseconds[readonlyCapabilityIssueCount] {
-            try await Task.sleep(nanoseconds: delay)
+        await readonlyCapabilityIssueGates[issueNumber]?.wait()
+        withReadonlyCapabilityIssueStateLock {
+            readonlyCapabilityIssueCompletedCountStorage += 1
         }
-        readonlyCapabilityIssueCompletedCount += 1
         lastReadonlyCapabilitySessionId = sessionId
         lastReadonlyCapabilityAccessToken = accessToken
-        let issueIndex = readonlyCapabilityIssueCount - 1
+        let issueIndex = issueNumber - 1
         let expiryOffset = readonlyCapabilityExpiryOffsets.indices.contains(issueIndex)
             ? readonlyCapabilityExpiryOffsets[issueIndex]
             : Double(ttlSeconds ?? 300)
@@ -5885,12 +5999,18 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
             ? readonlyCapabilityTokenOverrides[issueIndex]
             : "opaque.readonly-capability-token"
         return DesktopReadonlyCapabilityGrant(
-            capabilityId: "readonly-capability-\(readonlyCapabilityIssueCount)",
+            capabilityId: "readonly-capability-\(issueNumber)",
             sessionId: sessionId,
             token: token,
             scope: .readonlyFilesystem,
-            expiresAt: Date().addingTimeInterval(expiryOffset),
+            expiresAt: readonlyCapabilityNow().addingTimeInterval(expiryOffset),
         )
+    }
+
+    private func withReadonlyCapabilityIssueStateLock<T>(_ operation: () throws -> T) rethrows -> T {
+        readonlyCapabilityIssueStateLock.lock()
+        defer { readonlyCapabilityIssueStateLock.unlock() }
+        return try operation()
     }
 
     func fetchEngineeringWorkStatus(
@@ -5915,6 +6035,7 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
         guard let engineeringWorkStatusReadback else {
             throw CloudDeviceClientError.invalidResponse
         }
+        await engineeringWorkStatusReadbackGate?.wait()
         return engineeringWorkStatusReadback
     }
 

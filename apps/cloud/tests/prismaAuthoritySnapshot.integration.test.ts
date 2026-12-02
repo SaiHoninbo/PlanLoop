@@ -95,7 +95,7 @@ async function setup(fixture: PrismaFixture, options: { declareRepositoryOnDevic
     // the snapshot service can prove it rejects a session whose Repo is not
     // declared on this device. Do not delete DeviceRepositoryLocation: 0036
     // preserves location revisions with a restrictive foreign key.
-    session = await db().controlSession.update({
+    await db().controlSession.update({
       where: { id: session.id },
       data: { repositoryId, activeGoalRef: "PL_CONTROL_PLANE_G1", authorityRevision: 3 },
     });
