@@ -358,12 +358,14 @@ struct DesktopIdentityLifecycleServiceTests {
             intentId: configuration.projectRef,
             now: now,
         ))
-        let configURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("PlanLoopCustodyBuilder-\(UUID().uuidString).json")
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopCustodyBuilder-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        let configURL = directory.appendingPathComponent("configuration.json")
         let store = DesktopStore(identityLifecycleService: service, configurationURL: configURL)
         defer {
             store.stopEverything()
-            try? FileManager.default.removeItem(at: configURL.deletingLastPathComponent())
+            try? FileManager.default.removeItem(at: directory)
         }
 
         let proof = DesktopExecutionOwnerProtocolV2.TerminalProof(

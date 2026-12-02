@@ -117,17 +117,17 @@ jobs:
         env:
           POSTGRES_USER: planloop_test
           POSTGRES_PASSWORD: planloop_test
-          POSTGRES_DB: planloop_test
+          POSTGRES_DB: planloop_m2c_test_ci
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U planloop_test -d planloop_test"
+          --health-cmd "pg_isready -U planloop_test -d planloop_m2c_test_ci"
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
     env:
-      DATABASE_URL: postgresql://planloop_test:planloop_test@localhost:5432/planloop_test
-      TEST_DATABASE_URL: postgresql://planloop_test:planloop_test@localhost:5432/planloop_test
+      DATABASE_URL: postgresql://planloop_test:planloop_test@localhost:5432/planloop_m2c_test_ci
+      TEST_DATABASE_URL: postgresql://planloop_test:planloop_test@localhost:5432/planloop_m2c_test_ci
     steps:
       - name: Check out pull request
         uses: actions/checkout@v4
@@ -174,7 +174,7 @@ jobs:
 
       - name: Validate Prisma schema
         env:
-          DATABASE_URL: postgresql://planloop_test:planloop_test@localhost:5432/planloop_test
+          DATABASE_URL: postgresql://planloop_test:planloop_test@localhost:5432/planloop_m2c_test_ci
         run: npm --prefix apps/cloud run prisma:validate
 
       - name: Apply canonical migrations to the isolated PostgreSQL service
@@ -231,6 +231,18 @@ jobs:
     steps:
       - name: Check out pull request
         uses: actions/checkout@v4
+
+      - name: Record Desktop test environment
+        run: |
+          sw_vers
+          xcodebuild -version
+          swift --version
+          git --version
+          /usr/bin/git --version
+          git rev-parse --is-shallow-repository
+          sysctl -n hw.logicalcpu
+          printf 'TMPDIR=%s\n' "$TMPDIR"
+          df -h "$RUNNER_TEMP"
 
       - name: Run Desktop Swift tests
         run: swift test --package-path apps/desktop-macos --only-use-versions-from-resolved-file

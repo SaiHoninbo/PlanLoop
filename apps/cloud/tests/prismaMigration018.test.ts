@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { expectCanonicalMigrationLineage } from "./helpers/canonicalMigrationLineage.js";
 
 const testsDir = dirname(fileURLToPath(import.meta.url));
 const cloudDir = join(testsDir, "..");
@@ -27,8 +28,7 @@ describe("0018 GoalRepoBinding append-only successor migration", () => {
       "0026_native_human_auth_principal",
       "0027_semantic_claim_evidence_resource_core",
     ]);
-    const versions = migrations.map(entry => Number(entry.slice(0, 4)));
-    expect(versions).toEqual(Array.from({ length: versions.length }, (_, index) => index + 1));
+    expectCanonicalMigrationLineage(migrations);
   });
 
   it("drops only the legacy one-binding-per-version fence", () => {

@@ -76,6 +76,7 @@ function persistence() {
     goalRepoBindings: new Map<string, any>(),
     executionJobs: new Map<string, any>(),
     executionScopeApprovalVersions: new Map<string, any>(),
+    workspaceCapabilityPolicies: new Map<string, { capabilityId: string; effect: "ALLOW" | "DENY" }[]>(),
     authoritySnapshotNonces: [] as any[],
   };
   const findExecutionJob = (where: Record<string, unknown>) => {
@@ -93,6 +94,14 @@ function persistence() {
     },
     organization: { findUnique: async () => ({ id: organizationId, active: true }) },
     workspace: { findUnique: async () => ({ id: workspaceId, organizationId, active: true }) },
+    workspaceCapabilityPolicy: {
+      findUnique: async ({ where, select }: any) => {
+        const scope = where.workspaceId_organizationId;
+        const overrides = state.workspaceCapabilityPolicies.get(`${scope.workspaceId}:${scope.organizationId}`);
+        return overrides ? { overrides: overrides.filter((entry: { capabilityId: string }) =>
+          entry.capabilityId === select.overrides.where.capabilityId) } : null;
+      },
+    },
     membership: { findUnique: async ({ where }: any) => where.userId_workspaceId?.userId === actorUserId && where.userId_workspaceId?.workspaceId === workspaceId ? { id: state.membershipId, userId: actorUserId, workspaceId, status: "ACTIVE", role: "workspace_owner" } : null },
     engineeringIntent: { findUnique: async ({ where }: any) => state.heads.get(where.id) ?? null, create: async ({ data }: any) => { state.heads.set(data.id, { ...data }); return data; }, update: async ({ where, data }: any) => Object.assign(state.heads.get(where.id), data) },
     engineeringIntentRevision: { findUnique: async ({ where }: any) => where.id
@@ -504,6 +513,9 @@ describe("Engineering Work Status read-only API", () => {
       approvedByUserId: actorUserId,
     };
     persistenceStore.state.executionScopeApprovalVersions.set(scopeVersion.id, scopeVersion);
+    persistenceStore.state.workspaceCapabilityPolicies.set(`${workspaceId}:${organizationId}`, [
+      { capabilityId: "LOCAL_SOURCE_WRITE", effect: "ALLOW" },
+    ]);
 
     const observationRequestId = "repo-observation-work-status-1";
     const repositoryHead = "a".repeat(40);

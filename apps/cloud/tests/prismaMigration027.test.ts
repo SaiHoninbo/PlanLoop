@@ -2,6 +2,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { expectCanonicalMigrationLineage } from "./helpers/canonicalMigrationLineage.js";
 
 const testsDir = dirname(fileURLToPath(import.meta.url));
 const cloudDir = join(testsDir, "..");
@@ -19,15 +20,7 @@ describe("0027 semantic Claim/Evidence/Resource core migration", () => {
       "0027_semantic_claim_evidence_resource_core",
       "0028_execution_scope_approval_version",
     ]);
-    const versions = migrations.map(entry => Number(entry.slice(0, 4)));
-    const uniqueVersions = [...new Set(versions)];
-    expect(uniqueVersions).toEqual(Array.from({ length: uniqueVersions.length }, (_, index) => index + 1));
-    expect(migrations.filter(entry => entry.startsWith("0007_"))).toEqual([
-      "0007_membership_authority_fk_restrict",
-      "0007_zz_legacy_control_session_binding",
-    ]);
-    expect(versions.filter(version => version === 7)).toHaveLength(2);
-    expect(versions).toHaveLength(uniqueVersions.length + 1);
+    expectCanonicalMigrationLineage(migrations);
   });
 
   it("persists only bounded semantic metadata and append-only facts", () => {

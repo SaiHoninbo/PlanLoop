@@ -2,6 +2,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { expectCanonicalMigrationLineage } from "./helpers/canonicalMigrationLineage.js";
 
 const testsDir = dirname(fileURLToPath(import.meta.url));
 const cloudDir = join(testsDir, "..");
@@ -20,8 +21,7 @@ describe("0023 proposal decision persistence migration", () => {
       migrationName,
       "0024_cloud_native_human_auth_email_otp",
     ]);
-    const versions = migrations.map(entry => Number(entry.slice(0, 4)));
-    expect(versions).toEqual(Array.from({ length: versions.length }, (_, index) => index + 1));
+    expectCanonicalMigrationLineage(migrations);
   });
 
   it("stores only bounded deterministic decision metadata and keeps it append-only", () => {

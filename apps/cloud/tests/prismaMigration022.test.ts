@@ -2,6 +2,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { expectCanonicalMigrationLineage } from "./helpers/canonicalMigrationLineage.js";
 
 const testsDir = dirname(fileURLToPath(import.meta.url));
 const cloudDir = join(testsDir, "..");
@@ -20,8 +21,7 @@ describe("0022 workspace capability policy foundation migration", () => {
       migrationName,
       "0023_proposal_decision_persistence",
     ]);
-    const versions = migrations.map(entry => Number(entry.slice(0, 4)));
-    expect(versions).toEqual(Array.from({ length: versions.length }, (_, index) => index + 1));
+    expectCanonicalMigrationLineage(migrations);
   });
 
   it("creates a workspace policy head and generic overrides with bounded constraints", () => {
