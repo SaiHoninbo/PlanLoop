@@ -617,10 +617,19 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
     private let runtimeLaunchMode: DesktopRuntimeLaunchMode
     private let lifecycleTraceFileChannel: LifecycleTraceFileChannel?
     private let heartbeatIntervalNanoseconds: UInt64
+    private let readonlyCapabilityNow: () -> Date
     private let logger = Logger(subsystem: "com.planloop.desktop", category: "identity-lifecycle")
     private var lifecycleTask: Task<Void, Never>?
     private var heartbeatTask: Task<Void, Never>?
-    private var activeAuthority: DesktopIdentityAuthority?
+    private var authorityGeneration: UInt64 = 0
+    private var activeAuthority: DesktopIdentityAuthority? {
+        didSet {
+            authorityGeneration &+= 1
+            lastEngineeringWorkStatusReadback = nil
+            activeReadonlyCapabilityGrant = nil
+            pendingReadonlyCapabilityIssuance = nil
+        }
+    }
     /// Retained only for the lifetime of an ACTIVE authority session.  The
     /// credential never crosses into DesktopStore or SwiftUI; explicit
     /// Genesis admission consumes it inside this lifecycle owner.
@@ -639,6 +648,7 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
     /// Short-lived Cloud capability held only while its exact authenticated
     /// authority session is active. It is never persisted or sent to a child.
     private var activeReadonlyCapabilityGrant: DesktopReadonlyCapabilityGrant?
+    private var pendingReadonlyCapabilityIssuance: (id: UUID, accessToken: String)?
     private var activeLifecycleConfiguration: DesktopIdentityLifecycleConfiguration?
     private struct ConfirmedFirstWork {
         let intentDigest: String
@@ -683,6 +693,7 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
         runtimeLaunchMode: DesktopRuntimeLaunchMode = .standard,
         lifecycleTraceFileChannel: LifecycleTraceFileChannel? = nil,
         heartbeatIntervalNanoseconds: UInt64 = 30_000_000_000,
+        readonlyCapabilityNow: @escaping () -> Date = Date.init,
     ) {
         self.identity = identity
         self.tokenStore = tokenStore
@@ -692,6 +703,7 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
         self.runtimeLaunchMode = runtimeLaunchMode
         self.lifecycleTraceFileChannel = lifecycleTraceFileChannel
         self.heartbeatIntervalNanoseconds = heartbeatIntervalNanoseconds
+        self.readonlyCapabilityNow = readonlyCapabilityNow
     }
 
     var currentAuthority: DesktopIdentityAuthority? { activeAuthority }
@@ -704,11 +716,11 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
 
     /// Returns only an unexpired, session-bound capability from this lifecycle
     /// owner. The OAuth credential remains private to this service.
-    func currentReadonlyCapabilityGrant(now: Date = Date()) -> DesktopReadonlyCapabilityGrant? {
+    func currentReadonlyCapabilityGrant(now: Date? = nil) -> DesktopReadonlyCapabilityGrant? {
         guard let grant = activeReadonlyCapabilityGrant,
               let authority = activeAuthority,
               grant.sessionId == authority.sessionId,
-              grant.expiresAt > now else {
+              grant.expiresAt > (now ?? readonlyCapabilityNow()) else {
             activeReadonlyCapabilityGrant = nil
             return nil
         }
@@ -928,6 +940,13 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
               let bindingCloud = cloud as? any DesktopGoalRepoSessionBindingCloudAPI else {
             throw DesktopIdentityLifecycleError.goalRepoBindingRepairUnavailable
         }
+        let repairGeneration = authorityGeneration
+        func requireRepairAuthority() throws {
+            guard authorityGeneration == repairGeneration,
+                  activeCredential?.tokens.accessToken == credential.tokens.accessToken else {
+                throw DesktopIdentityLifecycleError.goalRepoBindingRepairResultUnverified
+            }
+        }
 
         let current = preview.currentBinding
         let request = GoalRepoBindingSuccessorRequest(
@@ -950,6 +969,7 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
                 accessToken: credential.tokens.accessToken,
                 input: request,
             )
+            try requireRepairAuthority()
             guard Self.isExpectedGoalRepoBindingSuccessor(posted, preview: preview) else {
                 invalidateAuthorityAfterGoalRepoBindingMutation()
                 failClosed("Cloud 已回應，但 GoalRepoBinding successor 與預檢不一致")
@@ -961,6 +981,7 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
                 accessToken: credential.tokens.accessToken,
                 sessionId: current.sessionId,
             )
+            try requireRepairAuthority()
             guard fresh == posted, Self.isExpectedGoalRepoBindingSuccessor(fresh, preview: preview) else {
                 invalidateAuthorityAfterGoalRepoBindingMutation()
                 failClosed("Cloud GoalRepoBinding successor 尚未通過新鮮讀回")
@@ -976,6 +997,7 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
             // before deciding whether the operation was rejected or applied.
             // Never send the POST a second time from this recovery path.
             let postError = error
+            try requireRepairAuthority()
             let currentReadback: CurrentGoalRepoBindingReadback
             do {
                 currentReadback = try await bindingCloud.fetchCurrentGoalRepoBinding(
@@ -983,12 +1005,14 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
                     sessionId: current.sessionId,
                 )
             } catch {
+                try requireRepairAuthority()
                 invalidateAuthorityAfterGoalRepoBindingMutation()
                 failClosed("Cloud 綁定操作結果無法讀回")
                 snapshot.state = .failed
                 snapshot.message = "Cloud 綁定結果無法確認；舊 8888 權限已關閉。請先重新讀取，不要重試。"
                 throw DesktopIdentityLifecycleError.goalRepoBindingRepairResultUnverified
             }
+            try requireRepairAuthority()
             if currentReadback == current { throw postError }
             guard Self.isExpectedGoalRepoBindingSuccessor(currentReadback, preview: preview) else {
                 invalidateAuthorityAfterGoalRepoBindingMutation()
@@ -1001,10 +1025,16 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
         }
 
         invalidateAuthorityAfterGoalRepoBindingMutation()
+        let refreshGeneration = authorityGeneration
+        var refreshedGeneration: UInt64?
         snapshot.state = .authenticating
         snapshot.message = "既有 GoalRepoBinding 已讀回；正在重新確認 Control Session 與唯讀能力…"
         do {
             let provider = try await cloud.discoverPlanLoopHumanAuth()
+            guard !Task.isCancelled, authorityGeneration == refreshGeneration,
+                  activeCredential?.tokens.accessToken == credential.tokens.accessToken else {
+                throw CancellationError()
+            }
             guard provider.pkceMethod == "S256", !provider.canonicalAudience.isEmpty,
                   credentialMatches(credential, provider: provider, organizationId: configuration.organizationId),
                   credential.isReusable() else {
@@ -1019,6 +1049,7 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
                 provider: provider,
                 repositoryOperation: .establishExistingAuthority,
             )
+            refreshedGeneration = authorityGeneration
             guard let refreshed = activeAuthority,
                   refreshed.sessionId == successor.sessionId,
                   refreshed.workspaceId == successor.workspaceId,
@@ -1039,7 +1070,13 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
                     ? "既有 Goal、Repo 與 Session 已重新核對；唯讀能力已恢復，未授予 Writer。"
                     : "既有 Goal、Repo 與 Session 已核對；唯讀 capability 尚未恢復，M2-C 工程讀取仍未就緒。8888 受管 runtime 可能已重新啟動，但無 capability 時須拒絕受管資料請求。未授予 Writer。",
             )
+        } catch is CancellationError {
+            throw DesktopIdentityLifecycleError.goalRepoBindingRepairResultUnverified
         } catch {
+            guard authorityGeneration == (refreshedGeneration ?? refreshGeneration),
+                  activeCredential?.tokens.accessToken == credential.tokens.accessToken else {
+                throw DesktopIdentityLifecycleError.goalRepoBindingRepairResultUnverified
+            }
             failClosed("GoalRepoBinding 已更新，但 Session／唯讀能力重新讀回失敗")
             snapshot.state = .failed
             snapshot.message = "GoalRepoBinding 已更新；Control Session 或唯讀能力尚未確認，Managed 8888 保持關閉。請勿再次建立 successor。"
@@ -1056,16 +1093,16 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
         root: RepoRoot,
     ) async throws -> GoalRepoSessionBindingRepairPreview {
         guard let authority = activeAuthority,
+              authority.deviceStatus == "ACTIVE",
               let credential = activeCredential, credential.isReusable(),
               let configuration = activeLifecycleConfiguration,
               let cloud = activeCloud,
               let bindingCloud = cloud as? any DesktopGoalRepoSessionBindingCloudAPI,
               let repositoryCloud = cloud as? any DesktopRepoDiscoveryCloudAPI,
               let repositoryId = authority.repositoryId,
-              let goalId = authority.goalId,
-              let goalVersionId = authority.goalVersionId,
-              let currentBindingId = authority.goalRepoBindingId,
               let activeGoalRef = authority.activeGoalRef,
+              UUID(uuidString: activeGoalRef) != nil,
+              activeGoalRef != configuration.projectRef,
               let lease = activeDesktopLease,
               lease.deviceId == authority.deviceId,
               lease.organizationId == authority.organizationId,
@@ -1085,6 +1122,7 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
         guard UUID(uuidString: authority.sessionId) != nil, authority.sessionStatus == "ACTIVE" else {
             throw goalRepoBindingRepairPreflightFailure("session-id-or-status")
         }
+        let generation = authorityGeneration
 
         let freshRoot = try DesktopStore.materializeRepositoryRoot(alias: "planloop", path: configuredRoots[0].path, id: root.id)
         guard let normalizedRemote = freshRoot.normalizedRemoteIdentity,
@@ -1099,21 +1137,29 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
             accessToken: credential.tokens.accessToken,
             sessionId: authority.sessionId,
         )
+        // Cloud omits the adopted Goal projection when the Session and binding
+        // revisions differ. Use its current-binding readback for this preview
+        // and still require an exact match if adopted IDs are available.
+        let hasNoAdoptedGoal = authority.goalId == nil && authority.goalVersionId == nil && authority.goalRepoBindingId == nil
+        let matchesAdoptedGoal = binding.goalId == authority.goalId
+            && binding.goalVersionId == authority.goalVersionId
+            && binding.bindingId == authority.goalRepoBindingId
         guard binding.isValid(),
-              binding.bindingId == currentBindingId,
+              hasNoAdoptedGoal || matchesAdoptedGoal,
               binding.workspaceId == authority.workspaceId,
               binding.sessionId == authority.sessionId,
-              binding.goalId == goalId,
-              binding.goalVersionId == goalVersionId,
               binding.legacyActiveGoalRef == activeGoalRef,
               binding.repositoryId == repositoryId,
-              binding.authorityRevision + 1 == authority.authorityRevision,
               binding.canonicalRemoteIdentity == normalizedRemote,
               binding.branch == defaultBranch else {
-            if binding.authorityRevision == authority.authorityRevision {
-                throw DesktopIdentityLifecycleError.goalRepoBindingRepairNotRequired
-            }
-            throw goalRepoBindingRepairPreflightFailure("current-binding-identity-or-revision")
+            throw goalRepoBindingRepairPreflightFailure("current-binding-identity")
+        }
+        if binding.authorityRevision == authority.authorityRevision {
+            throw DesktopIdentityLifecycleError.goalRepoBindingRepairNotRequired
+        }
+        guard authority.authorityRevision > 1,
+              binding.authorityRevision == authority.authorityRevision - 1 else {
+            throw goalRepoBindingRepairPreflightFailure("current-binding-revision")
         }
 
         let discovery = try DesktopRepositoryDiscoveryValidator.validate(
@@ -1139,11 +1185,12 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
             throw goalRepoBindingRepairPreflightFailure("fresh-repository-discovery")
         }
         guard let readBoundProviderGoal,
-              try await readBoundProviderGoal(goalId, activeGoalRef).matchesActiveProviderGoal(activeGoalRef) else {
+              try await readBoundProviderGoal(binding.goalId, activeGoalRef).matchesActiveProviderGoal(activeGoalRef) else {
             throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
         }
-        guard activeAuthority == authority,
-              activeCredential?.tokens.accessToken == credential.tokens.accessToken else {
+        guard !Task.isCancelled, authorityGeneration == generation,
+              activeCredential?.tokens.accessToken == credential.tokens.accessToken,
+              activeCredential?.isReusable() == true else {
             throw goalRepoBindingRepairPreflightFailure("authority-changed-during-readback")
         }
         return GoalRepoSessionBindingRepairPreview(
@@ -1168,7 +1215,6 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
         heartbeatTask?.cancel()
         heartbeatTask = nil
         pendingExecutionAdmission = nil
-        activeReadonlyCapabilityGrant = nil
         activeAuthority = nil
         onAuthorityChanged?(nil)
         onManagedTransportBootstrapReady?(nil)
@@ -1301,6 +1347,7 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
               let authority = activeAuthority else {
             throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
         }
+        let generation = authorityGeneration
         let v2Context = engineeringWorkStatusV2Context(
             authority: authority,
             localObservation: localObservation,
@@ -1318,8 +1365,13 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
             currentStatusDigest: currentStatusDigest,
             v2Context: v2Context,
         )
-        guard readback.identity.organizationId == authority.organizationId,
+        guard !Task.isCancelled, authorityGeneration == generation,
+              activeCredential?.tokens.accessToken == credential.tokens.accessToken,
+              activeCredential?.isReusable() == true,
+              readback.identity.organizationId == authority.organizationId,
               readback.identity.workspaceId == configuration.workspaceId,
+              readback.identity.sessionId == authority.sessionId,
+              readback.identity.deviceId == authority.deviceId,
               readback.identity.membershipId == authority.membershipId || readback.identity.membershipId == nil else {
             throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
         }
@@ -1342,6 +1394,7 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
               let authority = activeAuthority else {
             throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
         }
+        let generation = authorityGeneration
         let response = try await cloud.fetchEngineeringWorkStatusWithRawBody(
             accessToken: credential.tokens.accessToken,
             organizationId: authority.organizationId,
@@ -1359,8 +1412,9 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
             ),
         )
         let readback = response.readback
-        guard activeAuthority == authority,
+        guard !Task.isCancelled, authorityGeneration == generation,
               activeCredential?.tokens.accessToken == credential.tokens.accessToken,
+              activeCredential?.isReusable() == true,
               activeLifecycleConfiguration?.workspaceId == configuration.workspaceId,
               readback.identity.organizationId == authority.organizationId,
               readback.identity.workspaceId == configuration.workspaceId,
@@ -3086,7 +3140,6 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
         activeCloud = nil
         activeCredential = nil
         clearFirstWorkSession()
-        activeReadonlyCapabilityGrant = nil
         activeLifecycleConfiguration = nil
         onManagedTransportBootstrapReady?(nil)
         pendingEnrollmentContext = nil
@@ -3570,7 +3623,6 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
             pendingExecutionAdmission = nil
         }
         activeAuthority = updated
-        activeReadonlyCapabilityGrant = nil
         onAuthorityChanged?(updated)
         if let cloud = activeCloud, let configuration = activeLifecycleConfiguration {
             startHeartbeat(cloud: cloud, authority: updated, configuration: configuration)
@@ -4638,6 +4690,11 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
         provider: OAuthProviderMetadata,
         repositoryOperation: DesktopRepositoryAuthorityOperation,
     ) async throws {
+        let startingGeneration = authorityGeneration
+        func requireUnchangedAuthority() throws {
+            try Task.checkCancellation()
+            guard authorityGeneration == startingGeneration else { throw CancellationError() }
+        }
         // Resolve or explicitly rebind the configured repository before
         // creating the Control Session. The rebind operation is invoked only
         // by the separately confirmed Desktop action; ordinary login uses
@@ -4649,6 +4706,7 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
             configuration: configuration,
             operation: repositoryOperation,
         )
+        try requireUnchangedAuthority()
 
         let session = try await cloud.createControlSession(
             accessToken: accessToken,
@@ -4656,6 +4714,7 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
             workspaceId: configuration.workspaceId,
             projectRef: configuration.projectRef,
         )
+        try requireUnchangedAuthority()
         guard session.deviceId == deviceId,
               session.workspaceId == configuration.workspaceId,
               session.status == "ACTIVE" else {
@@ -4707,6 +4766,7 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
                 deviceId: deviceId,
                 endpointIdentity: identity,
             )
+            try requireUnchangedAuthority()
             guard registration.deviceId == deviceId,
                   registration.endpointIdentity == identity,
                   registration.status == "ACTIVE",
@@ -4752,7 +4812,7 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
                         throw error
                     }
                 }
-                try Task.checkCancellation()
+                try requireUnchangedAuthority()
             } else {
                 trace("managedTransportBootstrap.unavailable", detail: "cloud adapter does not implement managed transport")
             }
@@ -4791,14 +4851,17 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
             managedRuntime: managedRuntime,
             repositoryBindings: managedRepositoryBindings,
         )
+        try requireUnchangedAuthority()
         pendingExecutionAdmission = nil
         pendingProviderGenesis = recoveredGenesis
         activeAuthority = authority
+        let establishedGeneration = authorityGeneration
         await issueReadonlyCapabilityIfAvailable(
             accessToken: accessToken,
             authority: authority,
         )
         try Task.checkCancellation()
+        guard authorityGeneration == establishedGeneration else { throw CancellationError() }
 
         if managedRuntime != nil {
             onManagedTransportBootstrapReady?(transportBootstrap)
@@ -4938,6 +5001,7 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
         configuration: DesktopIdentityLifecycleConfiguration,
     ) {
         heartbeatTask?.cancel()
+        let generation = authorityGeneration
         heartbeatTask = Task { [weak self] in
             guard let self else { return }
             while !Task.isCancelled {
@@ -4950,18 +5014,20 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
                         status: "ONLINE",
                         runtimeVersion: "PlanLoopDesktop/1.0",
                     )
+                    guard !Task.isCancelled, authorityGeneration == generation else { return }
                     guard response.deviceId == authority.deviceId else {
                         throw DesktopIdentityLifecycleError.responseBindingMismatch
                     }
                     snapshot.lastHeartbeatAt = Date()
                     snapshot.message = "Cloud heartbeat 已確認 device binding"
                     await refreshReadonlyCapabilityIfNeeded(authority: authority)
-                    guard !Task.isCancelled, activeAuthority == authority else { return }
+                    guard !Task.isCancelled, authorityGeneration == generation else { return }
                     onHeartbeat?()
                     try await Task.sleep(nanoseconds: heartbeatIntervalNanoseconds)
                 } catch is CancellationError {
                     return
                 } catch {
+                    guard !Task.isCancelled, authorityGeneration == generation else { return }
                     failClosed("heartbeat fail closed：\(error.localizedDescription)")
                     return
                 }
@@ -4983,7 +5049,6 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
         activeCloud = nil
         activeCredential = nil
         clearFirstWorkSession()
-        activeReadonlyCapabilityGrant = nil
         activeLifecycleConfiguration = nil
         onManagedTransportBootstrapReady?(nil)
         pendingEnrollmentContext = nil
@@ -4999,23 +5064,27 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
         accessToken: String,
         authority: DesktopIdentityAuthority,
     ) async {
-        if activeReadonlyCapabilityGrant?.sessionId != authority.sessionId {
-            activeReadonlyCapabilityGrant = nil
-        }
-        guard activeAuthority == authority,
-              let issuer = activeCloud as? any DesktopReadonlyCapabilityIssuanceCloudAPI,
+        guard !Task.isCancelled, activeAuthority == authority else { return }
+        guard pendingReadonlyCapabilityIssuance?.accessToken != accessToken else { return }
+        guard let issuer = activeCloud as? any DesktopReadonlyCapabilityIssuanceCloudAPI,
               let credential = activeCredential,
+              credential.isReusable(),
               credential.tokens.accessToken == accessToken else {
-            if (activeReadonlyCapabilityGrant?.expiresAt ?? Date.distantPast) <= Date() {
-                activeReadonlyCapabilityGrant = nil
-            }
+            _ = currentReadonlyCapabilityGrant()
             trace("readonlyCapability.unavailable", detail: "active authority, credential, or Cloud issuer missing")
             return
+        }
+        let requestId = UUID()
+        pendingReadonlyCapabilityIssuance = (requestId, accessToken)
+        defer {
+            if pendingReadonlyCapabilityIssuance?.id == requestId {
+                pendingReadonlyCapabilityIssuance = nil
+            }
         }
 
         func issueGrant() async throws -> DesktopReadonlyCapabilityGrant {
             try await issuer.issueReadonlyCapability(
-                accessToken: credential.tokens.accessToken,
+                accessToken: accessToken,
                 sessionId: authority.sessionId,
                 ttlSeconds: nil,
             )
@@ -5026,17 +5095,18 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
             do {
                 grant = try await issueGrant()
             } catch let error as CloudDeviceClientError where error.cloudErrorCode == "FRESH_PROVIDER_ACTIVE_READBACK_REQUIRED" {
-                try await renewBoundProviderAttestation(authority: authority, accessToken: accessToken)
-                try Task.checkCancellation()
-                guard activeAuthority == authority, activeCredential?.tokens.accessToken == accessToken else { return }
+                guard ownsReadonlyCapabilityIssuance(requestId, accessToken: accessToken) else { return }
+                try await renewBoundProviderAttestation(authority: authority, accessToken: accessToken, requestId: requestId)
+                guard ownsReadonlyCapabilityIssuance(requestId, accessToken: accessToken) else { return }
                 grant = try await issueGrant()
             }
-            let stillCurrentCredential = activeCredential?.tokens.accessToken == credential.tokens.accessToken
-            guard activeAuthority == authority,
-                  stillCurrentCredential,
-                  grant.sessionId == authority.sessionId,
+            guard ownsReadonlyCapabilityIssuance(requestId, accessToken: accessToken) else {
+                trace("readonlyCapability.staleResponse", detail: "authority or credential changed")
+                return
+            }
+            guard grant.sessionId == authority.sessionId,
                   grant.scope == .readonlyFilesystem,
-                  grant.expiresAt > Date(),
+                  grant.expiresAt > readonlyCapabilityNow(),
                   Self.isBoundedOpaqueValue(grant.capabilityId, maximumUTF8Length: 256),
                   Self.isBoundedOpaqueValue(grant.token, maximumUTF8Length: 4_096) else {
                 trace("readonlyCapability.rejected", detail: "Cloud grant did not match active session custody")
@@ -5046,16 +5116,20 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
             onReadonlyCapabilityGrantAvailable?()
             trace("readonlyCapability.ready", detail: "session-bound; memory-only")
         } catch {
-            if (activeReadonlyCapabilityGrant?.expiresAt ?? Date.distantPast) <= Date() {
-                activeReadonlyCapabilityGrant = nil
-            }
+            guard ownsReadonlyCapabilityIssuance(requestId, accessToken: accessToken) else { return }
+            _ = currentReadonlyCapabilityGrant()
             // Capability issuance is a sibling product plane. Cloud identity
             // remains active, while owner-capability callbacks stay closed.
             trace("readonlyCapability.unavailable", detail: "errorType=\(String(reflecting: type(of: error)))")
         }
     }
 
-    private func renewBoundProviderAttestation(authority: DesktopIdentityAuthority, accessToken: String) async throws {
+    private func ownsReadonlyCapabilityIssuance(_ requestId: UUID, accessToken: String) -> Bool {
+        !Task.isCancelled && pendingReadonlyCapabilityIssuance?.id == requestId
+            && activeCredential?.tokens.accessToken == accessToken && activeCredential?.isReusable() == true
+    }
+
+    private func renewBoundProviderAttestation(authority: DesktopIdentityAuthority, accessToken: String, requestId: UUID) async throws {
         guard let goalId = authority.goalId, UUID(uuidString: goalId) != nil,
               let providerGoalId = authority.activeGoalRef, UUID(uuidString: providerGoalId) != nil,
               let projectRef = authority.projectRef, projectRef != providerGoalId,
@@ -5065,9 +5139,8 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
             throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
         }
         let readback = try await readBoundProviderGoal(goalId, providerGoalId)
-        try Task.checkCancellation()
-        guard activeAuthority == authority, activeCredential?.tokens.accessToken == accessToken,
-              activeCredential?.isReusable() == true, readback.matchesActiveProviderGoal(providerGoalId) else {
+        guard ownsReadonlyCapabilityIssuance(requestId, accessToken: accessToken),
+              readback.matchesActiveProviderGoal(providerGoalId) else {
             throw DesktopIdentityLifecycleError.responseBindingMismatch
         }
         let attestation = try await cloud.attestBoundProviderGoal(
@@ -5086,19 +5159,12 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
     /// until its fully validated replacement can be swapped in atomically.
     private func refreshReadonlyCapabilityIfNeeded(authority: DesktopIdentityAuthority) async {
         guard activeAuthority == authority else { return }
-        if let current = activeReadonlyCapabilityGrant,
-           current.sessionId != authority.sessionId {
-            activeReadonlyCapabilityGrant = nil
-        }
-        if let current = activeReadonlyCapabilityGrant,
-           current.expiresAt.timeIntervalSinceNow > Self.readonlyCapabilityRenewalLeadTime {
+        if let current = currentReadonlyCapabilityGrant(),
+           current.expiresAt.timeIntervalSince(readonlyCapabilityNow()) > Self.readonlyCapabilityRenewalLeadTime {
             return
         }
         guard let credential = activeCredential,
               credential.isReusable() else {
-            if (activeReadonlyCapabilityGrant?.expiresAt ?? Date.distantPast) <= Date() {
-                activeReadonlyCapabilityGrant = nil
-            }
             trace("readonlyCapability.renewalUnavailable", detail: "active credential missing or expired")
             return
         }

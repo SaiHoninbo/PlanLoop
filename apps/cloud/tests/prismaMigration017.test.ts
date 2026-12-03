@@ -1,8 +1,10 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
 import { readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { expectCanonicalMigrationLineage, LEGACY_CONTROL_SESSION_BINDING_MIGRATION } from "./helpers/canonicalMigrationLineage.js";
 
 const testsDir = dirname(fileURLToPath(import.meta.url));
 const cloudDir = join(testsDir, "..");
@@ -30,14 +32,16 @@ describe("0017 Goal lifecycle closeout migration", () => {
       "0026_native_human_auth_principal",
       "0027_semantic_claim_evidence_resource_core",
     ]);
-    const versions = migrations.map((entry) => Number(entry.slice(0, 4)));
-    expect(versions).toEqual(Array.from({ length: versions.length }, (_, index) => index + 1));
+    expectCanonicalMigrationLineage(migrations);
   });
 
   it("leaves 0001-0016 byte-identical and makes 0017 additive", () => {
-    const oldMigrations = readdirSync(migrationsDir).filter((entry) => /^00(?:0[1-9]|1[0-6])_/.test(entry)).flatMap((entry) => [join("apps/cloud/prisma/migrations", entry, "migration.sql")]);
+    const oldMigrations = readdirSync(migrationsDir).filter((entry) => /^00(?:0[1-9]|1[0-6])_/.test(entry) && entry !== LEGACY_CONTROL_SESSION_BINDING_MIGRATION).flatMap((entry) => [join("apps/cloud/prisma/migrations", entry, "migration.sql")]);
     const result = execFileSync("git", ["diff", "--exit-code", baseline, "--", ...oldMigrations], { cwd: join(cloudDir, "..", ".."), encoding: "utf8" });
     expect(result).toBe("");
+    const compatibilitySQL = readFileSync(join(migrationsDir, LEGACY_CONTROL_SESSION_BINDING_MIGRATION, "migration.sql"));
+    expect(createHash("sha256").update(compatibilitySQL).digest("hex"))
+      .toBe("55856322afe9e5d9c3c0b201f786418bb15cd75406a2ec4e803061cc0099a370");
     const sql = readFileSync(migrationPath, "utf8");
     expect(sql).toContain('CREATE TABLE "GoalLifecycleCloseout"');
     expect(sql).toContain('CREATE TRIGGER "GoalLifecycleCloseout_immutable_guard"');

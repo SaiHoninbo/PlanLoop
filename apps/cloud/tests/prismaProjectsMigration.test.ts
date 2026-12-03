@@ -1,6 +1,7 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { expectCanonicalMigrationLineage } from "./helpers/canonicalMigrationLineage.js";
 
 const prismaRoot = resolve(process.cwd(), "prisma");
 const migrationName = "0019_projects_card_persistence";
@@ -20,8 +21,7 @@ describe("Projects Prisma persistence contract", () => {
       migrationName,
       "0020_goal_git_custody_durable",
     ]);
-    const versions = migrations.map(entry => Number(entry.slice(0, 4)));
-    expect(versions).toEqual(Array.from({ length: versions.length }, (_, index) => index + 1));
+    expectCanonicalMigrationLineage(migrations);
   });
 
   it("creates durable Project and ProjectCard tables with isolation FKs and no destructive DDL", () => {

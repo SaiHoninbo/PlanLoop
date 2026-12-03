@@ -7,7 +7,9 @@ import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import {
   allocateStableAlias,
+  classifyGitProbeFailure,
   discoverProjectTargets,
+  inspectGitIdentity,
   loadProjectTargets,
   loadProjectTargetsState,
   MAX_PROJECT_TARGETS_BYTES,
@@ -17,6 +19,84 @@ import {
 } from "../src/projectDiscovery.js";
 
 const execFileAsync = promisify(execFile);
+
+test("Git probe timeout, spawn failure, and a normal no-ref exit stay distinct", () => {
+  assert.equal(classifyGitProbeFailure(Object.assign(new Error("timed out"), { code: "ETIMEDOUT", killed: true, signal: "SIGTERM" })), "TIMED_OUT");
+  assert.equal(classifyGitProbeFailure(Object.assign(new Error("missing git"), { code: "ENOENT" })), "SPAWN_FAILED");
+  assert.equal(classifyGitProbeFailure(Object.assign(new Error("no origin/HEAD"), { code: 1, killed: false })), "NONZERO_EXIT");
+});
+
+test("repository identity probes run concurrently and do not bind to the current branch", async () => {
+  const repository = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-git-identity-parallel-"));
+  try {
+    await execFileAsync("git", ["init", "-q", repository]);
+    const calls: string[][] = [];
+    let active = 0;
+    let maxActive = 0;
+    const probe = async (_cwd: string, args: string[]) => {
+      calls.push(args);
+      if (args.includes("--show-toplevel")) return { status: "VALUE" as const, value: repository, elapsedMs: 1 };
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      await new Promise(resolve => setTimeout(resolve, 15));
+      active -= 1;
+      if (args[0] === "config") return { status: "VALUE" as const, value: "https://example.invalid/idin.git", elapsedMs: 15 };
+      if (args.includes("refs/remotes/origin/HEAD")) return { status: "NONZERO_EXIT" as const, elapsedMs: 15 };
+      if (args.includes("--git-common-dir")) return { status: "VALUE" as const, value: ".git", elapsedMs: 15 };
+      return { status: "FAILED" as const, elapsedMs: 15 };
+    };
+    const result = await inspectGitIdentity(repository, probe);
+    assert.equal(result.isRepository, true);
+    assert.equal(result.probeState, "VERIFIED");
+    assert.equal(result.identity?.remote, "https://example.invalid/idin.git");
+    assert.equal(result.identity?.default_branch, undefined);
+    assert.equal(maxActive, 3);
+    assert.equal(calls.some(args => args.at(-1) === "HEAD"), false);
+
+    const stableRemoteDefault = await inspectGitIdentity(repository, async (_cwd, args) => {
+      if (args.includes("--show-toplevel")) return { status: "VALUE", value: repository, elapsedMs: 1 };
+      if (args[0] === "config") return { status: "VALUE", value: "https://example.invalid/idin.git", elapsedMs: 1 };
+      if (args.includes("refs/remotes/origin/HEAD")) return { status: "VALUE", value: "origin/main", elapsedMs: 1 };
+      if (args.includes("--git-common-dir")) return { status: "VALUE", value: ".git", elapsedMs: 1 };
+      return { status: "NONZERO_EXIT", elapsedMs: 1 };
+    });
+    assert.equal(stableRemoteDefault.identity?.default_branch, "main");
+  } finally {
+    await fs.rm(repository, { recursive: true, force: true });
+  }
+});
+
+test("a top-level Git probe timeout is unknown rather than a confirmed non-Git folder", async () => {
+  const candidate = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-git-identity-timeout-"));
+  try {
+    const result = await inspectGitIdentity(candidate, async () => ({ status: "TIMED_OUT", elapsedMs: 2_000 }));
+    assert.equal(result.isRepository, false);
+    assert.equal(result.probeState, "UNPROVEN");
+    assert.equal(result.reason, "GIT_PROBE_TIMEOUT");
+  } finally {
+    await fs.rm(candidate, { recursive: true, force: true });
+  }
+});
+
+test("an optional Git identity timeout keeps the repository classification but marks its identity partial", async () => {
+  const candidate = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-git-identity-partial-"));
+  try {
+    await execFileAsync("git", ["init", "-q", candidate]);
+    const result = await inspectGitIdentity(candidate, async (_cwd, args) => {
+      if (args.includes("--show-toplevel")) return { status: "VALUE", value: candidate, elapsedMs: 1 };
+      if (args[0] === "config") return { status: "TIMED_OUT", elapsedMs: 2_000 };
+      if (args.includes("refs/remotes/origin/HEAD")) return { status: "NONZERO_EXIT", elapsedMs: 1 };
+      if (args.includes("--git-common-dir")) return { status: "VALUE", value: ".git", elapsedMs: 1 };
+      return { status: "FAILED", elapsedMs: 1 };
+    });
+    assert.equal(result.isRepository, true);
+    assert.equal(result.probeState, "PARTIAL");
+    assert.equal(result.reason, "GIT_PROBE_TIMEOUT");
+    assert.equal(result.identity?.remote, undefined);
+  } finally {
+    await fs.rm(candidate, { recursive: true, force: true });
+  }
+});
 
 function runDiscoveryCli(parent: string, configPath: string, metadataPath: string): Promise<void> {
   return new Promise((resolve, reject) => {

@@ -14,6 +14,7 @@ import {
 
 const organizationId = "00000000-0000-4000-8000-000000000911";
 const workspaceId = "00000000-0000-4000-8000-000000000912";
+const pmBootstrapUrl = `/v1/pm/bootstrap?intentId=intent-1&workspaceId=${workspaceId}`;
 const signingKey = createSecretKey(Buffer.from("retired-provider-fixture-secret-32-bytes!"));
 const provider: ProviderCandidate = {
   id: "retired-provider",
@@ -37,7 +38,7 @@ async function retiredBearer(kind: "upstream" | "first-party" | "access"): Promi
     .setIssuedAt().setExpirationTime("10m").sign(signingKey);
 }
 
-function fixture() {
+function fixture(originalMcpCloudflareAudience: string | null = provider.canonicalAudience) {
   const providerStore = new InMemoryProviderCandidateStore([provider]);
   const providerLookup = vi.spyOn(providerStore, "findCandidates");
   const resolveMembership = vi.fn(async () => ({ membershipActive: true, role: "workspace_owner", membershipId: NATIVE_API_TEST_MEMBERSHIP_ID, userId: NATIVE_API_TEST_USER_ID }));
@@ -50,6 +51,7 @@ function fixture() {
   const app = buildCloudApp({
     nativeHumanAuth: createNativeApiTestRuntime(organizationId),
     providerStore,
+    originalMcpCloudflareAudience,
     deviceStore: new InMemoryDeviceStore(),
     resolveMembership,
     resolveFreshSessionWorkspaces,
@@ -65,14 +67,34 @@ describe("Native-only product authentication after legacy retirement", () => {
     const token = await retiredBearer(kind);
     const headers = kind === "access" ? { "cf-access-jwt-assertion": token } : { authorization: `Bearer ${token}` };
     try {
-      for (const url of ["/v1/account", "/v1/admin/workspaces", `/v1/admin/workspaces/${workspaceId}`, `/v1/pm/bootstrap?intentId=intent-1&workspaceId=${workspaceId}`]) {
+      for (const url of ["/v1/account", "/v1/admin/workspaces", `/v1/admin/workspaces/${workspaceId}`, pmBootstrapUrl]) {
         const response = await app.inject({ method: "GET", url, headers });
         expect(response.statusCode, url).toBe(401);
-        expect(response.json()).toEqual({ error: kind === "access" ? "MISSING_BEARER_TOKEN" : "ACCESS_TOKEN_NOT_AUTHORIZED" });
+        const error = kind !== "access" ? "ACCESS_TOKEN_NOT_AUTHORIZED"
+          : url === pmBootstrapUrl ? "ACCESS_ASSERTION_ISSUER_INVALID"
+          : "MISSING_BEARER_TOKEN";
+        expect(response.json()).toEqual({ error });
       }
-      expect(providerLookup).not.toHaveBeenCalled();
+      // Only the explicit PM Access adapter checks a provider. The retired
+      // issuer must never proceed to workspace or product authority lookup.
+      expect(providerLookup).toHaveBeenCalledTimes(kind === "access" ? 1 : 0);
       expect(resolveMembership).not.toHaveBeenCalled();
       expect(resolveFreshSessionWorkspaces).not.toHaveBeenCalled();
+    } finally { await app.close(); }
+  });
+
+  it("keeps the original PM Access adapter closed when its audience is unconfigured", async () => {
+    const { app, providerLookup, resolveMembership } = fixture(null);
+    try {
+      const response = await app.inject({
+        method: "GET",
+        url: pmBootstrapUrl,
+        headers: { "cf-access-jwt-assertion": await retiredBearer("access") },
+      });
+      expect(response.statusCode).toBe(503);
+      expect(response.json()).toEqual({ error: "ORIGINAL_MCP_ACCESS_AUDIENCE_NOT_CONFIGURED" });
+      expect(providerLookup).not.toHaveBeenCalled();
+      expect(resolveMembership).not.toHaveBeenCalled();
     } finally { await app.close(); }
   });
 

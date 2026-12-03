@@ -903,18 +903,28 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
 
     @MainActor
     func testObservationRootSupportsDefaultCustomAndSymlinkPaths() throws {
-        let defaultRoot = CodexUsageProjectionProvider.resolvedObservationRoot(environment: [:])
-        let expectedDefaultRoot = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
-            .appendingPathComponent(".codex", isDirectory: true)
-            .standardizedFileURL
-            .resolvingSymlinksInPath()
-        XCTAssertEqual(defaultRoot, expectedDefaultRoot)
-
         let temporaryDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("planloop-usage-root-\(UUID().uuidString)", isDirectory: true)
+        let fixtureHome = temporaryDirectory.appendingPathComponent("home", isDirectory: true)
+        let expectedDefaultRoot = fixtureHome.appendingPathComponent(".codex", isDirectory: true)
         let customRoot = temporaryDirectory.appendingPathComponent("custom-codex", isDirectory: true)
         let symlinkRoot = temporaryDirectory.appendingPathComponent("codex-alias", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: temporaryDirectory) }
+
+        try FileManager.default.createDirectory(at: fixtureHome, withIntermediateDirectories: true)
+        let fixture = ObservationRootFileManager(home: fixtureHome)
+        let expectedDefaultPath = fixtureHome.resolvingSymlinksInPath().path + "/.codex"
+        for exists in [false, true] {
+            if exists {
+                try FileManager.default.createDirectory(at: expectedDefaultRoot, withIntermediateDirectories: false)
+            }
+            XCTAssertEqual(FileManager.default.fileExists(atPath: expectedDefaultRoot.path), exists)
+            let resolved = CodexUsageProjectionProvider.resolvedObservationRoot(fileManager: fixture, environment: [:])
+            // Foundation may represent the same filesystem path with or without
+            // a directory slash, especially before the default root exists.
+            XCTAssertTrue(resolved.isFileURL)
+            XCTAssertEqual(resolved.path, expectedDefaultPath)
+        }
 
         try FileManager.default.createDirectory(at: customRoot, withIntermediateDirectories: true)
         XCTAssertEqual(
@@ -931,6 +941,17 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
             CodexUsageProjectionProvider.resolvedObservationRoot(customRootURL: symlinkRoot),
             customRoot.standardizedFileURL.resolvingSymlinksInPath()
         )
+    }
+
+    private final class ObservationRootFileManager: FileManager, @unchecked Sendable {
+        private let home: URL
+
+        init(home: URL) {
+            self.home = home
+            super.init()
+        }
+
+        override var homeDirectoryForCurrentUser: URL { home }
     }
 
     private func makeSession(

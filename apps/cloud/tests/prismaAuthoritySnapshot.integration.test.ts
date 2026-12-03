@@ -35,7 +35,8 @@ function signedRequest(
   };
 }
 
-async function setup(fixture: PrismaFixture) {
+async function setup(fixture: PrismaFixture, options: { declareRepositoryOnDevice?: boolean } = {}) {
+  const declareRepositoryOnDevice = options.declareRepositoryOnDevice ?? true;
   const keyPair = generateKeyPairSync("ed25519");
   const deviceId = randomUUID();
   const repositoryId = randomUUID();
@@ -63,29 +64,42 @@ async function setup(fixture: PrismaFixture) {
       status: "ACTIVE",
     },
   });
-  await db().deviceRepositoryLocation.create({
-    data: {
-      id: randomUUID(),
-      organizationId: fixture.organizationId,
-      workspaceId: fixture.workspaceId,
-      membershipId: fixture.membershipId,
-      deviceId,
-      repositoryId,
-      canonicalRepoPathHash: "a".repeat(64),
-      observedAt: new Date(now),
-    },
-  });
+  if (declareRepositoryOnDevice) {
+    await db().deviceRepositoryLocation.create({
+      data: {
+        id: randomUUID(),
+        organizationId: fixture.organizationId,
+        workspaceId: fixture.workspaceId,
+        membershipId: fixture.membershipId,
+        deviceId,
+        repositoryId,
+        canonicalRepoPathHash: "a".repeat(64),
+        observedAt: new Date(now),
+      },
+    });
+  }
 
   const controlPlane = new PrismaControlPlaneStore(db());
-  const session = await createControlSession(
+  let session = await createControlSession(
     { ...fixture.identity, userId: fixture.userId, membershipId: fixture.membershipId, membershipActive: true },
     { workspaceId: fixture.workspaceId, deviceId, membershipId: fixture.membershipId, projectRef: "project_ref-01" },
     controlPlane,
     new PrismaDeviceStore(db()),
     now,
   );
-  await bindRepository(session.id, repositoryId, controlPlane, now);
-  await setActiveGoal(session.id, "PL_CONTROL_PLANE_G1", controlPlane, now);
+  if (declareRepositoryOnDevice) {
+    session = await bindRepository(session.id, repositoryId, controlPlane, now);
+    session = await setActiveGoal(session.id, "PL_CONTROL_PLANE_G1", controlPlane, now);
+  } else {
+    // Create an intentionally incomplete legacy authority state directly so
+    // the snapshot service can prove it rejects a session whose Repo is not
+    // declared on this device. Do not delete DeviceRepositoryLocation: 0036
+    // preserves location revisions with a restrictive foreign key.
+    await db().controlSession.update({
+      where: { id: session.id },
+      data: { repositoryId, activeGoalRef: "PL_CONTROL_PLANE_G1", authorityRevision: 3 },
+    });
+  }
 
   const request = (overrides: Partial<Omit<AuthoritySnapshotRequest, "deviceKeySignature">> = {}) => signedRequest(keyPair.privateKey, {
     snapshotRequestVersion: 1,
@@ -171,8 +185,7 @@ describe.skipIf(!databaseUrl)("Prisma S2A authority snapshot integration", () =>
   it("fails closed when the repository is not declared on the device", async () => {
     const fixture = await createPrismaFixture(db());
     try {
-      const state = await setup(fixture);
-      await db().deviceRepositoryLocation.delete({ where: { deviceId_repositoryId: { deviceId: state.deviceId, repositoryId: state.repositoryId } } });
+      const state = await setup(fixture, { declareRepositoryOnDevice: false });
 
       const request = state.request();
       await expect(issueAuthoritySnapshot(request, state.authority)).rejects.toMatchObject({ code: "IDENTITY_INCOMPLETE" });

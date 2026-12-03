@@ -74,6 +74,7 @@ export interface ReadObservationAnchors {
   readonly statusDigest: string | null;
   readonly observationId: string | null;
   readonly observationCoherence: "COHERENT" | "PARTIAL" | "NOT_PROVEN";
+  readonly gitProbeStatus: "COMPLETE" | "TIMED_OUT" | "FAILED" | "NOT_A_REPOSITORY";
   readonly worktreeIdentity: {
     readonly status: "PROVEN" | "PARTIAL" | "NOT_PROVEN";
     readonly pathDigest: string | null;
@@ -251,6 +252,11 @@ export function clearCapabilityProbeCacheForTests(): void { probeSuccessCache.cl
 export interface ProcessBudget { timeoutMs: number; stdoutBytes: number; stderrBytes: number; killGraceMs: number; }
 export const SCALAR_BUDGET: ProcessBudget = { timeoutMs: 5_000, stdoutBytes: 8 * 1024, stderrBytes: 64 * 1024, killGraceMs: 500 };
 export const PATH_SET_BUDGET: ProcessBudget = { timeoutMs: 15_000, stdoutBytes: 1024 * 1024, stderrBytes: 64 * 1024, killGraceMs: 500 };
+// File reads need an honest status signal, but an expensive full status scan
+// must not stall an otherwise-authorized content read for the full snapshot
+// budget. Explicit repo_git_snapshot_get retains PATH_SET_BUDGET and exposes
+// the complete/partial state for callers that request a full Git snapshot.
+export const READ_ANCHOR_STATUS_BUDGET: ProcessBudget = { timeoutMs: 1_000, stdoutBytes: 1024 * 1024, stderrBytes: 64 * 1024, killGraceMs: 500 };
 export const FIXED_GIT_PREFIX = ["--no-pager", "--no-optional-locks", "--no-lazy-fetch", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"] as const;
 
 type SpawnGit = (executable: string, argv: readonly string[], options: { env: NodeJS.ProcessEnv }) => ChildProcess;
@@ -344,9 +350,11 @@ export async function readReadonlyGitValue(input: {
  * observation.  The status bytes are hashed exactly as returned by Git; the
  * digest is an observation anchor, not a content revision.
  */
-export async function observeReadAnchors(rootPath: string): Promise<ReadObservationAnchors> {
+async function observeReadAnchorsAtCanonicalRoot(
+  canonicalRoot: string,
+  run: typeof runGit,
+): Promise<ReadObservationAnchors> {
   const observedAt = new Date().toISOString();
-  let canonicalRoot: string | null = null;
   let worktreeIdentity: ReadObservationAnchors["worktreeIdentity"] = {
     status: "NOT_PROVEN",
     pathDigest: null,
@@ -354,7 +362,6 @@ export async function observeReadAnchors(rootPath: string): Promise<ReadObservat
     inode: null,
   };
   try {
-    canonicalRoot = await fs.realpath(rootPath);
     const stat = await fs.stat(canonicalRoot, { bigint: true });
     if (!stat.isDirectory()) throw new Error("ROOT_NOT_DIRECTORY");
     worktreeIdentity = {
@@ -364,7 +371,7 @@ export async function observeReadAnchors(rootPath: string): Promise<ReadObservat
       inode: String(stat.ino),
     };
   } catch {
-    return { observedAt, headAnchor: null, statusDigest: null, observationId: null, observationCoherence: "NOT_PROVEN", worktreeIdentity };
+    return { observedAt, headAnchor: null, statusDigest: null, observationId: null, observationCoherence: "NOT_PROVEN", gitProbeStatus: "FAILED", worktreeIdentity };
   }
 
   // Avoid spawning Git for ordinary non-repository roots.  A linked
@@ -373,19 +380,25 @@ export async function observeReadAnchors(rootPath: string): Promise<ReadObservat
   try {
     await fs.lstat(path.join(canonicalRoot, ".git"));
   } catch {
-    return { observedAt, headAnchor: null, statusDigest: null, observationId: null, observationCoherence: "NOT_PROVEN", worktreeIdentity };
+    return { observedAt, headAnchor: null, statusDigest: null, observationId: null, observationCoherence: "NOT_PROVEN", gitProbeStatus: "NOT_A_REPOSITORY", worktreeIdentity };
   }
 
   try {
     const [headBefore, status, headAfter] = await Promise.all([
-      runGit(canonicalRoot, ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"], SCALAR_BUDGET),
-      runGit(canonicalRoot, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], PATH_SET_BUDGET),
-      runGit(canonicalRoot, ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"], SCALAR_BUDGET),
+      run(canonicalRoot, ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"], SCALAR_BUDGET),
+      run(canonicalRoot, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], READ_ANCHOR_STATUS_BUDGET),
+      run(canonicalRoot, ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"], SCALAR_BUDGET),
     ]);
     const headBeforeValue = validScalar(headBefore);
     const headAfterValue = validScalar(headAfter);
     const statusDigest = status.semanticOutputUsable ? genesisInheritedStatusDigest(status.stdout) : null;
     const coherent = headBeforeValue !== null && headAfterValue !== null && headBeforeValue === headAfterValue && statusDigest !== null;
+    const gitProbeStatus: ReadObservationAnchors["gitProbeStatus"] =
+      [headBefore, status, headAfter].some(result => result.timeoutTriggered || result.primaryOutcome === "TIMED_OUT")
+        ? "TIMED_OUT"
+        : [headBefore, status, headAfter].every(result => result.semanticOutputUsable)
+          ? "COMPLETE"
+          : "FAILED";
     const observationId = coherent
       ? createHash("sha256")
         .update(canonicalRoot, "utf8")
@@ -403,10 +416,52 @@ export async function observeReadAnchors(rootPath: string): Promise<ReadObservat
       statusDigest,
       observationId,
       observationCoherence: coherent ? "COHERENT" : "PARTIAL",
+      gitProbeStatus,
       worktreeIdentity,
     };
   } catch {
-    return { observedAt, headAnchor: null, statusDigest: null, observationId: null, observationCoherence: "PARTIAL", worktreeIdentity };
+    return { observedAt, headAnchor: null, statusDigest: null, observationId: null, observationCoherence: "PARTIAL", gitProbeStatus: "FAILED", worktreeIdentity };
+  }
+}
+
+const readAnchorFlights = new Map<string, Promise<ReadObservationAnchors>>();
+
+/**
+ * Coalesce overlapping reads of one canonical worktree into one live Git
+ * observation. This is in-flight deduplication only: no status or HEAD result
+ * is cached after completion, so a later request always rechecks current
+ * identity and dirty state.
+ */
+export async function observeReadAnchors(
+  rootPath: string,
+  options: { runGit?: typeof runGit } = {},
+): Promise<ReadObservationAnchors> {
+  const run = options.runGit ?? runGit;
+  let canonicalRoot: string;
+  try {
+    canonicalRoot = await fs.realpath(rootPath);
+  } catch {
+    return {
+      observedAt: new Date().toISOString(),
+      headAnchor: null,
+      statusDigest: null,
+      observationId: null,
+      observationCoherence: "NOT_PROVEN",
+      gitProbeStatus: "FAILED",
+      worktreeIdentity: { status: "NOT_PROVEN", pathDigest: null, device: null, inode: null },
+    };
+  }
+
+  // Custom runners are used by deterministic tests; keep their calls isolated.
+  if (options.runGit) return observeReadAnchorsAtCanonicalRoot(canonicalRoot, run);
+  const active = readAnchorFlights.get(canonicalRoot);
+  if (active) return active;
+  const pending = observeReadAnchorsAtCanonicalRoot(canonicalRoot, run);
+  readAnchorFlights.set(canonicalRoot, pending);
+  try {
+    return await pending;
+  } finally {
+    if (readAnchorFlights.get(canonicalRoot) === pending) readAnchorFlights.delete(canonicalRoot);
   }
 }
 

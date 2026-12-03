@@ -79,6 +79,7 @@ const readFileOutputSchema = z.object({
       observed_at: z.string(),
       observation_id: z.string().nullable(),
       observation_coherence: z.enum(["COHERENT", "PARTIAL", "NOT_PROVEN"]),
+      git_probe_status: z.enum(["COMPLETE", "TIMED_OUT", "FAILED", "NOT_A_REPOSITORY", "NOT_ATTEMPTED"]),
       head_anchor: z.string().nullable(),
       status_digest: z.string().nullable(),
       worktree_identity: z.object({
@@ -138,11 +139,36 @@ export function registerReadFileTool(server: McpServer, context: PolicyContext):
           throw new PolicyError("not_file", "Target path is not a regular file.");
         }
 
-        const readResult = await readTextFile(context, resolved);
+        const boundedRequest = start_line !== undefined || max_lines !== undefined || max_bytes !== undefined || preview === true;
+        if (boundedRequest && max_bytes !== undefined && max_bytes > context.config.maxOutputBytes) {
+          throw new PolicyError(
+            "max_bytes_exceeds_output_limit",
+            `max_bytes cannot exceed ${context.config.maxOutputBytes} bytes.`,
+          );
+        }
+        const effectiveMaxBytes = Math.min(
+          context.config.maxOutputBytes,
+          max_bytes ?? context.config.maxOutputBytes,
+          preview === true ? context.config.readPreviewBytes : context.config.maxOutputBytes,
+        );
+        // Large files remain unreadable through an unbounded request. Explicit
+        // range/preview requests may inspect a larger but still hard-bounded
+        // source; the returned projection remains capped by maxOutputBytes.
+        const readResult = await readTextFile(context, resolved, { allowBoundedLargeFile: boundedRequest });
         if (expected_content_digest !== undefined && expected_content_digest.toLowerCase() !== readResult.fullSourceContentDigest) {
           throw new PolicyError("OBSERVATION_DRIFT", "The file content no longer matches the prior search observation.");
         }
-        const boundedRequest = start_line !== undefined || max_lines !== undefined || max_bytes !== undefined || preview === true;
+        if (readResult.readObservation.gitProbeStatus === "TIMED_OUT") {
+          state.warnings.push({
+            code: "git_probe_timeout",
+            message: "File content was read under path and descriptor checks, but a bounded Git HEAD/status probe timed out; worktree coherence is partial.",
+          });
+        } else if (readResult.readObservation.gitProbeStatus === "FAILED") {
+          state.warnings.push({
+            code: "git_probe_failed",
+            message: "File content was read under path and descriptor checks, but a Git HEAD/status probe failed; worktree coherence is partial.",
+          });
+        }
         let content = readResult.content;
         let returnedByteLength = Buffer.byteLength(content, "utf8");
         let range: {
@@ -153,17 +179,6 @@ export function registerReadFileTool(server: McpServer, context: PolicyContext):
         } | null = null;
 
         if (boundedRequest) {
-          if (max_bytes !== undefined && max_bytes > context.config.maxOutputBytes) {
-            throw new PolicyError(
-              "max_bytes_exceeds_output_limit",
-              `max_bytes cannot exceed ${context.config.maxOutputBytes} bytes.`,
-            );
-          }
-          const effectiveMaxBytes = Math.min(
-            context.config.maxOutputBytes,
-            max_bytes ?? context.config.maxOutputBytes,
-            preview === true ? context.config.readPreviewBytes : context.config.maxOutputBytes,
-          );
           const projection = projectBoundedText(readResult.content, {
             startLine: start_line,
             maxLines: max_lines,
@@ -223,6 +238,7 @@ export function registerReadFileTool(server: McpServer, context: PolicyContext):
               observed_at: readResult.readObservation.observedAt,
               observation_id: readResult.readObservation.observationId,
               observation_coherence: readResult.readObservation.observationCoherence,
+              git_probe_status: readResult.readObservation.gitProbeStatus,
               head_anchor: readResult.readObservation.headAnchor,
               status_digest: readResult.readObservation.statusDigest,
               worktree_identity: {
@@ -268,6 +284,7 @@ export function registerReadFileTool(server: McpServer, context: PolicyContext):
               observed_at: new Date().toISOString(),
               observation_id: null,
               observation_coherence: "NOT_PROVEN",
+              git_probe_status: "NOT_ATTEMPTED",
               head_anchor: null,
               status_digest: null,
               worktree_identity: { status: "NOT_PROVEN", path_digest: null, device: null, inode: null },

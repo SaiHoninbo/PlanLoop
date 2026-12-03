@@ -18,6 +18,7 @@ import {
   requireRepositoryAlias,
   resolveScopedPath,
   readTextFile,
+  MAX_BOUNDED_READ_SOURCE_BYTES,
   scopePathForRepositoryAlias,
   toErrorEnvelope,
   truncateText,
@@ -121,20 +122,25 @@ function matchesFromText(
   context: PolicyContext,
   root: RootPolicyContext,
   relativePath: string,
+  state: ToolState,
   identity?: { digest: string; observedAt: string },
-): SearchMatchRecord[] {
+): { matches: SearchMatchRecord[]; totalMatches: number } {
   const matches: SearchMatchRecord[] = [];
-  const lines = content.split(/\r?\n/u);
-  for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
-    const column = lines[lineIndex].indexOf(query);
-    if (column === -1) continue;
+  let totalMatches = 0;
+  let lineStart = 0;
+  let lineNumber = 1;
+  const addLine = (line: string): void => {
+    const column = line.indexOf(query);
+    if (column === -1) return;
+    totalMatches += 1;
+    if (matches.length >= context.config.maxSearchResults) return;
     matches.push({
       path: formatScopedPath(context, root.alias, relativePath),
-      line: lineIndex + 1,
+      line: lineNumber,
       // ripgrep reports 1-based UTF-8 byte columns; mirror that in the
       // filesystem path so a later read can address the same match.
-      column: Buffer.byteLength(lines[lineIndex].slice(0, column), "utf8") + 1,
-      preview: lines[lineIndex],
+      column: Buffer.byteLength(line.slice(0, column), "utf8") + 1,
+      preview: truncatePreview(line, context, state),
       ...(identity
         ? {
             content_digest: identity.digest,
@@ -143,8 +149,19 @@ function matchesFromText(
           }
         : {}),
     });
+  };
+  // Walk line boundaries without allocating a second full-file array. A
+  // bounded single-file search can inspect up to the segmented-source limit,
+  // while retaining only the configured number of previews.
+  for (let index = 0; index < content.length; index += 1) {
+    if (content[index] !== "\n" && content[index] !== "\r") continue;
+    addLine(content.slice(lineStart, index));
+    if (content[index] === "\r" && content[index + 1] === "\n") index += 1;
+    lineStart = index + 1;
+    lineNumber += 1;
   }
-  return matches;
+  if (lineStart < content.length) addLine(content.slice(lineStart));
+  return { matches, totalMatches };
 }
 
 async function searchSingleFileSnapshot(
@@ -152,20 +169,26 @@ async function searchSingleFileSnapshot(
   context: PolicyContext,
   root: RootPolicyContext,
   query: string,
-): Promise<{ matches: SearchMatchRecord[]; observedAt: string; contentDigest: string; readable: true }> {
-  const read = await readTextFile(context, scope);
+  state: ToolState,
+): Promise<{ matches: SearchMatchRecord[]; totalMatches: number; observedAt: string; contentDigest: string; readable: true }> {
+  const read = await readTextFile(context, scope, {
+    allowBoundedLargeFile: scope.stat.size <= MAX_BOUNDED_READ_SOURCE_BYTES,
+  });
   const relativePath = path
     .relative(root.rootRealPath, scope.realPath)
     .replaceAll(path.sep, "/");
+  const matched = matchesFromText(
+    read.content,
+    query,
+    context,
+    root,
+    relativePath,
+    state,
+    { digest: read.fullSourceContentDigest, observedAt: read.readObservation.observedAt },
+  );
   return {
-    matches: matchesFromText(
-      read.content,
-      query,
-      context,
-      root,
-      relativePath,
-      { digest: read.fullSourceContentDigest, observedAt: read.readObservation.observedAt },
-    ),
+    matches: matched.matches,
+    totalMatches: matched.totalMatches,
     observedAt: read.readObservation.observedAt,
     contentDigest: read.fullSourceContentDigest,
     readable: true,
@@ -202,15 +225,23 @@ function truncatePreview(
     code: "truncated_match_preview",
     message: `Match preview truncated to ${context.config.maxPreviewBytesPerMatch} bytes.`,
   });
-
-  let current = preview;
-  while (
-    Buffer.byteLength(current, "utf8") > context.config.maxPreviewBytesPerMatch
-  ) {
-    current = current.slice(0, Math.max(0, current.length - 64));
+  const marker = "...[truncated]";
+  const source = Buffer.from(preview, "utf8");
+  const markerBytes = Buffer.byteLength(marker, "utf8");
+  const prefixLimit = Math.max(0, context.config.maxPreviewBytesPerMatch - markerBytes);
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  for (let end = Math.min(prefixLimit, source.length); end >= 0; end -= 1) {
+    try {
+      const prefix = decoder.decode(source.subarray(0, end));
+      const candidate = `${prefix}${marker}`;
+      if (Buffer.byteLength(candidate, "utf8") <= context.config.maxPreviewBytesPerMatch) return candidate;
+    } catch {
+      // Move back to a valid UTF-8 boundary.
+    }
   }
-
-  return `${current}...[truncated]`;
+  return markerBytes <= context.config.maxPreviewBytesPerMatch
+    ? marker
+    : decoder.decode(Buffer.from(marker, "utf8").subarray(0, context.config.maxPreviewBytesPerMatch));
 }
 
 function enforceSearchOutputBudget(
@@ -218,6 +249,7 @@ function enforceSearchOutputBudget(
   matches: SearchMatchRecord[],
   context: PolicyContext,
   state: ToolState,
+  totalMatches = matches.length,
 ): SearchResultRecord {
   const accepted: SearchMatchRecord[] = [];
 
@@ -230,7 +262,7 @@ function enforceSearchOutputBudget(
     const trial: SearchResultRecord = {
       query,
       matches: [...accepted, candidate],
-      total_matches: matches.length,
+      total_matches: totalMatches,
       // Reserve the final provenance fields while selecting matches so the
       // structured-content budget cannot be exceeded merely by appending
       // scope identity after the loop.
@@ -260,7 +292,7 @@ function enforceSearchOutputBudget(
   return {
     query,
     matches: accepted,
-    total_matches: matches.length,
+    total_matches: totalMatches,
   };
 }
 
@@ -518,14 +550,16 @@ async function fallbackSearchDirectory(
       if (error instanceof PolicyError && error.code === "binary_file") continue;
       throw error;
     }
-    matches.push(...matchesFromText(
+    const fileMatches = matchesFromText(
       readResult.content,
       query,
       context,
       root,
       relativePath,
+      state,
       { digest: readResult.fullSourceContentDigest, observedAt: readResult.readObservation.observedAt },
-    ));
+    );
+    matches.push(...fileMatches.matches);
 
     if (matches.length >= context.config.maxSearchResults) {
       state.truncated = true;
@@ -553,7 +587,7 @@ async function fallbackSearch(
       .replaceAll(path.sep, "/");
     if (!isDeniedRelativePath(context, relativePath) && scope.stat.size <= context.config.maxFileBytes) {
       try {
-        const snapshot = await searchSingleFileSnapshot(scope, context, root, query);
+        const snapshot = await searchSingleFileSnapshot(scope, context, root, query, state);
         matches.push(...snapshot.matches);
       } catch (error) {
         if (!(error instanceof PolicyError && error.code === "binary_file")) throw error;
@@ -611,6 +645,7 @@ export function registerSearchTextTool(server: McpServer, context: PolicyContext
           scope.relativePath,
         );
         let matches: SearchMatchRecord[];
+        let exactTotalMatches: number | undefined;
         let scopeComplete = false;
         let scopeContentIdentity: "PROVEN" | "PARTIAL" | "NOT_PROVEN" = "NOT_PROVEN";
         let scopeContentDigest: string | null = null;
@@ -619,16 +654,17 @@ export function registerSearchTextTool(server: McpServer, context: PolicyContext
           // A single-file search uses one descriptor-backed snapshot for both
           // matching and hashing. This is the only path that can honestly
           // claim a complete scope identity, including zero hits.
-          const snapshot = await searchSingleFileSnapshot(scope, context, parsedScope.root, normalizedQuery).catch(error => {
+          const snapshot = await searchSingleFileSnapshot(scope, context, parsedScope.root, normalizedQuery, state).catch(error => {
             if (error instanceof PolicyError && error.code === "binary_file") {
-              return { matches: [], observedAt: null, contentDigest: null, readable: false as const };
+              return { matches: [], totalMatches: 0, observedAt: null, contentDigest: null, readable: false as const };
             }
             throw error;
           });
           matches = snapshot.matches;
+          exactTotalMatches = snapshot.totalMatches;
           scopeContentDigest = snapshot.contentDigest;
           observedAt = snapshot.observedAt;
-          if (matches.length > context.config.maxSearchResults) {
+          if (snapshot.totalMatches > context.config.maxSearchResults) {
             state.truncated = true;
             state.warnings.push({
               code: "max_search_results",
@@ -655,6 +691,7 @@ export function registerSearchTextTool(server: McpServer, context: PolicyContext
           matches,
           context,
           state,
+          exactTotalMatches ?? matches.length,
         );
         if (state.truncated && scopeComplete) {
           scopeComplete = false;

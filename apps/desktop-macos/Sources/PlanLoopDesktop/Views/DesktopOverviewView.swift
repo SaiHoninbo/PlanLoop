@@ -81,7 +81,10 @@ struct DesktopOverviewView: View {
                 DesktopPageHeading(title: "概覽", english: "Overview", subtitle: "PlanLoop 狀態與資源一覽")
 
                 if let authority = store.identityLifecycleService.currentAuthority,
-                   authority.repositoryId != nil, authority.goalRepoBindingId != nil {
+                   authority.repositoryId != nil,
+                   let activeGoalRef = authority.activeGoalRef,
+                   UUID(uuidString: activeGoalRef) != nil,
+                   activeGoalRef != authority.projectRef {
                     DesktopCard {
                         VStack(alignment: .leading, spacing: 10) {
                             Text("M2-C Goal／Repo 繫結").font(.headline)
