@@ -309,6 +309,50 @@ async function createSuccessorFixture(prisma: PrismaClient) {
 describe.skipIf(!databaseUrl)("PostgreSQL recovery readback persistence", () => {
   afterAll(async () => { await Promise.all(clients.map(prisma => prisma.$disconnect())); });
 
+  it("lets a separate workspace administrator observe an expired stale Run without adopting its identity or restoring authority", async () => {
+    const prisma = client();
+    const f = await createFixture(prisma, 180_000, true);
+    const { organizationId, workspaceId } = f.identity;
+    const observerUserId = randomUUID(), observerMembershipId = randomUUID();
+    await prisma.user.create({ data: { id: observerUserId, subjectHash: sha256(observerUserId) } });
+    await prisma.membership.create({ data: { id: observerMembershipId, userId: observerUserId, workspaceId, role: "workspace_admin", status: "ACTIVE" } });
+    await prisma.device.update({ where: { id: f.deviceId }, data: { desktopLeaseExpiresAt: new Date(Date.now() - 60_000) } });
+    const session = await prisma.controlSession.update({ where: { id: f.sessionId }, data: { authorityRevision: { increment: 1 } } });
+    const store = new PrismaWriterLeaseCustodyStore(prisma);
+    const app = buildCloudApp({
+      nativeHumanAuth: createNativeApiTestRuntime(organizationId, { userId: observerUserId, membershipId: observerMembershipId }),
+      providerStore: new InMemoryProviderCandidateStore([]), deviceStore: new PrismaDeviceStore(prisma),
+      controlPlaneStore: new PrismaControlPlaneStore(prisma), goalBindingPrisma: prisma, engineeringIntentPrisma: prisma, writerLeaseCustody: store,
+      resolveMembership: async (validated, requestedWorkspaceId) => ({ membershipActive: validated.organizationId === organizationId && requestedWorkspaceId === workspaceId, userId: observerUserId, membershipId: observerMembershipId, role: "workspace_admin" }),
+    });
+    onTestFinished(() => app.close());
+    const token = await issueNativeApiTestBearer(organizationId, observerUserId, { membershipId: observerMembershipId });
+    const headers = { authorization: `Bearer ${token}` };
+    const before = await store.listEvents(f.custodyScope);
+    const auditCount = await prisma.auditEvent.count({ where: { organizationId } });
+    const url = `/v1/admin/sessions/${f.sessionId}/goal-authority-readback?workspaceId=${workspaceId}&diagnostics=1`;
+    expect((await app.inject({ method: "GET", url })).statusCode).toBe(401);
+    const response = await app.inject({ method: "GET", url, headers });
+    expect(response.statusCode, response.body).toBe(200);
+    expect(response.headers["cache-control"]).toBe("no-store");
+    expect(response.json().readback.staleBindingDiagnostics.historicalRunRecovery).toMatchObject({
+      authority: "NOT_PROVEN", executionAuthority: false, automaticContinuation: false, processTermination: "NOT_PROVEN", disposition: "NOT_EVALUATED",
+      originalMembership: { membershipId: f.identity.membershipId, status: "ACTIVE", userActive: true, sameAsObserver: false },
+      runs: [{ job: { id: f.jobId, executionRunId: f.runId, repositoryBindingId: f.bindingId, status: "RUNNING" },
+        admission: { matchingRequestCount: 1, recordMatchesOriginalJob: true, originalActorMatchesMembership: true, issuedLeaseDigest: computeWriterLeaseDigest(f.issuedLease) },
+        scopeApproval: { id: f.scopeId, digestVerified: true, uniqueActiveScopeMatches: true },
+        custody: { resolutionStatus: "EXPIRED", writerAuthority: "UNPROVEN", matchesJob: true, matchesOriginalAdmission: true, renewalAfterRenewByObserved: false, lease: { leaseId: f.issuedLease.leaseId, digest: computeWriterLeaseDigest(f.issuedLease) } },
+        evidence: { dispatchedRunEvidenceClear: true, terminalLedgerEventCount: 0 } }],
+    });
+    const denied = await app.inject({ method: "GET", url: `/v1/engineering-execution-jobs/${f.jobId}/recovery-readback?workspaceId=${workspaceId}&sessionId=${f.sessionId}&executionRunId=${f.runId}&mode=dispatched-reconciliation`, headers });
+    expect(denied.statusCode).toBe(403);
+    expect(denied.json()).toEqual({ error: "RECOVERY_SESSION_BINDING_MISMATCH" });
+    await expect(store.listEvents(f.custodyScope)).resolves.toEqual(before);
+    await expect(prisma.auditEvent.count({ where: { organizationId } })).resolves.toBe(auditCount);
+    await expect(prisma.engineeringExecutionJob.findUnique({ where: { id: f.jobId } })).resolves.toMatchObject({ status: "RUNNING", writerLeaseId: f.issuedLease.leaseId, terminalAt: null });
+    await expect(prisma.controlSession.findUnique({ where: { id: f.sessionId } })).resolves.toMatchObject({ authorityRevision: session.authorityRevision, currentGoalRepoBindingId: f.bindingId });
+  });
+
   it("replaces an expired, never-dispatched root lease exactly once while preserving the original Run and old receipt", async () => {
     const prisma = client();
     const f = await createFixture(prisma, 180_000, true);

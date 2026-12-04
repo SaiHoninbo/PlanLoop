@@ -21,7 +21,8 @@ function fixture() {
     { locationRevision: 1, canonicalRepoPathHash: "d".repeat(64), observedAt: now, createdAt: now },
   ];
   const tx = {
-    membership: { findFirst: vi.fn(async (_query: any) => ({ id: membershipId }) as { id: string } | null) },
+    membership: { findFirst: vi.fn(async (_query: any) => ({ id: membershipId, status: "ACTIVE", role: "workspace_owner", userId: actorUserId, user: { active: true } }) as { id: string; status: string; role: string; userId: string; user: { active: boolean } } | null) },
+    membershipRepositoryAssignment: { findFirst: vi.fn(async () => ({ id: "assignment" })) },
     controlSession: { findFirst: vi.fn(async (_query: any) => session as typeof session | null) },
     goalRepoBinding: { findFirst: vi.fn(async (_query: any) => current as typeof current | null), findMany: vi.fn(async (_query: any) => [] as typeof current[]) },
     device: { findFirst: vi.fn(async (_query: any) => ({ id: deviceId, status: "ACTIVE", lastHeartbeatAt: now, desktopLeaseExpiresAt: now })) },

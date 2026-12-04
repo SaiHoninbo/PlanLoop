@@ -5,6 +5,7 @@ import { CloudDomainError } from "./errors.js";
 import { assertGoalIsResumable } from "./goalService.js";
 import { assertAuthoritativePredecessorAnchor } from "./goalGitCustodyService.js";
 import { createWriterLeaseLedgerReaderInTransaction, readWriterLeaseCustody } from "./writerLeaseRecoveryService.js";
+import { readHistoricalRunRecoveryDiagnostics } from "./historicalRunRecoveryDiagnostics.js";
 
 type Db = PrismaClient & Record<string, any>;
 const GOAL_AUTHORITY_ROLES = ["workspace_owner", "workspace_admin"] as const;
@@ -463,10 +464,14 @@ export async function getWorkspaceAdminStaleBindingDiagnostics(
         writerCustody.push({ repositoryBindingId: binding.id, authorityScope: "CUSTODY_LEDGER_ONLY", resolutionStatus: "NOT_PROVEN", writerAuthority: "UNPROVEN", reason: "CUSTODY_READ_UNAVAILABLE" });
       }
     }
+    const historicalRunRecovery = await readHistoricalRunRecoveryDiagnostics(tx, {
+      ...scope, sessionId, membershipId: session.membershipId, observerMembershipId: actor.id,
+      deviceId: session.deviceId, repositoryId: session.repositoryId, bindingIds, observedAt,
+    });
     return {
       ...notProven, observedAt, source: "cloud_control_plane", session, device, currentBinding,
       bindingHistory: history.slice(0, limit), location, locationHistory: locationHistory.slice(0, limit),
-      locationCurrentMatchesHistory, adjacentLocationChange, audit, jobs: jobs.slice(0, 32), writerCustody,
+      locationCurrentMatchesHistory, adjacentLocationChange, audit, jobs: jobs.slice(0, 32), writerCustody, historicalRunRecovery,
       coverage: { bindingHistoryTruncated: history.length > limit, locationHistoryTruncated: locationHistory.length > limit, auditTruncated: events.length > 64, jobsTruncated: jobs.length > 32, writerScope: "RETURNED_SESSION_REPOSITORY_BINDINGS_ONLY", causeAndRepairEligibility: "NOT_EVALUATED" },
     };
   }, { isolationLevel: "Serializable" });

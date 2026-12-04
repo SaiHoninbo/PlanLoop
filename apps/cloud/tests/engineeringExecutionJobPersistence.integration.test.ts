@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { Prisma, PrismaClient } from "@prisma/client";
 import { computePayloadDigest, computeWriterLeaseDigest, engineeringIntentDigest, type EngineeringIntent } from "@planloop/shared-contracts";
 import { persistEngineeringExecutionTerminalResult } from "../src/engineeringExecutionJobService.js";
-import { bindGoalRepository, createGoalVersion, transitionGoalVersion } from "../src/goalBindingService.js";
+import { bindGoalRepository, createGoalVersion, getWorkspaceAdminStaleBindingDiagnostics, transitionGoalVersion } from "../src/goalBindingService.js";
 import {
   issueWriterLeaseWithinLockedTransaction,
   PrismaWriterLeaseCustodyStore,
@@ -297,6 +297,20 @@ async function createFixture(): Promise<Fixture> {
 
 describe.skipIf(!databaseUrl)("PostgreSQL EngineeringExecutionJob terminal persistence", () => {
   afterAll(async () => { await Promise.all(clients.map(client => client.$disconnect())); });
+
+  it("observes a stale RUNNING Job with conflicting historical admission and terminal evidence without mutation", async () => {
+    const fixture = await createFixture();
+    const { prisma, identity } = fixture;
+    const binding = await prisma.goalRepoBinding.findUniqueOrThrow({ where: { id: fixture.repositoryBindingId } });
+    const session = await prisma.controlSession.update({ where: { id: binding.sessionId }, data: { authorityRevision: { increment: 1 } } });
+    const count = await prisma.auditEvent.count({ where: { organizationId: identity.organizationId } });
+    const result = await getWorkspaceAdminStaleBindingDiagnostics(prisma, session.id, identity.organizationId, identity.workspaceId, identity.userId, session.authorityRevision, binding.id);
+    if ("reason" in result) throw new Error("Expected a scoped stale Binding observation");
+    expect(result.historicalRunRecovery).toMatchObject({ authority: "NOT_PROVEN", executionAuthority: false, processTermination: "NOT_PROVEN", originalMembership: { membershipId: identity.membershipId, sameAsObserver: true }, runs: [{ job: { id: fixture.jobId, executionRunId: fixture.executionRunId, status: "RUNNING" }, admission: { recordMatchesOriginalJob: false }, custody: { matchesJob: true, lease: { leaseId: fixture.writerLeaseId } }, evidence: { dispatchedRunEvidenceClear: false, terminalLedgerEventCount: 1 } }] });
+    await expect(prisma.auditEvent.count({ where: { organizationId: identity.organizationId } })).resolves.toBe(count);
+    await expect(prisma.engineeringExecutionJob.findUnique({ where: { id: fixture.jobId } })).resolves.toMatchObject({ status: "RUNNING", terminalAt: null, writerLeaseId: fixture.writerLeaseId });
+    await expect(prisma.controlSession.findUnique({ where: { id: session.id } })).resolves.toMatchObject({ authorityRevision: session.authorityRevision, currentGoalRepoBindingId: binding.id });
+  });
 
   it("commits an exact Writer terminal proof, reads it after a client restart, and rejects conflicting retry content", async () => {
     const fixture = await createFixture();
