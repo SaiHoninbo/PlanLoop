@@ -185,7 +185,7 @@ const SCRIPT = String.raw`
     const workspaceId = state.current;
     control.disabled = true;
     try {
-      const query = new URLSearchParams({ workspaceId });
+      const query = new URLSearchParams({ workspaceId, diagnostics: "1" });
       const result = await request("/v1/admin/sessions/" + encodeURIComponent(session.id) + "/goal-authority-readback?" + query);
       if (workspaceId !== state.current) return;
       let readback = result.readback;

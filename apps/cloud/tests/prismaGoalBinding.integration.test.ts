@@ -1,7 +1,7 @@
 import { afterAll, describe, expect, it } from "vitest";
 import { randomUUID, createHash } from "node:crypto";
 import { PrismaClient } from "@prisma/client";
-import { bindGoalRepository, createGoalVersion, transitionGoalVersion } from "../src/goalBindingService.js";
+import { bindGoalRepository, createGoalVersion, getWorkspaceAdminStaleBindingDiagnostics, transitionGoalVersion } from "../src/goalBindingService.js";
 import { cleanupPrismaFixture, createPrismaFixture, type PrismaFixture } from "./helpers/prismaFixtures.js";
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
@@ -165,4 +165,50 @@ describe.skipIf(!databaseUrl)("V4 Goal binding authority revalidation", () => {
       await expect(prisma!.controlSession.findUnique({ where: { id: state.sessionId } })).resolves.toMatchObject({ authorityRevision: 1, currentGoalRepoBindingId: null, activeGoalRef: null });
     } finally { await cleanupPrismaFixture(prisma!, state.fixture); }
   });
+
+  it("reads stale Binding diagnostics from PostgreSQL without granting Writer authority or mutating custody", async () => {
+    const state = await setup();
+    try {
+      const binding = await bindCase(state);
+      await recordMovedDeviceLocation(state);
+      const currentSession = await prisma!.controlSession.findUniqueOrThrow({ where: { id: state.sessionId } });
+      const staleRevision = currentSession.authorityRevision + 1;
+      await prisma!.controlSession.update({ where: { id: state.sessionId }, data: { authorityRevision: staleRevision } });
+      const bindingCountBefore = await prisma!.goalRepoBinding.count({ where: { sessionId: state.sessionId } });
+      const eventCountBefore = await prisma!.auditEvent.count({ where: { organizationId: state.fixture.organizationId } });
+      const writerEventCountBefore = await prisma!.auditEvent.count({
+        where: { organizationId: state.fixture.organizationId, resourceType: "WRITER_LEASE", resourceId: binding.bindingId },
+      });
+
+      const diagnostics = await getWorkspaceAdminStaleBindingDiagnostics(
+        prisma!, state.sessionId, state.fixture.organizationId, state.fixture.workspaceId,
+        state.fixture.userId, staleRevision, binding.bindingId,
+      );
+      if ("reason" in diagnostics) throw new Error("Expected a complete scoped diagnostic snapshot");
+
+      expect(diagnostics).toMatchObject({
+        authority: "NOT_PROVEN",
+        executionAuthority: false,
+        scope: "STALE_BINDING_DIAGNOSTICS",
+        session: { id: state.sessionId, authorityRevision: staleRevision },
+        currentBinding: { id: binding.bindingId },
+        locationCurrentMatchesHistory: true,
+        adjacentLocationChange: "DIFFERENT_PATH",
+        coverage: { writerScope: "RETURNED_SESSION_REPOSITORY_BINDINGS_ONLY", causeAndRepairEligibility: "NOT_EVALUATED" },
+      });
+      expect(diagnostics.currentBinding.authorityRevision).toBeLessThan(diagnostics.session.authorityRevision);
+      expect(diagnostics.writerCustody).toHaveLength(1);
+      expect(diagnostics.writerCustody[0]).toMatchObject({ repositoryBindingId: binding.bindingId, writerAuthority: "UNPROVEN" });
+      await expect(prisma!.goalRepoBinding.count({ where: { sessionId: state.sessionId } })).resolves.toBe(bindingCountBefore);
+      await expect(prisma!.auditEvent.count({ where: { organizationId: state.fixture.organizationId } })).resolves.toBe(eventCountBefore);
+      await expect(prisma!.auditEvent.count({
+        where: { organizationId: state.fixture.organizationId, resourceType: "WRITER_LEASE", resourceId: binding.bindingId },
+      })).resolves.toBe(writerEventCountBefore);
+      await expect(prisma!.controlSession.findUnique({ where: { id: state.sessionId } })).resolves.toMatchObject({
+        currentGoalRepoBindingId: binding.bindingId,
+        authorityRevision: staleRevision,
+      });
+    } finally { await cleanupPrismaFixture(prisma!, state.fixture); }
+  });
+
 });

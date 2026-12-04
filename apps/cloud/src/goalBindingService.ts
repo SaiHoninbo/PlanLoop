@@ -4,6 +4,7 @@ import { canonicalGoalVersionBytes, normalizeRepositoryRemoteIdentity, parseGoal
 import { CloudDomainError } from "./errors.js";
 import { assertGoalIsResumable } from "./goalService.js";
 import { assertAuthoritativePredecessorAnchor } from "./goalGitCustodyService.js";
+import { createWriterLeaseLedgerReaderInTransaction, readWriterLeaseCustody } from "./writerLeaseRecoveryService.js";
 
 type Db = PrismaClient & Record<string, any>;
 const GOAL_AUTHORITY_ROLES = ["workspace_owner", "workspace_admin"] as const;
@@ -372,6 +373,103 @@ export interface WorkspaceAdminStoredGoalRepoBindingProjection {
     repositoryId: string;
     authorityRevision: number;
   };
+}
+
+/** Diagnostic observation only. Never use this projection to admit execution. */
+export async function getWorkspaceAdminStaleBindingDiagnostics(
+  prisma: PrismaClient,
+  sessionId: string,
+  organizationId: string,
+  workspaceId: string,
+  actorUserId: string,
+  expectedAuthorityRevision: number,
+  expectedBindingId: string,
+) {
+  const limit = 16;
+  const scope = { organizationId, workspaceId };
+  const notProven = { authority: "NOT_PROVEN" as const, executionAuthority: false, scope: "STALE_BINDING_DIAGNOSTICS" as const };
+  return prisma.$transaction(async tx => {
+    const observedAt = new Date();
+    // Recheck the same human administrator in the diagnostic snapshot.
+    const actor = await tx.membership.findFirst({
+      where: { userId: actorUserId, workspaceId, status: "ACTIVE", role: { in: ["workspace_owner", "workspace_admin"] }, workspace: { organizationId, active: true, organization: { active: true } }, user: { active: true } },
+      select: { id: true },
+    });
+    if (!actor) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+    const session = await tx.controlSession.findFirst({
+      where: { id: sessionId, ...scope },
+      select: { id: true, deviceId: true, membershipId: true, repositoryId: true, status: true, authorityRevision: true, currentGoalRepoBindingId: true, currentGoalRepoBindingOrganizationId: true, currentGoalRepoBindingWorkspaceId: true, activeGoalRef: true },
+    });
+    if (!session) throw new CloudDomainError("GOAL_REPO_BINDING_NOT_FOUND", "current Goal authority was not found in this workspace", 404);
+    if (session.authorityRevision !== expectedAuthorityRevision || session.currentGoalRepoBindingId !== expectedBindingId || session.currentGoalRepoBindingOrganizationId !== organizationId || session.currentGoalRepoBindingWorkspaceId !== workspaceId || !session.repositoryId || !session.membershipId) {
+      return { ...notProven, observedAt, reason: "DIAGNOSTIC_SCOPE_CHANGED_OR_INCOMPLETE" };
+    }
+    const locationScope = { ...scope, deviceId: session.deviceId, membershipId: session.membershipId, repositoryId: session.repositoryId };
+    const bindingScope = { ...scope, sessionId, repositoryId: session.repositoryId };
+    const bindingSelect = { id: true, goalId: true, goalVersionId: true, goalVersion: true, authorityRevision: true, boundAt: true, inheritedHead: true, inheritedStatusDigest: true } as const;
+    const currentBinding = await tx.goalRepoBinding.findFirst({ where: { ...bindingScope, id: expectedBindingId }, select: bindingSelect });
+    if (!currentBinding) return { ...notProven, observedAt, reason: "DIAGNOSTIC_BINDING_SCOPE_MISMATCH" };
+    const [device, location, history] = await Promise.all([
+      tx.device.findFirst({ where: { ...scope, id: session.deviceId, membershipId: session.membershipId }, select: { id: true, status: true, lastHeartbeatAt: true, desktopLeaseExpiresAt: true } }),
+      tx.deviceRepositoryLocation.findFirst({ where: locationScope, select: { id: true, locationRevision: true, canonicalRepoPathHash: true, observedAt: true } }),
+      tx.goalRepoBinding.findMany({ where: { ...bindingScope, id: { not: expectedBindingId } }, select: bindingSelect, orderBy: [{ boundAt: "desc" }, { id: "desc" }], take: limit + 1 }),
+    ]);
+    const bindings = [currentBinding, ...history.slice(0, limit)];
+    const bindingIds = bindings.map(binding => binding.id);
+    const locationHistory = location ? await tx.deviceRepositoryLocationRevision.findMany({
+      where: { ...locationScope, deviceRepositoryLocationId: location.id },
+      select: { locationRevision: true, canonicalRepoPathHash: true, observedAt: true, createdAt: true },
+      orderBy: { locationRevision: "desc" }, take: limit + 1,
+    }) : [];
+    const previousLocation = locationHistory.find(row => row.locationRevision === (location?.locationRevision ?? 0) - 1);
+    const currentLocationRecord = locationHistory.find(row => row.locationRevision === location?.locationRevision);
+    const locationCurrentMatchesHistory = Boolean(location && currentLocationRecord && currentLocationRecord.canonicalRepoPathHash === location.canonicalRepoPathHash && currentLocationRecord.observedAt.getTime() === location.observedAt.getTime());
+    // Missing history is not proof of no path change. Only compare the exact adjacent records.
+    const adjacentLocationChange = locationCurrentMatchesHistory && previousLocation && location
+      ? (previousLocation.canonicalRepoPathHash === location.canonicalRepoPathHash ? "SAME_PATH" : "DIFFERENT_PATH") : "NOT_PROVEN";
+    const events = await tx.auditEvent.findMany({
+      where: { organizationId, OR: [
+        { resourceType: "CONTROL_SESSION", resourceId: sessionId },
+        { resourceType: "GOAL_REPO_BINDING", resourceId: { in: bindingIds } },
+        ...(location ? [{ resourceType: "DEVICE_REPOSITORY_LOCATION", resourceId: location.id }] : []),
+      ] },
+      select: { id: true, resourceType: true, resourceId: true, action: true, createdAt: true, metadata: true },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }], take: 65,
+    });
+    const audit = events.slice(0, 64).map(event => {
+      const metadata = event.metadata && typeof event.metadata === "object" && !Array.isArray(event.metadata) ? event.metadata as Record<string, unknown> : {};
+      const revisions: Record<string, number | boolean> = {};
+      for (const key of ["authorityRevisionBefore", "authorityRevisionAfter", "authorityRevision", "locationRevision", "deviceRepositoryLocationRevision", "registryRevision", "capabilitiesRevoked"]) {
+        const value = metadata[key];
+        if (typeof value === "boolean" || (typeof value === "number" && Number.isSafeInteger(value) && value >= 0)) revisions[key] = value;
+      }
+      // Never return raw audit JSON, actor credentials, or arbitrary metadata.
+      return { id: event.id, resourceType: event.resourceType, resourceId: event.resourceId, action: event.action, createdAt: event.createdAt, revisions };
+    });
+    const jobs = await tx.engineeringExecutionJob.findMany({
+      where: { ...scope, repositoryId: session.repositoryId, targetDeviceId: session.deviceId, repositoryBindingId: { in: bindingIds } },
+      select: { id: true, intentId: true, goalId: true, goalVersionId: true, repositoryBindingId: true, executionRunId: true, status: true, writerLeaseId: true, createdAt: true, startedAt: true, terminalAt: true },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }], take: 33,
+    });
+    // Reuse the custody ledger's integrity checks inside the same read-only snapshot.
+    // Scope is explicitly limited to the returned binding history, not all workspace writers.
+    const reader = createWriterLeaseLedgerReaderInTransaction(tx);
+    const writerCustody = [];
+    for (const binding of bindings) {
+      try {
+        const custody = await readWriterLeaseCustody(reader, { ...scope, repositoryBindingId: binding.id }, observedAt.getTime());
+        writerCustody.push({ repositoryBindingId: binding.id, authorityScope: custody.authorityScope, resolutionStatus: custody.resolutionStatus, writerAuthority: custody.writerAuthority, reason: custody.reason, leaseId: custody.lease?.leaseId ?? null, expiresAt: custody.lease?.expiresAt ?? null, currentEpoch: custody.currentEpoch });
+      } catch {
+        writerCustody.push({ repositoryBindingId: binding.id, authorityScope: "CUSTODY_LEDGER_ONLY", resolutionStatus: "NOT_PROVEN", writerAuthority: "UNPROVEN", reason: "CUSTODY_READ_UNAVAILABLE" });
+      }
+    }
+    return {
+      ...notProven, observedAt, source: "cloud_control_plane", session, device, currentBinding,
+      bindingHistory: history.slice(0, limit), location, locationHistory: locationHistory.slice(0, limit),
+      locationCurrentMatchesHistory, adjacentLocationChange, audit, jobs: jobs.slice(0, 32), writerCustody,
+      coverage: { bindingHistoryTruncated: history.length > limit, locationHistoryTruncated: locationHistory.length > limit, auditTruncated: events.length > 64, jobsTruncated: jobs.length > 32, writerScope: "RETURNED_SESSION_REPOSITORY_BINDINGS_ONLY", causeAndRepairEligibility: "NOT_EVALUATED" },
+    };
+  }, { isolationLevel: "Serializable" });
 }
 
 export type WorkspaceAdminGoalAuthorityReadback = (AuthoritativeGoalRepoBindingReadbackV2 & {

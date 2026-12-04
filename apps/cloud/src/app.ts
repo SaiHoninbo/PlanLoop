@@ -4,7 +4,7 @@ import { z } from "zod";
 import { CloudDomainError } from "./errors.js";
 import { admitGenesis, readPendingProviderGenesis } from "./genesisService.js";
 import type { PrismaClient } from "@prisma/client";
-import { bindGoalRepository, createGoalVersion, getAuthoritativeGoalRepoBindingReadback, getCurrentGoalRepositoryBinding, getWorkspaceAdminGoalAuthorityReadback, getWorkspaceAdminGoalVersionContractReadback, transitionGoalVersion } from "./goalBindingService.js";
+import { bindGoalRepository, createGoalVersion, getAuthoritativeGoalRepoBindingReadback, getCurrentGoalRepositoryBinding, getWorkspaceAdminGoalAuthorityReadback, getWorkspaceAdminGoalVersionContractReadback, getWorkspaceAdminStaleBindingDiagnostics, transitionGoalVersion } from "./goalBindingService.js";
 import { readCandidateVerifierAuthorityInTransaction } from "./candidateVerifierAuthorityService.js";
 import { createWriterLeaseLedgerReaderInTransaction } from "./writerLeaseRecoveryService.js";
 import {
@@ -3353,7 +3353,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     reply.header("cache-control", "no-store");
     try {
       const { sessionId } = z.object({ sessionId: uuid }).strict().parse(request.params);
-      const { workspaceId } = z.object({ workspaceId: uuid }).strict().parse(request.query);
+      const { workspaceId, diagnostics } = z.object({ workspaceId: uuid, diagnostics: z.literal("1").optional() }).strict().parse(request.query);
       const identity = await validateHumanBearer(request, dependencies);
       const membership = await dependencies.resolveMembership(identity, workspaceId);
       if (!membership.membershipActive || !membership.userId || !["workspace_owner", "workspace_admin"].includes(membership.role)) {
@@ -3366,6 +3366,18 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         identity.organizationId,
         workspaceId,
       );
+      if (diagnostics === "1" && readback.authority === "NOT_PROVEN" && readback.binding) {
+        try {
+          const staleBindingDiagnostics = await getWorkspaceAdminStaleBindingDiagnostics(
+            dependencies.goalBindingPrisma, sessionId, identity.organizationId, workspaceId, membership.userId,
+            readback.session.authorityRevision, readback.binding.bindingId,
+          );
+          return reply.send({ readback: { ...readback, staleBindingDiagnostics } });
+        } catch (error) {
+          if (error instanceof CloudDomainError && (error.httpStatus === 403 || error.httpStatus === 404)) throw error;
+          return reply.send({ readback: { ...readback, staleBindingDiagnostics: { authority: "NOT_PROVEN", executionAuthority: false, reason: "DIAGNOSTIC_READ_UNAVAILABLE" } } });
+        }
+      }
       return reply.send({ readback });
     } catch (error) {
       const domain = asCloudError(error, "GOAL_AUTHORITY_READBACK_REJECTED", 400);
