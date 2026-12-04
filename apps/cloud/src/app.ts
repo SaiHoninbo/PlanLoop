@@ -4,7 +4,7 @@ import { z } from "zod";
 import { CloudDomainError } from "./errors.js";
 import { admitGenesis, readPendingProviderGenesis } from "./genesisService.js";
 import type { PrismaClient } from "@prisma/client";
-import { bindGoalRepository, createGoalVersion, getAuthoritativeGoalRepoBindingReadback, getCurrentGoalRepositoryBinding, transitionGoalVersion } from "./goalBindingService.js";
+import { bindGoalRepository, createGoalVersion, getAuthoritativeGoalRepoBindingReadback, getCurrentGoalRepositoryBinding, getWorkspaceAdminGoalAuthorityReadback, getWorkspaceAdminGoalVersionContractReadback, transitionGoalVersion } from "./goalBindingService.js";
 import { readCandidateVerifierAuthorityInTransaction } from "./candidateVerifierAuthorityService.js";
 import { createWriterLeaseLedgerReaderInTransaction } from "./writerLeaseRecoveryService.js";
 import {
@@ -3345,6 +3345,54 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.code(201).send(result);
     } catch (error) {
       const domain = asCloudError(error, "EXECUTION_SCOPE_APPROVAL_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.get<{ Params: { sessionId: string } }>("/v1/admin/sessions/:sessionId/goal-authority-readback", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      const { sessionId } = z.object({ sessionId: uuid }).strict().parse(request.params);
+      const { workspaceId } = z.object({ workspaceId: uuid }).strict().parse(request.query);
+      const identity = await validateHumanBearer(request, dependencies);
+      const membership = await dependencies.resolveMembership(identity, workspaceId);
+      if (!membership.membershipActive || !membership.userId || !["workspace_owner", "workspace_admin"].includes(membership.role)) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      }
+      if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "Goal authority persistence is not configured", 503);
+      const readback = await getWorkspaceAdminGoalAuthorityReadback(
+        dependencies.goalBindingPrisma,
+        sessionId,
+        identity.organizationId,
+        workspaceId,
+      );
+      return reply.send({ readback });
+    } catch (error) {
+      const domain = asCloudError(error, "GOAL_AUTHORITY_READBACK_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.get<{ Params: { workspaceId: string; goalId: string; goalVersionId: string } }>("/v1/admin/workspaces/:workspaceId/goals/:goalId/versions/:goalVersionId/contract", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      const { workspaceId, goalId, goalVersionId } = z.object({ workspaceId: uuid, goalId: uuid, goalVersionId: uuid }).strict().parse(request.params);
+      const identity = await validateHumanBearer(request, dependencies);
+      const membership = await dependencies.resolveMembership(identity, workspaceId);
+      if (!membership.membershipActive || !membership.userId || !["workspace_owner", "workspace_admin"].includes(membership.role)) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      }
+      if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "GoalVersion persistence is not configured", 503);
+      const readback = await getWorkspaceAdminGoalVersionContractReadback(
+        dependencies.goalBindingPrisma,
+        identity.organizationId,
+        workspaceId,
+        goalId,
+        goalVersionId,
+      );
+      return reply.send({ readback });
+    } catch (error) {
+      const domain = asCloudError(error, "GOAL_VERSION_CONTRACT_READ_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });

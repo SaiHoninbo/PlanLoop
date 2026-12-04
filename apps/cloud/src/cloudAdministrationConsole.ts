@@ -150,6 +150,70 @@ const SCRIPT = String.raw`
     } catch (error) { setNotice(error.message, "error"); }
     finally { control.disabled = false; }
   }
+  function showGoalAuthorityReadback(session, readback) {
+    const dialog = el("dialog", null, "goal-authority-dialog");
+    const savedContractOnly = readback?.scope === "SAVED_GOALVERSION_CONTRACT";
+    const savedContractIncluded = readback?.savedGoalVersionContract?.scope === "SAVED_GOALVERSION_CONTRACT";
+    const authoritative = readback?.authority === "CLOUD_AUTHORITATIVE" && !savedContractOnly;
+    dialog.setAttribute("aria-label", savedContractOnly
+      ? "Saved GoalVersion contract; execution authority not evaluated"
+      : authoritative ? "Cloud-authoritative Goal and repository readback" : "Unproven stored GoalRepoBinding projection");
+    const controls = el("div", null, "writer-recovery-actions");
+    const close = button("Close", () => dialog.close());
+    close.autofocus = true;
+    controls.append(close);
+    dialog.append(
+      el("h2", savedContractOnly
+        ? "Saved GoalVersion contract · execution authority NOT_PROVEN"
+        : authoritative ? "Cloud-authoritative Goal / Repo readback" : "Stored GoalRepoBinding projection · NOT_PROVEN"),
+      el("p", savedContractOnly
+        ? "This verifies the saved GoalVersion contract only. Session, Binding, Device, Writer and Recovery authority were not evaluated."
+        : authoritative
+          ? "Read-only current binding and immutable GoalVersion contract. This does not authorize Writer or Recovery."
+          : savedContractIncluded
+            ? "The stored Binding projection remains NOT_PROVEN. The nested GoalVersion record verifies saved contract content only and does not prove active execution authority."
+            : "The coherent authority readback failed. This stored projection is diagnostic only and is not proof of the active Goal, GoalVersion, revision, or Writer authority."),
+      el("small", "Session " + session.id),
+      el("pre", JSON.stringify(readback, null, 2)),
+      controls,
+    );
+    dialog.addEventListener("close", () => dialog.remove(), { once: true });
+    document.body.append(dialog);
+    dialog.showModal();
+  }
+  async function readGoalAuthority(session, control) {
+    const workspaceId = state.current;
+    control.disabled = true;
+    try {
+      const query = new URLSearchParams({ workspaceId });
+      const result = await request("/v1/admin/sessions/" + encodeURIComponent(session.id) + "/goal-authority-readback?" + query);
+      if (workspaceId !== state.current) return;
+      let readback = result.readback;
+      if (readback?.scope === "STORED_CURRENT_BINDING_PROJECTION") {
+        let savedGoalVersionContract = null;
+        const binding = readback.binding;
+        if (binding?.goalId && binding.goalVersionId) {
+          const contractPath = "/v1/admin/workspaces/" + encodeURIComponent(workspaceId)
+            + "/goals/" + encodeURIComponent(binding.goalId)
+            + "/versions/" + encodeURIComponent(binding.goalVersionId) + "/contract";
+          try {
+            const contractResult = await request(contractPath);
+            if (workspaceId !== state.current) return;
+            savedGoalVersionContract = contractResult.readback;
+          } catch (contractError) {
+            if (workspaceId !== state.current) return;
+            savedGoalVersionContract = { authority: "NOT_PROVEN", reason: contractError.message };
+          }
+        }
+        readback = { ...readback, savedGoalVersionContract };
+      }
+      showGoalAuthorityReadback(session, readback);
+    } catch (error) {
+      if (workspaceId !== state.current) return;
+      setNotice(error.message, "error");
+    }
+    finally { control.disabled = false; }
+  }
   function renderSessions() {
     const overview = state.overview;
     renderTable("sessions", ["Session", "Device", "Repository", "Goal", "State", "Action"], overview.sessions.map((session) => {
@@ -162,6 +226,10 @@ const SCRIPT = String.raw`
       }, true);
       close.disabled = session.status !== "ACTIVE";
       const actions = el("div");
+      if (session.status === "ACTIVE") {
+        const readAuthority = button("Read Goal / Repo", () => readGoalAuthority(session, readAuthority));
+        actions.append(readAuthority);
+      }
       if (session.status === "ACTIVE" && session.activeGoalRef && session.repositoryName) {
         const recover = button("Review Writer recovery", () => reviewWriterRecovery(session, recover));
         actions.append(recover);
@@ -229,6 +297,10 @@ const STYLE = String.raw`
 .writer-recovery-dialog::backdrop { background: rgb(23 49 44 / 42%); }
 .writer-recovery-dialog h2 { margin-top: 0; }
 .writer-recovery-dialog pre { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
+.goal-authority-dialog { width: min(58rem, calc(100% - 2rem)); max-height: 85vh; overflow: auto; border: 1px solid var(--line); border-radius: 1rem; padding: 1.5rem; color: var(--ink); background: var(--white); }
+.goal-authority-dialog::backdrop { background: rgb(23 49 44 / 42%); }
+.goal-authority-dialog h2 { margin-top: 0; }
+.goal-authority-dialog pre { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.45; }
 .writer-recovery-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: .5rem; }
 :root{color-scheme:light;--ink:#17312c;--muted:#64736e;--line:#dce6e1;--paper:#f5f8f6;--white:#fff;--green:#18785b;--green-soft:#e4f2eb;--red:#a53a34;--red-soft:#fff0ee;--gold:#95680e;--gold-soft:#fff5d9;font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink)}header{background:#163b31;color:white;padding:22px max(24px,calc((100vw - 1240px)/2));display:flex;align-items:center;justify-content:space-between;gap:24px}.brand{font-size:18px;font-weight:700;letter-spacing:.01em}.brand span{color:#8bd0b2;margin-right:8px}header p{margin:3px 0 0;color:#c4d8d0;font-size:13px}.wrap{max-width:1240px;margin:28px auto;padding:0 24px}.topline{display:flex;align-items:end;justify-content:space-between;gap:20px;margin-bottom:18px}.eyebrow{color:var(--green);font-size:12px;font-weight:700;letter-spacing:.1em;text-transform:uppercase}h1{font-size:30px;line-height:1.15;margin:5px 0 0}h2{font-size:18px;margin:0}.select-wrap{display:grid;gap:6px;min-width:270px}label,.label{font-size:12px;color:var(--muted);font-weight:650}input,select{font:inherit;color:var(--ink);border:1px solid var(--line);border-radius:9px;background:#fff;padding:9px 11px}button{font:inherit}.button{border:1px solid var(--line);border-radius:8px;background:#fff;color:var(--ink);padding:8px 12px;font-weight:650;cursor:pointer}.button:hover{border-color:#8fb6a5}.button:disabled{opacity:.5;cursor:not-allowed}.button.danger{color:var(--red);border-color:#edc4bf}.button.danger:hover{background:var(--red-soft)}.cards{display:grid;grid-template-columns:1fr 1fr 1fr;gap:14px;margin:20px 0}.card,.panel{background:var(--white);border:1px solid var(--line);border-radius:13px;box-shadow:0 2px 9px #153a3010}.card{padding:17px}.card strong{display:block;font-size:17px;margin-top:5px;overflow-wrap:anywhere}.card small{display:block;color:var(--muted);margin-top:4px}.badge{display:inline-flex;border-radius:999px;padding:4px 9px;background:var(--green-soft);color:#176247;font-size:12px;font-weight:700;text-transform:capitalize}.panel{margin:14px 0;overflow:hidden}.panel-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:17px 18px;border-bottom:1px solid var(--line)}.panel-body{padding:0 18px 17px;overflow:auto}table{width:100%;border-collapse:collapse;min-width:700px}th{text-align:left;color:var(--muted);font-size:11px;letter-spacing:.08em;text-transform:uppercase;padding:12px 10px;border-bottom:1px solid var(--line)}td{padding:12px 10px;border-bottom:1px solid #edf1ef;vertical-align:middle}tbody tr:last-child td{border-bottom:0}td strong{display:block}td small{display:block;color:var(--muted);font-size:11px;margin-top:3px;max-width:270px;overflow-wrap:anywhere}td code{font-size:11px;color:#47635b;overflow-wrap:anywhere}.assignments{display:grid;gap:7px}.assignments label{display:flex;align-items:center;gap:7px;white-space:nowrap}.assignments input{accent-color:var(--green)}#notice{border-radius:9px;margin:16px 0;padding:11px 14px;background:#edf2ef;color:#354a42}#notice:empty{display:none}#notice.error{background:var(--red-soft);color:#8b2c28}#notice.success{background:var(--green-soft);color:#176247}#notice.warning{background:var(--gold-soft);color:#74510e}.empty{color:var(--muted);padding:12px 0}.footnote{color:var(--muted);font-size:12px;max-width:780px;margin:22px 2px 32px}.footnote strong{color:var(--ink)}.login{max-width:520px;margin:22px auto;padding:24px;background:#fff;border:1px solid var(--line);border-radius:13px}.login form,.password-form{display:grid;gap:12px;margin-top:16px}.account-actions{display:flex;gap:14px;align-items:center;flex-wrap:wrap}.account-actions a{color:var(--green)}@media(max-width:760px){header{padding:18px 20px}.wrap{margin:20px auto;padding:0 14px}.topline{display:grid;align-items:start}.cards{grid-template-columns:1fr}h1{font-size:26px}.select-wrap{min-width:0}}
 `;

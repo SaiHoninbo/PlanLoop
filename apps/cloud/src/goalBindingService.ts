@@ -349,6 +349,259 @@ export async function getAuthoritativeGoalRepoBindingReadback(prisma: PrismaClie
   return (prisma as Db).$transaction(tx => readAuthoritativeGoalRepoBindingInTransaction(tx, sessionId, readbackVersion), { isolationLevel: "Serializable" });
 }
 
+export interface WorkspaceAdminStoredGoalRepoBindingProjection {
+  authority: "NOT_PROVEN";
+  source: "cloud_control_plane";
+  scope: "STORED_CURRENT_BINDING_PROJECTION";
+  executionAuthority: false;
+  bindingAuthority: "NOT_EVALUATED";
+  reason: "STALE_AUTHORITY_REVISION" | "REPOSITORY_BINDING_MISMATCH";
+  organizationId: string;
+  workspaceId: string;
+  session: {
+    sessionId: string;
+    status: string;
+    authorityRevision: number;
+    activeGoalRef: string | null;
+  };
+  binding: null | {
+    bindingId: string;
+    goalId: string;
+    goalVersionId: string;
+    goalVersion: number;
+    repositoryId: string;
+    authorityRevision: number;
+  };
+}
+
+export type WorkspaceAdminGoalAuthorityReadback = (AuthoritativeGoalRepoBindingReadbackV2 & {
+  goalVersion: AuthoritativeGoalRepoBindingReadbackV2["goalVersion"] & {
+    contractPayload: VersionedGoalContractPayload;
+  };
+}) | WorkspaceAdminStoredGoalRepoBindingProjection;
+
+/**
+ * Read the current Goal, GoalVersion acceptance contract and repository
+ * authority for a workspace owner/admin. This reuses the same serializable
+ * V2 authority checks as the device-capability readback without issuing or
+ * consuming any capability or execution authority.
+ */
+export async function getWorkspaceAdminGoalAuthorityReadback(
+  prisma: PrismaClient,
+  sessionId: string,
+  organizationId: string,
+  workspaceId: string,
+): Promise<WorkspaceAdminGoalAuthorityReadback> {
+  const db = prisma as Db;
+  return db.$transaction(async (tx) => {
+    // Validate the requested Session tenant boundary before inspecting its
+    // Binding state. An owner of another workspace must not learn whether a
+    // foreign Session is stale, unbound, or otherwise inconsistent.
+    const sessionScope = await tx.controlSession.findFirst({
+      where: { id: sessionId, organizationId, workspaceId },
+      select: { id: true },
+    });
+    if (!sessionScope) {
+      throw new CloudDomainError("GOAL_REPO_BINDING_NOT_FOUND", "current Goal authority was not found in this workspace", 404);
+    }
+    let readback: AuthoritativeGoalRepoBindingReadbackV2;
+    try {
+      readback = await readAuthoritativeGoalRepoBindingInTransaction(tx, sessionId, 2) as AuthoritativeGoalRepoBindingReadbackV2;
+    } catch (error) {
+      if (!(error instanceof CloudDomainError)
+        || (error.code !== "STALE_AUTHORITY_REVISION" && error.code !== "REPOSITORY_BINDING_MISMATCH")) throw error;
+
+      // The workspace-scoped session was already established above. Read a
+      // minimal stored projection only for diagnostics; never promote it to
+      // current execution authority or expose another tenant's binding.
+      const session = await tx.controlSession.findFirst({
+        where: { id: sessionId, organizationId, workspaceId },
+        select: {
+          id: true,
+          status: true,
+          authorityRevision: true,
+          activeGoalRef: true,
+          currentGoalRepoBinding: {
+            select: {
+              id: true,
+              organizationId: true,
+              workspaceId: true,
+              sessionId: true,
+              goalId: true,
+              goalVersionId: true,
+              goalVersion: true,
+              repositoryId: true,
+              authorityRevision: true,
+            },
+          },
+        },
+      });
+      if (!session) throw new CloudDomainError("GOAL_REPO_BINDING_NOT_FOUND", "current Goal authority was not found in this workspace", 404);
+      const stored = session.currentGoalRepoBinding;
+      const binding = stored
+        && stored.organizationId === organizationId
+        && stored.workspaceId === workspaceId
+        && stored.sessionId === sessionId
+        ? {
+          bindingId: stored.id,
+          goalId: stored.goalId,
+          goalVersionId: stored.goalVersionId,
+          goalVersion: stored.goalVersion,
+          repositoryId: stored.repositoryId,
+          authorityRevision: stored.authorityRevision,
+        }
+        : null;
+      return {
+        authority: "NOT_PROVEN",
+        source: "cloud_control_plane",
+        scope: "STORED_CURRENT_BINDING_PROJECTION",
+        executionAuthority: false,
+        bindingAuthority: "NOT_EVALUATED",
+        reason: error.code,
+        organizationId,
+        workspaceId,
+        session: {
+          sessionId: session.id,
+          status: session.status,
+          authorityRevision: session.authorityRevision,
+          activeGoalRef: session.activeGoalRef,
+        },
+        binding,
+      };
+    }
+    if (readback.goal.organizationId !== organizationId
+      || readback.goal.workspaceId !== workspaceId
+      || readback.binding.workspaceId !== workspaceId) {
+      throw new CloudDomainError("GOAL_REPO_BINDING_NOT_FOUND", "current Goal authority was not found in this workspace", 404);
+    }
+
+    const goalVersion = await tx.goalVersion.findUnique({ where: { id: readback.goalVersion.goalVersionId } });
+    if (!goalVersion
+      || goalVersion.goalId !== readback.goal.goalId
+      || goalVersion.workspaceId !== workspaceId
+      || goalVersion.organizationId !== organizationId
+      || goalVersion.version !== readback.goalVersion.goalVersion
+      || goalVersion.contractDigest?.toLowerCase() !== readback.goalVersion.contractDigest
+      || goalVersion.contractSchemaVersion !== readback.goalVersion.contractSchemaVersion) {
+      throw new CloudDomainError("REPOSITORY_BINDING_MISMATCH", "the bound GoalVersion acceptance contract changed during readback", 409);
+    }
+
+    let contractPayload: VersionedGoalContractPayload;
+    try {
+      contractPayload = parseVersionContract(goalVersion.contractPayload, goalVersion.contractSchemaVersion);
+      if (digest(contractPayload, goalVersion.contractSchemaVersion) !== readback.goalVersion.contractDigest) throw new Error("contract digest mismatch");
+    } catch {
+      throw new CloudDomainError("REPOSITORY_BINDING_MISMATCH", "the bound GoalVersion acceptance contract is invalid", 409);
+    }
+
+    return { ...readback, goalVersion: { ...readback.goalVersion, contractPayload } };
+  }, { isolationLevel: "Serializable" });
+}
+
+export interface WorkspaceAdminGoalVersionContractReadback {
+  authority: "CLOUD_AUTHORITATIVE";
+  source: "cloud_control_plane";
+  scope: "SAVED_GOALVERSION_CONTRACT";
+  executionAuthority: false;
+  bindingAuthority: "NOT_EVALUATED";
+  organizationId: string;
+  workspaceId: string;
+  goal: {
+    goalId: string;
+    planloopGoalRef: string | null;
+    codexGoalId: string | null;
+    status: string;
+  };
+  goalVersion: {
+    goalVersionId: string;
+    goalVersion: number;
+    status: GoalVersionStatus;
+    contractDigest: string;
+    contractSchemaVersion: number;
+    contractPayload: VersionedGoalContractPayload;
+  };
+}
+
+/**
+ * Read one saved GoalVersion contract by its explicit identity and tenant
+ * scope. This deliberately does not consult Session or GoalRepoBinding and
+ * can therefore support product-contract review while execution authority is
+ * stale or unavailable. The result is never execution authority.
+ */
+export async function getWorkspaceAdminGoalVersionContractReadback(
+  prisma: PrismaClient,
+  organizationId: string,
+  workspaceId: string,
+  goalId: string,
+  goalVersionId: string,
+): Promise<WorkspaceAdminGoalVersionContractReadback> {
+  const db = prisma as Db;
+  return db.$transaction(async (tx) => {
+    const workspace = await tx.workspace.findFirst({
+      where: { id: workspaceId, organizationId, active: true, organization: { active: true } },
+      select: { id: true, organizationId: true },
+    });
+    if (!workspace) throw new CloudDomainError("GOAL_VERSION_NOT_FOUND", "the requested GoalVersion was not found in this workspace", 404);
+
+    const goal = await tx.goal.findUnique({
+      where: { id_organizationId_workspaceId: { id: goalId, organizationId, workspaceId } },
+    });
+    if (!goal) {
+      throw new CloudDomainError("GOAL_VERSION_NOT_FOUND", "the requested GoalVersion was not found in this workspace", 404);
+    }
+
+    const goalVersion = await tx.goalVersion.findUnique({
+      where: { id_organizationId_workspaceId: { id: goalVersionId, organizationId, workspaceId } },
+    });
+    if (!goalVersion || goalVersion.goalId !== goal.id) {
+      throw new CloudDomainError("GOAL_VERSION_NOT_FOUND", "the requested GoalVersion was not found in this workspace", 404);
+    }
+
+    if (typeof goalVersion.contractDigest !== "string"
+      || !/^[a-f0-9]{64}$/i.test(goalVersion.contractDigest)
+      || !Number.isInteger(goalVersion.version)
+      || goalVersion.version < 1
+      || !Number.isInteger(goalVersion.contractSchemaVersion)
+      || goalVersion.contractSchemaVersion < 1) {
+      throw new CloudDomainError("GOAL_VERSION_CONTRACT_INVALID", "the saved GoalVersion contract identity is invalid", 409);
+    }
+
+    let contractPayload: VersionedGoalContractPayload;
+    let status: GoalVersionStatus;
+    try {
+      status = parseGoalVersionStatus(goalVersion.status);
+      contractPayload = parseVersionContract(goalVersion.contractPayload, goalVersion.contractSchemaVersion);
+      if (digest(contractPayload, goalVersion.contractSchemaVersion) !== goalVersion.contractDigest.toLowerCase()) throw new Error("contract digest mismatch");
+    } catch {
+      throw new CloudDomainError("GOAL_VERSION_CONTRACT_INVALID", "the saved GoalVersion contract failed schema or digest verification", 409);
+    }
+
+    return {
+      authority: "CLOUD_AUTHORITATIVE",
+      source: "cloud_control_plane",
+      scope: "SAVED_GOALVERSION_CONTRACT",
+      executionAuthority: false,
+      bindingAuthority: "NOT_EVALUATED",
+      organizationId,
+      workspaceId,
+      goal: {
+        goalId: goal.id,
+        planloopGoalRef: typeof goal.planloopGoalRef === "string" ? goal.planloopGoalRef : null,
+        codexGoalId: typeof goal.codexGoalId === "string" ? goal.codexGoalId : null,
+        status: typeof goal.status === "string" ? goal.status : "UNKNOWN",
+      },
+      goalVersion: {
+        goalVersionId: goalVersion.id,
+        goalVersion: goalVersion.version,
+        status,
+        contractDigest: goalVersion.contractDigest.toLowerCase(),
+        contractSchemaVersion: goalVersion.contractSchemaVersion,
+        contractPayload,
+      },
+    };
+  }, { isolationLevel: "Serializable" });
+}
+
 /** Reuse the existing authority checks within a caller's coherent transaction. */
 export async function readAuthoritativeGoalRepoBindingInTransaction(tx: any, sessionId: string, readbackVersion: 1 | 2 = 2): Promise<AuthoritativeGoalRepoBindingReadbackV1 | AuthoritativeGoalRepoBindingReadbackV2> {
   if (readbackVersion !== 1 && readbackVersion !== 2) throw new CloudDomainError("GOAL_REPO_BINDING_READBACK_VERSION_INVALID", "the requested GoalRepoBinding readback version is invalid", 400);
