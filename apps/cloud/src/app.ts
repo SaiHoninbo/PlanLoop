@@ -16,7 +16,7 @@ import {
 } from "./candidateVerifierEvidenceReuseProjectionV1.js";
 import { projectPostWriteGoalDagReevaluationV1, unprovenPostWriteGoalDagReevaluationV1 } from "./goalContinuationDagReevaluationV1.js";
 import { recordCandidateIntegrityEvidence } from "./candidateIntegrityEvidenceService.js";
-import { parseCandidateIntegrityEvidenceEnvelopeV1, type CandidateIntegrityApprovedRuntimeV1 } from "@planloop/shared-contracts";
+import { parseCandidateIntegrityEvidenceEnvelopeV1, parseEngineeringIntentByVersion, type CandidateIntegrityApprovedRuntimeV1 } from "@planloop/shared-contracts";
 import { createGoalSuccessor, getGoalLifecycle, readGoalLifecycleByProviderIdentity, terminalizeBlockedGoal } from "./goalService.js";
 import { createGoalLifecycleCloseout } from "./goalLifecycleCloseoutService.js";
 import { readGoalGitCustody } from "./goalGitCustodyService.js";
@@ -74,8 +74,9 @@ import {
   issueUnstartedWriterRecoveryAuthorization, projectUnstartedWriterRecoveryCapability, reviewUnstartedWriterRecoveryAuthorization,
   UNSTARTED_WRITER_RECOVERY_AUTHORIZATION_PREFIX,
 } from "./unstartedWriterRecoveryAuthorization.js";
-import { claimPendingEngineeringExecutionJob, persistEngineeringExecutionTerminalResult, verifyGoalContinuationSuccessorJobLineageV1 } from "./engineeringExecutionJobService.js";
+import { claimPendingEngineeringExecutionJob, persistEngineeringExecutionTerminalResult, verifyGoalContinuationOrphanSuccessorJobLineageV2, verifyGoalContinuationSuccessorJobLineageV1 } from "./engineeringExecutionJobService.js";
 import { createGoalContinuationSuccessorForCurrentSession, type GoalContinuationSuccessorDispatchResultV1 } from "./goalContinuationSuccessorDispatchService.js";
+import { createGoalContinuationOrphanSuccessorForCurrentSession, type GoalContinuationOrphanSuccessorDispatchResultV2 } from "./goalContinuationOrphanSuccessorDispatchService.js";
 import { buildExecutionRunRecoveryReadback, type ExecutionRunRecoverySnapshot } from "./executionRunRecoveryService.js";
 import { MAX_REQUESTED_PATHS, projectTrustedExecutionIntent } from "./trustedExecutionIntentProjection.js";
 import { resolveFreshSessionWorkContextDiscovery, type FreshSessionRepositoryResolution, type FreshSessionWorkspaceResolution } from "./freshSessionWorkContextDiscoveryService.js";
@@ -118,6 +119,8 @@ import { readDeploymentCustody, type DeploymentCustodyStore } from "./deployment
 import type { NativeIdentityStateReader } from "./nativeIdentityStateService.js";
 import type { FirstUserEligibilityReader } from "./firstUserEligibilityService.js";
 import { parseRuntimeBuildIdentityArtifact } from "./runtimeBuildIdentity.js";
+import { applyOrphanExecutionDispositionV1 } from "./orphanExecutionDispositionService.js";
+import type { OrphanDispositionSupervisorVerifier } from "./orphanDispositionSupervisorVerifier.js";
 
 const uuid = z.string().uuid();
 const SUCCESSOR_DISPATCH_PUBLIC_REASONS = new Set([
@@ -146,9 +149,28 @@ const SUCCESSOR_DISPATCH_PUBLIC_REASONS = new Set([
   "SUCCESSOR_SCOPE_PATHS_NOT_CANONICAL",
   "SUCCESSOR_WRITER_DEPENDENCY_NOT_EXECUTABLE",
   "SUCCESSOR_DISPATCH_NOT_PROVEN",
+  "ORPHAN_SUCCESSOR_SESSION_NOT_CURRENT",
+  "ORPHAN_SUCCESSOR_ROOT_INTENT_NOT_READY",
+  "ORPHAN_SUCCESSOR_ROOT_REVISION_UNAVAILABLE",
+  "ORPHAN_SUCCESSOR_ROOT_REVISION_INVALID",
+  "ORPHAN_SUCCESSOR_ROOT_ALREADY_BRANCHED",
+  "ORPHAN_SUCCESSOR_ACTOR_NOT_ACTIVE",
+  "ORPHAN_SUCCESSOR_CURRENT_BINDING_INVALID",
+  "ORPHAN_SUCCESSOR_ACTIVE_AUTHORITY_UNAVAILABLE",
+  "ORPHAN_SUCCESSOR_GOAL_VERSION_DIGEST_INVALID",
+  "ORPHAN_SUCCESSOR_GOAL_VERSION_AUTHORIZATION_DISABLED",
+  "ORPHAN_SUCCESSOR_OPEN_JOB_COVERAGE_INVALID",
+  "ORPHAN_SUCCESSOR_COMPETING_REPO_JOB",
+  "ORPHAN_SUCCESSOR_PREDECESSOR_LINEAGE_INVALID",
+  "ORPHAN_SUCCESSOR_PREDECESSOR_ROOT_OR_BINDING_MISMATCH",
+  "ORPHAN_SUCCESSOR_SCOPE_NOT_ACTIVE",
+  "ORPHAN_SUCCESSOR_SCOPE_AUTHORIZATION_MISMATCH",
+  "ORPHAN_SUCCESSOR_DISPOSITION_UNVERIFIED",
+  "ORPHAN_SUCCESSOR_SUPERVISOR_TRUST_ROOT_UNAVAILABLE",
+  "ORPHAN_SUCCESSOR_DISPATCH_NOT_PROVEN",
 ]);
 
-function projectSuccessorDispatchDiagnostic(result: GoalContinuationSuccessorDispatchResultV1) {
+function projectSuccessorDispatchDiagnostic(result: GoalContinuationSuccessorDispatchResultV1 | GoalContinuationOrphanSuccessorDispatchResultV2) {
   const reason = result.reason === null
     ? null
     : SUCCESSOR_DISPATCH_PUBLIC_REASONS.has(result.reason) ? result.reason : "SUCCESSOR_DISPATCH_UNAVAILABLE";
@@ -526,6 +548,7 @@ const engineeringWorkStatusQuerySchema = z.object({
 const pmBootstrapQuerySchema = z.object({ intentId: engineeringIntentIdSchema, workspaceId: uuid }).strict();
 const genesisAdmissionSchema = z.object({ operationId: uuid, organizationId: uuid, workspaceId: uuid, repositoryId: uuid, sessionId: uuid, deviceId: uuid, membershipId: uuid, goalId: uuid.optional(), goalVersionId: uuid.optional(), goalVersion: z.number().int().positive().optional(), goalContractDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(), goalContractPayload: z.unknown().optional(), goalContractSchemaVersion: z.number().int().positive().optional(), goalRef: z.string().trim().min(1).max(256).optional(), goalRepoBindingId: uuid.optional(), expectedAuthorityRevision: z.number().int().positive(), canonicalRemoteIdentity: z.string().trim().min(1).max(2048), branch: z.string().trim().min(1).max(255), inheritedHead: z.string().trim().min(1).max(256), inheritedStatusDigest: z.string().regex(/^[a-f0-9]{64}$/), providerGoalId: z.string().trim().min(1).max(256).optional(), providerThreadId: z.string().trim().min(1).max(512).optional(), providerThreadBindingId: uuid.optional(), providerAttestationId: uuid.optional(), providerEvidenceDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(), deviceRepositoryLocationId: uuid, deviceRepositoryLocationRevision: z.number().int().positive(), deviceRepositoryPathDigest: z.string().regex(/^[a-f0-9]{64}$/), deviceRepositoryObservedAt: z.string().datetime({ offset: true }), proofRequestId: uuid, proofNonce: z.string().regex(/^[A-Za-z0-9_-]{8,256}$/), proofIssuedAt: z.string().datetime({ offset: true }), linkReadyIntent: z.literal(true).optional(), deviceProofDigest: z.string().regex(/^[a-f0-9]{64}$/), deviceKeySignature: z.string().regex(/^[A-Za-z0-9_-]{80,128}$/).optional(), requestDigest: z.string().regex(/^[a-f0-9]{64}$/).optional() }).strict();
 const engineeringExecutionJobClaimSchema = z.object({ workspaceId: uuid, sessionId: uuid, deviceId: uuid, includeUnstartedRecovery: z.literal(true).optional() }).strict();
+const orphanDispositionApplySchema = z.object({ workspaceId: uuid, evidence: z.unknown() }).strict();
 const unstartedWriterRecoveryAuthorizationSchema = z.object({
   workspaceId: uuid, sessionId: uuid, deviceId: uuid, repositoryBindingId: uuid,
   executionRunId: uuid, predecessorLeaseId: uuid, scopeApprovalId: uuid,
@@ -829,6 +852,8 @@ export interface CloudAppDependencies {
   onMembershipResolutionRejected?: (diagnostic: MembershipResolutionDiagnostic) => void;
   readiness?: () => Promise<void>;
   writerLeaseCustody?: WriterLeaseCustodyStore;
+  /** Separate Supervisor trust root. Missing configuration keeps orphan disposition fail-closed with 503. */
+  orphanDispositionSupervisorVerifier?: OrphanDispositionSupervisorVerifier;
   /** Selects the exact candidate in the second-stage recovery contract. Absent by default. */
   secondStageWriterRecoveryTargetDigest?: string;
   /** Exact Access application audience allowed to reach PM through the original MCP edge. */
@@ -2607,6 +2632,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
           goalBindingPrisma: dependencies.goalBindingPrisma,
           controlPlaneStore: dependencies.controlPlaneStore,
           writerLeaseCustody: dependencies.writerLeaseCustody,
+          orphanDispositionSupervisorVerifier: dependencies.orphanDispositionSupervisorVerifier ?? null,
           deviceStore: dependencies.deviceStore,
           authoritySnapshotStore: dependencies.authoritySnapshotStore,
         },
@@ -3212,6 +3238,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
           goalBindingPrisma: dependencies.goalBindingPrisma,
           controlPlaneStore: dependencies.controlPlaneStore,
           writerLeaseCustody: dependencies.writerLeaseCustody,
+          orphanDispositionSupervisorVerifier: dependencies.orphanDispositionSupervisorVerifier ?? null,
           deviceStore: dependencies.deviceStore,
           authoritySnapshotStore: dependencies.authoritySnapshotStore,
         },
@@ -3472,6 +3499,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       const result = await admitExecutionAndIssueWriterLease({
         prisma: dependencies.goalBindingPrisma,
         writerLeaseCustody: dependencies.writerLeaseCustody,
+        orphanDispositionSupervisorVerifier: dependencies.orphanDispositionSupervisorVerifier ?? null,
         organizationId: identity.organizationId,
         actorUserId: membership.userId,
         request: signedRequest,
@@ -3516,8 +3544,9 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         sessionId: body.sessionId,
         deviceId: body.deviceId,
         writerLeaseCustody: dependencies.writerLeaseCustody,
+        orphanDispositionSupervisorVerifier: dependencies.orphanDispositionSupervisorVerifier ?? null,
       });
-      let successorDispatch: GoalContinuationSuccessorDispatchResultV1 | null = null;
+      let successorDispatch: GoalContinuationSuccessorDispatchResultV1 | GoalContinuationOrphanSuccessorDispatchResultV2 | null = null;
       if (!job && body.includeUnstartedRecovery && membership.userId && ["workspace_owner", "workspace_admin"].includes(membership.role) && dependencies.writerLeaseCustody) {
         job = await readUnstartedWriterRecoveryCandidate(
           dependencies.engineeringIntentPrisma, dependencies.writerLeaseCustody,
@@ -3536,6 +3565,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
           sessionId: body.sessionId,
           deviceId: body.deviceId,
           candidateIntegrityApprovedRuntime: dependencies.candidateIntegrityApprovedRuntime ?? null,
+          supervisorVerifier: dependencies.orphanDispositionSupervisorVerifier ?? null,
         });
         if (successorDispatch.state === "CREATED" || successorDispatch.state === "REUSED") {
           job = await claimPendingEngineeringExecutionJob({
@@ -3545,7 +3575,37 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
             sessionId: body.sessionId,
             deviceId: body.deviceId,
             writerLeaseCustody: dependencies.writerLeaseCustody,
+            orphanDispositionSupervisorVerifier: dependencies.orphanDispositionSupervisorVerifier ?? null,
           });
+        } else if (successorDispatch.state === "NO_PREDECESSOR"
+          || successorDispatch.state === "BLOCKED" && successorDispatch.reason === "SUCCESSOR_AUTHORIZATION_NOT_ACTIVE") {
+          const v1DispatchResult = successorDispatch;
+          const orphanDispatchResult = await createGoalContinuationOrphanSuccessorForCurrentSession({
+            prisma: dependencies.goalBindingPrisma,
+            writerLeaseCustody: dependencies.writerLeaseCustody,
+            supervisorVerifier: dependencies.orphanDispositionSupervisorVerifier ?? null,
+            organizationId: identity.organizationId,
+            workspaceId: body.workspaceId,
+            actorUserId: membership.userId,
+            actorMembershipId: membership.membershipId,
+            sessionId: body.sessionId,
+            deviceId: body.deviceId,
+            candidateIntegrityApprovedRuntime: dependencies.candidateIntegrityApprovedRuntime ?? null,
+          });
+          successorDispatch = orphanDispatchResult.state === "NO_ORPHAN_PREDECESSOR"
+            ? v1DispatchResult
+            : orphanDispatchResult;
+          if (orphanDispatchResult.state === "CREATED" || orphanDispatchResult.state === "REUSED") {
+            job = await claimPendingEngineeringExecutionJob({
+              prisma: dependencies.engineeringIntentPrisma,
+              organizationId: identity.organizationId,
+              workspaceId: body.workspaceId,
+              sessionId: body.sessionId,
+              deviceId: body.deviceId,
+              writerLeaseCustody: dependencies.writerLeaseCustody,
+              orphanDispositionSupervisorVerifier: dependencies.orphanDispositionSupervisorVerifier ?? null,
+            });
+          }
         }
       }
       return reply.send({ job: job ? {
@@ -3645,7 +3705,8 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       let verifiedSuccessorRootIntentId: string | null = null;
       const isSuccessorIntent = intentRevision.payload && typeof intentRevision.payload === "object"
         && !Array.isArray(intentRevision.payload)
-        && Object.prototype.hasOwnProperty.call(intentRevision.payload, "successorV1");
+        && (Object.prototype.hasOwnProperty.call(intentRevision.payload, "successorV1")
+          || Object.prototype.hasOwnProperty.call(intentRevision.payload, "orphanSuccessorV2"));
       if (isSuccessorIntent || session.projectRef !== job.intentId) {
         if (!session.projectRef || typeof prisma.$transaction !== "function") {
           throw new CloudDomainError("RECOVERY_SESSION_BINDING_MISMATCH", "successor lineage cannot be verified for this Session", 409);
@@ -3682,17 +3743,18 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
             || !currentRevision || currentRevision.id !== intentRevision.id || currentRevision.intentId !== intentRevision.intentId
             || currentRevision.revisionNumber !== intentRevision.revisionNumber
             || currentRevision.payloadDigest !== intentRevision.payloadDigest) return null;
-          return verifyGoalContinuationSuccessorJobLineageV1({
-            tx,
-            organizationId: identity.organizationId,
-            workspaceId: query.workspaceId,
-            session: currentSession,
-            binding: currentBinding,
-            job: currentJob,
-            revision: currentRevision,
-            writerLeaseCustody: createWriterLeaseLedgerReaderInTransaction(tx),
-            now: new Date(),
-          });
+          const currentPayload = parseEngineeringIntentByVersion(currentRevision.payload);
+          return currentPayload.version === 3 && currentPayload.orphanSuccessorV2
+            ? verifyGoalContinuationOrphanSuccessorJobLineageV2({ tx, organizationId: identity.organizationId,
+              workspaceId: query.workspaceId, session: currentSession, binding: currentBinding, job: currentJob,
+              revision: currentRevision, writerLeaseCustody: createWriterLeaseLedgerReaderInTransaction(tx),
+              supervisorVerifier: dependencies.orphanDispositionSupervisorVerifier ?? null, now: new Date() })
+            : verifyGoalContinuationSuccessorJobLineageV1({
+              tx, organizationId: identity.organizationId, workspaceId: query.workspaceId, session: currentSession,
+              binding: currentBinding, job: currentJob, revision: currentRevision,
+              writerLeaseCustody: createWriterLeaseLedgerReaderInTransaction(tx),
+              supervisorVerifier: dependencies.orphanDispositionSupervisorVerifier ?? null, now: new Date(),
+            });
         }, { isolationLevel: "Serializable" });
         if (verifiedSuccessorRootIntentId !== session.projectRef) {
           throw new CloudDomainError("RECOVERY_SESSION_BINDING_MISMATCH", "the Job is not a Cloud-verified successor of this Session", 409);
@@ -4098,6 +4160,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         prisma: dependencies.goalBindingPrisma,
         ...(dependencies.engineeringIntentPrisma ? { engineeringIntentPrisma: dependencies.engineeringIntentPrisma } : {}),
         writerLeaseCustody: dependencies.writerLeaseCustody,
+        orphanDispositionSupervisorVerifier: dependencies.orphanDispositionSupervisorVerifier ?? null,
         organizationId: identity.organizationId,
         actorUserId: membership.userId,
         ...(membership.membershipId ? { actorMembershipId: membership.membershipId } : {}),
@@ -4168,7 +4231,8 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       const membership = await dependencies.resolveMembership(identity, body.workspaceId);
       if (!membership.membershipActive || !membership.userId || !["workspace_owner", "workspace_admin"].includes(membership.role)) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
       const { predecessorBindingId, ...bindingInput } = body;
-      const binding = await bindGoalRepository(dependencies.goalBindingPrisma, membership.userId, bindingInput, predecessorBindingId);
+      const binding = await bindGoalRepository(dependencies.goalBindingPrisma, membership.userId, bindingInput, predecessorBindingId,
+        dependencies.orphanDispositionSupervisorVerifier ?? null);
       return reply.code(201).send(binding);
     } catch (error) {
       const domain = asCloudError(error, "GOAL_REPO_BINDING_REJECTED", 400);
@@ -4582,6 +4646,35 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.code(201).send(result);
     } catch (error) {
       const domain = asCloudError(error, "GOAL_SUCCESSOR_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  // Records already-verified orphan evidence on its original RUNNING Job.
+  // This route does not fence/release a Writer Lease or issue execution authority.
+  app.post("/v1/writer-leases/orphan-disposition", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "orphan disposition persistence is not configured", 503);
+      const body = orphanDispositionApplySchema.parse(request.body);
+      const identity = await validateHumanBearer(request, dependencies);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (!membership.membershipActive || !membership.userId || !membership.membershipId
+        || !["workspace_owner", "workspace_admin"].includes(membership.role)) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      }
+      const result = await applyOrphanExecutionDispositionV1({
+        prisma: dependencies.goalBindingPrisma,
+        organizationId: identity.organizationId,
+        workspaceId: body.workspaceId,
+        actorUserId: membership.userId,
+        actorMembershipId: membership.membershipId,
+        evidence: body.evidence,
+        supervisorVerifier: dependencies.orphanDispositionSupervisorVerifier ?? null,
+      });
+      return reply.send(result);
+    } catch (error) {
+      const domain = asCloudError(error, "ORPHAN_DISPOSITION_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });

@@ -660,18 +660,18 @@ describe("Writer lease orphan recovery authority", () => {
     await expect(recordWriterLease(unlocked, { organizationId, workspaceId, lease })).rejects.toMatchObject({ code: "WRITER_LEASE_SERIALIZATION_REQUIRED" });
   });
 
-  it("supports issue recording in an already locked transaction without acquiring a nested lock", async () => {
+  it("rejects the legacy bare issuance helper in favor of signed Admission", async () => {
     const normalStore = new InMemoryWriterLeaseCustodyStore();
-    await recordWriterLease(normalStore, { organizationId, workspaceId, lease, occurredAt: lease.issuedAt });
-    await expect(normalStore.listEvents({ organizationId, workspaceId, repositoryBindingId })).resolves.toHaveLength(1);
+    await expect(recordWriterLease(normalStore, { organizationId, workspaceId, lease, occurredAt: lease.issuedAt })).rejects.toMatchObject({ code: "WRITER_LEASE_ADMISSION_REQUIRED" });
+    await expect(normalStore.listEvents({ organizationId, workspaceId, repositoryBindingId })).resolves.toHaveLength(0);
 
     const transactionStore = new InMemoryWriterLeaseCustodyStore();
     const ledgerWithinTransaction = {
       listEvents: transactionStore.listEvents.bind(transactionStore),
       appendEvent: transactionStore.appendEvent.bind(transactionStore),
     };
-    await recordWriterLeaseWithinLockedTransaction(ledgerWithinTransaction, { organizationId, workspaceId, lease, occurredAt: lease.issuedAt });
-    await expect(transactionStore.listEvents({ organizationId, workspaceId, repositoryBindingId })).resolves.toHaveLength(1);
+    await expect(recordWriterLeaseWithinLockedTransaction(ledgerWithinTransaction, { organizationId, workspaceId, lease, occurredAt: lease.issuedAt })).rejects.toMatchObject({ code: "WRITER_LEASE_ADMISSION_REQUIRED" });
+    await expect(transactionStore.listEvents({ organizationId, workspaceId, repositoryBindingId })).resolves.toHaveLength(0);
   });
 
   it("requires fence counters to advance beyond the fenced lease", async () => {

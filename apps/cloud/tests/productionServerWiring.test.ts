@@ -1,4 +1,11 @@
 import { describe, expect, it } from "vitest";
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
+import {
+  canonicalOrphanDispositionSupervisorBytesV1,
+  orphanDispositionRepositoryBaselineDigestV1,
+  orphanDispositionSupervisorDigestV1,
+  type OrphanDispositionSupervisorObservationV1,
+} from "@planloop/shared-contracts";
 import {
   CloudflareManagedTransportBootstrapProvider,
   PrismaCloudflareManagedTransportBindingStore,
@@ -10,6 +17,7 @@ import {
 } from "../src/managedTransportBootstrapService.js";
 import {
   createManagedTransportProductionWiring,
+  resolveOrphanDispositionSupervisorVerifier,
 } from "../src/server.js";
 import { loadRuntimeConfig } from "../src/runtimeConfig.js";
 
@@ -31,6 +39,46 @@ function fakePrisma() {
 }
 
 describe("production managed transport entrypoint wiring", () => {
+  it("wires only an explicitly configured independent Supervisor public trust root and stays absent by default", async () => {
+    const absent = loadRuntimeConfig({ NODE_ENV: "test" });
+    expect(absent.orphanDispositionSupervisorTrustedKeys).toBeNull();
+    expect(resolveOrphanDispositionSupervisorVerifier(absent, undefined)).toBeUndefined();
+
+    const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+    const publicKeyPem = publicKey.export({ type: "spki", format: "pem" }).toString();
+    const configured = loadRuntimeConfig({
+      NODE_ENV: "test",
+      PLANLOOP_ORPHAN_DISPOSITION_SUPERVISOR_TRUST_ROOTS_JSON: JSON.stringify({
+        "supervisor-key-1": { supervisorId: "supervisor-1", publicKeyPem },
+      }),
+    });
+    const verifier = resolveOrphanDispositionSupervisorVerifier(configured, undefined);
+    expect(verifier).toBeDefined();
+    const baseline = {
+      observedAt: "2026-12-05T02:00:00.000Z", repositoryBindingId: "binding-1", repositoryId: "repo-1",
+      canonicalRemoteDigest: "f".repeat(64), branch: "main", head: "c".repeat(40), statusDigest: "a".repeat(64),
+    };
+    const unsigned: OrphanDispositionSupervisorObservationV1 = {
+      contractVersion: 1, attestationDigest: "0".repeat(64), attestationKeyId: "supervisor-key-1", attestationSignature: "A".repeat(86),
+      observedAt: "2026-12-05T02:00:00.000Z", supervisorId: "supervisor-1", deviceId: "device-1", sessionId: "session-1", hostBootId: "boot-1",
+      jobId: "job-1", executionRunId: "run-1", writerLeaseId: "lease-1", repositoryBindingId: "binding-1",
+      repositoryBaselineDigest: orphanDispositionRepositoryBaselineDigestV1(baseline), processState: "ABSENT", pid: 1234, processGroupId: 1234,
+      processGroupIdentityDigest: "b".repeat(64), observedProcessStartIdentityDigest: null, processGroupState: "EMPTY",
+      workspace: { pathDigest: "d".repeat(64), device: "100", inode: "200", writeCapability: "REVOKED", writeRevocationDigest: "e".repeat(64),
+        enumerationComplete: true, activeWriterProcessCount: 0, snapshotDigest: "c".repeat(64), durablePreservationDigest: "f".repeat(64) },
+    };
+    const digested = { ...unsigned, attestationDigest: orphanDispositionSupervisorDigestV1(unsigned) };
+    const signed = { ...digested, attestationSignature: sign(null, Buffer.from(canonicalOrphanDispositionSupervisorBytesV1(digested)), privateKey).toString("base64url") };
+    await expect(verifier!.verify(signed)).resolves.toMatchObject({
+      publicKeyFingerprint: createHash("sha256").update(publicKey.export({ type: "spki", format: "der" })).digest("hex"),
+    });
+    await expect(verifier!.verify({ ...signed, workspace: { ...signed.workspace, activeWriterProcessCount: 1 } })).resolves.toBeNull();
+
+    const controlledVerifier = { verify: async () => null };
+    expect(resolveOrphanDispositionSupervisorVerifier(configured, controlledVerifier)).toBe(controlledVerifier);
+    expect(resolveOrphanDispositionSupervisorVerifier(configured, null)).toBeUndefined();
+  });
+
   it("constructs the native provider and existing durable stores from deployment configuration", async () => {
     const config = loadRuntimeConfig(deploymentEnv);
     expect(config.managedTransportBootstrap?.cloudflare).toEqual({

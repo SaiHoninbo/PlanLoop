@@ -12,9 +12,15 @@ vi.mock("../src/candidateVerifierAuthorityService.js", () => ({ readGoalContinua
 vi.mock("../src/engineeringIntentService.js", () => ({ createGoalContinuationSuccessorIntentJobInTransaction: vi.fn() }));
 vi.mock("../src/claimEvidenceService.js", () => ({ readGoalClaimGraphInTransaction: vi.fn() }));
 vi.mock("../src/goalContinuationDagReevaluationV1.js", () => ({ compileGoalContinuationSuccessorCandidateV1: vi.fn() }));
+const lockTrace = vi.hoisted(() => [] as string[]);
+
 vi.mock("../src/writerLeaseRecoveryService.js", () => ({
   WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS: "WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS",
   createWriterLeaseLedgerReaderInTransaction: () => ({ listEvents: async () => [] }),
+  withWriterLeaseScopeLockInTransaction: vi.fn(async (_tx: unknown, _scope: unknown, work: (store: unknown) => Promise<unknown>) => {
+    lockTrace.push("workspace-custody-lock");
+    return work({ listEvents: async () => [] });
+  }),
   readWriterLeaseCustody: vi.fn(),
 }));
 
@@ -48,7 +54,10 @@ function fixture() {
   const authority = { goalId, goalVersionId: "goal-version", repositoryBindingId: bindingId, jobId: terminalJob.id,
     executionRunId: terminalJob.executionRunId, writerLeaseId: "lease-1", writerEpoch: 3, writerFencingToken: 7, goalContractPayload: {} };
   const tx = {
-    $queryRaw: vi.fn(async (strings: TemplateStringsArray) => strings.join("").includes("COUNT(*)") ? [{ successorCount: 0n }] : []),
+    $queryRaw: vi.fn(async (strings: TemplateStringsArray) => {
+      if (strings.join("").includes('FROM "ControlSession"')) lockTrace.push("session-row-lock");
+      return strings.join("").includes("COUNT(*)") ? [{ successorCount: 0n }] : [];
+    }),
     controlSession: { findUnique: async () => session },
     engineeringIntent: { findUnique: async () => ({ id: root.intentId, organizationId, workspaceId, goalId, currentState: "INTENT_READY", currentRevision: 1 }) },
     engineeringIntentRevision: { findUnique: async () => revision },
@@ -67,6 +76,7 @@ function fixture() {
 describe("successor dispatch wakeup (Cloud fixture)", () => {
   it("propagates an ambiguous lease history instead of hiding it as a transient dispatch result", async () => {
     vi.clearAllMocks();
+    lockTrace.length = 0;
     const f = fixture();
     vi.mocked(readGoalContinuationTerminalAuthorityInTransaction).mockRejectedValueOnce(
       new CloudDomainError("WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS", "ambiguous append order", 409),
@@ -79,6 +89,7 @@ describe("successor dispatch wakeup (Cloud fixture)", () => {
 
   it("materializes only the authorized WRITER plus READONLY dependency closure", async () => {
     vi.clearAllMocks();
+    lockTrace.length = 0;
     const f = fixture();
     const candidate = {
       state: "READY",
@@ -114,10 +125,13 @@ describe("successor dispatch wakeup (Cloud fixture)", () => {
       now: f.input.now,
     }));
     expect(candidate.lineage.dispatchPlan.map((lane: any) => lane.mode)).toEqual(["READONLY", "WRITER"]);
+    expect(lockTrace.indexOf("workspace-custody-lock")).toBeGreaterThanOrEqual(0);
+    expect(lockTrace.indexOf("workspace-custody-lock")).toBeLessThan(lockTrace.indexOf("session-row-lock"));
   });
 
   it("keeps a READY candidate read-only until the Runner enforces its exact plan", async () => {
     vi.clearAllMocks();
+    lockTrace.length = 0;
     const f = fixture();
     vi.mocked(readGoalContinuationTerminalAuthorityInTransaction).mockResolvedValue(f.authority as any);
     vi.mocked(readGoalClaimGraphInTransaction).mockResolvedValue({} as any);
@@ -133,6 +147,7 @@ describe("successor dispatch wakeup (Cloud fixture)", () => {
 
   it("does not call a different Run's released lease the predecessor release", async () => {
     vi.clearAllMocks();
+    lockTrace.length = 0;
     const f = fixture();
     vi.mocked(readGoalContinuationTerminalAuthorityInTransaction).mockResolvedValue(f.authority as any);
     vi.mocked(readGoalClaimGraphInTransaction).mockResolvedValue({} as any);

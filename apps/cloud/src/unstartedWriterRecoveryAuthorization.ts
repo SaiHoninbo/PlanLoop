@@ -237,7 +237,7 @@ export async function readUnstartedWriterRecoveryTarget(
   if (!session?.projectRef || !session.currentGoalRepoBindingId || session.status !== "ACTIVE"
     || session.organizationId !== owner.organizationId || session.workspaceId !== owner.workspaceId || session.deviceId !== owner.deviceId) return null;
   const job = await db.engineeringExecutionJob.findUnique({ where: { intentId: session.projectRef } });
-  if (!job || job.status !== "RUNNING" || !job.claimedAt || job.terminalAt || job.terminalResult !== null
+  if (!job || job.status !== "RUNNING" || job.orphanDisposition != null || !job.claimedAt || job.terminalAt || job.terminalResult !== null
     || !job.writerLeaseId || !job.executionRunId || !job.repositoryObservationId
     || job.organizationId !== owner.organizationId || job.workspaceId !== owner.workspaceId || job.targetDeviceId !== owner.deviceId
     || job.repositoryBindingId !== session.currentGoalRepoBindingId || job.repositoryId !== session.repositoryId) return null;

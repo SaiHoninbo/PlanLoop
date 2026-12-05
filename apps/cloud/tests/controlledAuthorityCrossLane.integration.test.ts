@@ -61,12 +61,18 @@ function assertAuthorityFields(body: Record<string, unknown>, expected: {
     repositoryId: expected.repositoryId,
     activeGoalRef: expected.activeGoalRef,
     authorityRevision: expected.authorityRevision,
-    canonicalAlias: expected.canonicalAlias,
-    canonicalRepoPathHash: expected.canonicalRepoPathHash,
-    locationRevision: expected.locationRevision,
-    registryRevision: expected.registryRevision,
   });
-  if (capability) expect(body.scope).toEqual(["readonly_filesystem"]);
+  // SessionAuthoritySnapshotV1 intentionally carries session/repository IDs;
+  // repository path and alias provenance come from capability introspection.
+  if (capability) {
+    expect(body).toMatchObject({
+      canonicalAlias: expected.canonicalAlias,
+      canonicalRepoPathHash: expected.canonicalRepoPathHash,
+      locationRevision: expected.locationRevision,
+      registryRevision: expected.registryRevision,
+    });
+    expect(body.scope).toEqual(["readonly_filesystem"]);
+  }
   expect(Date.parse(String(body.expiresAt))).toBeGreaterThan(Date.now());
 }
 

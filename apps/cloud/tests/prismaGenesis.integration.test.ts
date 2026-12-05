@@ -324,6 +324,13 @@ describe.skipIf(!databaseUrl)("Prisma Genesis admission durability", () => {
     // Recreate the valid pre-0036 schema surface in this disposable DB. The
     // Genesis row records the then-current revision 4, while older attestation
     // and closeout rows still point at revision 1 through their legacy ID FKs.
+    // Migration 0037 is newer than the pre-0036 snapshot used by this fixture.
+    // Roll back only its additive trigger, constraint, column, and migration row.
+    await prisma!.$executeRawUnsafe('DROP TRIGGER "EngineeringExecutionJob_orphan_disposition_immutable_trg" ON "EngineeringExecutionJob"');
+    await prisma!.$executeRawUnsafe('DROP FUNCTION "planloop_enforce_engineering_execution_job_orphan_disposition_immutable"()');
+    await prisma!.$executeRawUnsafe('ALTER TABLE "EngineeringExecutionJob" DROP CONSTRAINT "EngineeringExecutionJob_orphanDisposition_identity_check"');
+    await prisma!.$executeRawUnsafe('ALTER TABLE "EngineeringExecutionJob" DROP COLUMN "orphanDisposition"');
+    await prisma!.$executeRaw`DELETE FROM "_prisma_migrations" WHERE "migration_name" = '0037_orphan_run_disposition_evidence'`;
     await prisma!.$executeRawUnsafe('ALTER TABLE "GenesisBootstrap" DROP CONSTRAINT "GenesisBootstrap_location_revision_fkey"');
     await prisma!.$executeRawUnsafe('ALTER TABLE "ProviderGoalBindingAttestation" DROP CONSTRAINT "ProviderGoalBindingAttestation_location_revision_fkey"');
     await prisma!.$executeRawUnsafe('ALTER TABLE "GoalLifecycleCloseout" DROP CONSTRAINT "GoalLifecycleCloseout_device_location_revision_fk"');

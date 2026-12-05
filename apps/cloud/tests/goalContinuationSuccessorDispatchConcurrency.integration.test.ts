@@ -3,6 +3,7 @@ import { afterAll, describe, expect, it, vi } from "vitest";
 import { PrismaClient } from "@prisma/client";
 import {
   canonicalGoalVersionBytes,
+  computeWriterLeaseDigest,
   createGoalContinuationSuccessorLineageV1,
   engineeringIntentDigest,
   engineeringIntentToGoalContractPayloadV2,
@@ -13,17 +14,25 @@ import { createGoalContinuationSuccessorForCurrentSession } from "../src/goalCon
 import { readGoalContinuationTerminalAuthorityInTransaction } from "../src/candidateVerifierAuthorityService.js";
 import { readGoalClaimGraphInTransaction } from "../src/claimEvidenceService.js";
 import { compileGoalContinuationSuccessorCandidateV1 } from "../src/goalContinuationDagReevaluationV1.js";
-import { createWriterLeaseLedgerReaderInTransaction, readWriterLeaseCustody } from "../src/writerLeaseRecoveryService.js";
+import {
+  createWriterLeaseLedgerReaderInTransaction,
+  InMemoryWriterLeaseCustodyStore,
+  issueWriterLeaseWithinLockedTransaction,
+  PrismaWriterLeaseCustodyStore,
+  readWriterLeaseCustody,
+  recordWriterLeaseTerminal,
+  releaseWriterLease,
+} from "../src/writerLeaseRecoveryService.js";
 import { canonicalizeExecutionPlanPayload, executionPlanDigest, executionScopeDigest } from "../src/executionScopeApprovalService.js";
 import { createPrismaFixture } from "./helpers/prismaFixtures.js";
 
 vi.mock("../src/candidateVerifierAuthorityService.js", () => ({ readGoalContinuationTerminalAuthorityInTransaction: vi.fn() }));
 vi.mock("../src/claimEvidenceService.js", () => ({ readGoalClaimGraphInTransaction: vi.fn() }));
 vi.mock("../src/goalContinuationDagReevaluationV1.js", () => ({ compileGoalContinuationSuccessorCandidateV1: vi.fn() }));
-vi.mock("../src/writerLeaseRecoveryService.js", () => ({
-  createWriterLeaseLedgerReaderInTransaction: vi.fn(),
-  readWriterLeaseCustody: vi.fn(),
-}));
+vi.mock("../src/writerLeaseRecoveryService.js", async importOriginal => {
+  const original = await importOriginal<typeof import("../src/writerLeaseRecoveryService.js")>();
+  return { ...original, createWriterLeaseLedgerReaderInTransaction: vi.fn(), readWriterLeaseCustody: vi.fn() };
+});
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
 const clients: PrismaClient[] = [];
@@ -55,7 +64,7 @@ describe.skipIf(!databaseUrl)("PostgreSQL concurrent successor dispatch", () => 
     const rootRevisionId = `root-revision-${randomUUID()}`;
     const predecessorJobId = randomUUID();
     const predecessorRunId = randomUUID();
-    const writerLeaseId = `lease-${randomUUID()}`;
+    let writerLeaseId = "";
     const scopeApprovalId = randomUUID();
     const planVersionId = randomUUID();
     const authorization = {
@@ -148,7 +157,7 @@ describe.skipIf(!databaseUrl)("PostgreSQL concurrent successor dispatch", () => 
       organizationId: identity.organizationId,
       workspaceId: identity.workspaceId,
       goalId,
-      version: 1,
+      version: 2,
       status: "ACTIVE",
       contractPayload: goalContractPayload as any,
       contractDigest: goalVersionDigest,
@@ -173,7 +182,7 @@ describe.skipIf(!databaseUrl)("PostgreSQL concurrent successor dispatch", () => 
       sessionId,
       goalId,
       goalVersionId,
-      goalVersion: 1,
+      goalVersion: 2,
       legacyActiveGoalRef: rootIntentId,
       repositoryId,
       canonicalRemoteIdentity: `https://example.test/${repositoryId}`,
@@ -253,6 +262,18 @@ describe.skipIf(!databaseUrl)("PostgreSQL concurrent successor dispatch", () => 
     const candidateContentDigest = "d".repeat(64);
     const changedPathsDigest = "e".repeat(64);
     const finalHead = "f".repeat(40);
+    const predecessorRequestId = `admission-${predecessorJobId}`;
+    const predecessorRequestDigest = "2".repeat(64);
+    const seed = new InMemoryWriterLeaseCustodyStore();
+    const predecessorCustodyScope = { organizationId: identity.organizationId, workspaceId: identity.workspaceId,
+      repositoryBindingId, actorUserId: identity.userId };
+    const predecessorAdmission = await seed.withScopeLock(predecessorCustodyScope, locked => issueWriterLeaseWithinLockedTransaction(locked, {
+      ...predecessorCustodyScope, actorUserId: identity.userId, deviceId, executionRunId: predecessorRunId,
+      expectedHead: finalHead, allowedRelativePaths, scopeApprovalId, scopeDigest, requestId: predecessorRequestId,
+      requestDigest: predecessorRequestDigest, sessionId, now: predecessorStartedAt.getTime(), leaseTtlMs: 60 * 60_000,
+    }));
+    const predecessorLease = predecessorAdmission.lease;
+    writerLeaseId = predecessorLease.leaseId;
     await firstClient.engineeringExecutionJob.create({ data: {
       id: predecessorJobId,
       organizationId: identity.organizationId,
@@ -264,9 +285,9 @@ describe.skipIf(!databaseUrl)("PostgreSQL concurrent successor dispatch", () => 
       repositoryBindingId,
       repositoryId,
       targetDeviceId: deviceId,
-      repositoryObservationId: `observation-${predecessorJobId}`,
-      repositoryObservationDigest: "2".repeat(64),
-      repositoryObservationHead: "a".repeat(40),
+      repositoryObservationId: predecessorRequestId,
+      repositoryObservationDigest: predecessorRequestDigest,
+      repositoryObservationHead: finalHead,
       repositoryObservationBranch: "main",
       executionRunId: predecessorRunId,
       writerLeaseId,
@@ -294,6 +315,24 @@ describe.skipIf(!databaseUrl)("PostgreSQL concurrent successor dispatch", () => 
         terminalAt: predecessorTerminalAt.toISOString(),
       } as any,
     } });
+    const predecessorLeaseLock = { organizationId: identity.organizationId, workspaceId: identity.workspaceId,
+      repositoryBindingId, leaseId: predecessorLease.leaseId, expectedEpoch: predecessorLease.epoch,
+      expectedFencingToken: predecessorLease.fencingToken, expectedLeaseDigest: computeWriterLeaseDigest(predecessorLease) };
+    const terminal = { executionStatus: "completed" as const, canonicalHead: finalHead, terminalProofDigest,
+      changedPathsDigest, candidateContentDigest, testSummary: "predecessor fixture completed", buildSummary: "predecessor fixture completed" };
+    await recordWriterLeaseTerminal(seed, { ...predecessorLeaseLock, ...terminal, now: predecessorTerminalAt.getTime() });
+    const integrationProofRequest = { ...predecessorLeaseLock, goalId, jobId: predecessorJobId, executionRunId: predecessorRunId,
+      terminalProofDigest, candidateContentDigest, integrationCustodyRevision: 1 };
+    seed.setIntegrationProofForTests({ organizationId: identity.organizationId, workspaceId: identity.workspaceId,
+      repositoryBindingId, goalId, jobId: predecessorJobId, executionRunId: predecessorRunId,
+      writerLeaseId: predecessorLease.leaseId, writerEpoch: predecessorLease.epoch, writerFencingToken: predecessorLease.fencingToken,
+      terminalProofDigest, candidateContentDigest, custodyId: randomUUID(), revision: 1, decisionDigest: "8".repeat(64),
+      observedAt: new Date(predecessorTerminalAt.getTime() + 50).toISOString() });
+    await releaseWriterLease(seed, { ...predecessorLeaseLock, ...terminal, integrationProofRequest,
+      now: predecessorTerminalAt.getTime() + 100 });
+    const predecessorEvents = await seed.listEvents(predecessorCustodyScope);
+    const persistentCustody = new PrismaWriterLeaseCustodyStore(firstClient);
+    for (const event of predecessorEvents) await persistentCustody.appendEvent(event);
 
     const dispatchPlan = [{
       laneId: "writer:goal",
@@ -341,8 +380,8 @@ describe.skipIf(!databaseUrl)("PostgreSQL concurrent successor dispatch", () => 
         jobId: predecessorJobId,
         executionRunId: predecessorRunId,
         writerLeaseId,
-        writerEpoch: 3,
-        writerFencingToken: 7,
+        writerEpoch: predecessorLease.epoch,
+        writerFencingToken: predecessorLease.fencingToken,
         terminalProofDigest,
         candidateContentDigest,
       },
@@ -361,15 +400,12 @@ describe.skipIf(!databaseUrl)("PostgreSQL concurrent successor dispatch", () => 
       jobId: predecessorJobId,
       executionRunId: predecessorRunId,
       writerLeaseId,
-      writerEpoch: 3,
-      writerFencingToken: 7,
+      writerEpoch: predecessorLease.epoch,
+      writerFencingToken: predecessorLease.fencingToken,
       goalContractPayload,
     };
-    const releasedEvent = {
-      action: "WRITER_LEASE_RELEASED",
-      lease: { leaseId: writerLeaseId, executionRunId: predecessorRunId, ownerId: deviceId, epoch: 3, fencingToken: 7 },
-      terminal: { terminalProofDigest, candidateContentDigest, changedPathsDigest, canonicalHead: finalHead, executionStatus: "completed" },
-    };
+    const releasedEvent = predecessorEvents.find(event => event.action === "WRITER_LEASE_RELEASED");
+    if (!releasedEvent) throw new Error("the predecessor release event was not produced by the fixture custody ledger");
 
     vi.mocked(readGoalContinuationTerminalAuthorityInTransaction).mockResolvedValue(authority as any);
     vi.mocked(readGoalClaimGraphInTransaction).mockResolvedValue({} as any);
@@ -379,7 +415,7 @@ describe.skipIf(!databaseUrl)("PostgreSQL concurrent successor dispatch", () => 
       resolutionStatus: "FENCED",
       writerAuthority: "RELEASED",
       reason: "LEASE_RELEASED",
-      lease: { leaseId: writerLeaseId, executionRunId: predecessorRunId, epoch: 3, fencingToken: 7 },
+      lease: { leaseId: writerLeaseId, executionRunId: predecessorRunId, epoch: predecessorLease.epoch, fencingToken: predecessorLease.fencingToken },
     } as any);
 
     const input = {
@@ -406,7 +442,7 @@ describe.skipIf(!databaseUrl)("PostgreSQL concurrent successor dispatch", () => 
         status: { in: ["PENDING", "CLAIMED", "RUNNING"] },
       },
     });
-    expect(results.filter(result => result.state === "CREATED")).toHaveLength(1);
+    expect(results.filter(result => result.state === "CREATED"), JSON.stringify(results)).toHaveLength(1);
     expect(results.map(result => result.state).sort()).toEqual(["BLOCKED", "CREATED"]);
     expect(results.find(result => result.state === "BLOCKED")?.reason).toBe("SUCCESSOR_OR_PREDECESSOR_JOB_ALREADY_OPEN");
     expect(openSuccessors).toHaveLength(1);

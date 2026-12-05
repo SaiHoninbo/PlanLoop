@@ -4,16 +4,24 @@ import {
   ENGINEERING_INTENT_KIND,
   ENGINEERING_INTENT_VERSION_V3,
   canonicalGoalVersionBytes,
+  computePayloadDigest,
+  createGoalContinuationOrphanSuccessorIntentV3,
   createGoalContinuationSuccessorIntentV3,
   engineeringIntentDigest,
   engineeringIntentToGoalContractPayloadV2,
   evaluateGoalContinuationSuccessorAuthorizationV1,
+  evaluateGoalContinuationOrphanAuthorizationV2,
+  goalContinuationOrphanAuthorizationDigestV2,
   goalContinuationSuccessorAuthorizationDigestV1,
   goalContinuationSuccessorPlanDigestV1,
   GOAL_CONTRACT_SCHEMA_VERSION_V2,
   parseGoalContractPayloadByVersion,
+  predecessorAnchorFromVerificationPolicy,
   parseEngineeringIntentByVersion,
   parseGoalContinuationSuccessorLineageV1,
+  parseOrphanGoalContinuationLineageV2,
+  readGoalContinuationOrphanAuthorizationFromGoalContractV2,
+  readGoalContinuationOrphanAuthorizationFromScopeV2,
   readGoalContinuationSuccessorAuthorizationFromGoalContractV1,
   readGoalContinuationSuccessorAuthorizationV1,
   parsePmOperatingContract,
@@ -35,6 +43,9 @@ import {
 } from "@planloop/shared-contracts";
 import { CloudDomainError } from "./errors.js";
 import { createEngineeringExecutionJobForLinkedIntent } from "./engineeringExecutionJobService.js";
+import { verifyStoredAppliedOrphanDispositionV1 } from "./orphanExecutionDispositionService.js";
+import { assertAuthoritativePredecessorAnchor } from "./goalGitCustodyService.js";
+import { verifyOrphanGoalRepoBindingV1ToV2SuccessorEdgeV2 } from "./goalRepoBindingSuccessorEvidence.js";
 import { canonicalizeApprovedRelativePaths, canonicalizeExecutionPlanPayload, executionPlanDigest, executionScopeDigest } from "./executionScopeApprovalService.js";
 import { readWriterLeaseCustody, type WriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
 import type { GoalContinuationSuccessorCandidateReadbackV1 } from "./goalContinuationDagReevaluationV1.js";
@@ -319,6 +330,24 @@ async function appendAudit(tx: Tx, actorUserId: string, organizationId: string, 
   } });
 }
 
+/**
+ * Product-contract projection for the sole candidate V1→V2 orphan edge.
+ * The immutable GoalVersion digest still covers both governance fields; this
+ * helper only compares the Intent-derived product semantics after the caller
+ * separately validates the predecessor anchor and V2 authorization.
+ */
+export function goalVersionV2IntentProjectionDigest(contractPayload: unknown): string | null {
+  try {
+    const parsed = parseGoalContractPayloadByVersion(contractPayload, GOAL_CONTRACT_SCHEMA_VERSION_V2);
+    const policy = { ...parsed.verificationPolicy };
+    if (!Object.hasOwn(policy, "predecessorAnchor") || !Object.hasOwn(policy, "orphanContinuationV2")) return null;
+    delete policy.predecessorAnchor;
+    delete policy.orphanContinuationV2;
+    const projection = parseGoalContractPayloadByVersion({ ...parsed, verificationPolicy: policy }, GOAL_CONTRACT_SCHEMA_VERSION_V2);
+    return createHash("sha256").update(canonicalGoalVersionBytes(projection, GOAL_CONTRACT_SCHEMA_VERSION_V2)).digest("hex");
+  } catch { return null; }
+}
+
 function parsedPayload(input: unknown, expectedDigest: unknown): { payload: EngineeringIntentPayload; digest: string } {
   let payload: EngineeringIntentPayload;
   try { payload = parseEngineeringIntentByVersion(input); } catch { domain("INTENT_PAYLOAD_INVALID", "Engineering Intent payload is invalid", 400); }
@@ -347,7 +376,31 @@ async function assertLinkedGoalVersion(
   if (storedGoalDigest !== currentVersion.contractDigest) domain("INTENT_GOAL_LINK_CORRUPT", "linked GoalVersion contract digest is invalid", 503);
   if (currentVersion.contractSchemaVersion === GOAL_CONTRACT_SCHEMA_VERSION_V2) {
     const expectedDigest = createHash("sha256").update(canonicalGoalVersionBytes(expectedContractV2, GOAL_CONTRACT_SCHEMA_VERSION_V2)).digest("hex");
-    if (expectedDigest !== currentVersion.contractDigest) domain("INTENT_GOAL_CONTRACT_MISMATCH", "active GoalVersion V2 does not match the current ready Intent revision", 409);
+    if (expectedDigest !== currentVersion.contractDigest) {
+      // The contractDigest remains over the complete stored V2 contract. Only
+      // Intent-vs-product comparison projects the two separately verified
+      // governance fields away.
+      const projectedDigest = goalVersionV2IntentProjectionDigest(storedGoalContract);
+      if (currentVersion.version !== 2 || currentVersion.contractSchemaVersion !== GOAL_CONTRACT_SCHEMA_VERSION_V2
+        || projectedDigest !== expectedDigest) {
+        domain("INTENT_GOAL_CONTRACT_MISMATCH", "active GoalVersion V2 does not match the current ready Intent revision", 409);
+      }
+      let anchor: ReturnType<typeof predecessorAnchorFromVerificationPolicy>;
+      try { anchor = predecessorAnchorFromVerificationPolicy(storedGoalContract.verificationPolicy); }
+      catch { domain("INTENT_GOAL_PREDECESSOR_ANCHOR_INVALID", "the V2 GoalVersion predecessor anchor is invalid", 409); }
+      const orphanAuthorization = readGoalContinuationOrphanAuthorizationFromGoalContractV2(storedGoalContract, currentVersion.contractSchemaVersion);
+      if (!anchor || orphanAuthorization.mode !== "SAME_GOAL_ORPHAN_DISPOSITION") {
+        domain("INTENT_GOAL_CONTRACT_MISMATCH", "only a V2 GoalVersion with an explicit same-Goal orphan continuation anchor may extend the Intent projection", 409);
+      }
+      const sourceVersion = await tx.goalVersion.findUnique({ where: { id: anchor.predecessorGoalVersionId } });
+      if (!sourceVersion || sourceVersion.goalId !== goal.id || sourceVersion.version !== 1
+        || !["SUPERSEDED", "ARCHIVED"].includes(sourceVersion.status)
+        || !Number.isInteger(sourceVersion.contractSchemaVersion) || sourceVersion.contractSchemaVersion < 1
+        || !anchor.predecessorGoalRepoBindingId) {
+        domain("INTENT_GOAL_PREDECESSOR_ANCHOR_INVALID", "the V2 GoalVersion does not anchor the exact numeric V1 predecessor", 409);
+      }
+      await assertAuthoritativePredecessorAnchor(tx, goal.id, anchor);
+    }
   } else if (currentVersion.contractSchemaVersion !== 1 || !allowExistingLegacyV1) {
     domain("INTENT_GOAL_V2_REQUIRED", "a new Intent-to-Goal linkage requires an active GoalVersion V2", 409);
   }
@@ -355,7 +408,7 @@ async function assertLinkedGoalVersion(
   if (policy.source !== ENGINEERING_INTENT_KIND) domain("INTENT_GOAL_PROVENANCE_INVALID", "linked GoalVersion provenance does not reference an Engineering Intent", 503);
   if (intentPayload.version === ENGINEERING_INTENT_VERSION_V3 && intentPayload.successorV1) {
     const lineage = intentPayload.successorV1;
-    if (lineage.goalId !== goal.id || lineage.goalVersionId !== currentVersion.id
+    if (lineage.goalId !== goal.id || lineage.goalVersionId !== currentVersion.id || currentVersion.version !== 2
       || lineage.goalVersionDigest.toLowerCase() !== currentVersion.contractDigest.toLowerCase()
       || lineage.rootIntentId !== policy.intentId || lineage.rootIntentRevisionId !== policy.intentRevisionId
       || goalContinuationSuccessorAuthorizationDigestV1(intentPayload.successorExecutionV1) !== lineage.authorizationDigest) {
@@ -376,7 +429,7 @@ async function assertLinkedGoalVersion(
     let rootPayload: EngineeringIntentPayload;
     try { rootPayload = parseEngineeringIntentByVersion(rootRevision.payload); } catch { domain("SUCCESSOR_INTENT_ROOT_INVALID", "the root Intent payload is invalid", 409); }
     if (rootHead.currentRevision !== rootRevision.revisionNumber || rootPayload.intentId !== rootHead.id
-      || rootPayload.version !== ENGINEERING_INTENT_VERSION_V3 || rootPayload.successorV1
+      || rootPayload.version !== ENGINEERING_INTENT_VERSION_V3 || rootPayload.successorV1 || rootPayload.orphanSuccessorV2
       || rootPayload.revisionIdentity.revisionId !== rootRevision.id
       || engineeringIntentDigest(rootPayload) !== lineage.rootIntentPayloadDigest
       || goalContinuationSuccessorAuthorizationDigestV1(rootPayload.successorExecutionV1) !== lineage.authorizationDigest) {
@@ -386,6 +439,76 @@ async function assertLinkedGoalVersion(
     const rootContractDigest = createHash("sha256").update(canonicalGoalVersionBytes(rootContract, GOAL_CONTRACT_SCHEMA_VERSION_V2)).digest("hex");
     if (rootContractDigest !== currentVersion.contractDigest.toLowerCase()) {
       domain("SUCCESSOR_INTENT_GOAL_CONTRACT_MISMATCH", "successor Intent semantics differ from the exact GoalVersion", 409);
+    }
+  } else if (intentPayload.version === ENGINEERING_INTENT_VERSION_V3 && intentPayload.orphanSuccessorV2) {
+    const lineage = parseOrphanGoalContinuationLineageV2(intentPayload.orphanSuccessorV2);
+    const orphanAuthorization = readGoalContinuationOrphanAuthorizationFromGoalContractV2(storedGoalContract, currentVersion.contractSchemaVersion);
+    const [successorBinding, predecessorBinding, sourceGoalVersion, successorScope] = await Promise.all([
+      tx.goalRepoBinding.findUnique({ where: { id: lineage.successorBindingId }, include: { goalVersionRecord: true } }),
+      tx.goalRepoBinding.findUnique({ where: { id: lineage.predecessorBindingId } }),
+      tx.goalVersion.findUnique({ where: { id: lineage.sourceGoalVersionId } }),
+      tx.executionScopeApprovalVersion.findUnique({ where: { id: lineage.executionScopeApprovalId } }),
+    ]);
+    const successorSession = successorBinding ? await tx.controlSession.findUnique({ where: { id: successorBinding.sessionId } }) : null;
+    const successorDevice = successorSession ? await tx.device.findUnique({ where: { id: successorSession.deviceId } }) : null;
+    const successorMembership = successorSession?.membershipId
+      ? await tx.membership.findUnique({ where: { id: successorSession.membershipId } })
+      : null;
+    if (lineage.successorIntentId !== head.id || lineage.goalId !== goal.id || lineage.goalVersionId !== currentVersion.id
+      || currentVersion.version !== 2 || lineage.goalVersion !== 2 || lineage.goalVersion !== currentVersion.version
+      || lineage.goalVersionDigest.toLowerCase() !== currentVersion.contractDigest.toLowerCase()
+      || !sourceGoalVersion || sourceGoalVersion.id !== lineage.sourceGoalVersionId || sourceGoalVersion.goalId !== goal.id
+      || sourceGoalVersion.organizationId !== head.organizationId || sourceGoalVersion.workspaceId !== head.workspaceId
+      || sourceGoalVersion.version !== 1 || sourceGoalVersion.version !== lineage.sourceGoalVersion
+      || !["SUPERSEDED", "ARCHIVED"].includes(sourceGoalVersion.status)
+      || !Number.isInteger(sourceGoalVersion.contractSchemaVersion) || sourceGoalVersion.contractSchemaVersion < 1
+      || sourceGoalVersion.contractSchemaVersion !== lineage.sourceContractSchemaVersion
+      || sourceGoalVersion.contractDigest?.toLowerCase() !== lineage.sourceGoalVersionDigest.toLowerCase()
+      || lineage.rootIntentId !== policy.intentId || lineage.rootIntentRevisionId !== policy.intentRevisionId
+      || goalContinuationOrphanAuthorizationDigestV2(orphanAuthorization) !== lineage.authorizationDigest
+      || orphanAuthorization.mode !== "SAME_GOAL_ORPHAN_DISPOSITION"
+      || !successorBinding || successorBinding.id !== lineage.successorBindingId
+      || successorBinding.organizationId !== head.organizationId || successorBinding.workspaceId !== head.workspaceId
+      || successorBinding.goalId !== goal.id || successorBinding.goalVersionId !== currentVersion.id
+      || successorBinding.goalVersion !== currentVersion.version || successorBinding.goalVersionRecord?.id !== currentVersion.id
+      || successorBinding.goalVersionRecord?.contractDigest?.toLowerCase() !== currentVersion.contractDigest?.toLowerCase()
+      || successorBinding.repositoryId !== lineage.repositoryId || successorBinding.authorityRevision !== lineage.authorityRevision
+      || !successorSession || successorSession.status !== "ACTIVE" || successorSession.projectRef !== lineage.rootIntentId
+      || successorSession.currentGoalRepoBindingId !== successorBinding.id || successorSession.authorityRevision !== lineage.authorityRevision
+      || successorSession.repositoryId !== lineage.repositoryId || !successorDevice || successorDevice.status !== "ACTIVE"
+      || successorDevice.organizationId !== head.organizationId || successorDevice.workspaceId !== head.workspaceId
+      || successorDevice.membershipId !== successorSession.membershipId || !successorMembership || successorMembership.status !== "ACTIVE"
+      || successorMembership.workspaceId !== head.workspaceId
+      || !predecessorBinding || predecessorBinding.goalVersionId !== sourceGoalVersion.id
+      || predecessorBinding.goalVersion !== sourceGoalVersion.version
+      || !successorScope || successorScope.id !== lineage.executionScopeApprovalId || successorScope.status !== "ACTIVE"
+      || successorScope.organizationId !== head.organizationId || successorScope.workspaceId !== head.workspaceId
+      || successorScope.goalId !== goal.id || successorScope.goalVersionId !== currentVersion.id
+      || successorScope.repositoryBindingId !== successorBinding.id || successorScope.scopeDigest !== lineage.scopeDigest
+      || goalContinuationOrphanAuthorizationDigestV2(readGoalContinuationOrphanAuthorizationFromScopeV2(successorScope.planPayload)) !== lineage.authorizationDigest) {
+      domain("ORPHAN_SUCCESSOR_INTENT_LINEAGE_MISMATCH", "orphan successor lineage does not match its exact current GoalVersion, Binding, Session and Scope", 409);
+    }
+    if (!await verifyOrphanGoalRepoBindingV1ToV2SuccessorEdgeV2({ tx, organizationId: head.organizationId, workspaceId: head.workspaceId,
+      session: successorSession, predecessor: predecessorBinding, successor: successorBinding, lineage })) {
+      domain("ORPHAN_SUCCESSOR_BINDING_EDGE_NOT_PROVEN", "orphan successor Binding is not the exact anchored V1-to-V2 location-change successor", 409);
+    }
+    if (!tx.engineeringIntent?.findUnique || !tx.engineeringIntentRevision?.findUnique) domain("ORPHAN_SUCCESSOR_ROOT_UNAVAILABLE", "the orphan successor root Intent lineage cannot be verified", 503);
+    const [rootHead, rootRevision] = await Promise.all([
+      tx.engineeringIntent.findUnique({ where: { id: lineage.rootIntentId } }),
+      tx.engineeringIntentRevision.findUnique({ where: { id: lineage.rootIntentRevisionId } }),
+    ]);
+    if (!rootHead || !rootRevision || rootHead.id !== lineage.rootIntentId || rootHead.goalId !== goal.id
+      || rootHead.organizationId !== head.organizationId || rootHead.workspaceId !== head.workspaceId
+      || rootRevision.id !== lineage.rootIntentRevisionId || rootRevision.intentId !== rootHead.id
+      || rootRevision.organizationId !== head.organizationId || rootRevision.workspaceId !== head.workspaceId
+      || rootRevision.payloadDigest !== lineage.rootIntentPayloadDigest || rootHead.currentRevision !== rootRevision.revisionNumber) {
+      domain("ORPHAN_SUCCESSOR_ROOT_MISMATCH", "orphan successor Intent does not reference the exact current root Intent revision", 409);
+    }
+    let rootPayload: EngineeringIntentPayload;
+    try { rootPayload = parseEngineeringIntentByVersion(rootRevision.payload); } catch { domain("ORPHAN_SUCCESSOR_ROOT_INVALID", "the orphan successor root Intent payload is invalid", 409); }
+    if (rootPayload.version !== ENGINEERING_INTENT_VERSION_V3 || rootPayload.successorV1 || rootPayload.orphanSuccessorV2
+      || rootPayload.intentId !== rootHead.id || engineeringIntentDigest(rootPayload) !== lineage.rootIntentPayloadDigest) {
+      domain("ORPHAN_SUCCESSOR_ROOT_MISMATCH", "orphan successor lineage is not rooted at an unbranched same-Goal Intent", 409);
     }
   } else if (policy.intentId !== head.id || policy.intentRevisionId !== revision.id) {
     domain("INTENT_GOAL_PROVENANCE_INVALID", "linked GoalVersion provenance does not reference the current Intent revision", 503);
@@ -449,7 +572,7 @@ async function readbackInTransaction(tx: Tx, intentId: string, scope?: { organiz
 
 export async function createEngineeringIntent(prisma: PrismaClient, actorUserId: string, input: EngineeringIntentCreateInput): Promise<EngineeringIntentReadback> {
   const { payload, digest } = parsedPayload(input.payload, input.payloadDigest);
-  if (payload.version === ENGINEERING_INTENT_VERSION_V3 && payload.successorV1) {
+  if (payload.version === ENGINEERING_INTENT_VERSION_V3 && (payload.successorV1 || payload.orphanSuccessorV2)) {
     domain("SUCCESSOR_INTENT_CLOUD_AUTHORED_ONLY", "successor lineage can only be created by the authorized Cloud continuation producer", 403);
   }
   if (payload.revisionIdentity.revisionNumber !== 1) domain("INTENT_REVISION_INVALID", "initial Engineering Intent revision must be 1", 400);
@@ -477,7 +600,7 @@ export async function createEngineeringIntent(prisma: PrismaClient, actorUserId:
 export async function appendEngineeringIntentRevision(prisma: PrismaClient, actorUserId: string, input: EngineeringIntentRevisionInput): Promise<EngineeringIntentReadback> {
   const intentId = assertIntentId(input.intentId);
   const { payload, digest } = parsedPayload(input.payload, input.payloadDigest);
-  if (payload.version === ENGINEERING_INTENT_VERSION_V3 && payload.successorV1) {
+  if (payload.version === ENGINEERING_INTENT_VERSION_V3 && (payload.successorV1 || payload.orphanSuccessorV2)) {
     domain("SUCCESSOR_INTENT_CLOUD_AUTHORED_ONLY", "successor lineage is immutable and can only be created by the authorized Cloud continuation producer", 403);
   }
   if (payload.intentId !== intentId) domain("INTENT_ID_MISMATCH", "revision payload intentId does not match the requested Intent", 409);
@@ -594,7 +717,7 @@ export async function linkEngineeringIntentGoalInTransaction(
   assertScope(linkedGoal, input.organizationId, input.workspaceId, "GOAL_SCOPE_MISMATCH");
   let contract: GoalContractPayloadV2;
   try { contract = engineeringIntentToGoalContractPayloadV2(parsed); } catch { domain("INTENT_GOAL_PROVENANCE_INVALID", "Intent cannot be linked because its Goal contract is invalid", 409); }
-  if (parsed.version === ENGINEERING_INTENT_VERSION_V3 && parsed.successorV1) {
+  if (parsed.version === ENGINEERING_INTENT_VERSION_V3 && (parsed.successorV1 || parsed.orphanSuccessorV2)) {
     domain("SUCCESSOR_INTENT_CLOUD_AUTHORED_ONLY", "successor Intent lineage cannot be linked through the public Intent API", 403);
   }
   await assertLinkedGoalVersion(tx, head, revision, linkedGoal, contract, parsed, head.goalId === linkedGoal.id);
@@ -677,7 +800,7 @@ export async function createGoalContinuationSuccessorIntentJobInTransaction(
     domain("SUCCESSOR_ROOT_INTENT_REVISION_MISMATCH", "the root Intent revision changed after the successor candidate was compiled", 409);
   }
   const rootPayload = parsedPayload(rootRevision.payload, rootRevision.payloadDigest).payload;
-  if (rootPayload.version !== ENGINEERING_INTENT_VERSION_V3 || rootPayload.successorV1
+  if (rootPayload.version !== ENGINEERING_INTENT_VERSION_V3 || rootPayload.successorV1 || rootPayload.orphanSuccessorV2
     || rootPayload.intentId !== rootHead.id || rootPayload.revisionIdentity.revisionId !== rootRevision.id
     || goalContinuationSuccessorAuthorizationDigestV1(rootPayload.successorExecutionV1) !== lineage.authorizationDigest) {
     domain("SUCCESSOR_ROOT_INTENT_AUTHORITY_INVALID", "the root Intent does not carry the exact enabled continuation policy", 409);
@@ -773,7 +896,7 @@ export async function createGoalContinuationSuccessorIntentJobInTransaction(
   }
   const predecessorPayload = parsedPayload(predecessorRevision.payload, predecessorRevision.payloadDigest).payload;
   const predecessorRootIntentId = predecessorPayload.version === ENGINEERING_INTENT_VERSION_V3
-    ? predecessorPayload.successorV1?.rootIntentId ?? predecessorPayload.intentId
+    ? predecessorPayload.successorV1?.rootIntentId ?? predecessorPayload.orphanSuccessorV2?.rootIntentId ?? predecessorPayload.intentId
     : predecessorPayload.intentId;
   if (predecessorRootIntentId !== rootHead.id) domain("SUCCESSOR_PREDECESSOR_INTENT_MISMATCH", "the terminal Job is not in the same root Intent lineage", 409);
 
@@ -913,6 +1036,204 @@ export async function createGoalContinuationSuccessorIntentJobInTransaction(
   });
   if (!job) domain("SUCCESSOR_JOB_PERSISTENCE_UNAVAILABLE", "the successor Intent could not be bound to one authorized Desktop Job", 503);
   return { state: "CREATED", intent: await readbackInTransaction(tx, successorPayload.intentId, { organizationId: input.organizationId, workspaceId: input.workspaceId }), job };
+}
+
+export async function createGoalContinuationOrphanSuccessorIntentJobInTransaction(
+  txValue: unknown,
+  input: {
+    organizationId: string; workspaceId: string; actorUserId: string; actorMembershipId: string;
+    sessionId: string; deviceId: string; rootIntentId: string; sourceJobId: string;
+    lineage: unknown; supervisorVerifier: import("./orphanDispositionSupervisorVerifier.js").OrphanDispositionSupervisorVerifier | null;
+    writerLeaseCustody: Pick<WriterLeaseCustodyStore, "listEvents">; now?: Date;
+  },
+): Promise<{ state: "CREATED" | "REUSED"; successorIntentId: string; job: Record<string, unknown> }> {
+  const tx = txValue as Tx;
+  const lineage = parseOrphanGoalContinuationLineageV2(input.lineage);
+  const now = input.now ?? new Date();
+  if (input.rootIntentId !== lineage.rootIntentId || lineage.successorBindingId === lineage.predecessorBindingId) {
+    domain("ORPHAN_SUCCESSOR_LINEAGE_MISMATCH", "orphan successor must preserve one root while binding a distinct current repository Binding", 409);
+  }
+  await tx.$queryRaw`SELECT "id" FROM "EngineeringIntent" WHERE "id" = ${lineage.rootIntentId} AND "organizationId" = ${input.organizationId}::uuid AND "workspaceId" = ${input.workspaceId}::uuid FOR UPDATE`;
+  const [rootHead, rootRevision, goal, goalVersion, sourceGoalVersion, newBinding, session, membership, device, predecessorJob, oldBinding, scope] = await Promise.all([
+    tx.engineeringIntent.findUnique({ where: { id: lineage.rootIntentId } }),
+    tx.engineeringIntentRevision.findUnique({ where: { id: lineage.rootIntentRevisionId } }),
+    tx.goal.findUnique({ where: { id: lineage.goalId } }),
+    tx.goalVersion.findUnique({ where: { id: lineage.goalVersionId } }),
+    tx.goalVersion.findUnique({ where: { id: lineage.sourceGoalVersionId } }),
+    tx.goalRepoBinding.findUnique({ where: { id: lineage.successorBindingId } }),
+    tx.controlSession.findUnique({ where: { id: input.sessionId } }),
+    tx.membership.findFirst({ where: { userId: input.actorUserId, workspaceId: input.workspaceId } }),
+    tx.device.findUnique({ where: { id: input.deviceId } }),
+    tx.engineeringExecutionJob.findUnique({ where: { id: input.sourceJobId } }),
+    tx.goalRepoBinding.findUnique({ where: { id: lineage.predecessorBindingId } }),
+    tx.executionScopeApprovalVersion.findUnique({ where: { id: lineage.executionScopeApprovalId } }),
+  ]);
+  if (!rootHead || rootHead.id !== lineage.rootIntentId || rootHead.organizationId !== input.organizationId || rootHead.workspaceId !== input.workspaceId
+    || rootHead.goalId !== lineage.goalId || rootHead.currentState !== "INTENT_READY" || rootHead.currentRevision !== rootRevision?.revisionNumber
+    || !rootRevision || rootRevision.id !== lineage.rootIntentRevisionId || rootRevision.intentId !== rootHead.id
+    || rootRevision.payloadDigest !== lineage.rootIntentPayloadDigest
+    || !goal || goal.id !== lineage.goalId || goal.organizationId !== input.organizationId || goal.workspaceId !== input.workspaceId
+    || goal.status !== "ACTIVE" || goal.runtimeDisposition !== null
+    || !goalVersion || goalVersion.id !== lineage.goalVersionId || goalVersion.goalId !== goal.id
+    || goalVersion.organizationId !== input.organizationId || goalVersion.workspaceId !== input.workspaceId
+    || goalVersion.version !== 2 || goalVersion.version !== lineage.goalVersion
+    || goalVersion.contractSchemaVersion !== GOAL_CONTRACT_SCHEMA_VERSION_V2
+    || goalVersion.contractSchemaVersion !== lineage.contractSchemaVersion || goalVersion.status !== "ACTIVE"
+    || typeof goalVersion.contractDigest !== "string" || goalVersion.contractDigest.toLowerCase() !== lineage.goalVersionDigest.toLowerCase()
+    || !sourceGoalVersion || sourceGoalVersion.id !== lineage.sourceGoalVersionId || sourceGoalVersion.goalId !== goal.id
+    || sourceGoalVersion.organizationId !== input.organizationId || sourceGoalVersion.workspaceId !== input.workspaceId
+    || sourceGoalVersion.version !== 1 || sourceGoalVersion.version !== lineage.sourceGoalVersion
+    || !["SUPERSEDED", "ARCHIVED"].includes(sourceGoalVersion.status)
+    || !Number.isInteger(sourceGoalVersion.contractSchemaVersion) || sourceGoalVersion.contractSchemaVersion < 1
+    || sourceGoalVersion.contractSchemaVersion !== lineage.sourceContractSchemaVersion
+    || typeof sourceGoalVersion.contractDigest !== "string" || sourceGoalVersion.contractDigest.toLowerCase() !== lineage.sourceGoalVersionDigest.toLowerCase()
+    || !session || session.id !== input.sessionId || session.organizationId !== input.organizationId || session.workspaceId !== input.workspaceId
+    || session.status !== "ACTIVE" || session.deviceId !== input.deviceId || session.membershipId !== input.actorMembershipId
+    || session.projectRef !== lineage.rootIntentId || session.currentGoalRepoBindingId !== lineage.successorBindingId
+    || session.authorityRevision !== lineage.authorityRevision || !membership || membership.id !== input.actorMembershipId
+    || membership.userId !== input.actorUserId || membership.status !== "ACTIVE"
+    || !device || device.id !== input.deviceId || device.status !== "ACTIVE" || device.organizationId !== input.organizationId
+    || device.workspaceId !== input.workspaceId || device.membershipId !== input.actorMembershipId
+    || !newBinding || newBinding.id !== lineage.successorBindingId || newBinding.organizationId !== input.organizationId
+    || newBinding.workspaceId !== input.workspaceId || newBinding.sessionId !== session.id || newBinding.goalId !== goal.id
+    || newBinding.goalVersionId !== goalVersion.id || newBinding.goalVersion !== goalVersion.version || newBinding.repositoryId !== lineage.repositoryId
+    || newBinding.authorityRevision !== lineage.authorityRevision
+    || !oldBinding || oldBinding.id !== lineage.predecessorBindingId || oldBinding.organizationId !== input.organizationId
+    || oldBinding.workspaceId !== input.workspaceId || oldBinding.goalId !== goal.id || oldBinding.goalVersionId !== sourceGoalVersion.id
+    || oldBinding.goalVersion !== sourceGoalVersion.version || oldBinding.repositoryId !== lineage.repositoryId
+    || !predecessorJob || predecessorJob.id !== lineage.predecessorJobId || predecessorJob.organizationId !== input.organizationId
+    || predecessorJob.workspaceId !== input.workspaceId || predecessorJob.goalId !== goal.id || predecessorJob.goalVersionId !== sourceGoalVersion.id
+    || predecessorJob.repositoryId !== lineage.repositoryId || predecessorJob.repositoryBindingId !== lineage.predecessorBindingId
+    || predecessorJob.executionRunId !== lineage.predecessorRunId || predecessorJob.writerLeaseId !== lineage.predecessorLeaseId
+    || predecessorJob.status !== "RUNNING" || predecessorJob.terminalResult !== null || predecessorJob.terminalAt !== null
+    || !scope || scope.id !== lineage.executionScopeApprovalId || scope.organizationId !== input.organizationId
+    || scope.workspaceId !== input.workspaceId || scope.goalId !== goal.id || scope.goalVersionId !== goalVersion.id
+    || scope.repositoryBindingId !== newBinding.id || scope.status !== "ACTIVE" || scope.scopeDigest !== lineage.scopeDigest) {
+    domain("ORPHAN_SUCCESSOR_AUTHORITY_MISMATCH", "same-Goal orphan continuation no longer matches its exact current Session, Binding, Scope or predecessor", 409);
+  }
+  if (!await verifyOrphanGoalRepoBindingV1ToV2SuccessorEdgeV2({ tx, organizationId: input.organizationId, workspaceId: input.workspaceId,
+    session, predecessor: oldBinding, successor: newBinding, lineage })) {
+    domain("ORPHAN_SUCCESSOR_BINDING_EDGE_NOT_PROVEN", "the current Repo Binding is not the exact anchored V1-to-V2 location-change successor of the orphan Binding", 409);
+  }
+  let rootPayload: EngineeringIntentPayload;
+  try { rootPayload = parsedPayload(rootRevision.payload, rootRevision.payloadDigest).payload; }
+  catch { domain("ORPHAN_SUCCESSOR_ROOT_INVALID", "root Intent revision is invalid", 409); }
+  if (rootPayload.version !== ENGINEERING_INTENT_VERSION_V3 || rootPayload.successorV1 || rootPayload.orphanSuccessorV2
+    || rootPayload.intentId !== rootHead.id || engineeringIntentDigest(rootPayload) !== lineage.rootIntentPayloadDigest) {
+    domain("ORPHAN_SUCCESSOR_ROOT_MISMATCH", "orphan continuation is not rooted at the exact unbranched Intent revision", 409);
+  }
+  const goalContract = parseGoalContractPayloadByVersion(goalVersion.contractPayload, goalVersion.contractSchemaVersion);
+  if (createHash("sha256").update(canonicalGoalVersionBytes(goalContract, goalVersion.contractSchemaVersion)).digest("hex") !== lineage.goalVersionDigest.toLowerCase()) {
+    domain("ORPHAN_SUCCESSOR_GOAL_VERSION_DIGEST_MISMATCH", "the target GoalVersion contract digest is invalid", 409);
+  }
+  const sourceContract = parseGoalContractPayloadByVersion(sourceGoalVersion.contractPayload, sourceGoalVersion.contractSchemaVersion);
+  if (createHash("sha256").update(canonicalGoalVersionBytes(sourceContract, sourceGoalVersion.contractSchemaVersion)).digest("hex") !== lineage.sourceGoalVersionDigest.toLowerCase()) {
+    domain("ORPHAN_SUCCESSOR_SOURCE_GOAL_VERSION_DIGEST_MISMATCH", "the historical source GoalVersion contract digest is invalid", 409);
+  }
+  const goalAuthorization = readGoalContinuationOrphanAuthorizationFromGoalContractV2(goalContract, goalVersion.contractSchemaVersion);
+  const scopeAuthorization = readGoalContinuationOrphanAuthorizationFromScopeV2(scope.planPayload);
+  if (goalAuthorization.mode !== "SAME_GOAL_ORPHAN_DISPOSITION" || scopeAuthorization.mode !== "SAME_GOAL_ORPHAN_DISPOSITION"
+    || goalContinuationOrphanAuthorizationDigestV2(goalAuthorization) !== lineage.authorizationDigest
+    || goalContinuationOrphanAuthorizationDigestV2(scopeAuthorization) !== lineage.authorizationDigest) {
+    domain("ORPHAN_SUCCESSOR_AUTHORIZATION_MISMATCH", "both the exact GoalVersion and Scope must explicitly authorize orphan continuation", 403);
+  }
+  const orphanRecord = await verifyStoredAppliedOrphanDispositionV1({ tx, job: predecessorJob, supervisorVerifier: input.supervisorVerifier });
+  if (!orphanRecord || orphanRecord.goalVersionId !== lineage.sourceGoalVersionId
+    || orphanRecord.writerEpoch !== lineage.sourceWriterEpoch || orphanRecord.writerFencingToken !== lineage.sourceWriterFencingToken
+    || orphanRecord.currentEpoch !== lineage.sourceCurrentEpoch || orphanRecord.currentFencingToken !== lineage.sourceCurrentFencingToken
+    || orphanRecord.dispositionId !== lineage.dispositionId || orphanRecord.dispositionDigest !== lineage.dispositionDigest
+    || orphanRecord.fenceRecoveryId !== lineage.fenceRecoveryId || orphanRecord.fenceEventDigest !== lineage.fenceEventDigest) {
+    domain("ORPHAN_SUCCESSOR_DISPOSITION_NOT_VERIFIED", "the original Job has no exact independently verified orphan disposition", 409);
+  }
+  const oldEvents = await input.writerLeaseCustody.listEvents({ organizationId: input.organizationId, workspaceId: input.workspaceId, repositoryBindingId: oldBinding.id });
+  const fence = oldEvents.find(event => event.action === "WRITER_LEASE_FENCED" && event.lease.leaseId === predecessorJob.writerLeaseId
+    && event.lease.executionRunId === predecessorJob.executionRunId && event.recovery?.recoveryId === lineage.fenceRecoveryId);
+  if (!fence || computePayloadDigest(fence) !== lineage.fenceEventDigest) {
+    domain("ORPHAN_SUCCESSOR_FENCE_READBACK_MISMATCH", "the original Writer fence event differs from the immutable disposition", 409);
+  }
+  const custody = await readWriterLeaseCustody(input.writerLeaseCustody, { organizationId: input.organizationId, workspaceId: input.workspaceId, repositoryBindingId: oldBinding.id }, now.getTime());
+  if (custody.resolutionStatus !== "FENCED" || custody.writerAuthority !== "RELEASED" || custody.lease?.leaseId !== predecessorJob.writerLeaseId
+    || custody.lease?.executionRunId !== predecessorJob.executionRunId || custody.currentEpoch !== orphanRecord.currentEpoch
+    || custody.currentFencingToken !== orphanRecord.currentFencingToken) domain("ORPHAN_SUCCESSOR_CUSTODY_NOT_CLOSED", "the predecessor Writer custody is not exactly fenced", 409);
+
+  const approvedPaths = canonicalizeApprovedRelativePaths(scope.allowedRelativePaths);
+  if (JSON.stringify(approvedPaths) !== JSON.stringify(scope.allowedRelativePaths)) domain("ORPHAN_SUCCESSOR_SCOPE_PATHS_INVALID", "approved paths are not canonical", 409);
+  const plan = canonicalizeExecutionPlanPayload(scope.planPayload);
+  if (executionPlanDigest(plan.bytes) !== scope.planDigest
+    || executionScopeDigest({ organizationId: scope.organizationId, workspaceId: scope.workspaceId, goalId: scope.goalId,
+      goalVersionId: scope.goalVersionId, repositoryBindingId: scope.repositoryBindingId, planVersionId: scope.planVersionId,
+      planDigest: scope.planDigest, scopeVersion: scope.scopeVersion, allowedRelativePaths: approvedPaths }) !== scope.scopeDigest) {
+    domain("ORPHAN_SUCCESSOR_SCOPE_DIGEST_INVALID", "the active Scope Approval digest is invalid", 409);
+  }
+  const writer = lineage.dispatchPlan.filter(lane => lane.mode === "WRITER");
+  const requestedPaths = canonicalizeApprovedRelativePaths(lineage.dispatchPlan.flatMap(lane => lane.scope));
+  const rootRequestedPaths = canonicalizeApprovedRelativePaths(rootPayload.requestedPaths ?? []);
+  const requiredCapabilities = [...new Set(lineage.dispatchPlan.flatMap(lane => lane.requiredCapabilities))];
+  if (writer.length !== 1 || writer[0]?.laneId !== "writer:goal" || lineage.dispatchPlan.some(lane => lane.materialGate)
+    || requestedPaths.some(path => !rootRequestedPaths.some(allowed => path === allowed || path.startsWith(`${allowed}/`)))) {
+    domain("ORPHAN_SUCCESSOR_PLAN_INVALID", "orphan continuation dispatch plan is not the exact bounded writer slice", 409);
+  }
+  const countRows = await tx.$queryRaw`
+    SELECT COUNT(*)::bigint AS "successorCount"
+    FROM "EngineeringIntentRevision" AS revision
+    JOIN "EngineeringIntent" AS intent ON intent."id" = revision."intentId"
+      AND intent."organizationId" = revision."organizationId" AND intent."workspaceId" = revision."workspaceId"
+    WHERE intent."goalId" = ${goal.id}::uuid
+      AND revision."payload"->'orphanSuccessorV2'->>'rootIntentId' = ${rootHead.id}
+      AND revision."payload"->'orphanSuccessorV2'->>'authorizationDigest' = ${lineage.authorizationDigest}
+  ` as Array<{ successorCount: number | bigint }>;
+  const existingSuccessorJobs = Number(countRows[0]?.successorCount ?? -1);
+  const expected = createGoalContinuationOrphanSuccessorIntentV3(rootPayload, lineage);
+  const existing = await tx.engineeringIntent.findUnique({ where: { id: expected.intentId } });
+  const existingForAuthorization = existing ? existingSuccessorJobs - 1 : existingSuccessorJobs;
+  const decision = evaluateGoalContinuationOrphanAuthorizationV2({ authorization: goalAuthorization, now,
+    existingSuccessorJobs: existingForAuthorization, approvedRelativePaths: approvedPaths, requestedRelativePaths: requestedPaths,
+    requiredCapabilities, materialGate: false, orphanDispositionApplied: true });
+  if (decision.state !== "AUTHORIZED") domain(`ORPHAN_SUCCESSOR_${decision.reason}`, "orphan continuation exceeds its V2 GoalVersion or Scope boundary", 403);
+  if (existing) {
+    if (existing.organizationId !== input.organizationId || existing.workspaceId !== input.workspaceId || existing.goalId !== goal.id) domain("ORPHAN_SUCCESSOR_IDENTITY_CONFLICT", "deterministic orphan successor Intent is already bound elsewhere", 409);
+    const existingRevision = await tx.engineeringIntentRevision.findUnique({ where: { intentId_revisionNumber: { intentId: expected.intentId, revisionNumber: existing.currentRevision } } });
+    const existingPayload = existingRevision ? parsedPayload(existingRevision.payload, existingRevision.payloadDigest).payload : null;
+    if (!existingRevision || existingRevision.intentId !== expected.intentId || existingRevision.revisionNumber !== 1
+      || existing.frozenScopeDigest !== engineeringIntentDigest(expected) || existingRevision.payloadDigest !== engineeringIntentDigest(expected)
+      || existingPayload?.version !== ENGINEERING_INTENT_VERSION_V3 || existingPayload.orphanSuccessorV2?.dispatchDigest !== lineage.dispatchDigest) {
+      domain("ORPHAN_SUCCESSOR_IDEMPOTENCY_CONFLICT", "deterministic orphan successor content changed", 409);
+    }
+    const existingJob = await tx.engineeringExecutionJob.findUnique({ where: { intentId: expected.intentId } });
+    if (!existingJob || existingJob.goalId !== goal.id || existingJob.goalVersionId !== goalVersion.id
+      || existingJob.repositoryBindingId !== newBinding.id || existingJob.repositoryId !== lineage.repositoryId
+      || existingJob.targetDeviceId !== device.id || existingJob.intentRevisionId !== existingRevision.id
+      || existingJob.executionRunId !== null || existingJob.writerLeaseId !== null) domain("ORPHAN_SUCCESSOR_JOB_IDEMPOTENCY_CONTRADICTION", "the exact pending orphan successor Job is missing or already has authority", 503);
+    const openJobsForReuse = await tx.engineeringExecutionJob.findMany({ where: { organizationId: input.organizationId, workspaceId: input.workspaceId,
+      repositoryId: lineage.repositoryId, status: { in: ["PENDING", "CLAIMED", "RUNNING"] } }, take: 257, select: { id: true } });
+    if (!Array.isArray(openJobsForReuse) || openJobsForReuse.length !== 2
+      || !openJobsForReuse.some((row: any) => row.id === predecessorJob.id) || !openJobsForReuse.some((row: any) => row.id === existingJob.id)) {
+      domain("ORPHAN_SUCCESSOR_COMPETING_JOB", "the source and deterministic orphan successor are not the only open Repo Jobs", 409);
+    }
+    return { state: "REUSED", successorIntentId: expected.intentId, job: existingJob };
+  }
+  const openJobs = await tx.engineeringExecutionJob.findMany({ where: { organizationId: input.organizationId, workspaceId: input.workspaceId,
+    repositoryId: lineage.repositoryId, status: { in: ["PENDING", "CLAIMED", "RUNNING"] } }, take: 257, select: { id: true } });
+  if (!Array.isArray(openJobs) || openJobs.length !== 1 || openJobs[0]?.id !== predecessorJob.id) domain("ORPHAN_SUCCESSOR_COMPETING_JOB", "the orphan predecessor is not the only open Job for this Repo", 409);
+
+  const payloadDigest = engineeringIntentDigest(expected);
+  await tx.engineeringIntent.create({ data: { id: expected.intentId, organizationId: input.organizationId, workspaceId: input.workspaceId,
+    currentRevision: 1, currentState: expected.state, frozenScopeDigest: payloadDigest, goalId: goal.id,
+    createdByUserId: input.actorUserId, createdAt: now, updatedAt: now } as any });
+  await tx.engineeringIntentRevision.create({ data: { id: expected.revisionIdentity.revisionId, intentId: expected.intentId,
+    organizationId: input.organizationId, workspaceId: input.workspaceId, revisionNumber: 1, payload: expected as any,
+    payloadDigest, reason: expected.revisionIdentity.reason, recordedByUserId: input.actorUserId, createdAt: now } });
+  await tx.auditEvent.create({ data: { id: randomUUID(), organizationId: input.organizationId, actorUserId: input.actorUserId,
+    action: "ENGINEERING_ORPHAN_SUCCESSOR_INTENT_CREATED", resourceType: "ENGINEERING_INTENT", resourceId: expected.intentId,
+    metadata: { workspaceId: input.workspaceId, goalId: goal.id, rootIntentId: rootHead.id, predecessorJobId: predecessorJob.id,
+      dispositionId: orphanRecord.dispositionId, dispositionDigest: orphanRecord.dispositionDigest,
+      successorIntentId: expected.intentId, executionAuthority: false } } });
+  const job = await createEngineeringExecutionJobForLinkedIntent(tx, { organizationId: input.organizationId, workspaceId: input.workspaceId,
+    actorMembershipId: input.actorMembershipId, intentId: expected.intentId, intentRevisionId: expected.revisionIdentity.revisionId,
+    requestedPaths, goalId: goal.id, continuationRootIntentId: rootHead.id });
+  if (!job) domain("ORPHAN_SUCCESSOR_JOB_PERSISTENCE_UNAVAILABLE", "a single PENDING orphan successor Job could not be materialized", 503);
+  if (job.executionRunId !== null || job.writerLeaseId !== null || job.status !== "PENDING") domain("ORPHAN_SUCCESSOR_JOB_AUTHORITY_INVALID", "orphan successor materialization must not issue Run or Writer authority", 500);
+  return { state: "CREATED", successorIntentId: expected.intentId, job };
 }
 
 export function projectPmBootstrap(readback: EngineeringIntentReadback): EngineeringIntentBootstrapContext {

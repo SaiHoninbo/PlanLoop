@@ -12,8 +12,13 @@ import {
   canonicalGoalVersionBytes,
   parseGoalContractV2Payload,
   parseGoalContinuationSuccessorLineageV1,
+  parseOrphanGoalContinuationLineageV2,
+  goalContinuationOrphanAuthorizationDigestV2,
+  goalContinuationSuccessorPlanDigestV1,
+  readGoalContinuationOrphanAuthorizationFromGoalContractV2,
   type GoalContinuationDagCompilerInput,
   type GoalContinuationSuccessorLineageV1,
+  type OrphanGoalContinuationLineageV2,
   requiredCapabilityForOperation,
   type CompanionOwnerBinding,
   type ControlAuthoritySnapshotV2,
@@ -95,6 +100,11 @@ export interface OwnerHeldTrustedExecutionIntentV2 {
       readonly payloadDigest: string;
       readonly payloadBase64: string;
     };
+    readonly orphanSuccessorLineageV2?: {
+      readonly contractVersion: 1;
+      readonly payloadDigest: string;
+      readonly payloadBase64: string;
+    };
   };
 }
 
@@ -165,6 +175,46 @@ export function readTrustedSuccessorLineageV1(intent: OwnerHeldTrustedExecutionI
     if (calculatedDigest !== outerLineage.goalVersionDigest.toLowerCase()) {
       throw new Error("TRUSTED_SUCCESSOR_GOAL_VERSION_MISMATCH");
     }
+  }
+  return outerLineage;
+}
+
+export function readTrustedOrphanSuccessorLineageV2(intent: OwnerHeldTrustedExecutionIntentV2): OrphanGoalContinuationLineageV2 | null {
+  const continuation = intent.continuationAuthority;
+  if (!continuation) return null;
+  const compilerInput = continuation.goalDagCompilerInput
+    ? readCanonicalEnvelope(continuation.goalDagCompilerInput) as GoalContinuationDagCompilerInput & { orphanSuccessorV2?: unknown }
+    : null;
+  const compilerLineage = compilerInput?.orphanSuccessorV2 === undefined
+    ? null : parseOrphanGoalContinuationLineageV2(compilerInput.orphanSuccessorV2);
+  const outerLineage = continuation.orphanSuccessorLineageV2
+    ? parseOrphanGoalContinuationLineageV2(readCanonicalEnvelope(continuation.orphanSuccessorLineageV2))
+    : null;
+  if (Boolean(compilerLineage) !== Boolean(outerLineage)
+    || (compilerLineage && outerLineage && canonicalJson(compilerLineage) !== canonicalJson(outerLineage))) {
+    throw new Error("TRUSTED_ORPHAN_SUCCESSOR_LINEAGE_ENVELOPE_MISMATCH");
+  }
+  if (!outerLineage) return null;
+  if (!compilerInput || outerLineage.goalVersionId !== intent.goalVersionId
+    || outerLineage.goalVersionDigest.toLowerCase() !== continuation.goalVersionDigest.toLowerCase()
+    || outerLineage.successorIntentId !== compilerInput.boundary.intent.intentId
+    || outerLineage.successorBindingId !== intent.repositoryBindingId
+    || outerLineage.executionScopeApprovalId !== intent.scopeApprovalId
+    || outerLineage.scopeDigest !== intent.scopeDigest
+    || outerLineage.predecessorBindingId === outerLineage.successorBindingId
+    || outerLineage.predecessorRunId === intent.executionRunId
+    || JSON.stringify([...new Set(outerLineage.dispatchPlan.flatMap(lane => lane.scope))].sort())
+      !== JSON.stringify([...new Set(intent.requestedPaths)].sort())
+    || goalContinuationSuccessorPlanDigestV1(outerLineage.dispatchPlan) !== outerLineage.dispatchPlanDigest) {
+    throw new Error("TRUSTED_ORPHAN_SUCCESSOR_LINEAGE_IDENTITY_MISMATCH");
+  }
+  const contract = parseGoalContractV2Payload(compilerInput.contractPayload);
+  const authorization = readGoalContinuationOrphanAuthorizationFromGoalContractV2(contract, 2);
+  const digest = createHash("sha256").update(canonicalGoalVersionBytes(contract, 2)).digest("hex");
+  if (digest !== outerLineage.goalVersionDigest.toLowerCase() || authorization.mode !== "SAME_GOAL_ORPHAN_DISPOSITION"
+    || goalContinuationOrphanAuthorizationDigestV2(authorization) !== outerLineage.authorizationDigest
+    || outerLineage.dispatchPlan.some(lane => lane.requiredCapabilities.some(capability => !authorization.allowedCapabilities.includes(capability)))) {
+    throw new Error("TRUSTED_ORPHAN_SUCCESSOR_GOAL_VERSION_MISMATCH");
   }
   return outerLineage;
 }
@@ -240,6 +290,7 @@ function assertVerifiedIntent(intent: OwnerHeldTrustedExecutionIntentV2): Execut
       }
     }
     readTrustedSuccessorLineageV1(intent);
+    readTrustedOrphanSuccessorLineageV2(intent);
   }
   return executionRequest;
 }
@@ -271,7 +322,8 @@ export function compileDirectiveRequestV2(input: CompileDirectiveRequestV2Input)
   const owner = parseCompanionOwnerBinding(input.ownerBinding, now);
   const admission = parseExecutionAdmissionBinding(input.admissionBinding, now);
   const directive = input.directive ?? "EXECUTE";
-  if (readTrustedSuccessorLineageV1(input.intent) && directive !== "CONTINUE_CLOSEOUT") {
+  if ((readTrustedSuccessorLineageV1(input.intent) || readTrustedOrphanSuccessorLineageV2(input.intent))
+    && directive !== "CONTINUE_CLOSEOUT") {
     throw new Error("TRUSTED_SUCCESSOR_REQUIRES_GOAL_DAG_CLOSEOUT");
   }
   if (directive === "CONTINUE_CLOSEOUT" && !input.intent.continuationAuthority?.goalDagCompilerInput) {

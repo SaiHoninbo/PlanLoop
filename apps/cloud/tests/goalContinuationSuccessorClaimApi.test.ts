@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildCloudApp } from "../src/app.js";
 import { claimPendingEngineeringExecutionJob, persistEngineeringExecutionTerminalResult } from "../src/engineeringExecutionJobService.js";
 import { createGoalContinuationSuccessorForCurrentSession } from "../src/goalContinuationSuccessorDispatchService.js";
+import { createGoalContinuationOrphanSuccessorForCurrentSession } from "../src/goalContinuationOrphanSuccessorDispatchService.js";
 import { CloudDomainError } from "../src/errors.js";
 import { createNativeApiTestRuntime, issueNativeApiTestBearer, NATIVE_API_TEST_MEMBERSHIP_ID, NATIVE_API_TEST_USER_ID } from "./helpers/nativeApiAuthFixture.js";
 
@@ -11,6 +12,9 @@ vi.mock("../src/engineeringExecutionJobService.js", () => ({
 }));
 vi.mock("../src/goalContinuationSuccessorDispatchService.js", () => ({
   createGoalContinuationSuccessorForCurrentSession: vi.fn(),
+}));
+vi.mock("../src/goalContinuationOrphanSuccessorDispatchService.js", () => ({
+  createGoalContinuationOrphanSuccessorForCurrentSession: vi.fn(),
 }));
 
 const ids = {
@@ -221,6 +225,9 @@ describe("successor dispatch through the Cloud Desktop claim API (fixture)", () 
       jobId: null,
       successorIntentId: null,
       reason: null,
+    });
+    vi.mocked(createGoalContinuationOrphanSuccessorForCurrentSession).mockResolvedValue({
+      contractVersion: 2, state: "NO_ORPHAN_PREDECESSOR", executionAuthority: false, jobId: null, successorIntentId: null, reason: null,
     });
 
     const server = app();

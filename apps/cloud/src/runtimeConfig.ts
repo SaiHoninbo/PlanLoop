@@ -1,3 +1,4 @@
+import { createHash, createPublicKey } from "node:crypto";
 import type { OwnerSubjectReadbackConfig, OwnerSubjectRebindConfig } from "./ownerSubjectRebindService.js";
 import type { PlatformBootstrapConfig } from "./platformBootstrapService.js";
 import type { BootstrapOauthConfig } from "./bootstrapOauthService.js";
@@ -6,6 +7,7 @@ import type { NativeHumanAuthConfig } from "./nativeHumanAuthService.js";
 import { parseNativePmResource, parseWorkspaceMcpResource } from "./nativePmOAuth.js";
 import type { PasswordAuthConfig } from "./passwordAuthService.js";
 import type { CloudflareEmailVerificationDeliveryConfig } from "./cloudflareEmailVerificationDelivery.js";
+import type { OrphanDispositionSupervisorTrustedKey } from "./orphanDispositionSupervisorVerifier.js";
 import { canonicalProviderReconciliationMetadata, CANONICAL_PROVIDER_ORGANIZATION_SLUG } from "./providerBindingReconciliationService.js";
 import { isManagedTransportBootstrapHostname, MANAGED_TRANSPORT_BOOTSTRAP_DEFAULT_TTL_SECONDS, MANAGED_TRANSPORT_BOOTSTRAP_MAX_TTL_SECONDS } from "./managedTransportBootstrapService.js";
 import { canonicalAudience, normalizeIssuer } from "@planloop/shared-contracts";
@@ -16,6 +18,8 @@ const PLATFORM_BOOTSTRAP_ALLOWED_ALGORITHMS = new Set(["RS256", "RS384", "RS512"
 export interface CloudRuntimeConfig {
   /** Non-secret, server-owned artifact allowlist; never populated by request data. */
   candidateIntegrityApprovedRuntime?: CandidateIntegrityApprovedRuntimeV1 | null;
+  /** Independently provisioned public trust roots; null keeps orphan operations fail-closed. */
+  orphanDispositionSupervisorTrustedKeys: Readonly<Record<string, OrphanDispositionSupervisorTrustedKey>> | null;
   nodeEnv: string;
   databaseUrl: string | null;
   subjectHashSecret: string | null;
@@ -57,6 +61,9 @@ export interface ManagedTransportBootstrapConfig {
 const DEFAULT_JWKS_CACHE_TTL_SECONDS = 300;
 const DEFAULT_JWKS_TIMEOUT_MS = 5_000;
 const DEFAULT_JWKS_MAX_RESPONSE_BYTES = 1_000_000;
+const ORPHAN_SUPERVISOR_TRUST_ROOTS_ENV = "PLANLOOP_ORPHAN_DISPOSITION_SUPERVISOR_TRUST_ROOTS_JSON";
+const ORPHAN_SUPERVISOR_TRUST_ROOTS_MAX_BYTES = 16_384;
+const ORPHAN_SUPERVISOR_TRUST_ROOTS_MAX_KEYS = 32;
 
 function boundedInteger(value: string | undefined, fallback: number, name: string): number {
   if (value === undefined) return fallback;
@@ -100,6 +107,75 @@ function boundedConfigText(value: string, name: string, maxBytes: number): strin
     throw new Error(`${name} is invalid`);
   }
   return trimmed;
+}
+
+function loadOrphanDispositionSupervisorTrustedKeys(
+  env: NodeJS.ProcessEnv,
+): Readonly<Record<string, OrphanDispositionSupervisorTrustedKey>> | null {
+  const raw = env[ORPHAN_SUPERVISOR_TRUST_ROOTS_ENV];
+  if (raw === undefined || raw.trim().length === 0) return null;
+  if (Buffer.byteLength(raw, "utf8") > ORPHAN_SUPERVISOR_TRUST_ROOTS_MAX_BYTES) {
+    throw new Error(`${ORPHAN_SUPERVISOR_TRUST_ROOTS_ENV} exceeds its configured size bound`);
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error(`${ORPHAN_SUPERVISOR_TRUST_ROOTS_ENV} must be valid JSON`);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`${ORPHAN_SUPERVISOR_TRUST_ROOTS_ENV} must be a key-id object`);
+  }
+
+  const entries = Object.entries(parsed as Record<string, unknown>);
+  if (entries.length === 0 || entries.length > ORPHAN_SUPERVISOR_TRUST_ROOTS_MAX_KEYS) {
+    throw new Error(`${ORPHAN_SUPERVISOR_TRUST_ROOTS_ENV} must contain between 1 and ${ORPHAN_SUPERVISOR_TRUST_ROOTS_MAX_KEYS} public keys`);
+  }
+
+  const trustedKeys: Record<string, OrphanDispositionSupervisorTrustedKey> = Object.create(null) as Record<string, OrphanDispositionSupervisorTrustedKey>;
+  const fingerprints = new Set<string>();
+  for (const [keyId, value] of entries) {
+    if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/u.test(keyId)) {
+      throw new Error(`${ORPHAN_SUPERVISOR_TRUST_ROOTS_ENV} contains an invalid key ID`);
+    }
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      throw new Error(`${ORPHAN_SUPERVISOR_TRUST_ROOTS_ENV} contains an invalid public-key entry`);
+    }
+    const entry = value as Record<string, unknown>;
+    if (Object.keys(entry).length !== 2 || !Object.hasOwn(entry, "supervisorId") || !Object.hasOwn(entry, "publicKeyPem")) {
+      throw new Error(`${ORPHAN_SUPERVISOR_TRUST_ROOTS_ENV} entries must contain only supervisorId and publicKeyPem`);
+    }
+    if (typeof entry.supervisorId !== "string") {
+      throw new Error(`${ORPHAN_SUPERVISOR_TRUST_ROOTS_ENV} contains an invalid Supervisor ID`);
+    }
+    const supervisorId = boundedConfigText(entry.supervisorId, `${ORPHAN_SUPERVISOR_TRUST_ROOTS_ENV}.supervisorId`, 512);
+    if (typeof entry.publicKeyPem !== "string") {
+      throw new Error(`${ORPHAN_SUPERVISOR_TRUST_ROOTS_ENV} contains an invalid public key`);
+    }
+    const publicKeyPem = entry.publicKeyPem.trim();
+    if (Buffer.byteLength(publicKeyPem, "utf8") > 4096
+      || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(publicKeyPem)
+      || !/^-----BEGIN PUBLIC KEY-----\r?\n[A-Za-z0-9+/=\r\n]+\r?\n-----END PUBLIC KEY-----$/u.test(publicKeyPem)
+      || /PRIVATE KEY/u.test(publicKeyPem)) {
+      throw new Error(`${ORPHAN_SUPERVISOR_TRUST_ROOTS_ENV} accepts public-key PEM only`);
+    }
+
+    let publicKey: ReturnType<typeof createPublicKey>;
+    try {
+      publicKey = createPublicKey(publicKeyPem);
+    } catch {
+      throw new Error(`${ORPHAN_SUPERVISOR_TRUST_ROOTS_ENV} contains an invalid public key`);
+    }
+    if (publicKey.asymmetricKeyType !== "ed25519" || publicKey.type !== "public") {
+      throw new Error(`${ORPHAN_SUPERVISOR_TRUST_ROOTS_ENV} accepts Ed25519 public keys only`);
+    }
+    const fingerprint = createHash("sha256").update(publicKey.export({ type: "spki", format: "der" })).digest("hex");
+    if (fingerprints.has(fingerprint)) throw new Error(`${ORPHAN_SUPERVISOR_TRUST_ROOTS_ENV} contains duplicate public keys`);
+    fingerprints.add(fingerprint);
+    trustedKeys[keyId] = { supervisorId, publicKeyPem };
+  }
+  return Object.freeze(trustedKeys);
 }
 
 function boundedConfigSlug(value: string, name: string): string {
@@ -443,8 +519,10 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): CloudRu
     : assertSha256Hex(secondStageTarget, "PLANLOOP_WRITER_SECOND_STAGE_RECOVERY_TARGET_SHA256");
   const candidateRuntime = env.PLANLOOP_CANDIDATE_INTEGRITY_APPROVED_RUNTIME_V1;
   if (candidateRuntime && Buffer.byteLength(candidateRuntime, "utf8") > 4096) throw new Error("candidate integrity approved runtime exceeds its bound");
+  const orphanDispositionSupervisorTrustedKeys = loadOrphanDispositionSupervisorTrustedKeys(env);
   return {
     candidateIntegrityApprovedRuntime: candidateRuntime ? parseCandidateIntegrityApprovedRuntimeV1(JSON.parse(candidateRuntime)) : null,
+    orphanDispositionSupervisorTrustedKeys,
     nodeEnv,
     databaseUrl,
     subjectHashSecret,

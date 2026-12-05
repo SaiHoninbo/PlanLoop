@@ -1,3 +1,5 @@
+import { orphanDispositionRepositoryBaselineDigestV1 } from "@planloop/shared-contracts";
+
 /**
  * Evidence-only contract for deciding whether an unrecoverable execution can
  * be recorded as orphaned. This module never writes Cloud authority, changes a
@@ -210,6 +212,7 @@ export interface OrphanDispositionJobObservationV1 {
   readonly executionRunId: string;
   readonly writerLeaseId: string;
   readonly repositoryBindingId: string;
+  readonly repositoryBaselineDigest: string;
   readonly status: "RUNNING" | "COMPLETED" | "FAILED" | "INTERRUPTED" | "CANCELLED";
   readonly terminalEvidenceSource: "NONE" | "CODEX_TURN" | "ORPHAN_DISPOSITION";
   readonly dispositionState: "NONE" | "IN_PROGRESS" | "APPLIED";
@@ -229,6 +232,7 @@ export interface OrphanDispositionSupervisorObservationV1 {
   readonly executionRunId: string;
   readonly writerLeaseId: string;
   readonly repositoryBindingId: string;
+  readonly repositoryBaselineDigest: string;
   readonly processState: "ALIVE" | "ABSENT" | "PID_REUSED" | "HOST_REBOOTED" | "UNKNOWN";
   readonly pid: number;
   readonly processGroupId: number;
@@ -261,6 +265,7 @@ export function verifyOrphanDispositionSupervisorObservationV1(
 ): VerifiedOrphanDispositionSupervisorObservationV1 | null {
   if (!isRecord(observation) || observation.contractVersion !== 1
     || !matches(observation.attestationDigest, SHA256) || !nonEmpty(observation.attestationKeyId)
+    || !matches(observation.repositoryBaselineDigest, SHA256)
     || !nonEmpty(observation.attestationSignature) || typeof verifySignature !== "function") return null;
   let verified = false;
   try { verified = verifySignature(observation); } catch { return null; }
@@ -397,6 +402,22 @@ function evaluateOrphanDispositionV1Unchecked(input: EvaluateOrphanDispositionIn
   if (baseline.repositoryBindingId !== saved.repositoryBindingId || baseline.repositoryId !== saved.repositoryId
     || baseline.canonicalRemoteDigest !== saved.workspace.canonicalRemoteDigest || baseline.branch !== saved.workspace.branch) {
     return verdict("INELIGIBLE", "REPOSITORY_BASELINE_IDENTITY_MISMATCH");
+  }
+  const baselineIdentity = {
+    observedAt: baseline.observedAt,
+    repositoryBindingId: baseline.repositoryBindingId,
+    repositoryId: baseline.repositoryId,
+    canonicalRemoteDigest: baseline.canonicalRemoteDigest,
+    branch: baseline.branch,
+    head: baseline.head,
+    statusDigest: baseline.statusDigest,
+  };
+  const baselineDigest = orphanDispositionRepositoryBaselineDigestV1(baselineIdentity);
+  if (!matches(job.repositoryBaselineDigest, SHA256) || job.repositoryBaselineDigest !== baselineDigest) {
+    return verdict("INELIGIBLE", "JOB_REPOSITORY_BASELINE_MISMATCH");
+  }
+  if (supervisor.repositoryBaselineDigest !== baselineDigest) {
+    return verdict("INELIGIBLE", "SUPERVISOR_REPOSITORY_BASELINE_MISMATCH");
   }
   if (!matches(baseline.head, HEAD) || !matches(baseline.statusDigest, SHA256)) return verdict("NOT_PROVEN", "REPOSITORY_BASELINE_INVALID");
 

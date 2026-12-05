@@ -11,6 +11,12 @@ import {
   readGoalContinuationSuccessorAuthorizationFromGoalContractV1,
   type GoalContinuationSuccessorLineageV1,
 } from "./goalContinuationSuccessorV1.js";
+import {
+  goalContinuationOrphanAuthorizationDigestV2,
+  parseOrphanGoalContinuationLineageV2,
+  readGoalContinuationOrphanAuthorizationFromGoalContractV2,
+  type OrphanGoalContinuationLineageV2,
+} from "./orphanGoalContinuationV2.js";
 import { canonicalGoalVersionBytes, canonicalJson } from "./goalBinding.js";
 import { parseGoalContractV2Payload } from "./goalContractV2.js";
 
@@ -324,6 +330,11 @@ export interface ExecutionOwnerV2ContinuationAuthorityV1 {
     readonly payloadDigest: string;
     readonly payloadBase64: string;
   };
+  readonly orphanSuccessorLineageV2?: {
+    readonly contractVersion: 1;
+    readonly payloadDigest: string;
+    readonly payloadBase64: string;
+  };
 }
 
 /** The owner transports a digest-bound Cloud projection, not a new grant.
@@ -338,10 +349,13 @@ function parseContinuationAuthorityV1(
     const value = record(input);
     const hasEnvelope = Object.prototype.hasOwnProperty.call(value, "goalDagCompilerInput");
     const hasSuccessorLineageEnvelope = Object.prototype.hasOwnProperty.call(value, "successorLineageV1");
+    const hasOrphanSuccessorLineageEnvelope = Object.prototype.hasOwnProperty.call(value, "orphanSuccessorLineageV2");
+    if (hasSuccessorLineageEnvelope && hasOrphanSuccessorLineageEnvelope) throw new Error("continuation authority cannot carry both successor lineages");
     exactKeys(value, new Set([
       "contractVersion", "approvedByUserId", "approvedAt", "goalVersionId", "goalVersionDigest", "acceptanceCriteria",
       ...(hasEnvelope ? ["goalDagCompilerInput"] : []),
       ...(hasSuccessorLineageEnvelope ? ["successorLineageV1"] : []),
+      ...(hasOrphanSuccessorLineageEnvelope ? ["orphanSuccessorLineageV2"] : []),
     ]));
     if (value.contractVersion !== 1 || typeof value.approvedByUserId !== "string" || !UUID.test(value.approvedByUserId)
       || typeof value.goalVersionId !== "string" || value.goalVersionId !== identity.goalVersionId
@@ -361,6 +375,7 @@ function parseContinuationAuthorityV1(
 
     let goalDagCompilerInput: ExecutionOwnerV2ContinuationAuthorityV1["goalDagCompilerInput"];
     let compilerSuccessorLineage: GoalContinuationSuccessorLineageV1 | undefined;
+    let compilerOrphanSuccessorLineage: OrphanGoalContinuationLineageV2 | undefined;
     if (hasEnvelope) {
       const envelope = record(value.goalDagCompilerInput);
       exactKeys(envelope, new Set(["contractVersion", "payloadDigest", "payloadBase64"]));
@@ -376,10 +391,13 @@ function parseContinuationAuthorityV1(
       if (canonicalJson(parsed) !== text) throw new Error("noncanonical compiler input");
       const compilerInput = record(parsed);
       const hasSuccessorLineage = Object.prototype.hasOwnProperty.call(compilerInput, "successorV1");
+      const hasOrphanSuccessorLineage = Object.prototype.hasOwnProperty.call(compilerInput, "orphanSuccessorV2");
+      if (hasSuccessorLineage && hasOrphanSuccessorLineage) throw new Error("compiler input cannot carry both successor lineages");
       exactKeys(compilerInput, new Set([
         "boundary", "goalVersion", "repositoryIdentity", "contractPayload", "coverageIdentity", "coverage",
         "claimBindings", "obligationEvidence", "repairableClaimIds", "authority", "sourceReadbackV1",
         ...(hasSuccessorLineage ? ["successorV1"] : []),
+        ...(hasOrphanSuccessorLineage ? ["orphanSuccessorV2"] : []),
       ]));
       const goalVersion = record(compilerInput.goalVersion);
       const repository = record(compilerInput.repositoryIdentity);
@@ -456,6 +474,30 @@ function parseContinuationAuthorityV1(
         }
         compilerSuccessorLineage = lineage;
       }
+      if (hasOrphanSuccessorLineage) {
+        const lineage = parseOrphanGoalContinuationLineageV2(compilerInput.orphanSuccessorV2);
+        const orphanAuthorization = readGoalContinuationOrphanAuthorizationFromGoalContractV2(contract, 2);
+        const dispatchedPaths = [...new Set(lineage.dispatchPlan.flatMap(lane => lane.scope))].sort();
+        if (lineage.successorIntentId !== boundaryIntent.intentId
+          || lineage.rootIntentId !== contract.verificationPolicy.intentId
+          || lineage.rootIntentRevisionId !== contract.verificationPolicy.intentRevisionId
+          || lineage.goalId !== identity.goalId || lineage.goalVersionId !== identity.goalVersionId
+          || lineage.goalVersionDigest.toLowerCase() !== goalVersionDigest
+          || lineage.repositoryId !== identity.repositoryId || lineage.successorBindingId !== identity.repositoryBindingId
+          || lineage.authorityRevision !== identity.authorityRevision
+          || lineage.executionScopeApprovalId !== projection.scopeApprovalId
+          || lineage.scopeDigest !== identity.scopeDigest
+          || lineage.predecessorBindingId === lineage.successorBindingId
+          || lineage.predecessorJobId === readback.executionJobId || lineage.predecessorRunId === readback.executionRunId
+          || dispatchedPaths.length !== projection.requestedPaths.length
+          || dispatchedPaths.some((path, index) => path !== [...projection.requestedPaths].sort()[index])
+          || orphanAuthorization.mode !== "SAME_GOAL_ORPHAN_DISPOSITION"
+          || goalContinuationOrphanAuthorizationDigestV2(orphanAuthorization) !== lineage.authorizationDigest
+          || lineage.dispatchPlan.some(lane => lane.requiredCapabilities.some(capability => !orphanAuthorization.allowedCapabilities.includes(capability)))) {
+          throw new Error("orphan successor dispatch lineage mismatch");
+        }
+        compilerOrphanSuccessorLineage = lineage;
+      }
       goalDagCompilerInput = { contractVersion: 1, payloadDigest, payloadBase64: envelope.payloadBase64 };
     }
     let successorLineageV1: ExecutionOwnerV2ContinuationAuthorityV1["successorLineageV1"];
@@ -477,6 +519,25 @@ function parseContinuationAuthorityV1(
     } else if (compilerSuccessorLineage) {
       throw new Error("owner projection omitted successor lineage transport");
     }
+    let orphanSuccessorLineageV2: ExecutionOwnerV2ContinuationAuthorityV1["orphanSuccessorLineageV2"];
+    if (hasOrphanSuccessorLineageEnvelope) {
+      const envelope = record(value.orphanSuccessorLineageV2);
+      exactKeys(envelope, new Set(["contractVersion", "payloadDigest", "payloadBase64"]));
+      if (envelope.contractVersion !== 1 || typeof envelope.payloadBase64 !== "string"
+        || envelope.payloadBase64.length > 87_384) throw new Error("invalid orphan successor lineage envelope");
+      const payloadDigest = digest(envelope.payloadDigest);
+      const bytes = Buffer.from(envelope.payloadBase64, "base64");
+      if (bytes.length === 0 || bytes.length > 65_536 || bytes.toString("base64") !== envelope.payloadBase64
+        || createHash("sha256").update(bytes).digest("hex") !== payloadDigest) throw new Error("invalid orphan successor lineage envelope");
+      const text = bytes.toString("utf8");
+      if (!Buffer.from(text, "utf8").equals(bytes)) throw new Error("invalid orphan successor lineage utf8");
+      const parsed = parseOrphanGoalContinuationLineageV2(JSON.parse(text));
+      if (canonicalJson(parsed) !== text || !compilerOrphanSuccessorLineage
+        || canonicalJson(parsed) !== canonicalJson(compilerOrphanSuccessorLineage)) throw new Error("orphan successor lineage envelope mismatch");
+      orphanSuccessorLineageV2 = { contractVersion: 1, payloadDigest, payloadBase64: envelope.payloadBase64 };
+    } else if (compilerOrphanSuccessorLineage) {
+      throw new Error("owner projection omitted orphan successor lineage transport");
+    }
     return {
       contractVersion: 1,
       approvedByUserId: value.approvedByUserId,
@@ -486,6 +547,7 @@ function parseContinuationAuthorityV1(
       acceptanceCriteria,
       ...(goalDagCompilerInput ? { goalDagCompilerInput } : {}),
       ...(successorLineageV1 ? { successorLineageV1 } : {}),
+      ...(orphanSuccessorLineageV2 ? { orphanSuccessorLineageV2 } : {}),
     };
   } catch {
     throw new Error("EXECUTION_OWNER_V2_INVALID_RESPONSE");

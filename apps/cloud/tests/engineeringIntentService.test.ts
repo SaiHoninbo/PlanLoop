@@ -19,6 +19,7 @@ import {
 } from "@planloop/shared-contracts";
 import {
   assertExistingGoalContinuationSuccessorContentV1,
+  goalVersionV2IntentProjectionDigest,
   appendEngineeringIntentRevision,
   createEngineeringIntent,
   linkEngineeringIntentGoal,
@@ -500,5 +501,26 @@ describe("Engineering Intent Cloud persistence", () => {
       expect(result.disposition).toBe("PROMOTE_REQUIRED_CHANGE");
     }
     await expect(recordEngineeringProposalDecision(prisma, actorUserId, { intentId: ready.intentId, organizationId, workspaceId, expectedCurrentRevision: 1, proposalDigest: "a".repeat(64), proposalDecision: { baseRevision: 1, frozenScopeDigest: scope, incomingSemanticIdentityDigest: "b".repeat(64), promotionBasis: "ACCEPTANCE_GAP", evidenceReferences: ["new"], materiality: "MATERIAL" } })).rejects.toThrow(/evidence/i);
+  });
+});
+
+
+describe("GoalVersion V2 governance extension projection", () => {
+  it("projects only explicit predecessor-anchor and orphan-policy fields for Intent comparison", () => {
+    const ready = parseEngineeringIntentV2({
+      ...payload({ state: "INTENT_READY", revisionIdentity: { revisionId: "projection-revision", revisionNumber: 1, reason: "HUMAN_REQUIREMENT_CHANGED" } }),
+      version: 2,
+      semanticRequirements: [{ semanticId: "projection.scope", statement: "Preserve the root product contract.", semanticClass: "INVARIANT", closureBlocking: true }],
+    });
+    const expected = engineeringIntentToGoalContractPayloadV2(ready);
+    const anchor = { kind: "SAME_GOAL_PREDECESSOR_ANCHOR", version: 1, predecessorGoalVersionId: randomUUID(),
+      predecessorGoalRepoBindingId: randomUUID(), custodyId: randomUUID(), revision: 3, identityDigest: "a".repeat(64) };
+    const orphanContinuationV2 = { contractVersion: 2, mode: "SAME_GOAL_ORPHAN_DISPOSITION", expiresAt: "2099-01-01T00:00:00.000Z",
+      maxSuccessorJobs: 1, allowedCapabilities: ["LOCAL_SOURCE_WRITE"] };
+    const targetContract = { ...expected, verificationPolicy: { ...expected.verificationPolicy, predecessorAnchor: anchor, orphanContinuationV2 } };
+    const expectedDigest = createHash("sha256").update(canonicalGoalVersionBytes(expected, GOAL_CONTRACT_SCHEMA_VERSION_V2)).digest("hex");
+    expect(goalVersionV2IntentProjectionDigest(targetContract)).toBe(expectedDigest);
+    expect(goalVersionV2IntentProjectionDigest({ ...targetContract, objective: "changed product contract" })).not.toBe(expectedDigest);
+    expect(goalVersionV2IntentProjectionDigest({ ...expected, verificationPolicy: { ...expected.verificationPolicy, predecessorAnchor: anchor } })).toBeNull();
   });
 });

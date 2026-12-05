@@ -5,6 +5,7 @@ import {
   ENGINEERING_INTENT_VERSION_V3,
   PM_OPERATING_CONTRACT,
   buildEngineeringReadonlyConsultRequest,
+  createGoalContinuationOrphanSuccessorIntentV3,
   createGoalContinuationSuccessorIntentV3,
   engineeringIntentDigest,
   engineeringIntentToGoalContractPayload,
@@ -29,6 +30,7 @@ import {
   disabledGoalContinuationSuccessorAuthorizationV1,
   goalContinuationSuccessorAuthorizationDigestV1,
 } from "../src/goalContinuationSuccessorV1.js";
+import { createOrphanGoalContinuationLineageV2 } from "../src/orphanGoalContinuationV2.js";
 import { CANDIDATE_INTEGRITY_SCOPE_V1, CANDIDATE_INTEGRITY_VERIFIER_V1 } from "../src/candidateIntegrityEvidenceV1.js";
 import { projectGoalV2ExecutableVerification } from "../src/goalExecutableVerifierBindingV1.js";
 
@@ -443,5 +445,30 @@ describe("PM operating contract and Engineering Intent", () => {
       revisionIdentity: { revisionId: "successor-revision-1", revisionNumber: 1, reason: "VERIFICATION_GAP" },
       successorV1: lineage,
     })).toThrow(/enabled GoalVersion authorization/);
+  });
+
+  it("carries orphan continuation in a separate V2 tag without reinterpreting V1 terminal lineage", () => {
+    const rootV2 = parseEngineeringIntentV2({ ...intent(), version: 2,
+      semanticRequirements: [{ semanticId: "goal.invariant", statement: "The root goal remains unchanged.", semanticClass: "INVARIANT", closureBlocking: true }] });
+    const root = parseEngineeringIntentV3({ ...rootV2, version: ENGINEERING_INTENT_VERSION_V3,
+      successorExecutionV1: disabledGoalContinuationSuccessorAuthorizationV1() });
+    const lineage = createOrphanGoalContinuationLineageV2({
+      rootIntentId: root.intentId, rootIntentRevisionId: root.revisionIdentity.revisionId, rootIntentPayloadDigest: engineeringIntentDigest(root),
+      predecessorJobId: "job-old", predecessorRunId: "run-old", predecessorLeaseId: "lease-old", predecessorBindingId: "binding-old",
+    sourceWriterEpoch: 4, sourceWriterFencingToken: 5, sourceCurrentEpoch: 5, sourceCurrentFencingToken: 6,
+      dispositionId: "disposition-1", dispositionDigest: "a".repeat(64), fenceRecoveryId: "recovery-1", fenceEventDigest: "b".repeat(64),
+      goalId: "goal-1", sourceGoalVersionId: "goal-version-1", sourceGoalVersion: 1, sourceContractSchemaVersion: 2, sourceGoalVersionDigest: "9".repeat(64),
+      goalVersionId: "goal-version-2", goalVersion: 2, contractSchemaVersion: 2, goalVersionDigest: "c".repeat(64), repositoryId: "repo-1",
+      successorBindingId: "binding-current", authorityRevision: 5, executionScopeApprovalId: "scope-1", scopeDigest: "d".repeat(64),
+      authorizationDigest: "e".repeat(64), sourceGraphDigest: "f".repeat(64), dispatchPlan: [{ laneId: "writer:goal", mode: "WRITER", strategyId: "strategy:writer", dependencies: [],
+        scope: ["src"], requiredCapabilities: ["LOCAL_SOURCE_WRITE", "TEST_BUILD"], materialGate: false }],
+    });
+    const child = createGoalContinuationOrphanSuccessorIntentV3(root, lineage);
+    expect(child.orphanSuccessorV2).toEqual(lineage);
+    expect(child.successorV1).toBeUndefined();
+    expect(child.successorExecutionV1.mode).toBe("DISABLED");
+    expect(parseEngineeringIntentByVersion(JSON.parse(JSON.stringify(child)))).toEqual(child);
+    expect(() => parseEngineeringIntentV3({ ...child, successorV1: { ...lineage } })).toThrow(/both V1 and orphan V2/u);
+    expect(engineeringIntentToGoalContractPayloadV2(child)).toEqual(engineeringIntentToGoalContractPayloadV2(root));
   });
 });

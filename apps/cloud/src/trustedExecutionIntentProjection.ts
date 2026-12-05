@@ -11,11 +11,16 @@ import {
   parseGoalContractV2Payload,
   parseExecutionRequestAdmissionInput,
   goalContinuationSuccessorAuthorizationDigestV1,
+  goalContinuationSuccessorPlanDigestV1,
   parseGoalContinuationSuccessorLineageV1,
   readGoalContinuationSuccessorAuthorizationFromGoalContractV1,
+  goalContinuationOrphanAuthorizationDigestV2,
+  parseOrphanGoalContinuationLineageV2,
+  readGoalContinuationOrphanAuthorizationFromGoalContractV2,
   type ControlAuthoritySnapshotV2,
   type ExecutionRequestAdmissionInput,
   type GoalContinuationSuccessorLineageV1,
+  type OrphanGoalContinuationLineageV2,
   type WriterLease,
 } from "@planloop/shared-contracts";
 import { readGoalClaimGraph } from "./claimEvidenceService.js";
@@ -30,10 +35,13 @@ import {
   executionScopeDigest,
 } from "./executionScopeApprovalService.js";
 import {
+  createWriterLeaseLedgerReaderInTransaction,
   readWriterLeaseCustody,
   type WriterLeaseCustodyStore,
   type WriterLeaseLedgerEvent,
 } from "./writerLeaseRecoveryService.js";
+import { verifyGoalContinuationOrphanSuccessorJobLineageV2 } from "./engineeringExecutionJobService.js";
+import type { OrphanDispositionSupervisorVerifier } from "./orphanDispositionSupervisorVerifier.js";
 
 export const MAX_REQUESTED_PATHS = 64;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
@@ -90,6 +98,7 @@ export interface TrustedDirectiveIntentV2 {
     acceptanceCriteria: readonly { criterionId: string; required: boolean }[];
     goalDagCompilerInput?: TrustedGoalDagCompilerInputEnvelopeV1;
     successorLineageV1?: TrustedSuccessorLineageEnvelopeV1;
+    orphanSuccessorLineageV2?: TrustedSuccessorLineageEnvelopeV1;
   };
 }
 
@@ -97,6 +106,7 @@ export interface ProjectTrustedExecutionIntentInput {
   prisma: PrismaClient;
   engineeringIntentPrisma?: PrismaClient;
   writerLeaseCustody: WriterLeaseCustodyStore;
+  orphanDispositionSupervisorVerifier?: OrphanDispositionSupervisorVerifier | null;
   organizationId: string;
   actorUserId: string;
   actorMembershipId?: string;
@@ -131,7 +141,7 @@ async function projectGoalDagCompilerInputV1(input: {
   action: string;
   capabilityPolicy: ControlAuthoritySnapshotV2;
   now: number;
-}): Promise<{ goalDagCompilerInput: TrustedGoalDagCompilerInputEnvelopeV1; successorLineageV1?: TrustedSuccessorLineageEnvelopeV1 } | undefined> {
+}): Promise<{ goalDagCompilerInput: TrustedGoalDagCompilerInputEnvelopeV1; successorLineageV1?: TrustedSuccessorLineageEnvelopeV1; orphanSuccessorLineageV2?: TrustedSuccessorLineageEnvelopeV1 } | undefined> {
   const engineeringPrisma = input.request.engineeringIntentPrisma as (PrismaClient & Record<string, any>) | undefined;
   const membershipId = input.request.actorMembershipId;
   if (!engineeringPrisma || !membershipId) return undefined;
@@ -171,6 +181,10 @@ async function projectGoalDagCompilerInputV1(input: {
     const successorLineageV1: GoalContinuationSuccessorLineageV1 | undefined = intent.version === 3 && intent.successorV1
       ? parseGoalContinuationSuccessorLineageV1(intent.successorV1)
       : undefined;
+    const orphanSuccessorLineageV2: OrphanGoalContinuationLineageV2 | undefined = intent.version === 3 && intent.orphanSuccessorV2
+      ? parseOrphanGoalContinuationLineageV2(intent.orphanSuccessorV2)
+      : undefined;
+    if (successorLineageV1 && orphanSuccessorLineageV2) return undefined;
     if (successorLineageV1) {
       const successorAuthorization = readGoalContinuationSuccessorAuthorizationFromGoalContractV1(input.goalVersion.contractPayload, 2);
       const plannedPaths = [...new Set(successorLineageV1.dispatchPlan.flatMap(lane => lane.scope))].sort();
@@ -189,6 +203,39 @@ async function projectGoalDagCompilerInputV1(input: {
         || plannedPaths.join("\n") !== canonicalizeApprovedRelativePaths(intent.requestedPaths).join("\n")
         || goalContinuationSuccessorAuthorizationDigestV1(successorAuthorization) !== successorLineageV1.authorizationDigest
         || successorLineageV1.dispatchPlan.some(lane => lane.requiredCapabilities.some(capability => !successorAuthorization.allowedCapabilities.includes(capability)))) {
+        return undefined;
+      }
+    }
+    if (orphanSuccessorLineageV2) {
+      if (!input.request.orphanDispositionSupervisorVerifier || typeof engineeringPrisma.$transaction !== "function") return undefined;
+      const verifiedRoot = await engineeringPrisma.$transaction(async (tx: any) => {
+        const currentSession = await tx.controlSession.findUnique({ where: { id: input.controlSession.id } });
+        const currentBinding = await tx.goalRepoBinding.findUnique({ where: { id: input.repositoryBinding.id } });
+        const currentJob = await tx.engineeringExecutionJob.findUnique({ where: { id: job.id } });
+        const currentRevision = await tx.engineeringIntentRevision.findUnique({ where: { id: job.intentRevisionId } });
+        if (!currentSession || !currentBinding || !currentJob || !currentRevision) return null;
+        return verifyGoalContinuationOrphanSuccessorJobLineageV2({ tx, organizationId: input.scope.organizationId,
+          workspaceId: input.scope.workspaceId, session: currentSession, binding: currentBinding, job: currentJob,
+          revision: currentRevision, writerLeaseCustody: createWriterLeaseLedgerReaderInTransaction(tx),
+          supervisorVerifier: input.request.orphanDispositionSupervisorVerifier ?? null, now: new Date(input.now ?? Date.now()) });
+      }, { isolationLevel: "Serializable" });
+      const orphanAuthorization = readGoalContinuationOrphanAuthorizationFromGoalContractV2(input.goalVersion.contractPayload, 2);
+      const plannedPaths = [...new Set(orphanSuccessorLineageV2.dispatchPlan.flatMap(lane => lane.scope))].sort();
+      if (verifiedRoot !== input.controlSession.projectRef || orphanSuccessorLineageV2.successorIntentId !== job.intentId
+        || orphanSuccessorLineageV2.rootIntentId !== input.controlSession.projectRef
+        || orphanSuccessorLineageV2.goalId !== input.scope.goalId || orphanSuccessorLineageV2.goalVersionId !== input.goalVersion.id
+        || orphanSuccessorLineageV2.goalVersionDigest.toLowerCase() !== input.goalVersion.contractDigest.toLowerCase()
+        || orphanSuccessorLineageV2.repositoryId !== input.repositoryBinding.repositoryId
+        || orphanSuccessorLineageV2.successorBindingId !== input.repositoryBinding.id
+        || orphanSuccessorLineageV2.authorityRevision !== input.controlSession.authorityRevision
+        || orphanSuccessorLineageV2.executionScopeApprovalId !== input.scope.id
+        || orphanSuccessorLineageV2.scopeDigest !== input.scope.scopeDigest
+        || orphanSuccessorLineageV2.predecessorJobId === job.id || orphanSuccessorLineageV2.predecessorRunId === input.lease.executionRunId
+        || plannedPaths.join("\n") !== canonicalizeApprovedRelativePaths(intent.requestedPaths).join("\n")
+        || orphanAuthorization.mode !== "SAME_GOAL_ORPHAN_DISPOSITION"
+        || goalContinuationOrphanAuthorizationDigestV2(orphanAuthorization) !== orphanSuccessorLineageV2.authorizationDigest
+        || goalContinuationSuccessorPlanDigestV1(orphanSuccessorLineageV2.dispatchPlan) !== orphanSuccessorLineageV2.dispatchPlanDigest
+        || orphanSuccessorLineageV2.dispatchPlan.some(lane => lane.requiredCapabilities.some(capability => !orphanAuthorization.allowedCapabilities.includes(capability)))) {
         return undefined;
       }
     }
@@ -281,9 +328,14 @@ async function projectGoalDagCompilerInputV1(input: {
     const successorAuthorization = successorLineageV1
       ? readGoalContinuationSuccessorAuthorizationFromGoalContractV1(input.goalVersion.contractPayload, 2)
       : null;
+    const orphanAuthorization = orphanSuccessorLineageV2
+      ? readGoalContinuationOrphanAuthorizationFromGoalContractV2(input.goalVersion.contractPayload, 2)
+      : null;
     const allowedCapabilities = successorAuthorization
       ? activeCapabilities.filter(capability => successorAuthorization.allowedCapabilities.includes(capability))
-      : activeCapabilities;
+      : orphanAuthorization
+        ? activeCapabilities.filter(capability => orphanAuthorization.allowedCapabilities.includes(capability))
+        : activeCapabilities;
     const boundary = createTypedExecutionBoundaryV1({
       goal: {
         goalId: input.scope.goalId,
@@ -355,6 +407,7 @@ async function projectGoalDagCompilerInputV1(input: {
         authorityRevision: input.controlSession.authorityRevision,
       },
       ...(successorLineageV1 ? { successorV1: successorLineageV1 } : {}),
+      ...(orphanSuccessorLineageV2 ? { orphanSuccessorV2: orphanSuccessorLineageV2 } : {}),
     };
     const payload = canonicalJson(compilerInput);
     const payloadBytes = Buffer.from(payload, "utf8");
@@ -366,6 +419,13 @@ async function projectGoalDagCompilerInputV1(input: {
           contractVersion: 1 as const,
           payloadDigest: digest(canonicalJson(successorLineageV1)),
           payloadBase64: Buffer.from(canonicalJson(successorLineageV1), "utf8").toString("base64"),
+        },
+      } : {}),
+      ...(orphanSuccessorLineageV2 ? {
+        orphanSuccessorLineageV2: {
+          contractVersion: 1 as const,
+          payloadDigest: digest(canonicalJson(orphanSuccessorLineageV2)),
+          payloadBase64: Buffer.from(canonicalJson(orphanSuccessorLineageV2), "utf8").toString("base64"),
         },
       } : {}),
     };

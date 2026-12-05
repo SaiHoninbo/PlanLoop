@@ -1,6 +1,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import Security
 import Testing
 @testable import PlanLoopDesktop
 
@@ -16,7 +17,7 @@ struct ControlledAuthorityCrossLaneE2ETests {
     func liveCloudSnapshotReachesDesktopBrokerSocket() async throws {
         let fixture = try CrossLaneE2ETestSupport.load()
         let signer = try FixedEd25519DeviceProofSigner(base64URLPrivateKey: fixture.privateKey)
-        let cloudSession = Self.makeCloudSession(for: fixture.cloudURL)
+        let cloudSession = try Self.makeCloudSession(for: fixture.cloudURL)
         defer { cloudSession.invalidateAndCancel() }
         let cloudClient = AuthoritySnapshotCloudClient(
             baseURL: fixture.cloudURL,
@@ -34,6 +35,9 @@ struct ControlledAuthorityCrossLaneE2ETests {
             try? FileManager.default.removeItem(at: socketPath.deletingLastPathComponent())
         }
 
+        if service.snapshot.state != .ready {
+            Issue.record("Authority broker failed to start: \(service.snapshot.message)")
+        }
         #expect(service.snapshot.state == .ready)
         let request = fixture.request(suffix: "accepted")
         let observationTime = Date()
@@ -76,7 +80,7 @@ struct ControlledAuthorityCrossLaneE2ETests {
     func sessionMismatchFailsClosedBeforeCloudAuthority() async throws {
         let fixture = try CrossLaneE2ETestSupport.load()
         let signer = try FixedEd25519DeviceProofSigner(base64URLPrivateKey: fixture.privateKey)
-        let cloudSession = Self.makeCloudSession(for: fixture.cloudURL)
+        let cloudSession = try Self.makeCloudSession(for: fixture.cloudURL)
         defer { cloudSession.invalidateAndCancel() }
         let cloudClient = AuthoritySnapshotCloudClient(
             baseURL: fixture.cloudURL,
@@ -108,7 +112,7 @@ struct ControlledAuthorityCrossLaneE2ETests {
     func staleRevisionFailsClosedByCloud() async throws {
         let fixture = try CrossLaneE2ETestSupport.load()
         let signer = try FixedEd25519DeviceProofSigner(base64URLPrivateKey: fixture.privateKey)
-        let cloudSession = Self.makeCloudSession(for: fixture.cloudURL)
+        let cloudSession = try Self.makeCloudSession(for: fixture.cloudURL)
         defer { cloudSession.invalidateAndCancel() }
         let cloudClient = AuthoritySnapshotCloudClient(
             baseURL: fixture.cloudURL,
@@ -145,7 +149,7 @@ struct ControlledAuthorityCrossLaneE2ETests {
     func authorityRevisionMismatchFailsClosedAtDesktopBoundary() async throws {
         let fixture = try CrossLaneE2ETestSupport.load()
         let signer = try FixedEd25519DeviceProofSigner(base64URLPrivateKey: fixture.privateKey)
-        let cloudSession = Self.makeCloudSession(for: fixture.cloudURL)
+        let cloudSession = try Self.makeCloudSession(for: fixture.cloudURL)
         defer { cloudSession.invalidateAndCancel() }
         let realCloudClient = AuthoritySnapshotCloudClient(
             baseURL: fixture.cloudURL,
@@ -198,12 +202,26 @@ struct ControlledAuthorityCrossLaneE2ETests {
         }.value
     }
 
-    private static func makeCloudSession(for cloudURL: URL) -> URLSession {
+    private static func makeCloudSession(for cloudURL: URL) throws -> URLSession {
+        guard let certificatePath = ProcessInfo.processInfo.environment["PLANLOOP_CROSS_LANE_TEST_CA_CERTIFICATE"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !certificatePath.isEmpty else {
+            throw NSError(domain: "ControlledAuthorityCrossLaneE2ETests", code: 1)
+        }
+        let pem = try String(contentsOfFile: certificatePath, encoding: .utf8)
+        let encodedCertificate = pem
+            .replacingOccurrences(of: "-----BEGIN CERTIFICATE-----", with: "")
+            .replacingOccurrences(of: "-----END CERTIFICATE-----", with: "")
+            .components(separatedBy: .whitespacesAndNewlines)
+            .joined()
+        guard let certificateData = Data(base64Encoded: encodedCertificate),
+              let anchorCertificate = SecCertificateCreateWithData(kCFAllocatorDefault, certificateData as CFData) else {
+            throw NSError(domain: "ControlledAuthorityCrossLaneE2ETests", code: 2)
+        }
         let configuration = URLSessionConfiguration.ephemeral
         configuration.waitsForConnectivity = false
         return URLSession(
             configuration: configuration,
-            delegate: LocalhostHTTPSDelegate(host: cloudURL.host),
+            delegate: LocalhostHTTPSDelegate(host: cloudURL.host, anchorCertificate: anchorCertificate),
             delegateQueue: nil,
         )
     }
@@ -233,7 +251,9 @@ struct ControlledAuthorityCrossLaneE2ETests {
         let cacheDirectory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .resolvingSymlinksInPath()
         let parent = cacheDirectory
-            .appendingPathComponent("planloop-cross-lane-parent-\(UUID().uuidString)", isDirectory: true)
+            // Keep the fixture below Darwin's sockaddr_un.sun_path limit.
+            // Match the existing AuthorityBrokerSocketTests helper.
+            .appendingPathComponent("pl-cross-\(UUID().uuidString.prefix(8))", isDirectory: true)
         try FileManager.default.createDirectory(
             at: parent,
             withIntermediateDirectories: false,
@@ -461,9 +481,11 @@ private final class AuthorityRevisionMismatchFetcher: AuthoritySnapshotFetching,
 
 private final class LocalhostHTTPSDelegate: NSObject, URLSessionDelegate, @unchecked Sendable {
     private let host: String?
+    private let anchorCertificate: SecCertificate
 
-    init(host: String?) {
+    init(host: String?, anchorCertificate: SecCertificate) {
         self.host = host?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        self.anchorCertificate = anchorCertificate
     }
 
     func urlSession(
@@ -483,8 +505,23 @@ private final class LocalhostHTTPSDelegate: NSObject, URLSessionDelegate, @unche
             return
         }
 
-        // Test-only trust relaxation for the disposable localhost HTTPS fixture.
-        // Non-loopback hosts always use the system trust evaluation.
+        let policiesResult = SecTrustSetPolicies(trust, SecPolicyCreateSSL(true, challengeHost as CFString))
+        let anchorsResult = SecTrustSetAnchorCertificates(trust, [anchorCertificate] as CFArray)
+        let anchorsOnlyResult = SecTrustSetAnchorCertificatesOnly(trust, true)
+        guard policiesResult == errSecSuccess,
+              anchorsResult == errSecSuccess,
+              anchorsOnlyResult == errSecSuccess else {
+            FileHandle.standardError.write(Data("Fixture TLS trust configuration failed: policies=\(policiesResult), anchors=\(anchorsResult), anchorsOnly=\(anchorsOnlyResult)\n".utf8))
+            completionHandler(.cancelAuthenticationChallenge, nil)
+            return
+        }
+        var trustError: CFError?
+        guard SecTrustEvaluateWithError(trust, &trustError) else {
+            let error = trustError as NSError?
+            FileHandle.standardError.write(Data("Fixture TLS trust evaluation failed: domain=\(error?.domain ?? "unknown"), code=\(error?.code ?? -1)\n".utf8))
+            completionHandler(.cancelAuthenticationChallenge, nil)
+            return
+        }
         completionHandler(.useCredential, URLCredential(trust: trust))
     }
 }

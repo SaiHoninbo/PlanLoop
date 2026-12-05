@@ -1,10 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
 import { PrismaClient } from "@prisma/client";
-import { canonicalGoalVersionBytes, normalizeRepositoryRemoteIdentity, parseGoalContractPayloadByVersion, predecessorAnchorFromVerificationPolicy, parseGoalVersionBindingRequest, parseGoalVersionStatus, parseGoalRuntimeDisposition, parseProviderGoalState, GOAL_CANONICAL_STATES, ENGINEERING_INTENT_KIND, parseEngineeringIntentByVersion, evaluateProductContractPrecedence, type AuthoritativeGoalRepoBindingReadback, type AuthoritativeGoalRepoBindingReadbackV1, type AuthoritativeGoalRepoBindingReadbackV2, type GoalContractPayload, type VersionedGoalContractPayload, type GoalRepoBindingReadback, type GoalVersionPredecessorAnchor, type GoalVersionStatus } from "@planloop/shared-contracts";
+import { canonicalGoalVersionBytes, computePayloadDigest, normalizeRepositoryRemoteIdentity, parseGoalContractPayloadByVersion, predecessorAnchorFromVerificationPolicy, parseGoalVersionBindingRequest, parseGoalVersionStatus, parseGoalRuntimeDisposition, parseProviderGoalState, readGoalContinuationOrphanAuthorizationFromGoalContractV2, GOAL_CANONICAL_STATES, ENGINEERING_INTENT_KIND, parseEngineeringIntentByVersion, evaluateProductContractPrecedence, type AuthoritativeGoalRepoBindingReadback, type AuthoritativeGoalRepoBindingReadbackV1, type AuthoritativeGoalRepoBindingReadbackV2, type GoalContractPayload, type VersionedGoalContractPayload, type GoalRepoBindingReadback, type GoalVersionPredecessorAnchor, type GoalVersionStatus } from "@planloop/shared-contracts";
 import { CloudDomainError } from "./errors.js";
 import { assertGoalIsResumable } from "./goalService.js";
 import { assertAuthoritativePredecessorAnchor } from "./goalGitCustodyService.js";
 import { createWriterLeaseLedgerReaderInTransaction, readWriterLeaseCustody } from "./writerLeaseRecoveryService.js";
+import { assertRepoWideWriterCustodyInTransaction } from "./executionAdmissionService.js";
+import { verifyStoredAppliedOrphanDispositionV1 } from "./orphanExecutionDispositionService.js";
+import type { OrphanDispositionSupervisorVerifier } from "./orphanDispositionSupervisorVerifier.js";
 import { readHistoricalRunRecoveryDiagnostics } from "./historicalRunRecoveryDiagnostics.js";
 
 type Db = PrismaClient & Record<string, any>;
@@ -231,11 +234,148 @@ export async function transitionGoalVersion(
   });
 }
 
+export async function validateOrphanV1ToV2BindingSuccessorTransition(input: {
+  tx: any; organizationId: string; workspaceId: string; goal: any; repository: any;
+  predecessor: any; targetVersion: any; supervisorVerifier: OrphanDispositionSupervisorVerifier | null;
+}): Promise<Record<string, unknown>> {
+  const { tx, organizationId, workspaceId, goal, repository, predecessor, targetVersion, supervisorVerifier } = input;
+  if (!predecessor || !targetVersion || targetVersion.version !== 2 || targetVersion.contractSchemaVersion !== 2
+    || predecessor.goalVersion !== 1 || predecessor.goalVersionId === targetVersion.id
+    || !["SUPERSEDED", "ARCHIVED"].includes(String(predecessor.goalVersionRecord?.status ?? ""))) {
+    throw new CloudDomainError("GOAL_REPO_BINDING_CROSS_VERSION_EDGE_INVALID", "only an explicitly anchored numeric V1-to-V2 successor Binding is supported", 409);
+  }
+  const sourceVersion = predecessor.goalVersionRecord;
+  if (!sourceVersion || sourceVersion.id !== predecessor.goalVersionId || predecessor.goalVersion !== sourceVersion.version
+    || sourceVersion.goalId !== goal.id || sourceVersion.organizationId !== organizationId || sourceVersion.workspaceId !== workspaceId
+    || !Number.isInteger(sourceVersion.contractSchemaVersion) || sourceVersion.contractSchemaVersion < 1) {
+    throw new CloudDomainError("GOAL_REPO_BINDING_CROSS_VERSION_SOURCE_IDENTITY_INVALID", "the source Binding FK, numeric GoalVersion revision, and historical contract row must agree", 409);
+  }
+  const sourceContract = parseVersionContract(sourceVersion.contractPayload, sourceVersion.contractSchemaVersion);
+  const targetContract = parseVersionContract(targetVersion.contractPayload, targetVersion.contractSchemaVersion);
+  const sourceDigest = digest(sourceContract, sourceVersion.contractSchemaVersion);
+  const targetDigest = digest(targetContract, targetVersion.contractSchemaVersion);
+  if (sourceDigest !== String(sourceVersion.contractDigest).toLowerCase()
+    || targetDigest !== String(targetVersion.contractDigest).toLowerCase()) {
+    throw new CloudDomainError("GOAL_REPO_BINDING_CROSS_VERSION_DIGEST_INVALID", "source or successor GoalVersion digest is invalid", 409);
+  }
+  const targetOrphanAuthorization = readGoalContinuationOrphanAuthorizationFromGoalContractV2(targetContract, targetVersion.contractSchemaVersion);
+  if (targetOrphanAuthorization.mode !== "SAME_GOAL_ORPHAN_DISPOSITION" || !targetOrphanAuthorization.expiresAt
+    || Date.parse(targetOrphanAuthorization.expiresAt) <= Date.now()) {
+    throw new CloudDomainError("GOAL_REPO_BINDING_CROSS_VERSION_POLICY_DISABLED", "the active V2 GoalVersion must explicitly and currently authorize orphan continuation", 403);
+  }
+  const anchor = predecessorAnchor(targetContract);
+  if (!anchor || anchor.predecessorGoalVersionId !== sourceVersion.id || anchor.predecessorGoalRepoBindingId !== predecessor.id) {
+    throw new CloudDomainError("GOAL_REPO_BINDING_CROSS_VERSION_ANCHOR_MISMATCH", "the target V2 contract does not anchor the exact source V1 GoalVersion and Binding", 409);
+  }
+  await assertAuthoritativePredecessorAnchor(tx, goal.id, anchor);
+
+  const lifecycleRows = await tx.auditEvent.findMany({ where: { organizationId, resourceType: "GOAL_VERSION",
+    resourceId: { in: [sourceVersion.id, targetVersion.id] }, action: "GOAL_VERSION_TRANSITIONED" },
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }], take: 16, select: { resourceId: true, metadata: true, createdAt: true } });
+  const createdRows = await tx.auditEvent.findMany({ where: { organizationId, resourceType: "GOAL_VERSION",
+    resourceId: targetVersion.id, action: "GOAL_VERSION_CREATED" }, orderBy: [{ createdAt: "asc" }, { id: "asc" }], take: 2,
+    select: { metadata: true, createdAt: true } });
+  const transitionFor = (id: string, from: string, to: string) => (Array.isArray(lifecycleRows) ? lifecycleRows : []).filter((row: any) => {
+    const metadata = row.metadata;
+    return row.resourceId === id && metadata && typeof metadata === "object" && metadata.fromStatus === from && metadata.toStatus === to;
+  });
+  const sourceTransition = transitionFor(sourceVersion.id, "ACTIVE", sourceVersion.status);
+  const targetTransition = transitionFor(targetVersion.id, "DRAFT", "ACTIVE");
+  const targetCreation = (Array.isArray(createdRows) ? createdRows : []).filter((row: any) => row.metadata && typeof row.metadata === "object"
+    && row.metadata.goalId === goal.id && row.metadata.version === targetVersion.version
+    && row.metadata.contractSchemaVersion === targetVersion.contractSchemaVersion && row.metadata.contractDigest === targetDigest);
+  const observedTime = (value: unknown) => value instanceof Date ? value.getTime() : Date.parse(String(value ?? ""));
+  const sourceTransitionAt = observedTime(sourceTransition[0]?.createdAt);
+  const targetTransitionAt = observedTime(targetTransition[0]?.createdAt);
+  const targetCreatedAt = observedTime(targetCreation[0]?.createdAt);
+  if (sourceTransition.length !== 1 || targetTransition.length !== 1 || targetCreation.length !== 1
+    || !Number.isFinite(sourceTransitionAt) || !Number.isFinite(targetTransitionAt) || !Number.isFinite(targetCreatedAt)
+    || sourceTransitionAt >= targetTransitionAt || targetCreatedAt > targetTransitionAt) {
+    throw new CloudDomainError("GOAL_REPO_BINDING_CROSS_VERSION_LIFECYCLE_UNPROVEN", "source supersession and target activation audit history are not exact", 409);
+  }
+
+  if (!tx.engineeringExecutionJob?.findMany || !supervisorVerifier) {
+    throw new CloudDomainError("ORPHAN_SUPERVISOR_TRUST_ROOT_UNAVAILABLE", "an independent Supervisor verifier is required for V1-to-V2 Binding continuation", 503);
+  }
+  const [sourceJobs, openJobs] = await Promise.all([
+    tx.engineeringExecutionJob.findMany({ where: { organizationId, workspaceId, goalId: goal.id, goalVersionId: sourceVersion.id,
+      repositoryId: repository.id, repositoryBindingId: predecessor.id, status: "RUNNING" }, orderBy: [{ createdAt: "asc" }, { id: "asc" }], take: 2 }),
+    tx.engineeringExecutionJob.findMany({ where: { organizationId, workspaceId, repositoryId: repository.id,
+      status: { in: ["PENDING", "CLAIMED", "RUNNING"] } }, orderBy: [{ createdAt: "asc" }, { id: "asc" }], take: 257 }),
+  ]);
+  if (!Array.isArray(sourceJobs) || sourceJobs.length !== 1 || !Array.isArray(openJobs) || openJobs.length !== 1
+    || openJobs[0]?.id !== sourceJobs[0]?.id) {
+    throw new CloudDomainError("GOAL_REPO_BINDING_ORPHAN_SOURCE_NOT_UNIQUE", "the exact orphaned V1 Job must be the only open Job for this Repo", 409);
+  }
+  const sourceJob = sourceJobs[0];
+  if (!sourceJob.orphanDisposition || sourceJob.terminalResult !== null || sourceJob.terminalAt !== null
+    || sourceJob.goalVersionId !== sourceVersion.id || sourceJob.repositoryBindingId !== predecessor.id) {
+    throw new CloudDomainError("GOAL_REPO_BINDING_ORPHAN_SOURCE_INVALID", "the V1 source Job must remain unresolved with immutable orphan evidence", 409);
+  }
+  const disposition = await verifyStoredAppliedOrphanDispositionV1({ tx, job: sourceJob, supervisorVerifier });
+  if (!disposition || disposition.goalVersionId !== sourceVersion.id || disposition.repositoryBindingId !== predecessor.id
+    || disposition.executionRunId !== sourceJob.executionRunId || disposition.writerLeaseId !== sourceJob.writerLeaseId
+    || disposition.evidence.savedExecutorEvidence.sessionId !== predecessor.sessionId
+    || disposition.evidence.savedExecutorEvidence.deviceId !== sourceJob.targetDeviceId) {
+    throw new CloudDomainError("GOAL_REPO_BINDING_ORPHAN_DISPOSITION_UNVERIFIED", "the source V1 Job disposition is not independently verified", 409);
+  }
+  const ledger = createWriterLeaseLedgerReaderInTransaction(tx);
+  const events = await ledger.listEvents({ organizationId, workspaceId, repositoryBindingId: predecessor.id });
+  const fences = events.filter(event => event.action === "WRITER_LEASE_FENCED" && event.lease.leaseId === disposition.writerLeaseId
+    && event.lease.executionRunId === disposition.executionRunId && event.recovery?.recoveryId === disposition.fenceRecoveryId);
+  const fence = fences[0];
+  const evidence = disposition.evidence;
+  if (fences.length !== 1 || !fence || computePayloadDigest(fence) !== disposition.fenceEventDigest
+    || fence.currentEpoch !== disposition.currentEpoch || fence.currentFencingToken !== disposition.currentFencingToken
+    || fence.recovery?.canonicalHead !== evidence.repositoryBaseline.head
+    || fence.recovery?.canonicalStatusDigest !== evidence.repositoryBaseline.statusDigest
+    || !fence.recovery?.fencedWorktreeDigests.includes(evidence.supervisorObservation.workspace.snapshotDigest ?? "")
+    || events.some(event => event.lease.executionRunId === disposition.executionRunId && event.terminal !== null)) {
+    throw new CloudDomainError("GOAL_REPO_BINDING_ORPHAN_FENCE_INVALID", "the exact source V1 Run must already be fenced without terminal evidence", 409);
+  }
+  const custody = await readWriterLeaseCustody(ledger, { organizationId, workspaceId, repositoryBindingId: predecessor.id }, Date.now());
+  if (custody.resolutionStatus !== "FENCED" || custody.writerAuthority !== "RELEASED"
+    || custody.lease?.leaseId !== disposition.writerLeaseId || custody.lease.executionRunId !== disposition.executionRunId
+    || custody.currentEpoch !== disposition.currentEpoch || custody.currentFencingToken !== disposition.currentFencingToken) {
+    throw new CloudDomainError("GOAL_REPO_BINDING_ORPHAN_CUSTODY_NOT_CLOSED", "the exact V1 Writer Lease must already be fenced and released", 409);
+  }
+  await assertRepoWideWriterCustodyInTransaction({ tx, ledger, organizationId, workspaceId, repositoryId: repository.id,
+    now: Date.now(), allowAppliedOrphanBindingId: predecessor.id });
+
+  return {
+    successorEdgeContractVersion: 2,
+    successorEdgeKind: "ORPHAN_CONTINUATION_V1_TO_V2",
+    sourceGoalVersionId: sourceVersion.id,
+    sourceGoalVersion: sourceVersion.version,
+    sourceContractSchemaVersion: sourceVersion.contractSchemaVersion,
+    sourceContractDigest: sourceDigest,
+    targetGoalVersionId: targetVersion.id,
+    targetGoalVersion: targetVersion.version,
+    targetContractSchemaVersion: targetVersion.contractSchemaVersion,
+    targetContractDigest: targetDigest,
+    predecessorCustodyId: anchor.custodyId,
+    predecessorCustodyRevision: anchor.revision,
+    predecessorIdentityDigest: anchor.identityDigest,
+    sourceJobId: sourceJob.id,
+    sourceRunId: disposition.executionRunId,
+    orphanDispositionId: disposition.dispositionId,
+    orphanDispositionDigest: disposition.dispositionDigest,
+    sourceFenceRecoveryId: disposition.fenceRecoveryId,
+    sourceFenceEventDigest: disposition.fenceEventDigest,
+    sourceWriterLeaseId: disposition.writerLeaseId,
+    sourceWriterEpoch: disposition.writerEpoch,
+    sourceWriterFencingToken: disposition.writerFencingToken,
+    currentWriterEpoch: disposition.currentEpoch,
+    currentWriterFencingToken: disposition.currentFencingToken,
+  };
+}
+
 export async function bindGoalRepository(
   prisma: PrismaClient,
   actorUserId: string,
   input: unknown,
   predecessorBindingId?: string,
+  supervisorVerifier: OrphanDispositionSupervisorVerifier | null = null,
 ): Promise<GoalRepoBindingReadback> {
   const request = parseGoalVersionBindingRequest(input);
   const canonicalRemoteIdentity = normalizeRemoteIdentity(request.canonicalRemoteIdentity);
@@ -277,12 +417,20 @@ export async function bindGoalRepository(
     if (!repository.normalizedRemoteIdentity || !repository.defaultBranch) throw new CloudDomainError("REPOSITORY_IDENTITY_INCOMPLETE", "repository remote identity and default branch must be authoritative before binding", 409);
     if (repository.normalizedRemoteIdentity !== canonicalRemoteIdentity || repository.defaultBranch !== branch) throw new CloudDomainError("REPOSITORY_IDENTITY_MISMATCH", "repository identity does not match registry", 409);
     const current = lockedSession;
+    if (current.currentGoalRepoBindingId && predecessorBindingId === undefined) {
+      throw new CloudDomainError("GOAL_REPO_BINDING_PREDECESSOR_REQUIRED", "an existing current Binding must be named to create any Binding successor", 409);
+    }
+    let crossVersionEdgeMetadata: Record<string, unknown> | null = null;
     if (predecessorBindingId !== undefined) {
       if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(predecessorBindingId)) {
         throw new CloudDomainError("GOAL_REPO_BINDING_PREDECESSOR_INVALID", "the predecessor binding identifier is invalid", 400);
       }
       await tx.$queryRaw`SELECT "id" FROM "GoalRepoBinding" WHERE "id" = ${predecessorBindingId}::uuid FOR UPDATE`;
-      const predecessor = await tx.goalRepoBinding.findUnique({ where: { id: predecessorBindingId } });
+      const predecessor = await tx.goalRepoBinding.findUnique({ where: { id: predecessorBindingId }, include: { goalVersionRecord: true } });
+      if (predecessor && (predecessor.goalVersionId !== version.id || predecessor.goalVersion !== version.version)) {
+        crossVersionEdgeMetadata = await validateOrphanV1ToV2BindingSuccessorTransition({ tx, organizationId: current.organizationId,
+          workspaceId: current.workspaceId, goal, repository, predecessor, targetVersion: version, supervisorVerifier });
+      }
       if (!predecessor
           || current.currentGoalRepoBindingId !== predecessor.id
           || current.currentGoalRepoBindingOrganizationId !== current.organizationId
@@ -292,8 +440,8 @@ export async function bindGoalRepository(
           || predecessor.sessionId !== current.id
           || predecessor.authorityRevision + 1 !== current.authorityRevision
           || predecessor.goalId !== goal.id
-          || predecessor.goalVersionId !== version.id
-          || predecessor.goalVersion !== version.version
+          // Ordinary Binding successors remain same-version. The only candidate exception is the separately verified V1→V2 orphan edge above.
+          || ((predecessor.goalVersionId !== version.id || predecessor.goalVersion !== version.version) && !crossVersionEdgeMetadata)
           || predecessor.legacyActiveGoalRef !== current.activeGoalRef
           || predecessor.legacyActiveGoalRef !== goal.codexGoalId
           || predecessor.repositoryId !== repository.id
@@ -331,7 +479,11 @@ export async function bindGoalRepository(
     await bumpGoalSemanticRevision(tx, goal, "GoalRepoBinding creation");
     await tx.controlSession.update({ where: { id: current.id }, data: { currentGoalRepoBindingId: binding.id, currentGoalRepoBindingOrganizationId: binding.organizationId, currentGoalRepoBindingWorkspaceId: binding.workspaceId, repositoryId: repository.id, activeGoalRef: goal.codexGoalId, authorityRevision: { increment: 1 } } });
     await tx.readonlyCapability.updateMany({ where: { sessionId: current.id, revokedAt: null }, data: { revokedAt: new Date() } });
-    await tx.auditEvent.create({ data: { organizationId: current.organizationId, actorUserId, action: predecessorBindingId ? "GOAL_REPO_BINDING_SUCCESSOR_CREATED" : "GOAL_REPO_BINDING_CREATED", resourceType: "GOAL_REPO_BINDING", resourceId: binding.id, metadata: { predecessorBindingId: predecessorBindingId ?? null, authorityRevisionBefore: current.authorityRevision, authorityRevisionAfter: nextAuthorityRevision, goalVersion: version.version } } });
+    const bindingMetadata = { predecessorBindingId: predecessorBindingId ?? null, authorityRevisionBefore: current.authorityRevision,
+      authorityRevisionAfter: nextAuthorityRevision, goalVersion: version.version, ...(crossVersionEdgeMetadata ?? {}) };
+    await tx.auditEvent.create({ data: { organizationId: current.organizationId, actorUserId,
+      action: predecessorBindingId ? "GOAL_REPO_BINDING_SUCCESSOR_CREATED" : "GOAL_REPO_BINDING_CREATED",
+      resourceType: "GOAL_REPO_BINDING", resourceId: binding.id, metadata: bindingMetadata } });
     return { bindingId: binding.id, workspaceId: binding.workspaceId, sessionId: binding.sessionId, goalId: binding.goalId, goalVersionId: binding.goalVersionId, goalVersion: binding.goalVersion, legacyActiveGoalRef: binding.legacyActiveGoalRef, repositoryId: binding.repositoryId, canonicalRemoteIdentity: binding.canonicalRemoteIdentity, branch: binding.branch, inheritedHead: binding.inheritedHead, inheritedStatusDigest: binding.inheritedStatusDigest, authorityRevision: binding.authorityRevision, boundAt: binding.boundAt.toISOString(), boundByUserId: binding.boundByUserId } satisfies GoalRepoBindingReadback;
   });
 }

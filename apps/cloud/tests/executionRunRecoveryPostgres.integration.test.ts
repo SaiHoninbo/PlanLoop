@@ -176,7 +176,9 @@ async function createSuccessorFixture(prisma: PrismaClient) {
   const scopeId = randomUUID(), planVersionId = randomUUID();
   const rootIntentId = `root-${randomUUID()}`, rootRevisionId = `revision-${randomUUID()}`;
   const predecessorJobId = randomUUID(), predecessorRunId = randomUUID();
-  const predecessorLeaseId = randomUUID(), jobId = randomUUID(), runId = randomUUID(), requestId = randomUUID();
+  let predecessorLeaseId = "";
+  const predecessorRequestId = randomUUID(), predecessorRequestDigest = sha256("predecessor-admission");
+  const jobId = randomUUID(), runId = randomUUID(), requestId = randomUUID();
   const started = Date.now(), expectedHead = "a".repeat(40), requestDigest = "b".repeat(64);
   const terminalProofDigest = "c".repeat(64), candidateContentDigest = "d".repeat(64), changedPathsDigest = "e".repeat(64);
   const paths = ["apps/cloud/src"];
@@ -246,16 +248,22 @@ async function createSuccessorFixture(prisma: PrismaClient) {
       payloadDigest: digest, reason: "HUMAN_REQUIREMENT_CHANGED", recordedByUserId: userId } });
   }
 
-  const predecessorLease = { contractVersion: 1 as const, messageType: "writer.lease" as const, leaseId: predecessorLeaseId,
-    ownerId: deviceId, repositoryBindingId: bindingId, executionRunId: predecessorRunId, scopeDigest, expectedHead,
-    allowedRelativePaths: paths, issuedAt: new Date(started - 10_000).toISOString(),
-    expiresAt: new Date(started + 60_000).toISOString(), renewBy: new Date(started + 50_000).toISOString(), epoch: 1, fencingToken: 1 };
   const terminal = { terminalProofDigest, canonicalHead: expectedHead, changedPathsDigest, candidateContentDigest,
     executionStatus: "completed" as const };
+  // Generate a valid predecessor release using the existing fixture custody
+  // service, then persist those exact audit events via the real Prisma store.
+  const seed = new InMemoryWriterLeaseCustodyStore();
+  const predecessorAdmission = await seed.withScopeLock({ organizationId, workspaceId, repositoryBindingId: bindingId, actorUserId: userId }, locked =>
+    issueWriterLeaseWithinLockedTransaction(locked, { organizationId, workspaceId, repositoryBindingId: bindingId, actorUserId: userId,
+      deviceId, executionRunId: predecessorRunId, expectedHead, allowedRelativePaths: paths, scopeApprovalId: scopeId,
+      scopeDigest, requestId: predecessorRequestId, requestDigest: predecessorRequestDigest, sessionId,
+      now: started - 10_000, leaseTtlMs: 70_000 }));
+  const predecessorLease = predecessorAdmission.lease;
+  predecessorLeaseId = predecessorLease.leaseId;
   await prisma.engineeringExecutionJob.create({ data: { id: predecessorJobId, organizationId, workspaceId,
     intentId: rootIntentId, intentRevisionId: rootRevisionId, goalId, goalVersionId, repositoryBindingId: bindingId,
     repositoryId, targetDeviceId: deviceId, executionRunId: predecessorRunId, writerLeaseId: predecessorLeaseId,
-    repositoryObservationId: randomUUID(), repositoryObservationDigest: "6".repeat(64),
+    repositoryObservationId: predecessorRequestId, repositoryObservationDigest: predecessorRequestDigest,
     repositoryObservationHead: expectedHead, repositoryObservationBranch: "main",
     claimedAt: new Date(started - 12_000), startedAt: new Date(started - 10_000),
     status: "COMPLETED", terminalAt: new Date(started - 8_000), terminalResult: {
@@ -265,12 +273,8 @@ async function createSuccessorFixture(prisma: PrismaClient) {
       evidenceReference: `writer-lease-release:${predecessorLeaseId}:${terminalProofDigest}`,
       terminalAt: new Date(started - 8_000).toISOString(),
     } } });
-  // Generate a valid predecessor release using the existing fixture custody
-  // service, then persist those exact audit events via the real Prisma store.
-  const seed = new InMemoryWriterLeaseCustodyStore();
-  seed.seedLease({ organizationId, workspaceId, lease: predecessorLease });
   const lock = { organizationId, workspaceId, repositoryBindingId: bindingId, leaseId: predecessorLeaseId,
-    expectedEpoch: 1, expectedFencingToken: 1, expectedLeaseDigest: computeWriterLeaseDigest(predecessorLease) };
+    expectedEpoch: predecessorLease.epoch, expectedFencingToken: predecessorLease.fencingToken, expectedLeaseDigest: computeWriterLeaseDigest(predecessorLease) };
   await recordWriterLeaseTerminal(seed, { ...lock, ...terminal, now: started - 8_000 });
   const proofRequest = { ...lock, goalId, jobId: predecessorJobId, executionRunId: predecessorRunId,
     terminalProofDigest, candidateContentDigest, integrationCustodyRevision: 1 };
@@ -620,12 +624,36 @@ describe.skipIf(!databaseUrl)("PostgreSQL recovery readback persistence", () => 
           candidateContentDigest: "a".repeat(64), testSummary: null, buildSummary: null,
         });
       } else if (predecessorState === "competing Writer") {
-        // A separate binding in the workspace can hold a lease even without an EngineeringExecutionJob.
-        const competingBinding = { ...scope, repositoryBindingId: randomUUID() };
+        // The repo-wide custody gate requires a real retained sibling Binding; an unmapped audit row is not a valid competing Writer fixture.
+        const competingBindingId = randomUUID();
+        await prisma.goalRepoBinding.create({ data: {
+          id: competingBindingId, organizationId: scope.organizationId, workspaceId: scope.workspaceId,
+          sessionId: f.sessionId, goalId: f.goalId, goalVersionId: f.goalVersionId, goalVersion: 1,
+          legacyActiveGoalRef: f.intentId, repositoryId: f.repositoryId,
+          canonicalRemoteIdentity: `https://example.test/${f.repositoryId}`, branch: "main",
+          inheritedHead: f.expectedHead, inheritedStatusDigest: "9".repeat(64), authorityRevision: 1,
+          boundByUserId: f.identity.userId,
+        } });
+        const competingPlanVersionId = randomUUID();
+        const competingPlan = canonicalizeExecutionPlanPayload({ schema: "planloop.execution-plan", version: 2,
+          operationClass: "SOURCE_MUTATION", action: "Hold a competing Repo Writer" });
+        const competingScopeDigest = executionScopeDigest({ organizationId: scope.organizationId, workspaceId: scope.workspaceId,
+          goalId: f.goalId, goalVersionId: f.goalVersionId, repositoryBindingId: competingBindingId,
+          planVersionId: competingPlanVersionId, planDigest: executionPlanDigest(competingPlan.bytes), scopeVersion: 1,
+          allowedRelativePaths: first.writerLease.allowedRelativePaths });
+        const competingScopeId = randomUUID();
+        await prisma.executionScopeApprovalVersion.create({ data: { id: competingScopeId, organizationId: scope.organizationId,
+          workspaceId: scope.workspaceId, goalId: f.goalId, goalVersionId: f.goalVersionId, repositoryBindingId: competingBindingId,
+          planVersionId: competingPlanVersionId, planPayload: competingPlan.payload as Prisma.InputJsonValue,
+          planDigest: executionPlanDigest(competingPlan.bytes), scopeVersion: 1,
+          allowedRelativePaths: [...first.writerLease.allowedRelativePaths], scopeDigest: competingScopeDigest,
+          status: "ACTIVE", approvedByUserId: f.identity.userId } });
+        const competingBinding = { organizationId: scope.organizationId, workspaceId: scope.workspaceId,
+          repositoryBindingId: competingBindingId, actorUserId: f.identity.userId };
         await store.withScopeLock(competingBinding, locked => issueWriterLeaseWithinLockedTransaction(locked, {
-          ...competingBinding, actorUserId: f.identity.userId, deviceId: f.deviceId,
-          expectedHead: f.expectedHead, allowedRelativePaths: first.writerLease.allowedRelativePaths,
-          scopeApprovalId: f.scopeId, scopeDigest: first.scopeDigest, requestId: randomUUID(), requestDigest: "c".repeat(64),
+          ...competingBinding, deviceId: f.deviceId, expectedHead: f.expectedHead,
+          allowedRelativePaths: first.writerLease.allowedRelativePaths, scopeApprovalId: competingScopeId,
+          scopeDigest: competingScopeDigest, requestId: randomUUID(), requestDigest: "c".repeat(64),
           sessionId: f.sessionId, leaseTtlMs: 15 * 60_000,
         }));
       }
@@ -657,14 +685,18 @@ describe.skipIf(!databaseUrl)("PostgreSQL recovery readback persistence", () => 
       const clock = vi.spyOn(Date, "now").mockReturnValue(firstExpiry);
       try {
         const secondRequest = makeRequest(first.writerLease.leaseId, new Date(firstExpiry).toISOString());
-        await expect(admit(secondRequest)).rejects.toMatchObject({ code: "RECOVERY_WRITER_LEASE_ALREADY_REPLACED" });
+        await expect(admit(secondRequest)).rejects.toMatchObject({
+          code: predecessorState === "competing Writer" ? "REPOSITORY_WRITER_CUSTODY_UNRESOLVED" : "RECOVERY_WRITER_LEASE_ALREADY_REPLACED",
+        });
         await expect(issueUnstartedWriterRecoveryAuthorization(prisma, owner, "d".repeat(64)))
           .rejects.toMatchObject({ code: "RECOVERY_AUTHORIZATION_SCOPE_MISMATCH" });
         if (predecessorState !== "unstarted") {
           expect((await review()).json()).toEqual({ review: null });
           await expect(issueUnstartedWriterRecoveryAuthorization(prisma, owner, targetDigest))
             .rejects.toMatchObject({ code: "RECOVERY_AUTHORIZATION_SCOPE_MISMATCH" });
-          await expect(admit(secondRequest, targetDigest)).rejects.toMatchObject({ code: "SECOND_STAGE_WRITER_RECOVERY_NOT_ELIGIBLE" });
+          await expect(admit(secondRequest, targetDigest)).rejects.toMatchObject({
+            code: predecessorState === "competing Writer" ? "REPOSITORY_WRITER_CUSTODY_UNRESOLVED" : "SECOND_STAGE_WRITER_RECOVERY_NOT_ELIGIBLE",
+          });
           return;
         }
 
