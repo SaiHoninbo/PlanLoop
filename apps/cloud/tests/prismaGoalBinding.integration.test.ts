@@ -89,6 +89,23 @@ describe.skipIf(!databaseUrl)("V4 Goal binding authority revalidation", () => {
     } finally { await cleanupPrismaFixture(prisma!, state.fixture); }
   });
 
+  it("rejects an unlinked rebind when the Session already has a current Binding", async () => {
+    const state = await setup();
+    try {
+      const predecessor = await bindCase(state);
+      await expect(bindGoalRepository(prisma!, state.fixture.userId, {
+        workspaceId: state.fixture.workspaceId, sessionId: state.sessionId, goalId: state.goalId,
+        goalVersionId: state.goalVersionId, expectedAuthorityRevision: 2, repositoryId: state.repositoryId,
+        canonicalRemoteIdentity: "https://example.com/v4-r2", branch: "main",
+        inheritedHead: predecessor.inheritedHead, inheritedStatusDigest: predecessor.inheritedStatusDigest,
+      })).rejects.toMatchObject({ code: "GOAL_REPO_BINDING_PREDECESSOR_REQUIRED" });
+      await expect(prisma!.goalRepoBinding.count({ where: { sessionId: state.sessionId } })).resolves.toBe(1);
+      await expect(prisma!.controlSession.findUnique({ where: { id: state.sessionId } })).resolves.toMatchObject({
+        currentGoalRepoBindingId: predecessor.bindingId, authorityRevision: 2,
+      });
+    } finally { await cleanupPrismaFixture(prisma!, state.fixture); }
+  });
+
   it("rejects a successor when the recorded location did not actually change", async () => {
     const state = await setup();
     try {

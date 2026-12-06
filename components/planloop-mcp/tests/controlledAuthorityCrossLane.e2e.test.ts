@@ -148,41 +148,49 @@ async function writeBoundRepository(
     repositoryId: string;
   },
   existingRoot?: string,
-): Promise<{ root: string; mappingFile: string }> {
+): Promise<{ root: string; mappingFile: string; approvalsFile: string }> {
   const root = existingRoot ?? path.join(parent, "bound-repository");
   const mappingFile = path.join(parent, "device-repo-mappings.json");
+  const approvalsFile = path.join(parent, "local-root-approvals.json");
   await fs.mkdir(root, { recursive: true });
   await fs.writeFile(
     path.join(root, "README.md"),
     "cross-lane-bound\n",
     "utf8",
   );
-  await fs.writeFile(
-    mappingFile,
-    `${JSON.stringify(
-      {
-        schemaVersion: 1,
-        mappings: [
-          {
-            deviceId: mappingIdentity.deviceId,
-            workspaceId: mappingIdentity.workspaceId,
-            logicalRepoId: mappingIdentity.repositoryId,
-            alias: "bound",
-            absolutePath: root,
-            canonicalRepoPathHash: createHash("sha256").update(await fs.realpath(root)).digest("hex"),
-            locationRevision: 1,
-            registryRevision: 1,
-            status: "ACTIVE",
-            updatedAt: new Date().toISOString(),
-          },
-        ],
-      },
-      null,
-      2,
-    )}\n`,
-    "utf8",
-  );
-  return { root, mappingFile };
+  const updatedAt = new Date().toISOString();
+  const canonicalPath = await fs.realpath(root);
+  const filesystemIdentity = await fs.stat(canonicalPath, { bigint: true });
+  const mapping = {
+    deviceId: mappingIdentity.deviceId,
+    workspaceId: mappingIdentity.workspaceId,
+    logicalRepoId: mappingIdentity.repositoryId,
+    alias: "bound",
+    absolutePath: root,
+    canonicalRepoPathHash: createHash("sha256").update(canonicalPath).digest("hex"),
+    locationRevision: 1,
+    registryRevision: 1,
+    filesystemDeviceId: filesystemIdentity.dev.toString(),
+    filesystemInode: filesystemIdentity.ino.toString(),
+    status: "ACTIVE" as const,
+    updatedAt,
+  };
+  await fs.writeFile(mappingFile, `${JSON.stringify({ schemaVersion: 1, mappings: [mapping] }, null, 2)}\n`, "utf8");
+  await fs.writeFile(approvalsFile, `${JSON.stringify({
+    schemaVersion: 1,
+    approvals: [{
+      deviceId: mapping.deviceId,
+      workspaceId: mapping.workspaceId,
+      logicalRepoId: mapping.logicalRepoId,
+      alias: mapping.alias,
+      mappingFingerprint: computeMappingFingerprint(mapping),
+      mappingUpdatedAt: updatedAt,
+      approvedAt: updatedAt,
+      approvalSource: "DEVICE_LOCAL_STARTUP_DECLARATION",
+      approvalStatus: "APPROVED",
+    }],
+  }, null, 2)}\n`, "utf8");
+  return { root, mappingFile, approvalsFile };
 }
 
 function mcpUrl(server: HttpServer): string {
@@ -578,6 +586,8 @@ test(
         "--controlled",
         "--device-repo-mappings-file",
         bound.mappingFile,
+        "--local-root-approvals-file",
+        bound.approvalsFile,
         "--control-plane-url",
         env.PLANLOOP_CROSS_LANE_CLOUD_URL,
       ]);
@@ -597,7 +607,7 @@ test(
       );
       assert.equal(boundContext.serverMode, "controlled_readonly");
       assert.equal(boundContext.roots.length, 1);
-      assert.equal(boundContext.rootPath, bound.root);
+      assert.equal(boundContext.rootPath, await fs.realpath(bound.root));
       assert.equal(boundContext.roots[0]?.alias, "bound");
       assert.deepEqual(boundContext.authority, authority);
 
@@ -673,6 +683,8 @@ test(
           "list_repositories",
           "resolve_repository",
           "planloop_context_get",
+          "planloop_engineering_work_status_get",
+          "planloop_genesis_admission_intent_prepare",
           "planloop_runs_list",
           "planloop_run_get",
           "planloop_review_packet_get",
@@ -680,6 +692,7 @@ test(
           "planloop_project_state_get",
           "planloop_implementation_gap_get",
           "planloop_source_change_summary_get",
+          "repo_git_snapshot_get",
         ].sort(),
       );
 

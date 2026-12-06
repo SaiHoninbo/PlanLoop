@@ -20,7 +20,9 @@ import {
   readActiveUnstartedWriterRecoveryAuthorization,
   readRecoveryWorkspacePolicyRevision, readUnstartedWriterRecoveryTarget, unstartedWriterRecoveryAuthorizationTarget,
 } from "./unstartedWriterRecoveryAuthorization.js";
-import { assertEngineeringExecutionJobAdmissionEligible, bindEngineeringExecutionJobToAdmission } from "./engineeringExecutionJobService.js";
+import { assertEngineeringExecutionJobAdmissionEligible, bindEngineeringExecutionJobToAdmission,
+  verifyGoalContinuationOrphanSuccessorJobLineageV2, verifyGoalContinuationSuccessorJobLineageV1 } from "./engineeringExecutionJobService.js";
+import type { OrphanDispositionSupervisorVerifier } from "./orphanDispositionSupervisorVerifier.js";
 import type { DeviceRecord, DeviceStore } from "./deviceService.js";
 import {
   canonicalizeApprovedRelativePaths,
@@ -37,6 +39,7 @@ import {
   issueWriterLeaseWithinLockedTransaction,
   readWriterLeaseCustody,
   recoverOrphanedWriterWithinLockedTransaction,
+  WRITER_LEASE_LEDGER_ACTIONS,
   withWriterLeaseScopeLockInTransaction,
   type WriterLeaseCustodyStore,
   type WriterLeaseLedgerStore,
@@ -59,6 +62,7 @@ export interface ExecutionAdmissionResult {
 export interface AdmitExecutionInput {
   prisma: PrismaClient;
   writerLeaseCustody?: WriterLeaseCustodyStore;
+  orphanDispositionSupervisorVerifier?: import("./orphanDispositionSupervisorVerifier.js").OrphanDispositionSupervisorVerifier | null;
   organizationId: string;
   actorUserId: string;
   request: unknown;
@@ -98,6 +102,78 @@ function deviceFromPrismaRow(row: any): DeviceRecord | null {
     revokedAt: row.revokedAt instanceof Date ? row.revokedAt.getTime() : null,
     revokedByUserId: row.revokedByUserId,
   };
+}
+
+export async function assertRepoWideWriterCustodyInTransaction(input: {
+  tx: any; ledger: Pick<WriterLeaseLedgerStore, "listEvents">; organizationId: string; workspaceId: string; repositoryId: string;
+  now: number; allowExpiredBindingId?: string; allowAppliedOrphanBindingId?: string;
+  allowExistingAdmission?: { bindingId: string; leaseId: string; executionRunId: string };
+}): Promise<void> {
+  if (!input.tx.goalRepoBinding?.findMany || !input.tx.$queryRaw) {
+    fail("REPOSITORY_WRITER_CUSTODY_COVERAGE_UNAVAILABLE", "all historical Repo Bindings and Writer ledgers must be enumerable before Admission", 503);
+  }
+  const allBindings = await input.tx.goalRepoBinding.findMany({
+    where: { organizationId: input.organizationId, workspaceId: input.workspaceId },
+    orderBy: { id: "asc" }, take: 4097, select: { id: true, repositoryId: true },
+  });
+  if (!Array.isArray(allBindings) || allBindings.length > 4096) {
+    fail("REPOSITORY_WRITER_CUSTODY_COVERAGE_UNAVAILABLE", "workspace Repo Binding mapping exceeds the bounded Writer ledger scan", 503);
+  }
+  const allBindingIds = new Set(allBindings.map((row: any) => String(row.id)));
+  const bindingRepositoryById = new Map(allBindings.map((row: any) => [String(row.id), String(row.repositoryId)] as const));
+  const bindingIds = allBindings.filter((row: any) => row.repositoryId === input.repositoryId).map((row: any) => String(row.id)).sort();
+  if (bindingIds.length === 0 || bindingIds.length > 256) {
+    fail("REPOSITORY_WRITER_CUSTODY_COVERAGE_UNAVAILABLE", "all historical Bindings for the target Repo could not be enumerated", 503);
+  }
+  const writerAuditRows = await input.tx.$queryRaw`
+    SELECT "id", "resourceId", "action", "metadata"
+    FROM "AuditEvent"
+    WHERE "organizationId" = ${input.organizationId}::uuid
+      AND "resourceType" = 'WRITER_LEASE'
+      AND (
+        "resourceId" IN (${Prisma.join(bindingIds)})
+        OR "metadata"->>'workspaceId' IS NULL
+        OR "metadata"->>'workspaceId' = ${input.workspaceId}
+      )
+    ORDER BY "createdAt" ASC, "id" ASC
+    LIMIT 4097
+  ` as Array<{ id: string; resourceId: string | null; action: string; metadata: unknown }>;
+  if (!Array.isArray(writerAuditRows) || writerAuditRows.length > 4096) {
+    fail("REPOSITORY_WRITER_CUSTODY_AUDIT_COVERAGE_UNAVAILABLE", "Writer ledger audit coverage exceeds the bounded cross-Binding scan", 503);
+  }
+  const knownActions = new Set<string>(WRITER_LEASE_LEDGER_ACTIONS);
+  for (const row of writerAuditRows) {
+    const metadata = row.metadata && typeof row.metadata === "object" && !Array.isArray(row.metadata)
+      ? row.metadata as Record<string, unknown> : null;
+    const mappedRepositoryId = row.resourceId ? bindingRepositoryById.get(row.resourceId) : undefined;
+    const targetRepoRow = mappedRepositoryId === input.repositoryId;
+    const rowWorkspaceId = typeof metadata?.workspaceId === "string" ? metadata.workspaceId : null;
+    if (rowWorkspaceId !== input.workspaceId) {
+      if (targetRepoRow) fail("REPOSITORY_WRITER_CUSTODY_UNMAPPED_LEDGER", "a target Repo Writer event is recorded in a different workspace", 503);
+      if (rowWorkspaceId === null && !mappedRepositoryId) fail("REPOSITORY_WRITER_CUSTODY_UNMAPPED_LEDGER", "an unscoped Writer event cannot be assigned to a retained Repo Binding", 503);
+      continue;
+    }
+    if (!row.resourceId || !mappedRepositoryId) fail("REPOSITORY_WRITER_CUSTODY_UNMAPPED_LEDGER", "a Writer ledger event cannot be mapped to a retained Repo Binding", 503);
+    if (mappedRepositoryId !== input.repositoryId) continue;
+    if (!knownActions.has(row.action) || !metadata || metadata.organizationId !== input.organizationId
+      || metadata.workspaceId !== input.workspaceId || metadata.repositoryBindingId !== row.resourceId
+      || metadata.action !== row.action || !allBindingIds.has(row.resourceId)) {
+      fail("REPOSITORY_WRITER_CUSTODY_UNMAPPED_LEDGER", "a target Repo Writer ledger event has an unknown action or malformed scope metadata", 503);
+    }
+  }
+  for (const repositoryBindingId of bindingIds) {
+    if (repositoryBindingId === input.allowExpiredBindingId) continue;
+    const custody = await readWriterLeaseCustody(input.ledger, { organizationId: input.organizationId,
+      workspaceId: input.workspaceId, repositoryBindingId }, input.now);
+    if (custody.resolutionStatus === "NOT_FOUND") continue;
+    if (custody.resolutionStatus === "FENCED" && custody.writerAuthority === "RELEASED" && custody.reason === "LEASE_RELEASED") continue;
+    if (input.allowExistingAdmission?.bindingId === repositoryBindingId && custody.resolutionStatus === "ACTIVE"
+      && custody.writerAuthority === "ACTIVE" && custody.lease?.leaseId === input.allowExistingAdmission.leaseId
+      && custody.lease.executionRunId === input.allowExistingAdmission.executionRunId) continue;
+    if (repositoryBindingId === input.allowAppliedOrphanBindingId
+      && custody.resolutionStatus === "FENCED" && custody.writerAuthority === "RELEASED" && custody.lease) continue;
+    fail("REPOSITORY_WRITER_CUSTODY_UNRESOLVED", "another Repo Binding has active, expired, or unresolved Writer custody", 409);
+  }
 }
 
 function assertScopeIntegrity(scope: any, facts: ExecutionAdmissionRequestV1["facts"]): void {
@@ -175,7 +251,7 @@ async function replaceUnstartedWriterLease(
   const scope = { organizationId: facts.organizationId, workspaceId: facts.workspaceId, repositoryBindingId: facts.repositoryBindingId };
   await tx.$queryRaw`SELECT "id" FROM "EngineeringExecutionJob" WHERE "id" = ${proof.jobId}::uuid FOR UPDATE`;
   const job = await tx.engineeringExecutionJob.findUnique({ where: { id: proof.jobId } });
-  if (!job || job.status !== "RUNNING" || job.terminalResult !== null || job.terminalAt !== null
+  if (!job || job.status !== "RUNNING" || job.orphanDisposition != null || job.terminalResult !== null || job.terminalAt !== null
     || job.executionRunId !== proof.executionRunId || job.organizationId !== facts.organizationId || job.workspaceId !== facts.workspaceId
     || job.intentId !== facts.intentId || job.repositoryId !== facts.repositoryId || job.repositoryBindingId !== facts.repositoryBindingId
     || job.goalId !== facts.goalId || job.goalVersionId !== facts.goalVersionId || job.targetDeviceId !== facts.deviceId
@@ -250,7 +326,7 @@ async function replaceUnstartedWriterLease(
   const payload = parseEngineeringIntentByVersion(revision.payload);
   if (engineeringIntentDigest(payload) !== revision.payloadDigest || payload.intentId !== job.intentId
     || payload.revisionIdentity.revisionId !== job.intentRevisionId || payload.revisionIdentity.revisionNumber !== intent.currentRevision
-    || (payload.version === 3 && payload.successorV1)) {
+    || (payload.version === 3 && (payload.successorV1 || payload.orphanSuccessorV2))) {
     fail("RECOVERY_INTENT_REVISION_MISMATCH", "only the unchanged root Intent revision can be recovered");
   }
   const approval = activeScopes.length === 1 ? activeScopes[0] : undefined;
@@ -426,13 +502,16 @@ export async function admitExecutionAndIssueWriterLease(input: AdmitExecutionInp
         now,
       });
       if (facts.unstartedRecovery) {
+        await assertRepoWideWriterCustodyInTransaction({ tx, ledger, organizationId: input.organizationId,
+          workspaceId: facts.workspaceId, repositoryId: facts.repositoryId, now,
+          allowExpiredBindingId: facts.repositoryBindingId });
         return replaceUnstartedWriterLease(
           rawTx, ledger, request, requestDigest, input.actorUserId, membership.id, input.now ?? Date.now(),
           input.allowedSecondStageTargetDigest,
         );
       }
 
-      const rootJobRequestedPaths = await assertEngineeringExecutionJobAdmissionEligible(tx, {
+      const jobEligibility = await assertEngineeringExecutionJobAdmissionEligible(tx, {
         organizationId: input.organizationId,
         workspaceId: facts.workspaceId,
         intentId: facts.intentId,
@@ -443,14 +522,20 @@ export async function admitExecutionAndIssueWriterLease(input: AdmitExecutionInp
         requestDigest,
         sessionId: facts.sessionId,
         writerLeaseCustody: ledger,
+        orphanDispositionSupervisorVerifier: input.orphanDispositionSupervisorVerifier ?? null,
         now: new Date(now),
       });
+      const rootJobRequestedPaths = jobEligibility?.requestedPaths;
 
       const prior = await ledger.findAdmissionIssue?.({ organizationId: input.organizationId, requestId: facts.requestId });
       if (prior) {
         if (prior.actorUserId !== input.actorUserId || prior.admission?.requestDigest !== requestDigest) {
           fail("ADMISSION_IDEMPOTENCY_CONFLICT", "execution admission requestId was reused with different signed content or actor", 409);
         }
+        await assertRepoWideWriterCustodyInTransaction({ tx, ledger, organizationId: input.organizationId,
+          workspaceId: facts.workspaceId, repositoryId: facts.repositoryId, now,
+          ...(jobEligibility?.orphanDispositionPredecessorBindingId ? { allowAppliedOrphanBindingId: jobEligibility.orphanDispositionPredecessorBindingId } : {}),
+          allowExistingAdmission: { bindingId: facts.repositoryBindingId, leaseId: prior.lease.leaseId, executionRunId: prior.lease.executionRunId } });
         const executionJobId = await bindEngineeringExecutionJobToAdmission(tx, {
           organizationId: input.organizationId,
           workspaceId: facts.workspaceId,
@@ -476,6 +561,10 @@ export async function admitExecutionAndIssueWriterLease(input: AdmitExecutionInp
           reused: true,
         };
       }
+
+      await assertRepoWideWriterCustodyInTransaction({ tx, ledger, organizationId: input.organizationId,
+        workspaceId: facts.workspaceId, repositoryId: facts.repositoryId, now,
+        ...(jobEligibility?.orphanDispositionPredecessorBindingId ? { allowAppliedOrphanBindingId: jobEligibility.orphanDispositionPredecessorBindingId } : {}) });
 
       await consumeAdmissionObservation(rawTx, request, now);
 
@@ -518,6 +607,8 @@ export async function admitExecutionAndIssueWriterLease(input: AdmitExecutionInp
         if (scope.allowedRelativePaths.some((path: string) => !rootJobRequestedPaths.has(path))) {
           fail("EXECUTION_SCOPE_JOB_PATHS_MISMATCH", "active approval includes a path outside the immutable Job revision");
         }
+      }
+      if (rootJobRequestedPaths || jobEligibility?.requiresLocalSourceWrite) {
         // Check the same workspace prerequisite used at dispatch before binding the Job's one Run.
         const policy = await rawTx.workspaceCapabilityPolicy.findUnique({
           where: { workspaceId_organizationId: { workspaceId: facts.workspaceId, organizationId: input.organizationId } },
@@ -578,7 +669,12 @@ export async function admitExecutionAndIssueWriterLease(input: AdmitExecutionInp
       const conflict = error instanceof Prisma.PrismaClientKnownRequestError && (
         error.code === "P2034" || (error.code === "P2010" && (error.meta?.code === "40001" || error.meta?.code === "40P01"))
       );
-      if (!facts.unstartedRecovery || !conflict || attempt >= 2) throw error;
+      // A normal exact Admission retry may wait behind the same requestId
+      // advisory lock, but PostgreSQL has already fixed the SERIALIZABLE
+      // snapshot before that wait. Retry only bounded serialization/deadlock
+      // conflicts; the new transaction then reads the committed exact receipt
+      // and returns the same Run/Writer Lease or rejects a different digest.
+      if (!conflict || attempt >= 2) throw error;
     }
   }
 }

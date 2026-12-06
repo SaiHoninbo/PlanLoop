@@ -62,23 +62,23 @@ LSwjGnXbiLLuNvKqICGVfRJ3+akHiY3g7zLAzkup/A3V3q6WB9TFy/UiIZJuokVU
 JLUB+BywKKs+QTIEvn3yAWs1fQ==
 -----END PRIVATE KEY-----`;
 const HTTPS_CERT = `-----BEGIN CERTIFICATE-----
-MIIDJTCCAg2gAwIBAgIUGgxqLlRWsUiu534kaEsX5ecWndswDQYJKoZIhvcNAQEL
-BQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MDcyMzA2MzI1M1oXDTI2MDcy
-NDA2MzI1M1owFDESMBAGA1UEAwwJbG9jYWxob3N0MIIBIjANBgkqhkiG9w0BAQEF
+MIIDKTCCAhGgAwIBAgIURfL44ZcZh9gsJ7womIQSoKHbowswDQYJKoZIhvcNAQEL
+BQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTIwNTEwMTIyM1oXDTI4MTIw
+NDEwMTIyM1owFDESMBAGA1UEAwwJbG9jYWxob3N0MIIBIjANBgkqhkiG9w0BAQEF
 AAOCAQ8AMIIBCgKCAQEAypYtbhc4W8G1XKHTVIm1+r+NcOLShs1UYhpMDcDcxECQ
 33k6M95Ei/xbLVTryzsZeE6gFVBENEQInV+WU8npEk05p2k+za+f8O0ltbXhy5lD
 ifNHa4I1yVOqjgSxAWjwy0h8JOQdHaTtJEHZhP9cOdtbs3TppZFnLbGZ5xuqC+VK
 6zlw7AFwC1ZjuWi42v2FhkZ62/3wzdTTorTbquz6OVNIA2WFDcGcefni3A7raEfM
 q2tTU118Shxa4kbsehL44voFMqTkX/9npOieHxIxIQK5/pkV/SUw1Yv3bGDSQj66
-afJrjwxsxnTwZteCIbAdsub/Qko3bsCh5ejhDpEynQIDAQABo28wbTAdBgNVHQ4E
-FgQUSc6bmfdQS5hD8q+2TcFProWiuX8wHwYDVR0jBBgwFoAUSc6bmfdQS5hD8q+2
-TcFProWiuX8wDwYDVR0TAQH/BAUwAwEB/zAaBgNVHREEEzARgglsb2NhbGhvc3SH
-BH8AAAEwDQYJKoZIhvcNAQELBQADggEBAGACTN/TCwcT4CJSgfomVsDfYnGu+Z9c
-SJ82IwkbDzZjORFEU9MSNrpiw8m+ZmbAcyBcV9l2zcvp0WF3gwiqYK/mxNCoefYc
-8yw3lM89Mu4PQvYHu6NEe+S40v3LDqu7j4zL8tzqkHOPJZkx6NEu/yy+V0ZvHiY0
-G1pQwjeGeRGcRUQ8ZIS08Uuev28JdOp2xfLRUEgNrqWQsKINe/kyStF0sjhu/9JS
-hpXh+/y2lQYjmd3JsjGuLyhMBWlpqXczB0ny0ZouKwCcFCY/ZyTRgq8WbGlbw4tH
-aMDZZg7VwfYi6pvbsnNJh6OjbnFNjLuYwoUAwGo/mKHLaTMEKtDTXo0=
+afJrjwxsxnTwZteCIbAdsub/Qko3bsCh5ejhDpEynQIDAQABo3MwcTAdBgNVHQ4E
+FgQUSc6bmfdQS5hD8q+2TcFProWiuX8wGgYDVR0RBBMwEYIJbG9jYWxob3N0hwR/
+AAABMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgKkMBMGA1UdJQQMMAoG
+CCsGAQUFBwMBMA0GCSqGSIb3DQEBCwUAA4IBAQC1NBrB6HShtTrsqQ8uwmja42jn
+7X/WMLdefPiSjQsZr6N/KyrJLvNY0wvnRFFlaYJifZ4CfG0jsW47GAOqSzgkKefp
+R5wZKfkQag9/impx9dQNpGROsbHQwB5j4M6E8EKQdLbpv6PHGZNGBxEfRkWq1hPp
+tsSZLG+hVEVzbGlXSHZFLTKz3BOMHP1TlL3HofN9fCaeUjA93ydnOHuyHm8QtLTm
+km8RUnvr8mX/AehiKm/FS2YDyrkFT4lDA4XOoeQX4OCWmzc/uRbaYjC7k0JvEsEZ
+dTmzrc52Xlsp5pSILTUEFS5Uf+kTrz9m4xDmoBapWMZ8zE5gl6B4dFwMAYrc
 -----END CERTIFICATE-----`;
 
 export class DeviceAwareControlPlaneStore extends InMemoryControlPlaneStore {
@@ -102,6 +102,7 @@ export interface CrossLaneCloudFixture {
   capabilityId: string;
   capabilityToken: string;
   repositoryRoot: string;
+  testCaCertificatePath: string;
   canonicalRepoPathHash: string;
   privateKey: ReturnType<typeof createPrivateKey>;
   devices: InMemoryDeviceStore;
@@ -118,6 +119,8 @@ function fixturePublicKeyPem(): string {
 
 export async function createCrossLaneCloudFixture(): Promise<CrossLaneCloudFixture> {
   const repositoryRoot = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-cross-lane-authority-"));
+  const testCaCertificatePath = path.join(repositoryRoot, "cross-lane-test-ca.pem");
+  await fs.writeFile(testCaCertificatePath, HTTPS_CERT, { encoding: "utf8", mode: 0o644 });
   await fs.writeFile(path.join(repositoryRoot, "README.md"), "cross-lane-bound\n", "utf8");
   const canonicalRepoPathHash = createHash("sha256").update(await fs.realpath(repositoryRoot)).digest("hex");
   const devices = new InMemoryDeviceStore();
@@ -203,6 +206,7 @@ export async function createCrossLaneCloudFixture(): Promise<CrossLaneCloudFixtu
     capabilityId: issued.capabilityId,
     capabilityToken: issued.token,
     repositoryRoot,
+    testCaCertificatePath,
     canonicalRepoPathHash,
     privateKey: fixturePrivateKey(),
     devices,
@@ -218,6 +222,8 @@ export async function closeCrossLaneCloudFixture(fixture: CrossLaneCloudFixture)
 
 export function fixtureEnvironment(fixture: CrossLaneCloudFixture): Record<string, string> {
   return {
+    NODE_EXTRA_CA_CERTS: fixture.testCaCertificatePath,
+    PLANLOOP_CROSS_LANE_TEST_CA_CERTIFICATE: fixture.testCaCertificatePath,
     PLANLOOP_CROSS_LANE_CLOUD_URL: fixture.cloudURL,
     PLANLOOP_CROSS_LANE_CAPABILITY: fixture.capabilityToken,
     PLANLOOP_CROSS_LANE_DEVICE_ID: fixture.device.id,
@@ -263,7 +269,7 @@ export async function httpsJson(
 ): Promise<{ statusCode: number; body: Record<string, unknown> }> {
   const parsed = new URL(url);
   return await new Promise((resolve, reject) => {
-    const request = httpsRequest({ hostname: parsed.hostname, port: parsed.port, path: `${parsed.pathname}${parsed.search}`, method, rejectUnauthorized: false, headers: { "content-type": "application/json", ...headers } }, response => {
+    const request = httpsRequest({ hostname: parsed.hostname, port: parsed.port, path: `${parsed.pathname}${parsed.search}`, method, ca: HTTPS_CERT, rejectUnauthorized: true, headers: { "content-type": "application/json", ...headers } }, response => {
       const chunks: Buffer[] = [];
       response.on("data", chunk => chunks.push(Buffer.from(chunk)));
       response.on("end", () => {

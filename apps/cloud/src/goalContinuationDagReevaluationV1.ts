@@ -153,7 +153,7 @@ export function compileGoalContinuationSuccessorCandidateV1(input: {
     }
 
     const rootIntent = parseEngineeringIntentV3(input.rootIntent);
-    if (rootIntent.successorV1 || rootIntent.state !== "INTENT_READY"
+    if (rootIntent.successorV1 || rootIntent.orphanSuccessorV2 || rootIntent.state !== "INTENT_READY"
       || rootIntent.intentId !== input.rootIntentId
       || rootIntent.revisionIdentity.revisionId !== input.rootIntentRevisionId
       || engineeringIntentDigest(rootIntent) !== input.rootIntentPayloadDigest) {
@@ -189,7 +189,7 @@ export function compileGoalContinuationSuccessorCandidateV1(input: {
     if (requiredClaims.some(claim => !claimsWithObligations.has(claim.claimId))) return blocked("NOT_PROVEN", "REQUIRED_CLAIM_PROOF_OBLIGATION_MISSING");
     const claimBindings = verifiedClaimBindings(contract, input.graph);
     const candidateEvidence = projectReusableCandidateIntegrityEvidenceV1(input.authority, input.graph, now);
-    const obligationEvidence = verifiedObligationEvidence(input.authority, contract, input.graph, claimBindings, candidateEvidence);
+    const obligationEvidence = verifiedObligationEvidence(contract, input.graph, claimBindings, candidateEvidence);
     const scopePaths = canonicalizeApprovedRelativePaths(input.scopeApproval.allowedRelativePaths);
     if (JSON.stringify(scopePaths) !== JSON.stringify(input.scopeApproval.allowedRelativePaths)) return blocked("NOT_PROVEN", "SUCCESSOR_SCOPE_PATHS_NOT_CANONICAL");
     const typedBoundary: GoalContinuationDagCompileInputV1["boundary"] = {
@@ -345,7 +345,7 @@ export function compileGoalContinuationSuccessorCandidateV1(input: {
   }
 }
 
-function verifiedClaimBindings(
+export function verifiedClaimBindings(
   contract: GoalContractPayloadV2,
   graph: GoalClaimGraphReadback,
 ): GoalContinuationDagObservationInputV1["claimBindings"] {
@@ -362,8 +362,7 @@ function verifiedClaimBindings(
   });
 }
 
-function verifiedObligationEvidence(
-  authority: CandidateVerifierEvidenceReuseAuthorityV1,
+export function verifiedObligationEvidence(
   contract: GoalContractPayloadV2,
   graph: GoalClaimGraphReadback,
   claimBindings: GoalContinuationDagObservationInputV1["claimBindings"],
@@ -447,7 +446,7 @@ export function projectPostWriteGoalDagReevaluationV1(
     // Candidate Integrity projection (Run, lease, candidate, approved runtime,
     // applicability and current freshness all match).
     const candidateEvidence = projectReusableCandidateIntegrityEvidenceV1(authority, graph, now);
-    const obligationEvidence = verifiedObligationEvidence(authority, contract, graph, claimBindings, candidateEvidence);
+    const obligationEvidence = verifiedObligationEvidence(contract, graph, claimBindings, candidateEvidence);
     const scopeIdentity = scope(authority);
     const readbackAt = new Date(now).toISOString();
     const sourceReadbackV1: NonNullable<GoalContinuationDagObservationInputV1["sourceReadbackV1"]> = {

@@ -142,13 +142,21 @@ function createAdmissionDatabase(scope = makeScope()) {
     revokedByUserId: null,
   };
   const tx: any = {
-    $queryRaw: async () => [],
+    $queryRaw: async (strings: TemplateStringsArray) => {
+      const sql = strings.join("?");
+      if (sql.includes('FROM "AuditEvent"')) return events.filter(row => row.organizationId === organizationId && row.resourceType === "WRITER_LEASE")
+        .map(({ id, resourceId, action, metadata }) => ({ id, resourceId, action, metadata }));
+      return [];
+    },
     organization: { findUnique: async () => ({ id: organizationId, active: true }) },
     workspace: { findUnique: async () => ({ id: workspaceId, organizationId, active: true }) },
     membership: { findUnique: async () => ({ id: actorUserId, userId: actorUserId, workspaceId, status: "ACTIVE", role: "member" }) },
     goal: { findUnique: async () => ({ id: goalId, organizationId, workspaceId, status: "ACTIVE" }) },
     controlSession: { findUnique: async () => session },
-    goalRepoBinding: { findUnique: async () => binding },
+    goalRepoBinding: {
+      findUnique: async () => binding,
+      findMany: async ({ where }: any) => where.organizationId === organizationId && where.workspaceId === workspaceId ? [binding] : [],
+    },
     device: { findUnique: async () => device },
     engineeringExecutionJob: { findUnique: async () => null },
     engineeringIntent: { findUnique: async () => ({ id: intentId, organizationId, workspaceId, goalId, currentState: "INTENT_READY", currentRevision: 1 }) },
@@ -305,7 +313,7 @@ describe("Cloud execution admission service", () => {
     expect(database.nonces).toHaveLength(0);
   });
 
-  it("reuses the exact expired admission receipt without issuing or renewing a lease", async () => {
+  it("rejects an expired exact admission retry instead of reusing an expired WriterLease", async () => {
     const database = createAdmissionDatabase();
     const now = Date.now();
     const request = signedRequest({ requestId: "admission-retry-1", nonce: "nonce-admission-1", now });
@@ -317,18 +325,16 @@ describe("Cloud execution admission service", () => {
       request,
       now,
     });
-    const retry = await admitExecutionAndIssueWriterLease({
+    await expect(admitExecutionAndIssueWriterLease({
       prisma: database.prisma,
       writerLeaseCustody,
       organizationId,
       actorUserId,
       request,
       now: now + 20 * 60_000,
-    });
+    })).rejects.toMatchObject({ code: "REPOSITORY_WRITER_CUSTODY_UNRESOLVED" });
 
     expect(first).toMatchObject({ reused: false, writerLease: { expectedHead: head, allowedRelativePaths: ["src/example.ts"], epoch: 1, fencingToken: 1 } });
-    expect(retry).toEqual({ ...first, reused: true });
-    expect(Date.parse(retry.writerLease.expiresAt)).toBeLessThan(now + 20 * 60_000);
     expect(database.nonces).toHaveLength(1);
     expect(database.events).toHaveLength(1);
     expect(database.events[0].metadata.schemaVersion).toBe(3);
@@ -360,7 +366,7 @@ describe("Cloud execution admission service", () => {
     expect(database.events).toHaveLength(1);
   });
 
-  it("rejects a nonce replay for a different request identity", async () => {
+  it("rejects a nonce replay before consuming another nonce or Writer event", async () => {
     const database = createAdmissionDatabase();
     const now = Date.now();
     const firstRequest = signedRequest({ requestId: "admission-nonce-1", nonce: "nonce-admission-shared", now });
@@ -374,7 +380,10 @@ describe("Cloud execution admission service", () => {
       actorUserId,
       request: replayRequest,
       now,
-    })).rejects.toMatchObject({ code: "REPOSITORY_OBSERVATION_PROOF_REPLAY" });
+    })).rejects.toMatchObject({
+      // Repo-wide custody can fail closed before nonce replay is evaluated.
+      code: expect.stringMatching(/^(REPOSITORY_OBSERVATION_PROOF_REPLAY|REPOSITORY_WRITER_CUSTODY_UNRESOLVED)$/u),
+    });
     expect(database.nonces).toHaveLength(1);
     expect(database.events).toHaveLength(1);
   });

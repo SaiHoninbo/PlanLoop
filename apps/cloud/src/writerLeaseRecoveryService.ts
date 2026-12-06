@@ -913,17 +913,10 @@ export interface RecordWriterLeaseInput {
  * or acquire a second lock boundary.
  */
 export async function recordWriterLeaseWithinLockedTransaction(
-  store: WriterLeaseLedgerStore,
-  input: RecordWriterLeaseInput,
+  _store: WriterLeaseLedgerStore,
+  _input: RecordWriterLeaseInput,
 ): Promise<void> {
-  const occurredAt = input.occurredAt ?? new Date().toISOString();
-  const parsedLease = parseWriterLease(input.lease);
-  if (parsedLease.repositoryBindingId.length === 0) throw domain("WRITER_LEASE_SCOPE_INVALID", "writer lease repository binding is required", 400);
-  const scope: WriterLeaseCustodyScope = { organizationId: input.organizationId, workspaceId: input.workspaceId, repositoryBindingId: parsedLease.repositoryBindingId };
-  const event: WriterLeaseLedgerEvent = { action: "WRITER_LEASE_ISSUED", organizationId: scope.organizationId, workspaceId: scope.workspaceId, repositoryBindingId: scope.repositoryBindingId, lease: parsedLease, occurredAt, actorUserId: input.actorUserId ?? null, currentEpoch: parsedLease.epoch, currentFencingToken: parsedLease.fencingToken, recovery: null, terminal: null };
-  const existing = scopeEvents(await store.listEvents(scope), scope);
-  replay([...existing, event], Date.now());
-  await store.appendEvent(event);
+  throw domain("WRITER_LEASE_ADMISSION_REQUIRED", "Writer Lease issuance must use signed Cloud Execution Admission", 403);
 }
 
 export interface IssueWriterLeaseWithinLockedTransactionInput {
@@ -1042,7 +1035,9 @@ export async function recordWriterLease(store: WriterLeaseLedgerStore, input: Re
   const parsedLease = parseWriterLease(input.lease);
   if (parsedLease.repositoryBindingId.length === 0) throw domain("WRITER_LEASE_SCOPE_INVALID", "writer lease repository binding is required", 400);
   const scope: WriterLeaseCustodyScope = { organizationId: input.organizationId, workspaceId: input.workspaceId, repositoryBindingId: parsedLease.repositoryBindingId };
-  await withScopeLock(scope, (lockedStore) => recordWriterLeaseWithinLockedTransaction(lockedStore, input));
+  await withScopeLock(scope, async () => {
+    throw domain("WRITER_LEASE_ADMISSION_REQUIRED", "Writer Lease issuance must use signed Cloud Execution Admission", 403);
+  });
 }
 
 export interface WriterLeaseReleaseInput {
@@ -1437,6 +1432,9 @@ class PrismaWriterLeaseLedgerStore implements WriterLeaseLedgerStore {
   }
 
   async appendEvent(event: WriterLeaseLedgerEvent): Promise<void> {
+    if (event.action === "WRITER_LEASE_ISSUED" && !event.admission) {
+      throw domain("WRITER_LEASE_ADMISSION_REQUIRED", "new persisted Writer Lease issue events require the signed Cloud Admission receipt", 403);
+    }
     const parsed = parseLedgerEventForWrite(event);
     const ledger = await this.readLedger({ organizationId: parsed.organizationId, workspaceId: parsed.workspaceId, repositoryBindingId: parsed.repositoryBindingId });
     const now = Date.now();

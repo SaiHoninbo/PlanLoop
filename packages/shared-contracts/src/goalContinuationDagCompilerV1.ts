@@ -7,6 +7,7 @@ import { parseGoalContractV2Payload, type GoalContractPayloadV2 } from "./goalCo
 import type { GoalVerificationContract } from "./goalBinding.js";
 import type { TypedExecutionBoundaryV1 } from "./typedExecutionBoundary.js";
 import type { GoalContinuationSuccessorLineageV1 } from "./goalContinuationSuccessorV1.js";
+import type { OrphanGoalContinuationLineageV2 } from "./orphanGoalContinuationV2.js";
 
 export type GoalDagCapabilityV1 =
   | "LOCAL_REPO_READONLY" | "LOCAL_SOURCE_WRITE" | "TEST_BUILD" | "AUTO_REPAIR"
@@ -109,6 +110,8 @@ export interface GoalContinuationDagCompilerInput {
   /** Optional Cloud-verified child lineage consumed by the Companion after
    * compilation. The compiler ignores it and never grants execution authority. */
   successorV1?: GoalContinuationSuccessorLineageV1;
+  /** Separate same-Goal lineage for an already applied, Supervisor-verified orphan disposition. */
+  orphanSuccessorV2?: OrphanGoalContinuationLineageV2;
   /**
    * Cloud-verified terminal candidate context for a read-only re-evaluation.
    * This is an observation marker only: it never grants a successor Run,

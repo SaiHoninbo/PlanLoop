@@ -5,6 +5,9 @@ import {
   computeWriterLeaseDigest,
   createGoalContinuationSuccessorIntentV3,
   createGoalContinuationSuccessorLineageV1,
+  createGoalContinuationOrphanSuccessorIntentV3,
+  createOrphanGoalContinuationLineageV2,
+  goalContinuationOrphanAuthorizationDigestV2,
   engineeringIntentDigest,
   engineeringIntentToGoalContractPayloadV2,
   goalContinuationSuccessorAuthorizationDigestV1,
@@ -151,7 +154,7 @@ async function lineageFixture(predecessorState: "released" | "active" | "orphan_
     terminalResult: { jobId: predecessorJobId, executionRunId: predecessorRunId, deviceId, repositoryId,
       repositoryBindingId, status: "COMPLETED", terminalProofDigest, candidateContentDigest, changedPathsDigest, finalHead } };
   const goal = { id: goalId, organizationId, workspaceId, status: "ACTIVE", runtimeDisposition: null as string | null };
-  const goalVersion = { id: goalVersionId, organizationId, workspaceId, goalId, status: "ACTIVE", contractSchemaVersion: 2,
+  const goalVersion = { id: goalVersionId, organizationId, workspaceId, goalId, version: 2, status: "ACTIVE", contractSchemaVersion: 2,
     contractPayload: contract, contractDigest };
   const tx = {
     engineeringIntent: { findUnique: async ({ where }: any) => where.id === rootHead.id ? rootHead : where.id === childHead.id ? childHead : null },
@@ -239,6 +242,41 @@ async function lineageFixture(predecessorState: "released" | "active" | "orphan_
   return { input, goal, goalVersion, scope, predecessorJob, childRevision, lineage, producerInput };
 }
 
+async function makeCompletedV2OrphanChildPredecessor(f: Awaited<ReturnType<typeof lineageFixture>>) {
+  const rootId = f.input.session.projectRef as string;
+  const rootRevision = await f.input.tx.engineeringIntentRevision.findUnique({ where: { intentId_revisionNumber: { intentId: rootId, revisionNumber: 1 } } });
+  if (!rootRevision) throw new Error("fixture root revision missing");
+  const rootPayload = rootRevision.payload;
+  const orphanAuthorization = { contractVersion: 2, mode: "SAME_GOAL_ORPHAN_DISPOSITION", expiresAt: "2099-01-01T00:00:00.000Z",
+    maxSuccessorJobs: 1, allowedCapabilities: ["LOCAL_SOURCE_WRITE"] };
+  const orphanLineage = createOrphanGoalContinuationLineageV2({
+    rootIntentId: rootId, rootIntentRevisionId: rootRevision.id, rootIntentPayloadDigest: rootRevision.payloadDigest,
+    predecessorJobId: randomUUID(), predecessorRunId: randomUUID(), predecessorLeaseId: randomUUID(), predecessorBindingId: randomUUID(),
+    sourceWriterEpoch: 4, sourceWriterFencingToken: 5, sourceCurrentEpoch: 5, sourceCurrentFencingToken: 6,
+    dispositionId: randomUUID(), dispositionDigest: "1".repeat(64), fenceRecoveryId: randomUUID(), fenceEventDigest: "2".repeat(64),
+    goalId: f.goal.id, sourceGoalVersionId: randomUUID(), sourceGoalVersion: 1, sourceContractSchemaVersion: 1, sourceGoalVersionDigest: "3".repeat(64),
+    goalVersionId: f.goalVersion.id, goalVersion: 2, contractSchemaVersion: 2, goalVersionDigest: f.goalVersion.contractDigest,
+    repositoryId: f.input.binding.repositoryId, successorBindingId: f.input.binding.id, authorityRevision: f.input.binding.authorityRevision,
+    executionScopeApprovalId: f.scope.id, scopeDigest: f.scope.scopeDigest,
+    authorizationDigest: goalContinuationOrphanAuthorizationDigestV2(orphanAuthorization), sourceGraphDigest: "4".repeat(64),
+    dispatchPlan: [{ laneId: "writer:goal", mode: "WRITER", strategyId: null, dependencies: [], scope: ["apps/cloud/src"],
+      requiredCapabilities: ["LOCAL_SOURCE_WRITE"], materialGate: false }],
+  });
+  const orphanChild = createGoalContinuationOrphanSuccessorIntentV3(rootPayload, orphanLineage);
+  const orphanChildRevision = { id: orphanChild.revisionIdentity.revisionId, intentId: orphanChild.intentId, organizationId: f.input.organizationId,
+    workspaceId: f.input.workspaceId, revisionNumber: 1, payload: orphanChild, payloadDigest: engineeringIntentDigest(orphanChild) };
+  const orphanChildHead = { id: orphanChild.intentId, organizationId: f.input.organizationId, workspaceId: f.input.workspaceId,
+    goalId: f.goal.id, currentState: "INTENT_READY", currentRevision: 1 };
+  f.predecessorJob.intentId = orphanChild.intentId;
+  f.predecessorJob.intentRevisionId = orphanChildRevision.id;
+  const oldIntentFind = f.input.tx.engineeringIntent.findUnique;
+  const oldRevisionFind = f.input.tx.engineeringIntentRevision.findUnique;
+  f.input.tx.engineeringIntent.findUnique = (async ({ where }: any) => where.id === orphanChildHead.id ? orphanChildHead : oldIntentFind({ where })) as any;
+  f.input.tx.engineeringIntentRevision.findUnique = (async ({ where }: any) => where.id === orphanChildRevision.id
+    || where.intentId_revisionNumber?.intentId === orphanChildHead.id ? orphanChildRevision : oldRevisionFind({ where })) as any;
+  return orphanChild;
+}
+
 describe("successor Job lineage revalidation (in-memory fixture)", () => {
   it("propagates ambiguous historical lease order instead of reporting a lineage mismatch", async () => {
     const f = await lineageFixture();
@@ -251,6 +289,19 @@ describe("successor Job lineage revalidation (in-memory fixture)", () => {
   it("accepts the exact root, child, GoalVersion, scope, terminal, and released custody identity", async () => {
     const f = await lineageFixture();
     await expect(verifyGoalContinuationSuccessorJobLineageV1(f.input)).resolves.toBe(f.input.session.projectRef);
+  });
+
+  it("requires independent V2 lineage verification before a completed V2 orphan child can be a V1 predecessor", async () => {
+    const completedV2Child = await lineageFixture("released");
+    const childPayload = await makeCompletedV2OrphanChildPredecessor(completedV2Child);
+    expect(childPayload.orphanSuccessorV2?.rootIntentId).toBe(completedV2Child.input.session.projectRef);
+    await expect(verifyGoalContinuationSuccessorJobLineageV1(completedV2Child.input))
+      .rejects.toMatchObject({ code: "ORPHAN_SUPERVISOR_TRUST_ROOT_UNAVAILABLE", httpStatus: 503 });
+
+    const fencedButUnreleased = await lineageFixture("orphan_fenced");
+    await makeCompletedV2OrphanChildPredecessor(fencedButUnreleased);
+    await expect(verifyGoalContinuationSuccessorJobLineageV1(fencedButUnreleased.input))
+      .rejects.toMatchObject({ code: "ORPHAN_SUPERVISOR_TRUST_ROOT_UNAVAILABLE", httpStatus: 503 });
   });
 
   it("revalidates an already RUNNING successor against its active Lease and original root", async () => {

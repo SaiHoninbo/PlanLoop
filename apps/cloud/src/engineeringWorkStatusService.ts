@@ -6,6 +6,7 @@ import {
   evaluateEngineeringEvidenceApplicability,
   evaluateEngineeringReconciliation,
   parseGoalContractPayloadByVersion,
+  parseEngineeringIntentByVersion,
   predecessorAnchorFromVerificationPolicy,
   type EngineeringWorkStatusObservationWorktreeIdentityProjection as ObservationWorktreeIdentityProjection,
   type EngineeringEvidenceApplicabilityResult,
@@ -18,7 +19,8 @@ import { readEngineeringIntent, type EngineeringIntentReadback } from "./enginee
 import { getAuthoritativeGoalRepoBindingReadback } from "./goalBindingService.js";
 import { assertAuthoritativePredecessorAnchor, readGoalGitCustody, type GoalGitCustodyReadback } from "./goalGitCustodyService.js";
 import { createWriterLeaseLedgerReaderInTransaction, readWriterLeaseCustody, type WriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
-import { verifyGoalContinuationSuccessorJobLineageV1 } from "./engineeringExecutionJobService.js";
+import { verifyGoalContinuationOrphanSuccessorJobLineageV2, verifyGoalContinuationSuccessorJobLineageV1 } from "./engineeringExecutionJobService.js";
+import type { OrphanDispositionSupervisorVerifier } from "./orphanDispositionSupervisorVerifier.js";
 import type { ControlPlaneStore, ControlSessionRecord } from "./controlPlaneService.js";
 import type { DeviceStore } from "./deviceService.js";
 import type { AuthoritySnapshotStore } from "./authoritySnapshotService.js";
@@ -514,6 +516,7 @@ export async function readAuthoritativeEngineeringWorkStatus(
     goalBindingPrisma?: PrismaClient;
     controlPlaneStore: ControlPlaneStore;
     writerLeaseCustody?: WriterLeaseCustodyStore;
+    orphanDispositionSupervisorVerifier?: OrphanDispositionSupervisorVerifier | null;
     deviceStore: DeviceStore;
     authoritySnapshotStore?: AuthoritySnapshotStore;
   },
@@ -546,17 +549,17 @@ export async function readAuthoritativeEngineeringWorkStatus(
         || currentSession.id !== session.id || currentSession.organizationId !== input.organizationId
         || currentSession.workspaceId !== input.workspaceId || currentSession.projectRef !== session.projectRef
         || currentSession.deviceId !== session.deviceId || currentSession.currentGoalRepoBindingId !== session.currentGoalRepoBindingId) return null;
-      return verifyGoalContinuationSuccessorJobLineageV1({
-        tx,
-        organizationId: input.organizationId,
-        workspaceId: input.workspaceId,
-        session: currentSession,
-        binding,
-        job: exactJob,
-        revision,
-        writerLeaseCustody: createWriterLeaseLedgerReaderInTransaction(tx),
-        now: new Date(),
-      });
+      const payload = parseEngineeringIntentByVersion(revision.payload);
+      return payload.version === 3 && payload.orphanSuccessorV2
+        ? verifyGoalContinuationOrphanSuccessorJobLineageV2({ tx, organizationId: input.organizationId,
+          workspaceId: input.workspaceId, session: currentSession, binding, job: exactJob, revision,
+          writerLeaseCustody: createWriterLeaseLedgerReaderInTransaction(tx),
+          supervisorVerifier: dependencies.orphanDispositionSupervisorVerifier ?? null, now: new Date() })
+        : verifyGoalContinuationSuccessorJobLineageV1({
+          tx, organizationId: input.organizationId, workspaceId: input.workspaceId, session: currentSession, binding,
+          job: exactJob, revision, writerLeaseCustody: createWriterLeaseLedgerReaderInTransaction(tx),
+          supervisorVerifier: dependencies.orphanDispositionSupervisorVerifier ?? null, now: new Date(),
+        });
     }, { isolationLevel: "Serializable" });
     if (successorRootIntentId !== session.projectRef) {
       throw new CloudDomainError("INTENT_SESSION_BINDING_MISMATCH", "the requested Intent is not a Cloud-verified successor of this Session projectRef", 409);

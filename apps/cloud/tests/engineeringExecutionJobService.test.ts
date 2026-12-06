@@ -91,7 +91,7 @@ describe("EngineeringExecutionJob persistence", () => {
       controlSession: { findUnique: async () => ({ id: "99999999-9999-4999-8999-999999999999", status: "ACTIVE", organizationId, workspaceId, deviceId, currentGoalRepoBindingId: repositoryBindingId, projectRef: intentId }) },
     };
 
-    await expect(assertEngineeringExecutionJobAdmissionEligible(tx, input)).resolves.toEqual(new Set(["src/Feature.swift"]));
+    await expect(assertEngineeringExecutionJobAdmissionEligible(tx, input)).resolves.toEqual({ requestedPaths: new Set(["src/Feature.swift"]) });
     await expect(assertEngineeringExecutionJobAdmissionEligible({
       ...tx,
       engineeringExecutionJob: { findUnique: async () => ({ ...job, intentRevisionId: intentRevisionId }) },

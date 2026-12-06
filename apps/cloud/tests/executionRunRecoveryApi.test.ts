@@ -1,4 +1,4 @@
-import { createSecretKey } from "node:crypto";
+import { createHash, createSecretKey } from "node:crypto";
 import { Prisma, type EngineeringIntentRevision } from "@prisma/client";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -11,7 +11,16 @@ import { buildCloudApp } from "../src/app.js";
 import { createNativeApiTestRuntime, issueNativeApiTestBearer } from "./helpers/nativeApiAuthFixture.js";
 import { InMemoryProviderCandidateStore, type ProviderCandidate } from "../src/providerBinding.js";
 import { InMemoryWriterLeaseCustodyStore, recoverOrphanedWriter } from "../src/writerLeaseRecoveryService.js";
-import { computeWriterLeaseDigest } from "@planloop/shared-contracts";
+import {
+  canonicalGoalVersionBytes,
+  computeWriterLeaseDigest,
+  createGoalContinuationSuccessorIntentV3,
+  createGoalContinuationSuccessorLineageV1,
+  engineeringIntentDigest,
+  engineeringIntentToGoalContractPayloadV2,
+  goalContinuationSuccessorAuthorizationDigestV1,
+  parseEngineeringIntentV3,
+} from "@planloop/shared-contracts";
 import { verifyGoalContinuationSuccessorJobLineageV1 } from "../src/engineeringExecutionJobService.js";
 import { CloudDomainError } from "../src/errors.js";
 
@@ -129,22 +138,56 @@ async function makeFixture(options: { sessionId?: string; jobStatus?: string; le
     projectRef: options.projectRef ?? intentId, status: "ACTIVE", authorityRevision: 7,
     repositoryId, activeGoalRef: "goal-ref-recovery", currentGoalRepoBindingId: repositoryBindingId,
   };
-  const job = {
-    id: jobId, organizationId, workspaceId, intentId, intentRevisionId, goalId, goalVersionId,
-    repositoryBindingId, repositoryId, targetDeviceId: deviceId, executionRunId, status: options.jobStatus ?? "RUNNING",
-    repositoryObservationId: requestId, repositoryObservationDigest: requestDigest,
-    repositoryObservationHead: head, repositoryObservationBranch: "main", writerLeaseId: leaseId,
-    terminalAt: null, terminalResult: null,
-  };
   const scope = {
     id: scopeApprovalId, organizationId, workspaceId, goalId, goalVersionId, repositoryBindingId,
     planVersionId, planPayload, planDigest, scopeVersion: 1, allowedRelativePaths: approvedPaths, scopeDigest: approvedScopeDigest,
     status: "ACTIVE", approvedByUserId: userId,
   };
-  const persistedIntentRevision = {
-    id: intentRevisionId, intentId, revisionNumber: 3, payloadDigest: "d".repeat(64),
-    payload: options.successor ? { version: 3, successorV1: {} } : {},
-  } satisfies Pick<EngineeringIntentRevision, "id" | "intentId" | "revisionNumber" | "payload" | "payloadDigest">;
+  let persistedIntentId = intentId;
+  let persistedIntentRevision: Pick<EngineeringIntentRevision, "id" | "intentId" | "revisionNumber" | "payload" | "payloadDigest"> = {
+    id: intentRevisionId, intentId, revisionNumber: 3, payloadDigest: "d".repeat(64), payload: {},
+  };
+  let goalContractPayload: unknown = { verificationPolicy: {} };
+  let goalContractDigest = "d".repeat(64);
+  if (options.successor) {
+    const authorization = { contractVersion: 1 as const, mode: "SAME_GOAL_BOUNDED" as const,
+      expiresAt: "2099-01-01T00:00:00.000Z", maxSuccessorJobs: 4, allowedCapabilities: ["LOCAL_REPO_READONLY", "LOCAL_SOURCE_WRITE"] };
+    const rootPayload = parseEngineeringIntentV3({
+      kind: "planloop.engineering-intent", version: 3, intentId: options.projectRef ?? intentId, state: "INTENT_READY",
+      originalHumanIntentReference: "recovery-root-request", problem: "A prior run needs continuation.",
+      desiredOutcome: "Continue the exact same Goal.", currentReality: "A terminal predecessor is being read back.",
+      targetCapability: "Bounded Goal continuation.", engineeringDelta: "Continue the approved work.", requestedPaths: paths,
+      nonGoals: [], acceptance: [{ criterionId: "recovery-acceptance", description: "The continuation remains bounded.", required: true,
+        verification: { verifierId: "verifier", verifierVersion: "1", verifierPolicyVersion: "1", typedParameters: {}, expectedResult: { outcome: "PASS" }, freeFormCommand: false } }],
+      assumptions: [], unresolvedMaterialDecisions: [], engineeringQuestions: [],
+      revisionIdentity: { revisionId: "root-revision-recovery-api", revisionNumber: 1, reason: "HUMAN_REQUIREMENT_CHANGED" },
+      semanticRequirements: [{ semanticId: "recovery.scope", statement: "Keep the Goal scope fixed.", semanticClass: "INVARIANT", closureBlocking: true }],
+      successorExecutionV1: authorization,
+    });
+    goalContractPayload = engineeringIntentToGoalContractPayloadV2(rootPayload);
+    goalContractDigest = createHash("sha256").update(canonicalGoalVersionBytes(goalContractPayload as any, 2)).digest("hex");
+    const lineage = createGoalContinuationSuccessorLineageV1({
+      rootIntentId: rootPayload.intentId, rootIntentRevisionId: rootPayload.revisionIdentity.revisionId,
+      rootIntentPayloadDigest: engineeringIntentDigest(rootPayload), predecessorJobId: "prior-job-recovery-api",
+      predecessorRunId: "prior-run-recovery-api", predecessorTerminalProofDigest: "1".repeat(64),
+      goalId, goalVersionId, goalVersionDigest: goalContractDigest, repositoryId, repositoryBindingId,
+      authorityRevision: 7, executionScopeApprovalId: scopeApprovalId, scopeDigest,
+      authorizationDigest: goalContinuationSuccessorAuthorizationDigestV1(authorization), sourceGraphDigest: "2".repeat(64),
+      dispatchPlan: [{ laneId: "writer:goal", mode: "WRITER", strategyId: null, dependencies: [], scope: paths,
+        requiredCapabilities: ["LOCAL_SOURCE_WRITE"], materialGate: false }],
+    });
+    const child = createGoalContinuationSuccessorIntentV3(rootPayload, lineage);
+    persistedIntentId = child.intentId;
+    persistedIntentRevision = { id: child.revisionIdentity.revisionId, intentId: child.intentId, revisionNumber: 1,
+      payload: child as any, payloadDigest: engineeringIntentDigest(child) };
+  }
+  const job = {
+    id: jobId, organizationId, workspaceId, intentId: persistedIntentId, intentRevisionId: persistedIntentRevision.id, goalId, goalVersionId,
+    repositoryBindingId, repositoryId, targetDeviceId: deviceId, executionRunId, status: options.jobStatus ?? "RUNNING",
+    repositoryObservationId: requestId, repositoryObservationDigest: requestDigest,
+    repositoryObservationHead: head, repositoryObservationBranch: "main", writerLeaseId: leaseId,
+    terminalAt: null, terminalResult: null,
+  };
   const binding = {
     id: repositoryBindingId, organizationId, workspaceId, sessionId: currentSessionId, repositoryId,
     goalId, goalVersionId, goalVersion: 4, branch: "main", authorityRevision: 7,
@@ -156,10 +199,12 @@ async function makeFixture(options: { sessionId?: string; jobStatus?: string; le
     },
     evidenceItem: { findFirst: async () => options.hasRunEvidence ? { id: "recorded-run-evidence" } : null },
     goalRepoBinding: { findUnique: async () => binding },
-    engineeringIntent: { findUnique: async () => ({ id: intentId, organizationId, workspaceId, goalId, currentRevision: 3, currentState: "INTENT_READY" }) },
+    engineeringIntent: { findUnique: async () => ({ id: persistedIntentId, organizationId, workspaceId, goalId,
+      currentRevision: persistedIntentRevision.revisionNumber, currentState: "INTENT_READY" }) },
     engineeringIntentRevision: { findUnique: async () => persistedIntentRevision },
     goal: { findUnique: async () => ({ id: goalId, organizationId, workspaceId, status: "ACTIVE" }) },
-    goalVersion: { findUnique: async () => ({ id: goalVersionId, organizationId, workspaceId, goalId, version: 4, status: "ACTIVE" }) },
+    goalVersion: { findUnique: async () => ({ id: goalVersionId, organizationId, workspaceId, goalId, version: 4, status: "ACTIVE",
+      contractSchemaVersion: 2, contractPayload: goalContractPayload, contractDigest: goalContractDigest }) },
     executionScopeApprovalVersion: {
       findUnique: async () => scope,
       findMany: async () => [{ id: scopeApprovalId }],

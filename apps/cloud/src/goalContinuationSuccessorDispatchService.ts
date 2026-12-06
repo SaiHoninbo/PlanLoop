@@ -9,7 +9,9 @@ import { readGoalContinuationTerminalAuthorityInTransaction } from "./candidateV
 import { readGoalClaimGraphInTransaction } from "./claimEvidenceService.js";
 import { compileGoalContinuationSuccessorCandidateV1 } from "./goalContinuationDagReevaluationV1.js";
 import { createGoalContinuationSuccessorIntentJobInTransaction } from "./engineeringIntentService.js";
-import { createWriterLeaseLedgerReaderInTransaction, readWriterLeaseCustody, WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS, type WriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
+import { verifyGoalContinuationOrphanSuccessorJobLineageV2 } from "./engineeringExecutionJobService.js";
+import type { OrphanDispositionSupervisorVerifier } from "./orphanDispositionSupervisorVerifier.js";
+import { readWriterLeaseCustody, withWriterLeaseScopeLockInTransaction, WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS, type WriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
 import { CloudDomainError } from "./errors.js";
 
 type SuccessorDispatchState = "CREATED" | "REUSED" | "NO_PREDECESSOR" | "NO_READY_WORK" | "BLOCKED" | "NOT_PROVEN";
@@ -33,6 +35,7 @@ type GoalContinuationSuccessorDispatchInput = {
   sessionId: string;
   deviceId: string;
   candidateIntegrityApprovedRuntime?: CandidateIntegrityApprovedRuntimeV1 | null;
+  supervisorVerifier?: OrphanDispositionSupervisorVerifier | null;
   now?: Date;
 };
 
@@ -41,7 +44,7 @@ function result(state: SuccessorDispatchState, reason: string | null = null, job
 }
 
 function rootIntentIdFor(payload: ReturnType<typeof parseEngineeringIntentByVersion>): string {
-  return payload.version === 3 ? payload.successorV1?.rootIntentId ?? payload.intentId : payload.intentId;
+  return payload.version === 3 ? payload.successorV1?.rootIntentId ?? payload.orphanSuccessorV2?.rootIntentId ?? payload.intentId : payload.intentId;
 }
 
 /**
@@ -63,6 +66,15 @@ async function createGoalContinuationSuccessorForCurrentSessionAttempt(
   try {
     return await input.prisma.$transaction(async rawTx => {
       const tx = rawTx as any;
+      const now = input.now ?? new Date();
+      const sessionHint = await tx.controlSession.findUnique({ where: { id: input.sessionId } });
+      if (!sessionHint?.currentGoalRepoBindingId || sessionHint.organizationId !== input.organizationId
+        || sessionHint.workspaceId !== input.workspaceId) return result("BLOCKED", "SUCCESSOR_SESSION_NOT_CURRENT");
+      return withWriterLeaseScopeLockInTransaction(rawTx, {
+        organizationId: input.organizationId,
+        workspaceId: input.workspaceId,
+        repositoryBindingId: sessionHint.currentGoalRepoBindingId,
+      }, async transactionLedger => {
       await tx.$queryRaw`SELECT "id" FROM "ControlSession" WHERE "id" = ${input.sessionId}::uuid FOR UPDATE`;
       const session = await tx.controlSession.findUnique({ where: { id: input.sessionId } });
       if (!session || session.status !== "ACTIVE" || session.organizationId !== input.organizationId
@@ -114,6 +126,15 @@ async function createGoalContinuationSuccessorForCurrentSessionAttempt(
           || revision.id !== candidate.intentRevisionId || revision.intentId !== candidate.intentId) continue;
         try {
           const payload = parseEngineeringIntentByVersion(revision.payload);
+          if (payload.version === 3 && payload.orphanSuccessorV2) {
+            if (!input.supervisorVerifier) return result("NOT_PROVEN", "ORPHAN_SUPERVISOR_TRUST_ROOT_UNAVAILABLE");
+            const verifiedRoot = await verifyGoalContinuationOrphanSuccessorJobLineageV2({
+              tx, organizationId: input.organizationId, workspaceId: input.workspaceId, session, binding,
+              job: candidate, revision, writerLeaseCustody: transactionLedger,
+              supervisorVerifier: input.supervisorVerifier, now,
+            });
+            if (verifiedRoot !== rootIntentId) return result("NOT_PROVEN", "V2_ORPHAN_PREDECESSOR_LINEAGE_NOT_VERIFIED");
+          }
           if (rootIntentIdFor(payload) === rootIntentId && engineeringIntentDigest(payload) === revision.payloadDigest) {
             predecessor = candidate;
             break;
@@ -124,7 +145,6 @@ async function createGoalContinuationSuccessorForCurrentSessionAttempt(
       }
       if (!predecessor) return result("NO_PREDECESSOR");
 
-      const transactionLedger = createWriterLeaseLedgerReaderInTransaction(rawTx);
       const authority = await readGoalContinuationTerminalAuthorityInTransaction(tx, transactionLedger, {
         sessionId: session.id,
         jobId: predecessor.id,
@@ -162,7 +182,6 @@ async function createGoalContinuationSuccessorForCurrentSessionAttempt(
       if (!Number.isSafeInteger(existingSuccessorJobs) || existingSuccessorJobs < 0) {
         return result("NOT_PROVEN", "SUCCESSOR_COUNT_READBACK_INVALID");
       }
-      const now = input.now ?? new Date();
       const predecessorCustody = await readWriterLeaseCustody(transactionLedger, {
         organizationId: input.organizationId,
         workspaceId: input.workspaceId,
@@ -217,6 +236,7 @@ async function createGoalContinuationSuccessorForCurrentSessionAttempt(
         now,
       });
       return result(created.state, null, String(created.job.id), created.intent.intent.id);
+      });
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
   } catch (error) {
     // This is a persistent, unsafe ledger conflict, not a transient inability

@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { orphanDispositionRepositoryBaselineDigestV1 } from "@planloop/shared-contracts";
 import { FileContinuationCheckpointStore, type ContinuationCheckpoint } from "../src/continuationEngine.js";
 import {
   createCheckpointExecutorEvidenceCapture,
@@ -73,9 +74,24 @@ const job: OrphanDispositionJobObservationV1 = {
   executionRunId: saved.executionRunId,
   writerLeaseId: saved.writerLeaseId,
   repositoryBindingId: saved.repositoryBindingId,
+  repositoryBaselineDigest: orphanDispositionRepositoryBaselineDigestV1({
+    observedAt: NOW, repositoryBindingId: saved.repositoryBindingId, repositoryId: saved.repositoryId,
+    canonicalRemoteDigest: saved.workspace.canonicalRemoteDigest, branch: saved.workspace.branch, head: HEAD, statusDigest: DIGEST_B,
+  }),
   status: "RUNNING",
   terminalEvidenceSource: "NONE",
   dispositionState: "NONE",
+};
+
+const baseline: OrphanDispositionRepositoryBaselineV1 = {
+  observedAt: NOW,
+  readStatus: "FRESH",
+  repositoryBindingId: saved.repositoryBindingId,
+  repositoryId: saved.repositoryId,
+  canonicalRemoteDigest: saved.workspace.canonicalRemoteDigest,
+  branch: saved.workspace.branch,
+  head: HEAD,
+  statusDigest: DIGEST_B,
 };
 
 const supervisor: OrphanDispositionSupervisorObservationV1 = {
@@ -92,6 +108,10 @@ const supervisor: OrphanDispositionSupervisorObservationV1 = {
   executionRunId: saved.executionRunId,
   writerLeaseId: saved.writerLeaseId,
   repositoryBindingId: saved.repositoryBindingId,
+  repositoryBaselineDigest: orphanDispositionRepositoryBaselineDigestV1({
+    observedAt: baseline.observedAt, repositoryBindingId: baseline.repositoryBindingId, repositoryId: baseline.repositoryId,
+    canonicalRemoteDigest: baseline.canonicalRemoteDigest, branch: baseline.branch, head: baseline.head, statusDigest: baseline.statusDigest,
+  }),
   processState: "ABSENT",
   pid: saved.process!.pid,
   processGroupId: saved.process!.processGroupId,
@@ -129,17 +149,6 @@ const custody: OrphanDispositionLeaseCustodyV1 = {
   currentEpoch: saved.leaseEpoch + 1,
   currentFencingToken: saved.fencingToken + 1,
   otherActiveWriterCount: 0,
-};
-
-const baseline: OrphanDispositionRepositoryBaselineV1 = {
-  observedAt: NOW,
-  readStatus: "FRESH",
-  repositoryBindingId: saved.repositoryBindingId,
-  repositoryId: saved.repositoryId,
-  canonicalRemoteDigest: saved.workspace.canonicalRemoteDigest,
-  branch: saved.workspace.branch,
-  head: HEAD,
-  statusDigest: DIGEST_B,
 };
 
 function evaluate(overrides: {
@@ -200,6 +209,11 @@ test("lease expiry without OS workspace write revocation is ineligible", () => {
     custody: { status: "EXPIRED", writerAuthority: "UNPROVEN" },
     supervisor: { workspace: { ...supervisor.workspace, writeCapability: "AVAILABLE", writeRevocationDigest: null } },
   }).status, "INELIGIBLE");
+});
+
+test("Job and Supervisor must attest the exact same repository baseline digest", () => {
+  assert.equal(evaluate({ job: { repositoryBaselineDigest: DIGEST_A } }).status, "INELIGIBLE");
+  assert.equal(evaluate({ supervisor: { repositoryBaselineDigest: DIGEST_A } }).status, "INELIGIBLE");
 });
 
 test("a changed repository binding or canonical source identity is ineligible", () => {

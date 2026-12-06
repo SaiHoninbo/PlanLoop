@@ -28,6 +28,7 @@ import {
   type GoalContinuationSuccessorAuthorizationV1,
   type GoalContinuationSuccessorLineageV1,
 } from "./goalContinuationSuccessorV1.js";
+import { parseOrphanGoalContinuationLineageV2, type OrphanGoalContinuationLineageV2 } from "./orphanGoalContinuationV2.js";
 
 /**
  * The PM/Codex boundary is deliberately a data contract, not an execution
@@ -218,6 +219,8 @@ export interface EngineeringIntentV3 extends Omit<EngineeringIntentV2, "version"
   readonly version: typeof ENGINEERING_INTENT_VERSION_V3;
   readonly successorExecutionV1: GoalContinuationSuccessorAuthorizationV1;
   readonly successorV1?: GoalContinuationSuccessorLineageV1;
+  /** Separate, fail-closed lineage for a Supervisor-verified orphan disposition. */
+  readonly orphanSuccessorV2?: OrphanGoalContinuationLineageV2;
 }
 
 export type EngineeringIntentPayload = EngineeringIntent | EngineeringIntentV2 | EngineeringIntentV3;
@@ -322,7 +325,7 @@ const INTENT_OPTIONAL_KEYS = ["requestedPaths"] as const;
 const INTENT_V2_KEYS = [...INTENT_KEYS, "semanticRequirements"] as const;
 const INTENT_V2_OPTIONAL_KEYS = [...INTENT_OPTIONAL_KEYS, "uiSemanticIdentities", "uiSourceSemanticBinding", "candidateIntegrityCriterionId"] as const;
 const INTENT_V3_KEYS = [...INTENT_V2_KEYS, "successorExecutionV1"] as const;
-const INTENT_V3_OPTIONAL_KEYS = [...INTENT_V2_OPTIONAL_KEYS, "successorV1"] as const;
+const INTENT_V3_OPTIONAL_KEYS = [...INTENT_V2_OPTIONAL_KEYS, "successorV1", "orphanSuccessorV2"] as const;
 const SEMANTIC_REQUIREMENT_V2_KEYS = ["semanticId", "statement", "semanticClass", "closureBlocking"] as const;
 const REVISION_KEYS = ["revisionId", "revisionNumber", "reason"] as const;
 const DECISION_KEYS = ["decisionId", "question", "impact"] as const;
@@ -573,12 +576,19 @@ export function parseEngineeringIntentV3(input: unknown): EngineeringIntentV3 {
   exactWithOptional(root, INTENT_V3_KEYS, INTENT_V3_OPTIONAL_KEYS, "EngineeringIntentV3");
   if (root.kind !== ENGINEERING_INTENT_KIND || root.version !== ENGINEERING_INTENT_VERSION_V3) throw new Error("unsupported EngineeringIntent V3 version or kind");
   const successorExecutionV1 = parseGoalContinuationSuccessorAuthorizationV1(root.successorExecutionV1);
+  const hasSuccessorV1 = Object.prototype.hasOwnProperty.call(root, "successorV1");
+  const hasOrphanSuccessorV2 = Object.prototype.hasOwnProperty.call(root, "orphanSuccessorV2");
+  if (hasSuccessorV1 && hasOrphanSuccessorV2) throw new Error("an Engineering Intent cannot carry both V1 and orphan V2 successor lineage");
   const successorV1 = Object.prototype.hasOwnProperty.call(root, "successorV1")
     ? parseGoalContinuationSuccessorLineageV1(root.successorV1)
+    : undefined;
+  const orphanSuccessorV2 = Object.prototype.hasOwnProperty.call(root, "orphanSuccessorV2")
+    ? parseOrphanGoalContinuationLineageV2(root.orphanSuccessorV2)
     : undefined;
   const common: Record<string, unknown> = { ...root, version: ENGINEERING_INTENT_VERSION_V2 };
   delete common.successorExecutionV1;
   delete common.successorV1;
+  delete common.orphanSuccessorV2;
   const base = parseEngineeringIntentV2(common);
   if (successorV1) {
     if (successorV1.successorIntentId !== base.intentId) throw new Error("successor lineage does not bind this Engineering Intent");
@@ -587,11 +597,15 @@ export function parseEngineeringIntentV3(input: unknown): EngineeringIntentV3 {
       throw new Error("successor lineage does not bind an enabled GoalVersion authorization");
     }
   }
+  if (orphanSuccessorV2 && orphanSuccessorV2.successorIntentId !== base.intentId) {
+    throw new Error("orphan successor lineage does not bind this Engineering Intent");
+  }
   return {
     ...base,
     version: ENGINEERING_INTENT_VERSION_V3,
     successorExecutionV1,
     ...(successorV1 ? { successorV1 } : {}),
+    ...(orphanSuccessorV2 ? { orphanSuccessorV2 } : {}),
   };
 }
 
@@ -612,7 +626,7 @@ export function createGoalContinuationSuccessorIntentV3(
 ): EngineeringIntentV3 {
   if (rootIntentValue.version !== ENGINEERING_INTENT_VERSION_V3) throw new Error("successor creation requires a V3 root Intent");
   const rootIntent = parseEngineeringIntentV3(rootIntentValue);
-  if (rootIntent.successorV1 || rootIntent.successorExecutionV1.mode !== "SAME_GOAL_BOUNDED") {
+  if (rootIntent.successorV1 || rootIntent.orphanSuccessorV2 || rootIntent.successorExecutionV1.mode !== "SAME_GOAL_BOUNDED") {
     throw new Error("root Intent has no eligible same-Goal continuation authorization");
   }
   const lineage = parseGoalContinuationSuccessorLineageV1(lineageValue);
@@ -634,6 +648,35 @@ export function createGoalContinuationSuccessorIntentV3(
       reason: "VERIFICATION_GAP",
     },
     successorV1: lineage,
+  });
+}
+
+/** Creates a distinct tagged child; it never reinterprets V1 terminal lineage. */
+export function createGoalContinuationOrphanSuccessorIntentV3(
+  rootIntentValue: EngineeringIntentPayload,
+  lineageValue: unknown,
+): EngineeringIntentV3 {
+  if (rootIntentValue.version !== ENGINEERING_INTENT_VERSION_V3) throw new Error("orphan successor creation requires a V3 root Intent");
+  const rootIntent = parseEngineeringIntentV3(rootIntentValue);
+  if (rootIntent.successorV1 || rootIntent.orphanSuccessorV2) throw new Error("orphan successor source must be an unbranched root Intent");
+  const lineage = parseOrphanGoalContinuationLineageV2(lineageValue);
+  if (lineage.rootIntentId !== rootIntent.intentId
+    || lineage.rootIntentRevisionId !== rootIntent.revisionIdentity.revisionId
+    || lineage.rootIntentPayloadDigest !== engineeringIntentDigest(rootIntent)) {
+    throw new Error("orphan successor lineage does not match the exact root Intent revision");
+  }
+  const requestedPaths = [...new Set(lineage.dispatchPlan.flatMap(lane => lane.scope))].sort();
+  if (requestedPaths.length === 0) throw new Error("orphan successor dispatch plan has no repository paths");
+  return parseEngineeringIntentV3({
+    ...rootIntent,
+    intentId: lineage.successorIntentId,
+    requestedPaths,
+    revisionIdentity: {
+      revisionId: `orphan-successor-revision-v2-${lineage.dispatchDigest}`,
+      revisionNumber: 1,
+      reason: "VERIFICATION_GAP",
+    },
+    orphanSuccessorV2: lineage,
   });
 }
 
@@ -821,7 +864,7 @@ export function engineeringIntentToGoalContractPayload(intent: EngineeringIntent
  */
 export function engineeringIntentToGoalContractPayloadV2(intent: EngineeringIntentPayload): GoalContractPayloadV2 {
   if (!isEngineeringIntentReady(intent)) throw new Error("INTENT_READY is required before Goal conversion");
-  const successorLineage = intent.version === ENGINEERING_INTENT_VERSION_V3 ? intent.successorV1 : undefined;
+  const successorLineage = intent.version === ENGINEERING_INTENT_VERSION_V3 ? intent.successorV1 ?? intent.orphanSuccessorV2 : undefined;
   const contractIntentId = successorLineage?.rootIntentId ?? intent.intentId;
   const contractIntentRevisionId = successorLineage?.rootIntentRevisionId ?? intent.revisionIdentity.revisionId;
   const integrity = intent.version !== ENGINEERING_INTENT_VERSION && intent.candidateIntegrityCriterionId !== undefined

@@ -56,6 +56,8 @@ export * from "./goalOperability.js";
 export * from "./goalContinuationDagCompilerV1.js";
 export * from "./goalContinuationDagReevaluationV1.js";
 export * from "./goalContinuationSuccessorV1.js";
+export * from "./orphanDispositionV1.js";
+export * from "./orphanGoalContinuationV2.js";
 export * from "./semanticEvent.js";
 export * from "./resourceLedger.js";
 export * from "./ownerCapabilityProtocolV1.js";

@@ -868,6 +868,7 @@ model EngineeringExecutionJob {
   repositoryObservationBranch String?
   writerLeaseId               String?
   terminalResult              Json?
+  orphanDisposition           Json?
   createdAt                   DateTime                      @default(now())
   claimedAt                   DateTime?
   startedAt                   DateTime?

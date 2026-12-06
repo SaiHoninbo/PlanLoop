@@ -86,10 +86,13 @@ function persistence() {
   };
   const tx: any = {
     $queryRaw: async (strings: TemplateStringsArray, ...values: unknown[]) => {
-      if (strings.join("?").includes('FROM "EngineeringExecutionJob"') && strings.join("?").includes("FOR UPDATE SKIP LOCKED")) {
+      const sql = strings.join("?");
+      if (sql.includes('FROM "EngineeringExecutionJob"') && sql.includes("FOR UPDATE SKIP LOCKED")) {
         const row = findExecutionJob({ id: values[0] });
         return row && (row.status === "PENDING" || row.status === "CLAIMED") ? [{ id: row.id }] : [];
       }
+      if (sql.includes('FROM "AuditEvent"')) return state.audits.filter((row: any) => row.organizationId === organizationId && row.resourceType === "WRITER_LEASE")
+        .map(({ id, resourceId, action, metadata }: any) => ({ id, resourceId, action, metadata }));
       return [];
     },
     organization: { findUnique: async () => ({ id: organizationId, active: true }) },
@@ -123,7 +126,11 @@ function persistence() {
           && row.membershipId === where.membershipId && row.status === where.status && row.currentGoalRepoBindingId !== null,
       ),
     },
-    goalRepoBinding: { findUnique: async ({ where }: any) => state.goalRepoBindings.get(where.id) ?? null },
+    goalRepoBinding: {
+      findUnique: async ({ where }: any) => state.goalRepoBindings.get(where.id) ?? null,
+      findMany: async ({ where }: any) => [...state.goalRepoBindings.values()].filter((binding: any) =>
+        binding.organizationId === where.organizationId && binding.workspaceId === where.workspaceId),
+    },
     device: { findUnique: async ({ where }: any) => state.devices?.get(where.id) ?? null },
     executionScopeApprovalVersion: {
       findUnique: async ({ where }: any) => state.executionScopeApprovalVersions.get(where.id) ?? null,

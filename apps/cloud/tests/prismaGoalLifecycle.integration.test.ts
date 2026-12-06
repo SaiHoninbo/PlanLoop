@@ -44,14 +44,18 @@ describe.skipIf(!databaseUrl)("Prisma Goal lifecycle durability", () => {
 
   it("persists blocked runtime disposition, fences thread, and binds one distinct successor", async () => {
     const state = await setup();
+    const providerThreadId = `provider-thread-${randomUUID()}`;
+    const successorProviderGoalId = `provider-goal-successor-${randomUUID()}`;
+    const successorProviderThreadId = `provider-thread-successor-${randomUUID()}`;
+    const otherSuccessorProviderGoalId = `provider-goal-other-${randomUUID()}`;
     try {
-      const terminal = await terminalizeBlockedGoal(prisma!, state.fixture.userId, state.goalId, { workspaceId: state.fixture.workspaceId, sessionId: state.sessionId, deviceId: state.deviceId, membershipId: state.fixture.membershipId, repositoryId: state.repositoryId, expectedAuthorityRevision: state.expectedAuthorityRevision, expectedHead: state.expectedHead, providerGoalId: state.providerGoalId, providerThreadId: "provider-thread-a", providerState: "BLOCKED", reason: "provider blocked", idempotencyKey: "terminal-once" });
+      const terminal = await terminalizeBlockedGoal(prisma!, state.fixture.userId, state.goalId, { workspaceId: state.fixture.workspaceId, sessionId: state.sessionId, deviceId: state.deviceId, membershipId: state.fixture.membershipId, repositoryId: state.repositoryId, expectedAuthorityRevision: state.expectedAuthorityRevision, expectedHead: state.expectedHead, providerGoalId: state.providerGoalId, providerThreadId: providerThreadId, providerState: "BLOCKED", reason: "provider blocked", idempotencyKey: "terminal-once" });
       expect(terminal.planloopDisposition).toBe("BLOCKED_MATERIAL");
       expect(terminal.providerThreadReusable).toBe(false);
       const custody = await recordGoalGitCustodyRevision(prisma!, { organizationId: state.fixture.organizationId, workspaceId: state.fixture.workspaceId, idempotencyKey: "successor-no-source-custody", evaluation: { mode: "NO_SOURCE_CHANGE", repositoryBindingId: state.repositoryBindingId!, goalId: state.goalId, goalVersionId: state.goalVersionId, explicitTerminalProof: true } });
-      const successor = await createGoalSuccessor(prisma!, state.fixture.userId, state.goalId, { workspaceId: state.fixture.workspaceId, predecessorProviderGoalId: state.providerGoalId, predecessorProviderThreadId: "provider-thread-a", successorProviderGoalId: "provider-goal-successor", successorProviderThreadId: "provider-thread-successor", successorProviderState: "ACTIVE", goalGitCustodyId: custody.custodyId, goalGitCustodyRevision: custody.revision, goalGitCustodyIdentityDigest: custody.identityDigest, reason: "new provider thread", idempotencyKey: "successor-once" });
-      expect(successor.successorProviderGoalId).toBe("provider-goal-successor");
-      await expect(createGoalSuccessor(prisma!, state.fixture.userId, state.goalId, { workspaceId: state.fixture.workspaceId, predecessorProviderGoalId: state.providerGoalId, predecessorProviderThreadId: "provider-thread-a", successorProviderGoalId: "provider-goal-other", successorProviderThreadId: "provider-thread-successor", successorProviderState: "ACTIVE", reason: "reuse", idempotencyKey: "successor-two" })).rejects.toMatchObject({ code: "GOAL_SUCCESSOR_ALREADY_EXISTS" });
+      const successor = await createGoalSuccessor(prisma!, state.fixture.userId, state.goalId, { workspaceId: state.fixture.workspaceId, predecessorProviderGoalId: state.providerGoalId, predecessorProviderThreadId: providerThreadId, successorProviderGoalId, successorProviderThreadId, successorProviderState: "ACTIVE", goalGitCustodyId: custody.custodyId, goalGitCustodyRevision: custody.revision, goalGitCustodyIdentityDigest: custody.identityDigest, reason: "new provider thread", idempotencyKey: "successor-once" });
+      expect(successor.successorProviderGoalId).toBe(successorProviderGoalId);
+      await expect(createGoalSuccessor(prisma!, state.fixture.userId, state.goalId, { workspaceId: state.fixture.workspaceId, predecessorProviderGoalId: state.providerGoalId, predecessorProviderThreadId: providerThreadId, successorProviderGoalId: otherSuccessorProviderGoalId, successorProviderThreadId, successorProviderState: "ACTIVE", reason: "reuse", idempotencyKey: "successor-two" })).rejects.toMatchObject({ code: "GOAL_SUCCESSOR_ALREADY_EXISTS" });
     } finally { await cleanup(state); }
   });
 
@@ -65,6 +69,7 @@ describe.skipIf(!databaseUrl)("Prisma Goal lifecycle durability", () => {
 
   it("restores canonical Goal, thread fence, disposition, and audit after a fresh runtime client restart", async () => {
     const state = await setup();
+    const providerThreadId = `provider-thread-runtime-restart-${randomUUID()}`;
     try {
       await terminalizeBlockedGoal(prisma!, state.fixture.userId, state.goalId, {
         workspaceId: state.fixture.workspaceId,
@@ -75,7 +80,7 @@ describe.skipIf(!databaseUrl)("Prisma Goal lifecycle durability", () => {
         expectedAuthorityRevision: state.expectedAuthorityRevision,
         expectedHead: state.expectedHead,
         providerGoalId: state.providerGoalId,
-        providerThreadId: "provider-thread-runtime-restart",
+        providerThreadId: providerThreadId,
         providerState: "BLOCKED",
         reason: "restart durability proof",
         idempotencyKey: "runtime-restart-once",
@@ -87,7 +92,7 @@ describe.skipIf(!databaseUrl)("Prisma Goal lifecycle durability", () => {
       const [goal, disposition, thread, audit] = await Promise.all([
         prisma.goal.findUnique({ where: { id: state.goalId } }),
         prisma.goalLifecycleDisposition.findUnique({ where: { goalId_organizationId_workspaceId: { goalId: state.goalId, organizationId: state.fixture.organizationId, workspaceId: state.fixture.workspaceId } } }),
-        prisma.providerThreadBinding.findUnique({ where: { providerThreadId: "provider-thread-runtime-restart" } }),
+        prisma.providerThreadBinding.findUnique({ where: { providerThreadId: providerThreadId } }),
         prisma.auditEvent.findFirst({ where: { organizationId: state.fixture.organizationId, resourceType: "GOAL", resourceId: state.goalId, action: "GOAL_TERMINALIZED_BLOCKED" } }),
       ]);
       expect(goal).toMatchObject({ id: state.goalId, status: "BLOCKED", runtimeDisposition: "BLOCKED_MATERIAL" });
@@ -99,8 +104,9 @@ describe.skipIf(!databaseUrl)("Prisma Goal lifecycle durability", () => {
 
   it("serializes concurrent terminalization and keeps one immutable disposition", async () => {
     const state = await setup();
+    const providerThreadId = `provider-thread-concurrent-${randomUUID()}`;
     try {
-      const input = { workspaceId: state.fixture.workspaceId, sessionId: state.sessionId, deviceId: state.deviceId, membershipId: state.fixture.membershipId, repositoryId: state.repositoryId, expectedAuthorityRevision: state.expectedAuthorityRevision, expectedHead: state.expectedHead, providerGoalId: state.providerGoalId, providerThreadId: "provider-thread-concurrent", providerState: "BLOCKED" as const, reason: "same blocker", idempotencyKey: "terminal-concurrent" };
+      const input = { workspaceId: state.fixture.workspaceId, sessionId: state.sessionId, deviceId: state.deviceId, membershipId: state.fixture.membershipId, repositoryId: state.repositoryId, expectedAuthorityRevision: state.expectedAuthorityRevision, expectedHead: state.expectedHead, providerGoalId: state.providerGoalId, providerThreadId, providerState: "BLOCKED" as const, reason: "same blocker", idempotencyKey: "terminal-concurrent" };
       const results = await Promise.all([terminalizeBlockedGoal(prisma!, state.fixture.userId, state.goalId, input), terminalizeBlockedGoal(prisma!, state.fixture.userId, state.goalId, input)]);
       expect(new Set(results.map((result) => result.terminalIdempotencyKey)).size).toBe(1);
       await expect(prisma!.goalLifecycleDisposition.count({ where: { goalId: state.goalId } })).resolves.toBe(1);

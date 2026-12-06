@@ -9,7 +9,8 @@ import { PrismaProviderCandidateStore } from "./stores/prismaProviderCandidateSt
 import { PrismaControlPlaneStore } from "./stores/prismaControlPlaneStore.js";
 import { PrismaAuthoritySnapshotStore } from "./stores/prismaAuthoritySnapshotStore.js";
 import { PrismaDesktopConcurrencyStore } from "./stores/prismaDesktopConcurrencyStore.js";
-import { loadRuntimeConfig } from "./runtimeConfig.js";
+import { loadRuntimeConfig, type CloudRuntimeConfig } from "./runtimeConfig.js";
+import { createEd25519OrphanDispositionSupervisorVerifier, type OrphanDispositionSupervisorVerifier } from "./orphanDispositionSupervisorVerifier.js";
 import { type PlatformBootstrapRuntime, validatePlatformBootstrapOperatorToken } from "./platformBootstrapService.js";
 import { ConfiguredProviderReconciliationOperatorStore, PrismaProviderBindingReconciliationStore, type ProviderBindingReconciliationRuntime } from "./providerBindingReconciliationService.js";
 import { validateCloudAccessToken } from "./providerBinding.js";
@@ -66,6 +67,8 @@ export function resolveCloudListenPort(env: { PORT?: string } = process.env): nu
 
 export interface ProductionServerOptions {
   candidateIntegrityApprovedRuntime?: CandidateIntegrityApprovedRuntimeV1;
+  /** Optional independently provisioned Supervisor verifier; absent configuration remains fail-closed (503). */
+  orphanDispositionSupervisorVerifier?: OrphanDispositionSupervisorVerifier | null;
   /** Provider-specific secret/API implementation; never constructed from UI input. */
   managedTransportProvider?: ManagedTransportBootstrapProvider;
   /** Durable replay implementation supplied by the deployment/runtime owner. */
@@ -76,6 +79,20 @@ export interface ProductionServerOptions {
   nativeHumanAuth?: NativeHumanAuthRuntime;
   /** Optional fixed-scope native identity readback for controlled runtimes. */
   nativeIdentityState?: NativeIdentityStateReader;
+}
+
+/**
+ * Resolve only an explicitly injected verifier or the public-only deployment
+ * trust-root configuration. No key is compiled into the executable, and an
+ * absent trust root remains undefined so the existing operation rejects 503.
+ */
+export function resolveOrphanDispositionSupervisorVerifier(
+  config: Pick<CloudRuntimeConfig, "orphanDispositionSupervisorTrustedKeys">,
+  injected: OrphanDispositionSupervisorVerifier | null | undefined,
+): OrphanDispositionSupervisorVerifier | undefined {
+  if (injected !== undefined) return injected ?? undefined;
+  const trustedKeys = config.orphanDispositionSupervisorTrustedKeys;
+  return trustedKeys ? createEd25519OrphanDispositionSupervisorVerifier(trustedKeys) : undefined;
 }
 
 export interface ManagedTransportProductionWiring {
@@ -180,6 +197,10 @@ export async function createProductionServer(
   options: ProductionServerOptions = {},
 ) {
   const config = loadRuntimeConfig(env);
+  const orphanDispositionSupervisorVerifier = resolveOrphanDispositionSupervisorVerifier(
+    config,
+    options.orphanDispositionSupervisorVerifier,
+  );
   const prisma = createPrismaClient();
   // The deployment execution owner writes custody through this existing
   // append-only AuditEvent adapter; the HTTP app receives it only for redacted
@@ -305,6 +326,7 @@ export async function createProductionServer(
   };
   const app = buildCloudApp({
     candidateIntegrityApprovedRuntime: options.candidateIntegrityApprovedRuntime ?? config.candidateIntegrityApprovedRuntime,
+    orphanDispositionSupervisorVerifier,
     providerStore,
     deviceStore: new PrismaDeviceStore(prisma),
     controlPlaneStore: new PrismaControlPlaneStore(prisma),

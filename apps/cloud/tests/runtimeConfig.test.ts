@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { generateKeyPairSync } from "node:crypto";
 import { loadRuntimeConfig } from "../src/runtimeConfig.js";
 import { createNativeHumanAuthProductionWiring, createProductionServer } from "../src/server.js";
 
@@ -6,6 +7,60 @@ describe("cloud runtime configuration", () => {
   it("requires database and subject hash secrets outside test", () => {
     expect(() => loadRuntimeConfig({ NODE_ENV: "staging" })).toThrowError("DATABASE_URL");
     expect(() => loadRuntimeConfig({ NODE_ENV: "staging", DATABASE_URL: "postgresql://staging" })).toThrowError("SUBJECT_HASH_SECRET_V1");
+  });
+
+  it("keeps Supervisor trust roots absent by default and accepts only bounded Ed25519 public keys", () => {
+    expect(loadRuntimeConfig({ NODE_ENV: "test" }).orphanDispositionSupervisorTrustedKeys).toBeNull();
+
+    const { publicKey } = generateKeyPairSync("ed25519");
+    const publicKeyPem = publicKey.export({ type: "spki", format: "pem" }).toString();
+    const config = loadRuntimeConfig({
+      NODE_ENV: "test",
+      PLANLOOP_ORPHAN_DISPOSITION_SUPERVISOR_TRUST_ROOTS_JSON: JSON.stringify({
+        "supervisor-key-1": { supervisorId: "supervisor-1", publicKeyPem },
+      }),
+    });
+    expect(config.orphanDispositionSupervisorTrustedKeys).toEqual({
+      "supervisor-key-1": { supervisorId: "supervisor-1", publicKeyPem: publicKeyPem.trim() },
+    });
+
+    const { privateKey } = generateKeyPairSync("ed25519");
+    expect(() => loadRuntimeConfig({
+      NODE_ENV: "test",
+      PLANLOOP_ORPHAN_DISPOSITION_SUPERVISOR_TRUST_ROOTS_JSON: JSON.stringify({
+        "supervisor-key-1": { supervisorId: "supervisor-1", publicKeyPem: privateKey.export({ type: "pkcs8", format: "pem" }).toString() },
+      }),
+    })).toThrowError("accepts public-key PEM only");
+
+    expect(() => loadRuntimeConfig({
+      NODE_ENV: "test",
+      PLANLOOP_ORPHAN_DISPOSITION_SUPERVISOR_TRUST_ROOTS_JSON: "not-json",
+    })).toThrowError("must be valid JSON");
+
+    const { publicKey: otherKey } = generateKeyPairSync("ed25519");
+    expect(() => loadRuntimeConfig({
+      NODE_ENV: "test",
+      PLANLOOP_ORPHAN_DISPOSITION_SUPERVISOR_TRUST_ROOTS_JSON: JSON.stringify({
+        "supervisor-key-1": { supervisorId: "supervisor-1", publicKeyPem },
+        "supervisor-key-2": { supervisorId: "supervisor-1", publicKeyPem },
+      }),
+    })).toThrowError("contains duplicate public keys");
+
+    expect(() => loadRuntimeConfig({
+      NODE_ENV: "test",
+      PLANLOOP_ORPHAN_DISPOSITION_SUPERVISOR_TRUST_ROOTS_JSON: JSON.stringify({
+        "supervisor-key-1": { supervisorId: "supervisor-1", publicKeyPem: otherKey.export({ type: "spki", format: "pem" }).toString() },
+        "bad-key-2": { supervisorId: "supervisor-1", publicKeyPem: "-----BEGIN PUBLIC KEY-----\ninvalid\n-----END PUBLIC KEY-----" },
+      }),
+    })).toThrowError("contains an invalid public key");
+
+    const { publicKey: ecKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+    expect(() => loadRuntimeConfig({
+      NODE_ENV: "test",
+      PLANLOOP_ORPHAN_DISPOSITION_SUPERVISOR_TRUST_ROOTS_JSON: JSON.stringify({
+        "supervisor-key-1": { supervisorId: "supervisor-1", publicKeyPem: ecKey.export({ type: "spki", format: "pem" }).toString() },
+      }),
+    })).toThrowError("accepts Ed25519 public keys only");
   });
 
   it("loads bounded JWKS defaults for a valid non-test environment", () => {
