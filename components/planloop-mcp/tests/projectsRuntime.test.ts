@@ -9,6 +9,7 @@ import { createProjectsApp, parseProjectsRuntimeConfig } from "../src/projectsRu
 import { ProjectsCloudError } from "../src/projects/projectsCloudClient.js";
 import { PROJECTS_TOOL_NAMES, PROJECTS_TOOL_SECURITY_SCHEMES } from "../src/projects/projectsMcp.js";
 import { EngineeringIntentCloudClient } from "../src/pm/engineeringIntentCloudClient.js";
+import { MANAGED_REPOSITORY_ADMISSION_DIAGNOSTIC_TOOL_NAME } from "../src/pm/engineeringIntentMcp.js";
 import { PM_INTENT_OAUTH_SCOPE, WORKSPACE_MCP_OAUTH_SCOPE } from "../src/pm/engineeringIntentOAuth.js";
 import {
   ENGINEERING_INTENT_KIND,
@@ -35,6 +36,28 @@ const goalLifecycle = {
   goalStatus: "ACTIVE",
   planloopDisposition: null,
   providerState: null,
+};
+const managedRepositorySessionId = "00000000-0000-4000-8000-000000000088";
+const managedRepositoryAdmission = {
+  authority: "NOT_PROVEN" as const,
+  source: "cloud_control_plane" as const,
+  requestId: "00000000-0000-4000-8000-000000000089",
+  observedAt: "2026-12-06T06:00:00.000Z",
+  executionAuthority: false as const,
+  requestScope: { status: "NOT_PROVEN" as const, callerMembershipMatchesSession: null },
+  checks: {
+    sessionSelection: { status: "FAILED" as const, candidateCount: 0 },
+    goalRepoBinding: { status: "NOT_PROVEN" as const, consistent: null },
+    formalGoalAuthority: { status: "NOT_PROVEN" as const },
+    deviceLease: { status: "NOT_PROVEN" as const, active: null },
+    endpointRegistration: { status: "NOT_PROVEN" as const, active: null, unique: null },
+    repositoryAlias: { status: "NOT_PROVEN" as const, unique: null, matchesBoundRepository: null },
+    revisions: { status: "NOT_PROVEN" as const, locationRegistryAuthorityMatch: null },
+    managedTunnelBinding: { status: "NOT_PROVEN" as const, active: null, hostnameMatches: null },
+    effectiveCapabilityPolicy: { status: "NOT_PROVEN" as const, localRepoReadonlyAllowed: null },
+    dispatchRecheck: { status: "NOT_PROVEN" as const, reason: "NO_CAPABILITY_ISSUED_BY_DIAGNOSTIC" as const },
+  },
+  failureCode: "MANAGED_REPOSITORY_SESSION_UNAVAILABLE" as const,
 };
 
 function parseEvents(body: string): Array<Record<string, unknown>> {
@@ -125,6 +148,7 @@ test("the existing Cloud-native runtime presents PM and Projects at one workspac
   }];
   let pmIntentCreateCalls = 0;
   let lifecycleReadCount = 0;
+  let admissionDiagnosticReadCount = 0;
   const pmClient = new EngineeringIntentCloudClient({
     baseUrl: issuer,
     fetchImpl: async (url, init) => {
@@ -137,6 +161,15 @@ test("the existing Cloud-native runtime presents PM and Projects at one workspac
           workspaceId, repositoryAlias: "planloop", tool: "read_file", arguments: { relative_path: "README.md" },
         });
         return Response.json({ content: [{ type: "text", text: "bound repository text" }] });
+      }
+      if (request.pathname === `/v1/admin/sessions/${managedRepositorySessionId}/goal-authority-readback`) {
+        assert.equal(init?.method, "GET");
+        assert.equal(new Headers(init?.headers).get("authorization"), "Bearer workspace-test");
+        assert.equal(request.searchParams.get("workspaceId"), workspaceId);
+        assert.equal(request.searchParams.get("diagnostics"), "1");
+        assert.equal(request.searchParams.get("repositoryAlias"), "planloop");
+        admissionDiagnosticReadCount += 1;
+        return Response.json({ readback: { sessionId: managedRepositorySessionId, token: "must-not-escape" }, managedRepositoryAdmission, privateDetail: "must-not-escape" });
       }
       if (request.pathname === "/v1/engineering-intents") {
         pmIntentCreateCalls += 1;
@@ -191,16 +224,34 @@ test("the existing Cloud-native runtime presents PM and Projects at one workspac
     const list = await modern("/mcp", "Bearer workspace-test", "tools/list");
     assert.equal(list.status, 200, await list.clone().text());
     const tools = (await list.json()).result.tools as Array<{ name: string; securitySchemes: unknown }>;
-    assert.equal(tools.length, 9 + MANAGED_REPOSITORY_TOOLS.length);
+    assert.equal(tools.length, 10 + MANAGED_REPOSITORY_TOOLS.length);
     assert.deepEqual(tools.map(tool => tool.name).sort(), [
       ...PROJECTS_TOOL_NAMES, "planloop_pm_context_get", "planloop_goal_lifecycle_get", "planloop_engineering_intent_create", "planloop_engineering_intent_revision_append",
+      MANAGED_REPOSITORY_ADMISSION_DIAGNOSTIC_TOOL_NAME,
       ...MANAGED_REPOSITORY_TOOLS,
     ].sort());
     for (const tool of tools) {
       assert.deepEqual(tool.securitySchemes, [{ type: "oauth2", scopes: [WORKSPACE_MCP_OAUTH_SCOPE] }]);
     }
+    const health = await fetch(`${baseUrl}/health`);
+    assert.equal(health.status, 200);
+    assert.deepEqual(await health.json(), {
+      status: "ok", service: "planloop-cloud-native-mcp", endpoint: "/mcp",
+      toolCount: 10 + MANAGED_REPOSITORY_TOOLS.length, profile: "cloud_native",
+    });
     const call = (name: string, args: Record<string, unknown>) =>
       modern("/mcp", "Bearer workspace-test", "tools/call", { name, arguments: args });
+    const admission = await call(MANAGED_REPOSITORY_ADMISSION_DIAGNOSTIC_TOOL_NAME, {
+      workspace_id: workspaceId,
+      session_id: managedRepositorySessionId,
+      repository_alias: "planloop",
+    });
+    assert.equal(admission.status, 200);
+    const admissionResult = (await admission.json()).result as { structuredContent: unknown; content: Array<{ text: string }> };
+    assert.deepEqual(admissionResult.structuredContent, managedRepositoryAdmission);
+    assert.deepEqual(JSON.parse(admissionResult.content[0]!.text), managedRepositoryAdmission);
+    assert.equal(admissionDiagnosticReadCount, 1);
+    assert.doesNotMatch(JSON.stringify(admissionResult), /must-not-escape/u);
     const workspace = await call("planloop_pm_context_get", {});
     assert.equal(workspace.status, 200);
     assert.deepEqual((await workspace.json()).result.structuredContent.workspaces, workspaces);

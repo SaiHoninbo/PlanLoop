@@ -286,7 +286,7 @@ export function createProjectsApp(config: ProjectsRuntimeConfig, dependencies: P
       status: "ok",
       service: config.profile === "cloud_native" ? "planloop-cloud-native-mcp" : "planloop-projects",
       endpoint: PROJECTS_RUNTIME_MCP_PATH,
-      toolCount: workspaceMcp ? 9 + MANAGED_REPOSITORY_TOOLS.length : 5,
+      toolCount: workspaceMcp ? 10 + MANAGED_REPOSITORY_TOOLS.length : 5,
       ...(config.profile === "cloud_native" ? { profile: "cloud_native" } : {}),
     });
   });
@@ -317,7 +317,14 @@ export function createProjectsApp(config: ProjectsRuntimeConfig, dependencies: P
       if (workspaceMcp) {
         if (!pmClient) throw new ProjectsCloudError("CLOUD_UNAVAILABLE", "PlanLoop Cloud is not configured.", 503);
         const workspaceContext = await pmClient.readWorkspaceContext(bearer, true);
-        pmContext = { cloudClient: pmClient, bearer, resourceMetadataUri, oauthScopes: scopes, workspaceContext };
+        pmContext = {
+          cloudClient: pmClient,
+          bearer,
+          resourceMetadataUri,
+          oauthScopes: scopes,
+          workspaceContext,
+          cloudNativeWorkspaceMcp: config.profile === "cloud_native" && workspaceMcp,
+        };
       } else {
         await cloudClient.validateHumanIdentity(bearer);
       }

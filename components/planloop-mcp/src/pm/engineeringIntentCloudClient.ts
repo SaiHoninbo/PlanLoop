@@ -20,6 +20,183 @@ const DEFAULT_MAX_RESPONSE_BYTES = 512 * 1024;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
 const INTENT_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u;
 const DIGEST = /^[a-f0-9]{64}$/iu;
+const MANAGED_REPOSITORY_DIAGNOSTIC_CODES = [
+  "MANAGED_REPOSITORY_TOOL_INVALID",
+  "MANAGED_REPOSITORY_SESSION_UNAVAILABLE",
+  "MEMBERSHIP_DEVICE_BINDING_INVALID",
+  "MANAGED_REPOSITORY_AUTHORITY_STALE",
+  "REPOSITORY_ALIAS_NOT_FOUND",
+  "REPOSITORY_ALIAS_AMBIGUOUS",
+  "MANAGED_REPOSITORY_TRANSPORT_UNAVAILABLE",
+  "MANAGED_REPOSITORY_READ_DENIED",
+  "MANAGED_REPOSITORY_DIAGNOSTIC_UNAVAILABLE",
+  "MANAGED_REPOSITORY_CAPABILITY_REVOKE_FAILED",
+  "CAPABILITY_STALE",
+  "ATTESTATION_STALE",
+  "GOAL_TERMINAL",
+  "FRESH_PROVIDER_ACTIVE_READBACK_REQUIRED",
+] as const;
+const MANAGED_REPOSITORY_FAILURE_STAGES = [
+  "SESSION_SELECTION",
+  "AUTHORITY_BINDING",
+  "REPOSITORY_ALIAS",
+  "MANAGED_TUNNEL",
+  "CAPABILITY_POLICY",
+  "PRE_DISPATCH_RECHECK",
+  "ROUTE_UNEXPECTED",
+  "CAPABILITY_CLEANUP",
+] as const;
+const MANAGED_REPOSITORY_DIAGNOSTIC_HTTP_STATUS: Record<(typeof MANAGED_REPOSITORY_DIAGNOSTIC_CODES)[number], number> = {
+  MANAGED_REPOSITORY_TOOL_INVALID: 400,
+  MANAGED_REPOSITORY_SESSION_UNAVAILABLE: 409,
+  MEMBERSHIP_DEVICE_BINDING_INVALID: 403,
+  MANAGED_REPOSITORY_AUTHORITY_STALE: 409,
+  REPOSITORY_ALIAS_NOT_FOUND: 404,
+  REPOSITORY_ALIAS_AMBIGUOUS: 409,
+  MANAGED_REPOSITORY_TRANSPORT_UNAVAILABLE: 503,
+  MANAGED_REPOSITORY_READ_DENIED: 403,
+  MANAGED_REPOSITORY_DIAGNOSTIC_UNAVAILABLE: 503,
+  MANAGED_REPOSITORY_CAPABILITY_REVOKE_FAILED: 503,
+  CAPABILITY_STALE: 401,
+  ATTESTATION_STALE: 409,
+  GOAL_TERMINAL: 409,
+  FRESH_PROVIDER_ACTIVE_READBACK_REQUIRED: 409,
+};
+const managedRepositoryAdmissionFailureCodeSchema = z.enum([
+  "MANAGED_REPOSITORY_TOOL_INVALID",
+  "MANAGED_REPOSITORY_SESSION_UNAVAILABLE",
+  "MEMBERSHIP_DEVICE_BINDING_INVALID",
+  "MANAGED_REPOSITORY_AUTHORITY_STALE",
+  "REPOSITORY_ALIAS_NOT_FOUND",
+  "REPOSITORY_ALIAS_AMBIGUOUS",
+  "MANAGED_REPOSITORY_TRANSPORT_UNAVAILABLE",
+  "MANAGED_REPOSITORY_READ_DENIED",
+  "MANAGED_REPOSITORY_DIAGNOSTIC_UNAVAILABLE",
+  "MANAGED_REPOSITORY_CAPABILITY_REVOKE_FAILED",
+  "CAPABILITY_STALE",
+  "ATTESTATION_STALE",
+  "GOAL_TERMINAL",
+  "FRESH_PROVIDER_ACTIVE_READBACK_REQUIRED",
+]);
+const managedRepositoryCheckStatusSchema = z.enum(["CONFIRMED", "FAILED", "NOT_PROVEN"]);
+const sessionSelectionCheckSchema = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("CONFIRMED"), candidateCount: z.literal(1) }).strict(),
+  z.object({ status: z.literal("FAILED"), candidateCount: z.union([z.literal(0), z.literal(1), z.literal(2)]) }).strict(),
+  z.object({ status: z.literal("NOT_PROVEN"), candidateCount: z.literal(0) }).strict(),
+]);
+const goalRepoBindingCheckSchema = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("CONFIRMED"), consistent: z.literal(true) }).strict(),
+  z.object({ status: z.literal("FAILED"), consistent: z.literal(false) }).strict(),
+  z.object({ status: z.literal("NOT_PROVEN"), consistent: z.null() }).strict(),
+]);
+const formalGoalAuthorityCheckSchema = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("CONFIRMED") }).strict(),
+  z.object({ status: z.literal("FAILED"), failureCode: z.enum(["ATTESTATION_STALE", "GOAL_TERMINAL", "FRESH_PROVIDER_ACTIVE_READBACK_REQUIRED"]) }).strict(),
+  z.object({ status: z.literal("NOT_PROVEN") }).strict(),
+]);
+const deviceLeaseCheckSchema = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("CONFIRMED"), active: z.literal(true) }).strict(),
+  z.object({ status: z.literal("FAILED"), active: z.literal(false) }).strict(),
+  z.object({ status: z.literal("NOT_PROVEN"), active: z.null() }).strict(),
+]);
+const endpointRegistrationCheckSchema = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("CONFIRMED"), active: z.literal(true), unique: z.literal(true) }).strict(),
+  z.object({ status: z.literal("FAILED"), active: z.literal(false), unique: z.union([z.literal(true), z.null()]) }).strict(),
+  z.object({ status: z.literal("NOT_PROVEN"), active: z.null(), unique: z.null() }).strict(),
+]);
+const repositoryAliasCheckSchema = z.object({
+  status: managedRepositoryCheckStatusSchema,
+  unique: z.boolean().nullable(),
+  matchesBoundRepository: z.boolean().nullable(),
+}).strict().refine(value => value.status === "CONFIRMED"
+  ? value.unique === true && value.matchesBoundRepository === true
+  : value.status === "NOT_PROVEN"
+    ? value.unique === null && value.matchesBoundRepository === null
+    : (value.unique === false && (value.matchesBoundRepository === false || value.matchesBoundRepository === null))
+      || (value.unique === true && value.matchesBoundRepository === false));
+const requestScopeCheckSchema = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("CONFIRMED"), callerMembershipMatchesSession: z.literal(true) }).strict(),
+  z.object({ status: z.literal("FAILED"), callerMembershipMatchesSession: z.literal(false) }).strict(),
+  z.object({ status: z.literal("NOT_PROVEN"), callerMembershipMatchesSession: z.null() }).strict(),
+]);
+const managedTunnelBindingCheckSchema = z.object({
+  status: managedRepositoryCheckStatusSchema,
+  active: z.boolean().nullable(),
+  hostnameMatches: z.boolean().nullable(),
+}).strict().refine(value => value.status === "CONFIRMED"
+  ? value.active === true && value.hostnameMatches === true
+  : value.status === "NOT_PROVEN"
+    ? value.active === null && value.hostnameMatches === null
+    : value.active !== null && value.hostnameMatches !== null && !(value.active && value.hostnameMatches));
+const effectiveCapabilityPolicyCheckSchema = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("CONFIRMED"), localRepoReadonlyAllowed: z.literal(true) }).strict(),
+  z.object({ status: z.literal("FAILED"), localRepoReadonlyAllowed: z.literal(false) }).strict(),
+  z.object({ status: z.literal("NOT_PROVEN"), localRepoReadonlyAllowed: z.null() }).strict(),
+]);
+const revisionMatchCheckSchema = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("CONFIRMED"), locationRegistryAuthorityMatch: z.literal(true) }).strict(),
+  z.object({ status: z.literal("FAILED"), locationRegistryAuthorityMatch: z.literal(false) }).strict(),
+  z.object({ status: z.literal("NOT_PROVEN"), locationRegistryAuthorityMatch: z.null() }).strict(),
+]);
+export const managedRepositoryAdmissionReadbackSchema = z.object({
+  authority: z.literal("NOT_PROVEN"),
+  source: z.literal("cloud_control_plane"),
+  requestId: z.string().uuid(),
+  observedAt: z.string().datetime({ offset: true }),
+  executionAuthority: z.literal(false),
+  requestScope: requestScopeCheckSchema,
+  checks: z.object({
+    sessionSelection: sessionSelectionCheckSchema,
+    goalRepoBinding: goalRepoBindingCheckSchema,
+    formalGoalAuthority: formalGoalAuthorityCheckSchema,
+    deviceLease: deviceLeaseCheckSchema,
+    endpointRegistration: endpointRegistrationCheckSchema,
+    repositoryAlias: repositoryAliasCheckSchema,
+    revisions: revisionMatchCheckSchema,
+    managedTunnelBinding: managedTunnelBindingCheckSchema,
+    effectiveCapabilityPolicy: effectiveCapabilityPolicyCheckSchema,
+    dispatchRecheck: z.object({ status: z.literal("NOT_PROVEN"), reason: z.literal("NO_CAPABILITY_ISSUED_BY_DIAGNOSTIC") }).strict(),
+  }).strict(),
+  failureCode: managedRepositoryAdmissionFailureCodeSchema.optional(),
+}).strict();
+const managedRepositoryAdmissionEnvelopeSchema = z.object({
+  managedRepositoryAdmission: managedRepositoryAdmissionReadbackSchema,
+}).passthrough();
+const managedRepositoryFailureDiagnosticSchema = z.object({
+  requestId: z.string().uuid(),
+  failureStage: z.enum(MANAGED_REPOSITORY_FAILURE_STAGES),
+  httpStatus: z.number().int().min(400).max(599),
+}).strip();
+const managedRepositoryErrorResponseSchema = z.object({
+  error: z.enum(MANAGED_REPOSITORY_DIAGNOSTIC_CODES),
+  diagnostic: managedRepositoryFailureDiagnosticSchema,
+}).strip();
+
+export type ManagedRepositoryDiagnosticCode = (typeof MANAGED_REPOSITORY_DIAGNOSTIC_CODES)[number];
+export type ManagedRepositoryFailureStage = (typeof MANAGED_REPOSITORY_FAILURE_STAGES)[number];
+export interface ManagedRepositoryFailureDiagnostic {
+  requestId: string;
+  failureStage: ManagedRepositoryFailureStage;
+  httpStatus: number;
+}
+export type ManagedRepositoryAdmissionReadback = z.infer<typeof managedRepositoryAdmissionReadbackSchema>;
+
+async function readManagedRepositoryFailureDiagnostic(response: Response, maxBytes: number): Promise<{
+  code: ManagedRepositoryDiagnosticCode;
+  diagnostic: ManagedRepositoryFailureDiagnostic;
+} | undefined> {
+  let value: unknown;
+  try {
+    value = await readBoundedJson(response, maxBytes);
+  } catch {
+    return undefined;
+  }
+  const parsed = managedRepositoryErrorResponseSchema.safeParse(value);
+  if (!parsed.success || parsed.data.diagnostic.httpStatus !== response.status
+      || MANAGED_REPOSITORY_DIAGNOSTIC_HTTP_STATUS[parsed.data.error] !== response.status) return undefined;
+  if ((parsed.data.diagnostic.failureStage === "CAPABILITY_CLEANUP") !== (parsed.data.error === "MANAGED_REPOSITORY_CAPABILITY_REVOKE_FAILED")) return undefined;
+  return { code: parsed.data.error, diagnostic: parsed.data.diagnostic };
+}
 
 const workspaceContextSchema = z.object({
   authority: z.literal("CLOUD_AUTHORITATIVE"),
@@ -87,17 +264,20 @@ export type EngineeringIntentCloudErrorCode =
   | "CLOUD_RESPONSE_INVALID"
   | "CLOUD_REQUEST_FAILED"
   | "INTENT_PAYLOAD_INVALID"
-  | "INTENT_DIGEST_MISMATCH";
+  | "INTENT_DIGEST_MISMATCH"
+  | ManagedRepositoryDiagnosticCode;
 
 export class EngineeringIntentCloudError extends Error {
   readonly code: EngineeringIntentCloudErrorCode;
   readonly httpStatus: number;
+  readonly diagnostic?: ManagedRepositoryFailureDiagnostic;
 
-  constructor(code: EngineeringIntentCloudErrorCode, message: string, httpStatus = 502) {
+  constructor(code: EngineeringIntentCloudErrorCode, message: string, httpStatus = 502, diagnostic?: ManagedRepositoryFailureDiagnostic) {
     super(message);
     this.name = "EngineeringIntentCloudError";
     this.code = code;
     this.httpStatus = httpStatus;
+    this.diagnostic = diagnostic;
   }
 }
 
@@ -147,7 +327,15 @@ function validatePayload(payload: unknown, expectedDigest: string): EngineeringI
   return parsed;
 }
 
-function mapHttpError(status: number): EngineeringIntentCloudError {
+function mapHttpError(status: number, diagnostic?: { code: ManagedRepositoryDiagnosticCode; diagnostic: ManagedRepositoryFailureDiagnostic }): EngineeringIntentCloudError {
+  if (diagnostic) {
+    const message = status === 401 ? "Cloud authentication was rejected."
+      : status === 403 ? "Cloud authorization was rejected."
+        : status === 404 ? "The requested Engineering Intent was not found."
+          : status >= 500 ? "Engineering Intent Cloud is unavailable."
+            : "Engineering Intent Cloud rejected the request.";
+    return new EngineeringIntentCloudError(diagnostic.code, message, status, diagnostic.diagnostic);
+  }
   if (status === 401) return new EngineeringIntentCloudError("AUTH_REQUIRED", "Cloud authentication was rejected.", 401);
   if (status === 403) return new EngineeringIntentCloudError("FORBIDDEN", "Cloud authorization was rejected.", 403);
   if (status === 404) return new EngineeringIntentCloudError("NOT_FOUND", "The requested Engineering Intent was not found.", 404);
@@ -202,7 +390,7 @@ export class EngineeringIntentCloudClient {
 
   private async request(
     bearer: string, path: string, init: RequestInit,
-    limits = { timeoutMs: this.timeoutMs, maxResponseBytes: this.maxResponseBytes },
+    limits: { timeoutMs: number; maxResponseBytes: number; managedRepositoryDiagnostics?: boolean } = { timeoutMs: this.timeoutMs, maxResponseBytes: this.maxResponseBytes },
   ): Promise<unknown> {
     validateBearer(bearer);
     const controller = new AbortController();
@@ -226,7 +414,12 @@ export class EngineeringIntentCloudClient {
         if (controller.signal.aborted) throw new EngineeringIntentCloudError("CLOUD_TIMEOUT", "Engineering Intent Cloud request timed out.", 504);
         throw new EngineeringIntentCloudError("CLOUD_UNAVAILABLE", "Engineering Intent Cloud could not be reached.", 503);
       }
-      if (!response.ok) throw mapHttpError(response.status);
+      if (!response.ok) {
+        const diagnostic = limits.managedRepositoryDiagnostics
+          ? await readManagedRepositoryFailureDiagnostic(response, limits.maxResponseBytes)
+          : undefined;
+        throw mapHttpError(response.status, diagnostic);
+      }
       return await readBoundedJson(response, limits.maxResponseBytes);
     } finally {
       clearTimeout(timer);
@@ -249,10 +442,35 @@ export class EngineeringIntentCloudClient {
   }) {
     const value = await this.request(bearer, "/v1/workspace-mcp/repository-tool", {
       method: "POST", body: JSON.stringify(input),
-    }, { timeoutMs: 22_000, maxResponseBytes: 2 * 1024 * 1024 });
+    }, { timeoutMs: 22_000, maxResponseBytes: 2 * 1024 * 1024, managedRepositoryDiagnostics: true });
     const parsed = managedRepositoryToolResult.safeParse(value);
     if (!parsed.success) throw new EngineeringIntentCloudError("CLOUD_RESPONSE_INVALID", "Managed repository tool response is malformed.", 502);
     return parsed.data;
+  }
+
+  async readManagedRepositoryAdmissionDiagnostic(bearer: string, input: {
+    workspaceId: string; sessionId: string; repositoryAlias: string;
+  }): Promise<ManagedRepositoryAdmissionReadback> {
+    validateUuid(input.workspaceId, "workspaceId");
+    validateUuid(input.sessionId, "sessionId");
+    if (typeof input.repositoryAlias !== "string" || !/^[a-z0-9][a-z0-9._-]{0,63}$/u.test(input.repositoryAlias)) {
+      throw new EngineeringIntentCloudError("CLOUD_REQUEST_FAILED", "repositoryAlias is invalid.", 400);
+    }
+    const query = new URLSearchParams({
+      workspaceId: input.workspaceId,
+      diagnostics: "1",
+      repositoryAlias: input.repositoryAlias,
+    });
+    const payload = await this.request(
+      bearer,
+      `/v1/admin/sessions/${encodeURIComponent(input.sessionId)}/goal-authority-readback?${query.toString()}`,
+      { method: "GET" },
+    );
+    const parsed = managedRepositoryAdmissionEnvelopeSchema.safeParse(payload);
+    if (!parsed.success) {
+      throw new EngineeringIntentCloudError("CLOUD_RESPONSE_INVALID", "Cloud managed-repository diagnostic readback is malformed.", 502);
+    }
+    return parsed.data.managedRepositoryAdmission;
   }
 
   async readBootstrap(bearer: string, intentId: string, workspaceId: string): Promise<EngineeringIntentBootstrapContext> {

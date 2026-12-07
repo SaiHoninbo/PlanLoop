@@ -89,7 +89,7 @@ import {
   readPendingMaterialOperation,
 } from "./materialAuthorizationRequestService.js";
 import { issueManagedTransportBootstrap, type ManagedTransportBootstrapRuntime } from "./managedTransportBootstrapService.js";
-import { callManagedRepositoryTool, type ManagedRepositoryTransport } from "./managedRepositoryTools.js";
+import { callManagedRepositoryTool, managedRepositoryFailureDiagnostic, readManagedRepositoryAdmissionDiagnostic, type ManagedRepositoryTransport } from "./managedRepositoryTools.js";
 import { MANAGED_REPOSITORY_TOOLS } from "@planloop/shared-contracts";
 import { assertNativePluginIdentity } from "./pluginHumanBearerExchangeService.js";
 import {
@@ -3319,6 +3319,8 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
 
   app.post("/v1/workspace-mcp/repository-tool", async (request, reply) => {
     reply.header("cache-control", "no-store");
+    let activeWorkspaceMembershipValidated = false;
+    let managedRepositoryRequestId: string | undefined;
     try {
       const runtime = dependencies.nativeHumanAuth;
       if (!runtime?.config.workspaceMcpOAuthResource) throw new CloudDomainError("WORKSPACE_MCP_UNAVAILABLE", "workspace MCP is not configured", 404);
@@ -3333,6 +3335,8 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       if (!membership.membershipActive || !membership.membershipId || !membership.userId) {
         throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active workspace membership is required", 403);
       }
+      activeWorkspaceMembershipValidated = true;
+      managedRepositoryRequestId = randomUUID();
       if (!dependencies.repoLocalAuthorityPrisma || !dependencies.controlPlaneStore || !dependencies.managedRepositoryTransport) {
         throw new CloudDomainError("MANAGED_REPOSITORY_TRANSPORT_UNAVAILABLE", "managed repository transport is unavailable", 503);
       }
@@ -3343,7 +3347,21 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       ));
     } catch (error) {
       const domain = asCloudError(error, "MANAGED_REPOSITORY_TOOL_REJECTED", 400);
-      return reply.code(domain.httpStatus).send({ error: domain.code });
+      const diagnostic = activeWorkspaceMembershipValidated && managedRepositoryRequestId
+        ? managedRepositoryFailureDiagnostic(error, managedRepositoryRequestId)
+        : null;
+      if (diagnostic) console.info(JSON.stringify({
+        event: "managed_repository_tool_failure",
+        route: "/v1/workspace-mcp/repository-tool",
+        requestId: diagnostic.requestId,
+        failureStage: diagnostic.failureStage,
+        httpStatus: diagnostic.httpStatus,
+        errorCode: domain.code,
+      }));
+      return reply.code(domain.httpStatus).send({
+        error: domain.code,
+        ...(diagnostic ? { diagnostic } : {}),
+      });
     }
   });
 
@@ -3380,32 +3398,103 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     reply.header("cache-control", "no-store");
     try {
       const { sessionId } = z.object({ sessionId: uuid }).strict().parse(request.params);
-      const { workspaceId, diagnostics } = z.object({ workspaceId: uuid, diagnostics: z.literal("1").optional() }).strict().parse(request.query);
-      const identity = await validateHumanBearer(request, dependencies);
+      const { workspaceId, diagnostics, repositoryAlias } = z.object({
+        workspaceId: uuid,
+        diagnostics: z.literal("1").optional(),
+        repositoryAlias: z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/u).optional(),
+      }).strict().parse(request.query);
+      if (repositoryAlias && diagnostics !== "1") throw new CloudDomainError("INVALID_REQUEST", "repositoryAlias requires diagnostics=1", 400);
+      const identity = await validateHumanOrConnectorBearer(request, dependencies, WORKSPACE_MCP_OAUTH_SCOPE);
       const membership = await dependencies.resolveMembership(identity, workspaceId);
       if (!membership.membershipActive || !membership.userId || !["workspace_owner", "workspace_admin"].includes(membership.role)) {
         throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
       }
       if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "Goal authority persistence is not configured", 503);
-      const readback = await getWorkspaceAdminGoalAuthorityReadback(
-        dependencies.goalBindingPrisma,
-        sessionId,
-        identity.organizationId,
-        workspaceId,
-      );
-      if (diagnostics === "1" && readback.authority === "NOT_PROVEN" && readback.binding) {
+      // Preserve the existing tenant-hiding boundary before returning any
+      // managed admission counts or status bits for an explicit Session.
+      const scopedSession = await dependencies.goalBindingPrisma.controlSession.findFirst({
+        where: { id: sessionId, organizationId: identity.organizationId, workspaceId },
+        select: { id: true },
+      });
+      if (!scopedSession) throw new CloudDomainError("GOAL_REPO_BINDING_NOT_FOUND", "current Goal authority was not found in this workspace", 404);
+
+      const admissionRequestId = diagnostics === "1" && repositoryAlias ? randomUUID() : undefined;
+      const managedRepositoryAdmission = admissionRequestId
+        ? await readManagedRepositoryAdmissionDiagnostic({
+          prisma: dependencies.repoLocalAuthorityPrisma,
+          store: dependencies.controlPlaneStore,
+          transport: dependencies.managedRepositoryTransport,
+          authority: {
+            organizationId: identity.organizationId,
+            workspaceId,
+            membershipId: membership.membershipId ?? "",
+          },
+          sessionId,
+          repositoryAlias: repositoryAlias!,
+          requestId: admissionRequestId,
+        })
+        : undefined;
+      if (managedRepositoryAdmission) console.info(JSON.stringify({
+        event: "managed_repository_admission_diagnostic",
+        route: "/v1/admin/sessions/:sessionId/goal-authority-readback",
+        requestId: managedRepositoryAdmission.requestId,
+        requestScope: managedRepositoryAdmission.requestScope.status,
+        checks: {
+          sessionSelection: managedRepositoryAdmission.checks.sessionSelection.status,
+          goalRepoBinding: managedRepositoryAdmission.checks.goalRepoBinding.status,
+          formalGoalAuthority: managedRepositoryAdmission.checks.formalGoalAuthority.status,
+          deviceLease: managedRepositoryAdmission.checks.deviceLease.status,
+          endpointRegistration: managedRepositoryAdmission.checks.endpointRegistration.status,
+          repositoryAlias: managedRepositoryAdmission.checks.repositoryAlias.status,
+          revisions: managedRepositoryAdmission.checks.revisions.status,
+          managedTunnelBinding: managedRepositoryAdmission.checks.managedTunnelBinding.status,
+          effectiveCapabilityPolicy: managedRepositoryAdmission.checks.effectiveCapabilityPolicy.status,
+        },
+        failureCode: managedRepositoryAdmission.failureCode ?? null,
+      }));
+
+      let readback: Awaited<ReturnType<typeof getWorkspaceAdminGoalAuthorityReadback>> | null;
+      let goalAuthorityReadbackStatus: { authority: "NOT_PROVEN"; executionAuthority: false; failureCode: string } | undefined;
+      try {
+        readback = await getWorkspaceAdminGoalAuthorityReadback(
+          dependencies.goalBindingPrisma,
+          sessionId,
+          identity.organizationId,
+          workspaceId,
+        );
+      } catch (error) {
+        if (!managedRepositoryAdmission || !(error instanceof CloudDomainError)) throw error;
+        const safeReadbackCodes = new Set([
+          "SESSION_NOT_ACTIVE",
+          "GOAL_REPO_BINDING_NOT_FOUND",
+          "STALE_AUTHORITY_REVISION",
+          "REPOSITORY_BINDING_MISMATCH",
+        ]);
+        readback = null;
+        goalAuthorityReadbackStatus = {
+          authority: "NOT_PROVEN",
+          executionAuthority: false,
+          failureCode: safeReadbackCodes.has(error.code) ? error.code : "GOAL_AUTHORITY_READBACK_REJECTED",
+        };
+      }
+      let responseReadback: unknown = readback;
+      if (diagnostics === "1" && readback?.authority === "NOT_PROVEN" && readback.binding) {
         try {
           const staleBindingDiagnostics = await getWorkspaceAdminStaleBindingDiagnostics(
             dependencies.goalBindingPrisma, sessionId, identity.organizationId, workspaceId, membership.userId,
             readback.session.authorityRevision, readback.binding.bindingId,
           );
-          return reply.send({ readback: { ...readback, staleBindingDiagnostics } });
+          responseReadback = { ...readback, staleBindingDiagnostics };
         } catch (error) {
           if (error instanceof CloudDomainError && (error.httpStatus === 403 || error.httpStatus === 404)) throw error;
-          return reply.send({ readback: { ...readback, staleBindingDiagnostics: { authority: "NOT_PROVEN", executionAuthority: false, reason: "DIAGNOSTIC_READ_UNAVAILABLE" } } });
+          responseReadback = { ...readback, staleBindingDiagnostics: { authority: "NOT_PROVEN", executionAuthority: false, reason: "DIAGNOSTIC_READ_UNAVAILABLE" } };
         }
       }
-      return reply.send({ readback });
+      return reply.send({
+        readback: responseReadback,
+        ...(goalAuthorityReadbackStatus ? { goalAuthorityReadbackStatus } : {}),
+        ...(managedRepositoryAdmission ? { managedRepositoryAdmission } : {}),
+      });
     } catch (error) {
       const domain = asCloudError(error, "GOAL_AUTHORITY_READBACK_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });

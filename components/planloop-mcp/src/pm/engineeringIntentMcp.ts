@@ -10,8 +10,10 @@ import {
   type EngineeringIntentRevisionAppendRequest,
   type GoalLifecycleStatusReadback,
   type EngineeringIntentWorkspaceContext,
+  type ManagedRepositoryAdmissionReadback,
+  managedRepositoryAdmissionReadbackSchema,
 } from "./engineeringIntentCloudClient.js";
-import { buildPmIntentWwwAuthenticate } from "./engineeringIntentOAuth.js";
+import { buildPmIntentWwwAuthenticate, WORKSPACE_MCP_OAUTH_SCOPE } from "./engineeringIntentOAuth.js";
 import { MCP_MAX_TOOL_INPUT_ELEMENTS } from "../mcpRequestLimits.js";
 
 export const PM_INTENT_MCP_PATH = "/pm/mcp";
@@ -21,6 +23,11 @@ export const ENGINEERING_INTENT_TOOL_NAMES = [
   "planloop_goal_lifecycle_get",
   "planloop_engineering_intent_create",
   "planloop_engineering_intent_revision_append",
+] as const;
+export const MANAGED_REPOSITORY_ADMISSION_DIAGNOSTIC_TOOL_NAME = "planloop_managed_repository_admission_diagnose" as const;
+export const CLOUD_NATIVE_ENGINEERING_INTENT_TOOL_NAMES = [
+  ...ENGINEERING_INTENT_TOOL_NAMES,
+  MANAGED_REPOSITORY_ADMISSION_DIAGNOSTIC_TOOL_NAME,
 ] as const;
 export const ENGINEERING_INTENT_DEFAULT_OAUTH_SCOPES = ["openid", "profile"] as const;
 export function buildEngineeringIntentToolSecuritySchemes(scopes: readonly string[] = ENGINEERING_INTENT_DEFAULT_OAUTH_SCOPES): Array<{ type: "oauth2"; scopes: string[] }> {
@@ -79,6 +86,7 @@ const intentId = z.string().trim().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u)
 const digest = z.string().regex(/^[a-f0-9]{64}$/iu);
 const contextGetInput = z.object({ intentId, workspaceId: uuid }).strict();
 const goalLifecycleInput = z.object({ goalId: uuid, workspaceId: uuid }).strict();
+const managedRepositoryAdmissionDiagnosticInput = z.object({ workspace_id: uuid, session_id: uuid, repository_alias: z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/u) }).strict();
 const createInput = z.object({ organizationId: uuid, workspaceId: uuid, payload: z.unknown(), payloadDigest: digest }).strict();
 export const PLUGIN_PM_DRAFT_CREATE_INPUT_SCHEMA = createInput.extend({ repository_alias: z.string().trim().min(1).max(128) }).strict();
 const appendInput = z.object({ intentId, organizationId: uuid, workspaceId: uuid, expectedCurrentRevision: z.number().int().positive(), payload: z.unknown(), payloadDigest: digest }).strict();
@@ -141,6 +149,8 @@ export type EngineeringIntentMcpContext = {
   resourceMetadataUri?: string;
   oauthScopes?: readonly string[];
   workspaceContext?: EngineeringIntentWorkspaceContext;
+  /** Explicit lane marker; legacy/local workspace contexts must never enable the managed-admission diagnostic. */
+  cloudNativeWorkspaceMcp?: boolean;
   /** Request-scoped capability admission; absent means legacy/non-formal lane. */
   authorizeOperation?: (operation: string) => Promise<boolean> | boolean;
 };
@@ -291,6 +301,30 @@ export function registerEngineeringIntentTools(server: McpServer, context: Engin
       return safeErrorResponse(error, context);
     }
   });
+
+  if (context.cloudNativeWorkspaceMcp === true && context.workspaceContext && context.oauthScopes?.includes(WORKSPACE_MCP_OAUTH_SCOPE)) {
+    server.registerTool(MANAGED_REPOSITORY_ADMISSION_DIAGNOSTIC_TOOL_NAME, {
+      description: "Read a bounded Cloud-authoritative diagnostic projection for one exact managed-repository admission. A cached workspace Owner/Admin role is only a fail-closed prefilter; Cloud independently rechecks current administration authority. Read-only: this operation does not issue a capability, refresh a lease, dispatch to Desktop, or change authority.",
+      inputSchema: managedRepositoryAdmissionDiagnosticInput,
+      outputSchema: managedRepositoryAdmissionReadbackSchema,
+      ...metadata(true, true, context.oauthScopes),
+    }, async ({ workspace_id, session_id, repository_alias }) => {
+      try {
+        const membership = context.workspaceContext?.workspaces.find(workspace => workspace.workspaceId === workspace_id);
+        if (!membership || !["workspace_owner", "workspace_admin"].includes(membership.role)) {
+          throw new EngineeringIntentCloudError("FORBIDDEN", "Workspace administration is required for this diagnostic read.", 403);
+        }
+        const admission = await requireClient(context).readManagedRepositoryAdmissionDiagnostic(context.bearer, {
+          workspaceId: workspace_id,
+          sessionId: session_id,
+          repositoryAlias: repository_alias,
+        });
+        return { structuredContent: admission as unknown as Record<string, unknown>, content: [{ type: "text", text: JSON.stringify(admission) }] };
+      } catch (error) {
+        return safeErrorResponse(error, context);
+      }
+    });
+  }
 }
 
 /**

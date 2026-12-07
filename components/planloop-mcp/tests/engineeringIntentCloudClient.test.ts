@@ -226,3 +226,175 @@ test("Engineering Intent Cloud client fails closed when Goal lifecycle identity 
     (error: unknown) => error instanceof EngineeringIntentCloudError && error.code === "CLOUD_RESPONSE_INVALID",
   );
 });
+
+const admissionDiagnostic = {
+  authority: "NOT_PROVEN" as const,
+  source: "cloud_control_plane" as const,
+  requestId: "00000000-0000-4000-8000-000000000006",
+  observedAt: "2026-12-06T06:00:00.000Z",
+  executionAuthority: false as const,
+  requestScope: { status: "CONFIRMED" as const, callerMembershipMatchesSession: true as const },
+  checks: {
+    sessionSelection: { status: "FAILED" as const, candidateCount: 0 },
+    goalRepoBinding: { status: "NOT_PROVEN" as const, consistent: null },
+    formalGoalAuthority: { status: "NOT_PROVEN" as const },
+    deviceLease: { status: "NOT_PROVEN" as const, active: null },
+    endpointRegistration: { status: "NOT_PROVEN" as const, active: null, unique: null },
+    repositoryAlias: { status: "NOT_PROVEN" as const, unique: null, matchesBoundRepository: null },
+    revisions: { status: "NOT_PROVEN" as const, locationRegistryAuthorityMatch: null },
+    managedTunnelBinding: { status: "NOT_PROVEN" as const, active: null, hostnameMatches: null },
+    effectiveCapabilityPolicy: { status: "NOT_PROVEN" as const, localRepoReadonlyAllowed: null },
+    dispatchRecheck: { status: "NOT_PROVEN" as const, reason: "NO_CAPABILITY_ISSUED_BY_DIAGNOSTIC" as const },
+  },
+  failureCode: "MANAGED_REPOSITORY_SESSION_UNAVAILABLE" as const,
+};
+
+test("managed-repository diagnostic uses the existing Owner/Admin readback and exposes only its bounded projection", async () => {
+  const sessionId = "00000000-0000-4000-8000-000000000005";
+  const calls: Array<{ url: string; method: string; authorization: string | null }> = [];
+  const client = new EngineeringIntentCloudClient({ baseUrl: "https://cloud.example", fetchImpl: async (url, init) => {
+    calls.push({ url: String(url), method: String(init?.method), authorization: new Headers(init?.headers).get("authorization") });
+    return jsonResponse({
+      readback: { sessionId, membershipId: "must-not-escape", token: "must-not-escape" },
+      managedRepositoryAdmission: admissionDiagnostic,
+      unrelated: { path: "/private/root", secret: "must-not-escape" },
+    });
+  } });
+
+  const result = await client.readManagedRepositoryAdmissionDiagnostic("Bearer owner-test", { workspaceId, sessionId, repositoryAlias: "planloop" });
+
+  assert.deepEqual(result, admissionDiagnostic);
+  assert.deepEqual(calls, [{
+    url: `https://cloud.example/v1/admin/sessions/${sessionId}/goal-authority-readback?workspaceId=${workspaceId}&diagnostics=1&repositoryAlias=planloop`,
+    method: "GET",
+    authorization: "Bearer owner-test",
+  }]);
+  assert.equal(result.executionAuthority, false);
+  assert.equal(result.checks.dispatchRecheck.reason, "NO_CAPABILITY_ISSUED_BY_DIAGNOSTIC");
+  assert.doesNotMatch(JSON.stringify(result), /must-not-escape|private\/root|owner-test/u);
+});
+
+test("managed-repository diagnostic rejects malformed or authority-granting responses", async () => {
+  const sessionId = "00000000-0000-4000-8000-000000000005";
+  const malformed = [
+    { ...admissionDiagnostic, executionAuthority: true },
+    { ...admissionDiagnostic, unboundedField: "unexpected" },
+    { ...admissionDiagnostic, failureCode: "UNRECOGNIZED_INTERNAL_CODE" },
+    { ...admissionDiagnostic, checks: { ...admissionDiagnostic.checks, sessionSelection: { status: "FAILED", candidateCount: 3 } } },
+  ];
+  for (const diagnostic of malformed) {
+    const client = new EngineeringIntentCloudClient({ baseUrl: "https://cloud.example", fetchImpl: async () => jsonResponse({ readback: { sessionId }, managedRepositoryAdmission: diagnostic }) });
+    await assert.rejects(
+      () => client.readManagedRepositoryAdmissionDiagnostic("Bearer owner-test", { workspaceId, sessionId, repositoryAlias: "planloop" }),
+      (error: unknown) => error instanceof EngineeringIntentCloudError && error.code === "CLOUD_RESPONSE_INVALID",
+    );
+  }
+});
+
+test("managed-repository client preserves a bounded conflict code and ignores untrusted response text", async () => {
+  const requestId = "00000000-0000-4000-8000-000000000016";
+  const client = new EngineeringIntentCloudClient({ baseUrl: "https://cloud.example", fetchImpl: async () => jsonResponse({
+    error: "MANAGED_REPOSITORY_SESSION_UNAVAILABLE",
+    diagnostic: { requestId, failureStage: "SESSION_SELECTION", httpStatus: 409, bearer: "do-not-copy" },
+    message: "Bearer private-secret at /Volumes/secret-repo",
+    token: "do-not-copy",
+  }, 409) });
+  await assert.rejects(
+    () => client.callManagedRepositoryTool("Bearer owner-test", { workspaceId, repositoryAlias: "planloop", tool: "repo_git_snapshot_get", arguments: {} }),
+    (error: unknown) => {
+      assert.ok(error instanceof EngineeringIntentCloudError);
+      assert.equal(error.code, "MANAGED_REPOSITORY_SESSION_UNAVAILABLE");
+      assert.equal(error.httpStatus, 409);
+      assert.deepEqual(error.diagnostic, { requestId, failureStage: "SESSION_SELECTION", httpStatus: 409 });
+      assert.doesNotMatch(error.message, /private-secret|secret-repo|do-not-copy/u);
+      return true;
+    },
+  );
+});
+
+test("managed-repository client preserves a bounded membership/device binding denial", async () => {
+  const requestId = "00000000-0000-4000-8000-000000000016";
+  const client = new EngineeringIntentCloudClient({ baseUrl: "https://cloud.example", fetchImpl: async () => jsonResponse({
+    error: "MEMBERSHIP_DEVICE_BINDING_INVALID",
+    diagnostic: { requestId, failureStage: "SESSION_SELECTION", httpStatus: 403, detail: "must-not-copy" },
+    secret: "must-not-copy",
+  }, 403) });
+  await assert.rejects(
+    () => client.callManagedRepositoryTool("Bearer owner-test", { workspaceId, repositoryAlias: "planloop", tool: "repo_git_snapshot_get", arguments: {} }),
+    (error: unknown) => {
+      assert.ok(error instanceof EngineeringIntentCloudError);
+      assert.equal(error.code, "MEMBERSHIP_DEVICE_BINDING_INVALID");
+      assert.equal(error.httpStatus, 403);
+      assert.deepEqual(error.diagnostic, { requestId, failureStage: "SESSION_SELECTION", httpStatus: 403 });
+      assert.doesNotMatch(error.message, /must-not-copy/u);
+      return true;
+    },
+  );
+});
+
+test("managed-repository client preserves bounded cleanup provenance and ignores untrusted response text", async () => {
+  const requestId = "00000000-0000-4000-8000-000000000006";
+  const client = new EngineeringIntentCloudClient({ baseUrl: "https://cloud.example", fetchImpl: async () => jsonResponse({
+    error: "MANAGED_REPOSITORY_CAPABILITY_REVOKE_FAILED",
+    diagnostic: { requestId, failureStage: "CAPABILITY_CLEANUP", httpStatus: 503, bearer: "do-not-copy" },
+    message: "Bearer private-secret at /Volumes/secret-repo",
+    token: "do-not-copy",
+  }, 503) });
+  await assert.rejects(
+    () => client.callManagedRepositoryTool("Bearer owner-test", { workspaceId, repositoryAlias: "planloop", tool: "repo_git_snapshot_get", arguments: {} }),
+    (error: unknown) => {
+      assert.ok(error instanceof EngineeringIntentCloudError);
+      assert.equal(error.code, "MANAGED_REPOSITORY_CAPABILITY_REVOKE_FAILED");
+      assert.equal(error.httpStatus, 503);
+      assert.deepEqual(error.diagnostic, { requestId, failureStage: "CAPABILITY_CLEANUP", httpStatus: 503 });
+      assert.doesNotMatch(error.message, /private-secret|secret-repo|do-not-copy/u);
+      return true;
+    },
+  );
+});
+
+test("managed-repository client falls back to status-only errors for malformed, unknown, mismatched, or legacy diagnostics", async () => {
+  const responses: Array<{ body: unknown; status: number }> = [
+    { body: { error: "UNKNOWN_INTERNAL_CODE", diagnostic: { requestId: "00000000-0000-4000-8000-000000000006", failureStage: "SESSION_SELECTION" }, token: "ignored" }, status: 409 },
+    { body: { error: "MANAGED_REPOSITORY_SESSION_UNAVAILABLE", diagnostic: { requestId: "not-a-uuid", failureStage: "SESSION_SELECTION" }, path: "/private/repo" }, status: 409 },
+    { body: { error: "MANAGED_REPOSITORY_SESSION_UNAVAILABLE", diagnostic: { requestId: "00000000-0000-4000-8000-000000000006", failureStage: "RAW_SQL" }, secret: "ignored" }, status: 409 },
+    { body: { error: "MANAGED_REPOSITORY_SESSION_UNAVAILABLE", diagnostic: { requestId: "00000000-0000-4000-8000-000000000006", failureStage: "SESSION_SELECTION" } }, status: 503 },
+    { body: { error: "MANAGED_REPOSITORY_SESSION_UNAVAILABLE", diagnostic: { requestId: "00000000-0000-4000-8000-000000000006", failureStage: "CAPABILITY_CLEANUP" } }, status: 409 },
+    { body: { error: "MANAGED_REPOSITORY_CAPABILITY_REVOKE_FAILED", diagnostic: { requestId: "00000000-0000-4000-8000-000000000006", failureStage: "SESSION_SELECTION" } }, status: 503 },
+    { body: { error: "MANAGED_REPOSITORY_SESSION_UNAVAILABLE", diagnostic: { requestId: "00000000-0000-4000-8000-000000000006", failureStage: "SESSION_SELECTION", httpStatus: 503 } }, status: 409 },
+    { body: { error: "MANAGED_REPOSITORY_SESSION_UNAVAILABLE" }, status: 409 },
+  ];
+  for (const { body, status } of responses) {
+    const client = new EngineeringIntentCloudClient({ baseUrl: "https://cloud.example", fetchImpl: async () => jsonResponse(body, status) });
+    await assert.rejects(
+      () => client.callManagedRepositoryTool("Bearer owner-test", { workspaceId, repositoryAlias: "planloop", tool: "repo_git_snapshot_get", arguments: {} }),
+      (error: unknown) => {
+        assert.ok(error instanceof EngineeringIntentCloudError);
+        assert.equal(error.code, status >= 500 ? "CLOUD_UNAVAILABLE" : "CONFLICT");
+        assert.equal(error.httpStatus, status >= 500 ? 503 : status);
+        assert.equal(error.diagnostic, undefined);
+        assert.doesNotMatch(error.message, /ignored|private|RAW_SQL|not-a-uuid/u);
+        return true;
+      },
+    );
+  }
+});
+
+test("managed-repository client accepts the bounded diagnostic-unavailable fallback stage", async () => {
+  const requestId = "00000000-0000-4000-8000-000000000006";
+  const client = new EngineeringIntentCloudClient({ baseUrl: "https://cloud.example", fetchImpl: async () => jsonResponse({
+    error: "MANAGED_REPOSITORY_DIAGNOSTIC_UNAVAILABLE",
+    diagnostic: { requestId, failureStage: "ROUTE_UNEXPECTED", httpStatus: 503, rawMessage: "do-not-copy" },
+  }, 503) });
+  await assert.rejects(
+    () => client.callManagedRepositoryTool("Bearer owner-test", { workspaceId, repositoryAlias: "planloop", tool: "repo_git_snapshot_get", arguments: {} }),
+    (error: unknown) => {
+      assert.ok(error instanceof EngineeringIntentCloudError);
+      assert.equal(error.code, "MANAGED_REPOSITORY_DIAGNOSTIC_UNAVAILABLE");
+      assert.equal(error.httpStatus, 503);
+      assert.deepEqual(error.diagnostic, { requestId, failureStage: "ROUTE_UNEXPECTED", httpStatus: 503 });
+      assert.doesNotMatch(error.message, /do-not-copy/u);
+      return true;
+    },
+  );
+});

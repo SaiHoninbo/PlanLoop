@@ -9,7 +9,7 @@ import { createReadonlyApp } from "../src/index.js";
 import { createPolicyContext } from "../src/policy.js";
 import { FROZEN_TOOL_NAMES } from "../src/toolSurface.js";
 import { EngineeringIntentCloudClient } from "../src/pm/engineeringIntentCloudClient.js";
-import { ENGINEERING_INTENT_TOOL_NAMES, PM_INTENT_MCP_PATH } from "../src/pm/engineeringIntentMcp.js";
+import { ENGINEERING_INTENT_TOOL_NAMES, MANAGED_REPOSITORY_ADMISSION_DIAGNOSTIC_TOOL_NAME, PM_INTENT_MCP_PATH } from "../src/pm/engineeringIntentMcp.js";
 import { PM_INTENT_OAUTH_SCOPE, PM_INTENT_RESOURCE_METADATA_PATH } from "../src/pm/engineeringIntentOAuth.js";
 import { ProjectsCloudClient } from "../src/projects/projectsCloudClient.js";
 import { PROJECTS_TOOL_NAMES } from "../src/projects/projectsMcp.js";
@@ -467,6 +467,7 @@ test("the original Cloudflare Managed OAuth /mcp keeps LOCAL_ONLY reads and uses
       assert.ok(tools.some((tool: any) => tool.name === "read_file" && tool.annotations.readOnlyHint === true));
       assert.ok(tools.some((tool: any) => tool.name === "planloop_engineering_intent_create" && tool.annotations.readOnlyHint === false));
       assert.ok(tools.some((tool: any) => tool.name === "planloop_pm_context_get" && tool.annotations.readOnlyHint === true));
+      assert.equal(tools.some((tool: any) => tool.name === MANAGED_REPOSITORY_ADMISSION_DIAGNOSTIC_TOOL_NAME), false, "the legacy 8787 Cloudflare Access lane must not register Native managed diagnostics");
       assert.equal((await send("tools/list", undefined, undefined, false)).status, 401);
       cloudUnavailable = true;
       const cloudCallsBeforeLocalRead = calls.length;

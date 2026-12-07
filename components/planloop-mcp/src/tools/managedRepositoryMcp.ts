@@ -48,10 +48,26 @@ export function registerManagedRepositoryTools(
         });
       } catch (error) {
         const code = error instanceof EngineeringIntentCloudError ? error.code : "CLOUD_UNAVAILABLE";
-        const message = code === "CONFLICT" || code === "CLOUD_UNAVAILABLE" || code === "NOT_FOUND"
-          ? "The selected repository needs an active Desktop Goal and a connected managed Tunnel."
-          : "The repository read could not be authorized or completed.";
-        return { content: [{ type: "text" as const, text: JSON.stringify({ error: code, message }) }], isError: true };
+        const diagnostic = error instanceof EngineeringIntentCloudError ? error.diagnostic : undefined;
+        const status = error instanceof EngineeringIntentCloudError ? error.httpStatus : 503;
+        const cleanupUnconfirmed = code === "MANAGED_REPOSITORY_CAPABILITY_REVOKE_FAILED"
+          || diagnostic?.failureStage === "CAPABILITY_CLEANUP";
+        const message = cleanupUnconfirmed
+          ? "Cloud could not confirm cleanup of the managed-read capability."
+          : code === "CONFLICT" || code === "CLOUD_UNAVAILABLE" || code === "NOT_FOUND"
+            || (diagnostic !== undefined && [404, 409, 503].includes(status))
+            ? "The selected repository needs an active Desktop Goal and a connected managed Tunnel."
+            : "The repository read could not be authorized or completed.";
+        const result = {
+          error: code,
+          message,
+          ...(diagnostic ? { diagnostic: { requestId: diagnostic.requestId, failureStage: diagnostic.failureStage, httpStatus: diagnostic.httpStatus } } : {}),
+        };
+        return {
+          content: [{ type: "text" as const, text: JSON.stringify(result) }],
+          ...(diagnostic ? { structuredContent: result } : {}),
+          isError: true,
+        };
       }
     });
   }
