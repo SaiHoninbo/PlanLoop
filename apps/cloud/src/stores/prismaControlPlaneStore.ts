@@ -97,13 +97,16 @@ function toCapability(row: {
   };
 }
 
-async function assertFormalGoalFilesystemAuthority(
-  tx: any,
-  session: any,
-  now: number,
-  status: number,
-): Promise<void> {
-  if (!session.currentGoalRepoBindingId) return;
+export type FormalGoalFilesystemAuthorityFailureCode = "ATTESTATION_STALE" | "GOAL_TERMINAL" | "FRESH_PROVIDER_ACTIVE_READBACK_REQUIRED";
+export type FormalGoalFilesystemAuthorityInspection =
+  | { status: "CONFIRMED" }
+  | { status: "FAILED"; failureCode: FormalGoalFilesystemAuthorityFailureCode };
+
+async function formalGoalFilesystemAuthorityFailure(tx: any, session: any, now: number): Promise<{
+  failureCode: FormalGoalFilesystemAuthorityFailureCode;
+  message: string;
+} | null> {
+  if (!session.currentGoalRepoBindingId) return null;
 
   const binding = await tx.goalRepoBinding.findUnique({ where: { id: session.currentGoalRepoBindingId } });
   if (
@@ -115,7 +118,7 @@ async function assertFormalGoalFilesystemAuthority(
     binding.legacyActiveGoalRef !== session.activeGoalRef ||
     binding.authorityRevision !== session.authorityRevision
   ) {
-    throw new CloudDomainError("ATTESTATION_STALE", "the formal Goal repository binding is stale", status);
+    return { failureCode: "ATTESTATION_STALE", message: "the formal Goal repository binding is stale" };
   }
 
   const [goal, goalVersion, attestation] = await Promise.all([
@@ -135,7 +138,7 @@ async function assertFormalGoalFilesystemAuthority(
     goal.runtimeDisposition !== null ||
     goal.lifecycleDisposition !== null
   ) {
-    throw new CloudDomainError("GOAL_TERMINAL", "the formally bound Goal is not active", status);
+    return { failureCode: "GOAL_TERMINAL", message: "the formally bound Goal is not active" };
   }
   if (
     !goalVersion ||
@@ -145,10 +148,10 @@ async function assertFormalGoalFilesystemAuthority(
     goalVersion.status !== "ACTIVE" ||
     goalVersion.version !== binding.goalVersion
   ) {
-    throw new CloudDomainError("ATTESTATION_STALE", "the formally bound GoalVersion is stale", status);
+    return { failureCode: "ATTESTATION_STALE", message: "the formally bound GoalVersion is stale" };
   }
   if (!attestation || attestation.expiresAt.getTime() <= now) {
-    throw new CloudDomainError("FRESH_PROVIDER_ACTIVE_READBACK_REQUIRED", "a fresh provider ACTIVE readback is required", status);
+    return { failureCode: "FRESH_PROVIDER_ACTIVE_READBACK_REQUIRED", message: "a fresh provider ACTIVE readback is required" };
   }
 
   const [thread, location] = await Promise.all([
@@ -194,8 +197,28 @@ async function assertFormalGoalFilesystemAuthority(
     attestation.authorityRevision !== binding.authorityRevision ||
     attestation.provenanceKind !== "DEVICE_ATTESTED_PROVIDER_OBSERVATION"
   ) {
-    throw new CloudDomainError("ATTESTATION_STALE", "the provider Goal binding attestation is stale", status);
+    return { failureCode: "ATTESTATION_STALE", message: "the provider Goal binding attestation is stale" };
   }
+  return null;
+}
+
+export async function inspectFormalGoalFilesystemAuthority(
+  tx: any,
+  session: any,
+  now: number,
+): Promise<FormalGoalFilesystemAuthorityInspection> {
+  const failure = await formalGoalFilesystemAuthorityFailure(tx, session, now);
+  return failure ? { status: "FAILED", failureCode: failure.failureCode } : { status: "CONFIRMED" };
+}
+
+async function assertFormalGoalFilesystemAuthority(
+  tx: any,
+  session: any,
+  now: number,
+  status: number,
+): Promise<void> {
+  const failure = await formalGoalFilesystemAuthorityFailure(tx, session, now);
+  if (failure) throw new CloudDomainError(failure.failureCode, failure.message, status);
 }
 
 export class PrismaControlPlaneStore implements ControlPlaneStore {
