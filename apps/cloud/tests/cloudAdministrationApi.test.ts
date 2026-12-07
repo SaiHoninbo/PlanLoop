@@ -146,7 +146,13 @@ describe("Cloud administration API", () => {
       membership: { findUnique: vi.fn(async () => ({ id: actorMembershipId, workspaceId, status: "ACTIVE", role: "workspace_owner" })) },
       device: { findUnique: vi.fn(async () => ({ id: deviceId, organizationId, workspaceId, membershipId: actorMembershipId, status: "ACTIVE" })) },
     };
-    const goalBindingPrisma = { $transaction: vi.fn(async (callback: (value: typeof tx) => unknown) => callback(tx)) };
+    const goalBindingPrisma = {
+      controlSession: {
+        findFirst: vi.fn(async ({ where }: any) => where.id === sessionId
+          && where.organizationId === organizationId && where.workspaceId === workspaceId ? { id: sessionId } : null),
+      },
+      $transaction: vi.fn(async (callback: (value: typeof tx) => unknown) => callback(tx)),
+    };
     let requesterRole = "workspace_owner";
     const app = buildCloudApp({
       nativeHumanAuth: createNativeApiTestRuntime(organizationId, { userId: actorUserId, membershipId: actorMembershipId, email: "owner@example.test" }),
