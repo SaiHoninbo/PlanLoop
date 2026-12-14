@@ -121,6 +121,7 @@ function sourceInput(overrides: {
   currentWriterAuthority?: Partial<GoalGitCustodyWriterAuthority>;
   observation?: Partial<GoalGitCustodyObservation>;
   proofs?: Partial<GoalGitCustodyProofs>;
+  lifecycleReconciliation?: Extract<GoalGitCustodyEvaluationInput, { mode: "SOURCE_CHANGE" }>["lifecycleReconciliation"];
 } = {}): Extract<GoalGitCustodyEvaluationInput, { mode: "SOURCE_CHANGE" }> {
   const accepted = { ...identity(), ...overrides.acceptedIdentity };
   return {
@@ -136,6 +137,9 @@ function sourceInput(overrides: {
     },
     observation: observation(overrides.observation),
     proofs: proofs(overrides.proofs),
+    ...(overrides.lifecycleReconciliation === undefined
+      ? {}
+      : { lifecycleReconciliation: overrides.lifecycleReconciliation }),
   };
 }
 
