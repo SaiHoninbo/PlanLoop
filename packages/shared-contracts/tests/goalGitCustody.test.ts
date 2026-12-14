@@ -10,9 +10,11 @@ import {
   type GoalGitCustodyProofs,
   type GoalGitCustodyWriterAuthority,
 } from "../src/goalGitCustody.js";
+import { evaluateGoalGitLifecycleReconciliation } from "../src/goalGitLifecycle.js";
 
 const HASH = "a".repeat(64);
 const HASH_B = "b".repeat(64);
+const lifecyclePass = evaluateGoalGitLifecycleReconciliation({ sourceCustodyClosed: true, classifications: [] });
 const COMMIT = "c".repeat(40);
 const COMMIT_B = "d".repeat(40);
 
@@ -267,6 +269,7 @@ describe("Goal-bound Git custody contract", () => {
 
     const released = {
       ...integrated,
+      lifecycleReconciliation: lifecyclePass,
       currentWriterAuthority: writerAuthority({
         status: "RELEASED",
         currentEpoch: accepted.acceptedIdentity.writerLease.epoch + 1,
@@ -318,6 +321,7 @@ describe("Goal-bound Git custody contract", () => {
         remoteContainsMatchingCommit: true,
         integrationContainmentProven: true,
       },
+      lifecycleReconciliation: lifecyclePass,
     });
     const result = evaluateGoalGitCustody(integrated);
     expect(result.state).toBe("SOURCE_CUSTODY_CLOSED");
@@ -345,6 +349,7 @@ describe("Goal-bound Git custody contract", () => {
         integrationContainmentProven: true,
         remoteContainmentProven: true,
       },
+      lifecycleReconciliation: lifecyclePass,
     });
     const closed = evaluateGoalGitCustody(base);
     expect(closed.state).toBe("RETIREMENT_ELIGIBLE");
@@ -354,6 +359,54 @@ describe("Goal-bound Git custody contract", () => {
     expect(retired.state).toBe("RETIRED");
     expect(retired.sourceCustodyClosed).toBe(true);
     expect(retired.successorAdmission).toBe("ALLOWED");
+  });
+
+  it("requires lifecycle reconciliation at source closeout and rejects blocked or missing evidence", () => {
+    const base = sourceInput({
+      observation: { committedSha: COMMIT_B, containment: "PROVEN" },
+      currentWriterAuthority: {
+        status: "FENCED",
+        currentEpoch: 4,
+        currentFencingToken: 8,
+        transitionProof: {
+          valid: true,
+          transition: "FENCE",
+          referencesAcceptedLease: true,
+          occurredAfterIntegration: true,
+        },
+      },
+      proofs: {
+        matchingCommitObserved: true,
+        remoteContainsMatchingCommit: true,
+        integrationContainmentProven: true,
+      },
+    });
+    const lifecycleBlocked = evaluateGoalGitLifecycleReconciliation({
+      sourceCustodyClosed: true,
+      classifications: [{
+        path: "src/unknown.ts",
+        ownership: "UNKNOWN_ORPHANED",
+        overlap: "OVERLAPPING_CURRENT_GOAL",
+        disposition: "UNRESOLVED",
+        evidenceRef: "custody/unknown",
+        evidenceDigest: HASH,
+        provenance: "AUTHORITATIVE_EVIDENCE",
+      }],
+    });
+    const missing = evaluateGoalGitCustody(base);
+    expect(missing.sourceCustodyClosed).toBe(false);
+    expect(missing.reasons).toContain("GOAL_GIT_LIFECYCLE_RECONCILIATION_BLOCKED");
+    expect(missing.lifecycleReconciliation).toBeUndefined();
+
+    const blocked = evaluateGoalGitCustody({ ...base, lifecycleReconciliation: lifecycleBlocked });
+    expect(blocked.sourceCustodyClosed).toBe(false);
+    expect(blocked.reasons).toContain("GOAL_GIT_LIFECYCLE_RECONCILIATION_BLOCKED");
+    expect(blocked.lifecycleReconciliation?.status).toBe("BLOCKED");
+
+    const closed = evaluateGoalGitCustody({ ...base, lifecycleReconciliation: lifecyclePass });
+    expect(closed.sourceCustodyClosed).toBe(true);
+    expect(closed.lifecycleReconciliation?.status).toBe("PASS");
+    expect(parseGoalGitCustodyEvaluationInput({ ...base, lifecycleReconciliation: lifecyclePass }).mode).toBe("SOURCE_CHANGE");
   });
 
   it("does not accept a retirement observation without closed custody", () => {
@@ -385,6 +438,7 @@ describe("Goal-bound Git custody contract", () => {
         remoteContainmentProven: true,
         durableEscrowOutsideDisposableWorkspace: false,
       },
+      lifecycleReconciliation: lifecyclePass,
     });
 
     const result = evaluateGoalGitCustody(base);
@@ -417,6 +471,7 @@ describe("Goal-bound Git custody contract", () => {
         durableEscrowOutsideDisposableWorkspace: false,
         retirementObserved: true,
       },
+      lifecycleReconciliation: lifecyclePass,
     });
 
     const result = evaluateGoalGitCustody(base);
