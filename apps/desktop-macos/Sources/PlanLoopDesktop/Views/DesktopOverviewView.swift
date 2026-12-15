@@ -75,6 +75,29 @@ struct DesktopOverviewView: View {
         statuses.contains { $0.tone == .unknown } || !usage.isCurrent
     }
 
+    private var companionCompatibility: (value: String, color: Color) {
+        guard store.mcpCompatibilityState.currentRuntime != nil else {
+            return ("尚未觀測", DesktopPalette.muted)
+        }
+        return switch store.mcpCompatibilityState.compatibilityStatus {
+        case .compatible: ("相容", DesktopPalette.success)
+        case .upgradeRequired, .runtimeTooOld, .appTooOld, .configMigrationRequired: ("需要更新", DesktopPalette.warning)
+        case .incompatible: ("不相容", DesktopPalette.warning)
+        case .unknown: ("已觀測，尚未驗證", DesktopPalette.muted)
+        }
+    }
+
+    private func desktopStatusRow(_ title: String, value: String, icon: String, color: Color) -> some View {
+        HStack(spacing: 8) {
+            Label(title, systemImage: icon)
+                .foregroundStyle(DesktopPalette.muted)
+            Spacer(minLength: 8)
+            Text(value).foregroundStyle(color)
+        }
+        .font(.caption)
+        .accessibilityElement(children: .combine)
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
@@ -449,6 +472,17 @@ struct DesktopOverviewView: View {
                         HStack(spacing: 8) {
                             ForEach(statuses) { status in OverviewConnectionView(status: status) }
                         }
+                        Divider()
+                        let compatibility = companionCompatibility
+                        desktopStatusRow("Companion 相容性", value: compatibility.value,
+                                         icon: "point.3.connected.trianglepath.dotted", color: compatibility.color)
+                        desktopStatusRow("Writer Lease / Writer", value: "未提供狀態",
+                                         icon: "pencil.and.outline", color: DesktopPalette.muted)
+                        desktopStatusRow("Desktop Runtime", value: store.desktopBuildIdentity == nil ? "尚未識別" : "已識別",
+                                         icon: "desktopcomputer", color: store.desktopBuildIdentity == nil ? DesktopPalette.muted : DesktopPalette.success)
+                        let deviceRegistered = !store.identityLifecycleService.snapshot.deviceId.isEmpty
+                        desktopStatusRow("Device", value: deviceRegistered ? "已註冊" : "尚未註冊",
+                                         icon: "laptopcomputer", color: deviceRegistered ? DesktopPalette.success : DesktopPalette.muted)
                     }
                     .padding(14)
                 }
