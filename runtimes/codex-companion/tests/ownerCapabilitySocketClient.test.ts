@@ -7,7 +7,10 @@ import { test } from "node:test";
 import {
   OWNER_CAPABILITY_FALLBACK_OPERATION,
   OWNER_CAPABILITY_FALLBACK_REQUEST_ID,
+  computePayloadDigest,
   parseOwnerCapabilityRequest,
+  parseExecutionOwnerV2Request,
+  parseExecutionOwnerV2Response,
   type CompanionOwnerBinding,
   type OwnerCapabilityRequest,
 } from "@planloop/shared-contracts";
@@ -91,6 +94,96 @@ const contextResponse = {
   contextExpiresAt: "2026-09-28T00:45:00.000Z",
   capabilityReference: "cloud.material-authorization" as const,
 };
+
+function makeExecutionOwnerV2Fixture() {
+  const owner: CompanionOwnerBinding = {
+    ...binding,
+    bindingId: "owner-binding-terminal-v2",
+    organizationId: "11111111-1111-4111-8111-111111111111",
+    workspaceId: "22222222-2222-4222-8222-222222222222",
+    sessionId: "33333333-3333-4333-8333-333333333333",
+    deviceId: "44444444-4444-4444-8444-444444444444",
+    repositoryId: "55555555-5555-4555-8555-555555555555",
+    goalId: "66666666-6666-4666-8666-666666666666",
+    goalVersionId: "77777777-7777-4777-8777-777777777777",
+    goalRepoBindingId: "88888888-8888-4888-8888-888888888888",
+    writerLeaseId: "lease-terminal-v2",
+    expiresAt: "2026-09-28T01:00:00.000Z",
+  };
+  const executionRunId = "99999999-9999-4999-8999-999999999999";
+  const lease = {
+    contractVersion: 1 as const,
+    messageType: "writer.lease" as const,
+    leaseId: owner.writerLeaseId,
+    ownerId: owner.deviceId,
+    repositoryBindingId: owner.goalRepoBindingId,
+    executionRunId,
+    scopeDigest: "b".repeat(64),
+    expectedHead: owner.expectedHead,
+    allowedRelativePaths: ["src"],
+    issuedAt: "2026-09-27T23:59:00.000Z",
+    renewBy: "2026-09-28T00:30:00.000Z",
+    expiresAt: "2026-09-28T01:00:00.000Z",
+    epoch: owner.writerEpoch,
+    fencingToken: owner.writerFencingToken,
+  };
+  const admission = {
+    contractVersion: 1 as const,
+    messageType: "execution.admission.binding" as const,
+    requestId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    ownerBindingId: owner.bindingId,
+    organizationId: owner.organizationId,
+    workspaceId: owner.workspaceId,
+    sessionId: owner.sessionId,
+    deviceId: owner.deviceId,
+    repositoryId: owner.repositoryId,
+    goalId: owner.goalId,
+    goalVersionId: owner.goalVersionId,
+    repositoryBindingId: owner.goalRepoBindingId,
+    authorityRevision: owner.authorityRevision,
+    scopeApprovalId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+    engineeringExecutionJobId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    writerLease: lease,
+  };
+  return { owner, admission, executionRunId };
+}
+
+function makeCompanionInventoryV2(changedPaths: readonly string[] = ["src/file.ts"]) {
+  return {
+    contractVersion: 2 as const,
+    repositoryPathDigest: "d".repeat(64),
+    observedAt: "2026-09-28T00:00:05.000Z",
+    status: "PASS" as const,
+    completeness: "COMPLETE" as const,
+    worktrees: [{
+      head: "a".repeat(64),
+      branchRef: "refs/heads/codex/planloop-run-terminal-v2",
+      detached: false,
+      bare: false,
+      locked: false,
+      prunable: false,
+      statusCompleteness: "COMPLETE" as const,
+      cleanliness: "DIRTY" as const,
+      stagedPaths: [],
+      unstagedPaths: [...changedPaths],
+      untrackedPaths: [],
+      changedPaths: [...changedPaths],
+      changedPathDigest: "e".repeat(64),
+      owner: "CURRENT_GOAL" as const,
+      bindingStatus: "MATCHED" as const,
+      goalId: "66666666-6666-4666-8666-666666666666",
+      goalState: "ACTIVE" as const,
+      writerCustody: "ACTIVE" as const,
+      overlap: "NONE" as const,
+      retirement: "BLOCKED_DIRTY" as const,
+      canonicalPathDigest: "f".repeat(64),
+      device: "1",
+      inode: "2",
+      rawStatusDigest: "0".repeat(64),
+      identityStatus: "PROVEN" as const,
+    }],
+  };
+}
 
 test("Owner V2 client reads a read-only Candidate Integrity snapshot for its exact admitted Job and Run", async () => {
   const owner: CompanionOwnerBinding = {
@@ -195,6 +288,206 @@ test("Owner V2 client reads a read-only Candidate Integrity snapshot for its exa
   assert.equal(requests.length, 1);
   assert.equal(requests[0].operation, "execution.candidate-integrity.readback");
   assert.equal(requests[0].jobId, jobId);
+});
+
+test("Owner V2 terminal request carries sanitized inventory without changing the legacy terminal proof digest", async () => {
+  const { owner, admission } = makeExecutionOwnerV2Fixture();
+  const requests: Record<string, unknown>[] = [];
+  const framing = {
+    exchangeProtocolRequest: async (request: unknown, parseResponse: (value: unknown) => unknown) => {
+      const wire = request as Record<string, unknown>;
+      const parsed = parseExecutionOwnerV2Request(wire, NOW);
+      requests.push(wire);
+      assert.equal(Buffer.byteLength(`${JSON.stringify(wire)}\n`, "utf8") <= 64 * 1024, true);
+      return parseResponse({
+        protocolVersion: 2,
+        requestId: wire.requestId,
+        operation: wire.operation,
+        result: "OK",
+        payload: {
+          terminalRecorded: true,
+          released: false,
+          leaseId: owner.writerLeaseId,
+          epoch: owner.writerEpoch,
+          fencingToken: owner.writerFencingToken,
+        },
+      });
+    },
+  };
+  const client = new ExecutionOwnerV2SocketClient({
+    framing: framing as unknown as OwnerCapabilitySocketClient,
+    ownerBinding: owner,
+    executionAdmissionBinding: admission,
+    now: () => NOW,
+  });
+  (client as unknown as { planVersionId: string }).planVersionId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  const workspaceObservation = {
+    branchRef: "refs/heads/codex/planloop-run-terminal-v2",
+    worktreeStatusDigest: "1".repeat(64),
+    worktreeState: "DIRTY" as const,
+    indexState: "EMPTY" as const,
+    currentHead: owner.expectedHead,
+    workspaceIdentity: { pathDigest: "f".repeat(64), device: "1", inode: "2" },
+  };
+  const companionInventory = makeCompanionInventoryV2();
+  await client.recordTerminalAfterTurn({
+    threadId: "thread-terminal-v2",
+    turnId: "turn-terminal-v2",
+    status: "completed",
+    canonicalHead: owner.expectedHead,
+    changedPaths: ["src/file.ts"],
+    workspaceObservation,
+    companionInventory,
+    companionInventoryStatus: "PASS",
+  });
+
+  assert.equal(requests.length, 1);
+  const request = parseExecutionOwnerV2Request(requests[0], NOW);
+  assert.equal(request.operation, "execution.authority.terminal");
+  if (request.operation !== "execution.authority.terminal") throw new Error("unexpected operation");
+  assert.equal(request.terminalProof.companionInventoryStatus, "PASS");
+  assert.deepEqual(request.terminalProof.companionInventory, companionInventory);
+  const wireInventory = request.terminalProof.companionInventory?.worktrees[0] as Record<string, unknown>;
+  assert.equal(Object.prototype.hasOwnProperty.call(wireInventory, "path"), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(wireInventory, "statusError"), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(request.terminalProof.companionInventory, "repositoryPath"), false);
+  assert.equal(request.terminalProof.terminalProofDigest, computePayloadDigest({
+    threadId: "thread-terminal-v2",
+    turnId: "turn-terminal-v2",
+    status: "completed",
+    testSummary: null,
+    buildSummary: null,
+    workspaceObservation,
+  }));
+});
+
+test("Owner V2 terminal frame omits the whole oversized inventory and marks it partial", async () => {
+  const { owner, admission } = makeExecutionOwnerV2Fixture();
+  const requests: Record<string, unknown>[] = [];
+  const framing = {
+    exchangeProtocolRequest: async (request: unknown, parseResponse: (value: unknown) => unknown) => {
+      const wire = request as Record<string, unknown>;
+      assert.equal(Buffer.byteLength(`${JSON.stringify(wire)}\n`, "utf8") <= 64 * 1024, true);
+      requests.push(wire);
+      return parseResponse({
+        protocolVersion: 2,
+        requestId: wire.requestId,
+        operation: wire.operation,
+        result: "OK",
+        payload: {
+          terminalRecorded: true,
+          released: false,
+          leaseId: owner.writerLeaseId,
+          epoch: owner.writerEpoch,
+          fencingToken: owner.writerFencingToken,
+        },
+      });
+    },
+  };
+  const client = new ExecutionOwnerV2SocketClient({
+    framing: framing as unknown as OwnerCapabilitySocketClient,
+    ownerBinding: owner,
+    executionAdmissionBinding: admission,
+    now: () => NOW,
+  });
+  (client as unknown as { planVersionId: string }).planVersionId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  const workspaceObservation = {
+    branchRef: "refs/heads/codex/planloop-run-terminal-v2",
+    worktreeStatusDigest: "1".repeat(64),
+    worktreeState: "DIRTY" as const,
+    indexState: "EMPTY" as const,
+    currentHead: owner.expectedHead,
+    workspaceIdentity: { pathDigest: "f".repeat(64), device: "1", inode: "2" },
+  };
+  const oversizedInventory = makeCompanionInventoryV2(Array.from(
+    { length: 12_000 },
+    (_, index) => `src/file-${String(index).padStart(5, "0")}.ts`,
+  ));
+  await client.recordTerminalAfterTurn({
+    threadId: "thread-terminal-v2",
+    turnId: "turn-terminal-v2",
+    status: "completed",
+    canonicalHead: owner.expectedHead,
+    changedPaths: ["src/file.ts"],
+    workspaceObservation,
+    companionInventory: oversizedInventory,
+    companionInventoryStatus: "PASS",
+  });
+
+  assert.equal(requests.length, 1);
+  const request = parseExecutionOwnerV2Request(requests[0], NOW);
+  if (request.operation !== "execution.authority.terminal") throw new Error("unexpected operation");
+  assert.equal(request.terminalProof.companionInventory, undefined);
+  assert.equal(request.terminalProof.companionInventoryStatus, "PARTIAL");
+  assert.equal(request.terminalProof.terminalProofDigest, computePayloadDigest({
+    threadId: "thread-terminal-v2",
+    turnId: "turn-terminal-v2",
+    status: "completed",
+    testSummary: null,
+    buildSummary: null,
+    workspaceObservation,
+  }));
+});
+
+test("Owner V2 terminal and release responses reject each other's result semantics", () => {
+  const { owner, admission } = makeExecutionOwnerV2Fixture();
+  const base = {
+    protocolVersion: 2,
+    requestId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+    requestedAt: "2026-09-28T00:00:00.000Z",
+    requestExpiresAt: "2026-09-28T00:00:10.000Z",
+    identity: {
+      bindingId: owner.bindingId,
+      admissionRequestId: admission.requestId,
+      workspaceId: owner.workspaceId,
+      sessionId: owner.sessionId,
+      repositoryId: owner.repositoryId,
+      goalId: owner.goalId,
+      authorityRevision: owner.authorityRevision,
+      deviceId: owner.deviceId,
+      executionRunId: admission.writerLease.executionRunId,
+      goalVersionId: owner.goalVersionId,
+      planVersionId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+      repositoryBindingId: owner.goalRepoBindingId,
+      leaseId: owner.writerLeaseId,
+      scopeDigest: admission.writerLease.scopeDigest,
+      expectedHead: owner.expectedHead,
+      epoch: owner.writerEpoch,
+      fencingToken: owner.writerFencingToken,
+    },
+    terminalProof: {
+      threadId: "thread-terminal-v2",
+      turnId: "turn-terminal-v2",
+      status: "completed",
+      expectedLeaseDigest: "1".repeat(64),
+      terminalProofDigest: "2".repeat(64),
+      canonicalHead: owner.expectedHead,
+      changedPathsDigest: "3".repeat(64),
+      testSummary: null,
+      buildSummary: null,
+    },
+  };
+  const terminalRequest = parseExecutionOwnerV2Request({ ...base, operation: "execution.authority.terminal" }, NOW);
+  const releaseRequest = parseExecutionOwnerV2Request({ ...base, requestId: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee", operation: "execution.authority.release" }, NOW);
+  const response = (request: { requestId: string; operation: string }, payload: Record<string, unknown>) => ({
+    protocolVersion: 2,
+    requestId: request.requestId,
+    operation: request.operation,
+    result: "OK",
+    payload,
+  });
+  assert.doesNotThrow(() => parseExecutionOwnerV2Response(response(terminalRequest, {
+    terminalRecorded: true, released: false, leaseId: owner.writerLeaseId, epoch: owner.writerEpoch, fencingToken: owner.writerFencingToken,
+  }), terminalRequest));
+  assert.throws(() => parseExecutionOwnerV2Response(response(terminalRequest, {
+    released: true, leaseId: owner.writerLeaseId, epoch: owner.writerEpoch, fencingToken: owner.writerFencingToken,
+  }), terminalRequest), /INVALID_RESPONSE/);
+  assert.doesNotThrow(() => parseExecutionOwnerV2Response(response(releaseRequest, {
+    released: true, leaseId: owner.writerLeaseId, epoch: owner.writerEpoch, fencingToken: owner.writerFencingToken,
+  }), releaseRequest));
+  assert.throws(() => parseExecutionOwnerV2Response(response(releaseRequest, {
+    terminalRecorded: true, released: false, leaseId: owner.writerLeaseId, epoch: owner.writerEpoch, fencingToken: owner.writerFencingToken,
+  }), releaseRequest), /INVALID_RESPONSE/);
 });
 
 async function listen(handler: (request: OwnerCapabilityRequest, socket: Socket) => void | Promise<void>): Promise<{

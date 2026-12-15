@@ -1,12 +1,16 @@
 import { describe, expect, it } from "vitest";
 import {
   assertGoalGitLifecycleCloseout,
+  assertGoalGitLifecycleCloseoutV2,
   evaluateGitLifecycleIdentity,
   evaluateGoalGitLifecycleReconciliation,
+  evaluateGoalGitLifecycleReconciliationV2,
+  goalGitLifecycleReconciliationV2MatchesObservation,
   parseGoalGitLifecycleReconciliation,
   reconcileGitPathOwnership,
   createGitDurableOrphanRecoveryRecord,
 } from "../src/goalGitLifecycle.js";
+import { createCompleteV2Facts, createV2Envelope } from "./goalGitCustodyV2Fixture.js";
 
 const head = "a".repeat(40);
 const digest = "b".repeat(64);
@@ -104,7 +108,90 @@ describe("Goal Git lifecycle contract", () => {
     expect(() => assertGoalGitLifecycleCloseout(blocked)).toThrow(/CLOSEOUT_BLOCKED/u);
     const pass = evaluateGoalGitLifecycleReconciliation({ sourceCustodyClosed: true, classifications: [] });
     expect(pass.status).toBe("PASS");
-    expect(() => assertGoalGitLifecycleCloseout(pass)).not.toThrow();
+    expect(parseGoalGitLifecycleReconciliation(pass)).toEqual(pass);
+    expect(() => assertGoalGitLifecycleCloseout(pass)).toThrow(/V1_OBSERVATION_BINDING_NOT_PROVEN/u);
+  });
+
+  it("allows an empty classification set only for a complete, fresh, clean V2 observation", () => {
+    const deviceAttestation = createV2Envelope(createCompleteV2Facts());
+    const result = evaluateGoalGitLifecycleReconciliationV2({ deviceAttestation, classifications: [] });
+
+    expect(result.status).toBe("PASS");
+    expect(result.sourceCustodyClosed).toBe(true);
+    expect(result.currentGoalUncommittedBytes).toBeNull();
+    expect(goalGitLifecycleReconciliationV2MatchesObservation(result, deviceAttestation)).toBe(true);
+    expect(() => assertGoalGitLifecycleCloseoutV2(result, deviceAttestation)).not.toThrow();
+  });
+
+  it("blocks a dirty inventory when classifications are empty", () => {
+    const facts = createCompleteV2Facts();
+    facts.companionInventory.worktrees[0]!.cleanliness = "DIRTY";
+    facts.companionInventory.worktrees[0]!.stagedPaths = ["src/a.ts"];
+    const deviceAttestation = createV2Envelope(facts);
+    const result = evaluateGoalGitLifecycleReconciliationV2({ deviceAttestation, classifications: [] });
+
+    expect(result.status).toBe("BLOCKED");
+    expect(result.reasons).toContain("EMPTY_CLASSIFICATIONS_WITH_DIRTY_INVENTORY");
+    expect(() => assertGoalGitLifecycleCloseoutV2(result, deviceAttestation)).toThrow(/CLOSEOUT_BLOCKED/u);
+  });
+
+  it.each([
+    ["partial MCP read", "PARTIAL", "FAILED"],
+    ["timed out MCP read", "PARTIAL", "TIMED_OUT"],
+    ["not-requested MCP read", "PARTIAL", "NOT_REQUESTED"],
+  ] as const)("blocks %s even when no path is listed", (_label, coherence, probeStatus) => {
+    const facts = createCompleteV2Facts();
+    facts.readObservationAnchors = {
+      ...facts.readObservationAnchors,
+      observationCoherence: coherence,
+      gitProbeStatus: probeStatus,
+    };
+    const deviceAttestation = createV2Envelope(facts);
+    const result = evaluateGoalGitLifecycleReconciliationV2({ deviceAttestation, classifications: [] });
+
+    expect(result.status).toBe("BLOCKED");
+    expect(result.sourceCustodyClosed).toBe(false);
+    expect(result.reasons).toContain("SOURCE_OBSERVATION_NOT_COMPLETE");
+  });
+
+  it("blocks stale and future V2 observation timestamps", () => {
+    const staleFacts = createCompleteV2Facts();
+    const stale = new Date(Date.now() - 6 * 60 * 1_000).toISOString();
+    staleFacts.issuedAt = stale;
+    staleFacts.readObservationAnchors.observedAt = stale;
+    staleFacts.companionInventory.observedAt = stale;
+    const staleEnvelope = createV2Envelope(staleFacts);
+    expect(evaluateGoalGitLifecycleReconciliationV2({ deviceAttestation: staleEnvelope, classifications: [] }).reasons)
+      .toContain("SOURCE_OBSERVATION_NOT_FRESH");
+
+    const futureFacts = createCompleteV2Facts();
+    const future = new Date(Date.now() + 60_000).toISOString();
+    futureFacts.issuedAt = future;
+    futureFacts.readObservationAnchors.observedAt = future;
+    futureFacts.companionInventory.observedAt = future;
+    const futureEnvelope = createV2Envelope(futureFacts);
+    expect(evaluateGoalGitLifecycleReconciliationV2({ deviceAttestation: futureEnvelope, classifications: [] }).reasons)
+      .toContain("SOURCE_OBSERVATION_NOT_FRESH");
+  });
+
+  it("blocks terminal dispositions based only on local observation", () => {
+    const facts = createCompleteV2Facts();
+    const deviceAttestation = createV2Envelope(facts);
+    const result = evaluateGoalGitLifecycleReconciliationV2({
+      deviceAttestation,
+      classifications: [{
+        path: "src/local-only.ts",
+        ownership: "UNRELATED_PROVEN",
+        overlap: "NON_OVERLAPPING",
+        disposition: "EXPLICITLY_DISPOSITIONED",
+        evidenceRef: "local-observation:current",
+        evidenceDigest: digest,
+        provenance: "LOCAL_OBSERVATION_ONLY",
+      }],
+    });
+
+    expect(result.status).toBe("BLOCKED");
+    expect(result.reasons).toContain("PATH_DISPOSITION_NOT_AUTHORITATIVE");
   });
 
   it("does not report unresolved path count as bytes without per-path size evidence", () => {
@@ -125,5 +212,23 @@ describe("Goal Git lifecycle contract", () => {
     expect(result.currentGoalUncommittedBytes).toBeNull();
     expect(parseGoalGitLifecycleReconciliation(result).currentGoalUncommittedBytes).toBeNull();
     expect(() => parseGoalGitLifecycleReconciliation({ ...result, currentGoalUncommittedBytes: 2 })).toThrow(/NOT_PROVEN_UNTIL_SIZE_EVIDENCE/u);
+  });
+
+  it("does not accept terminal path dispositions without authoritative evidence", () => {
+    const result = evaluateGoalGitLifecycleReconciliation({
+      sourceCustodyClosed: true,
+      classifications: [{
+        path: "src/a.ts",
+        ownership: "CURRENT_GOAL",
+        overlap: "NON_OVERLAPPING",
+        disposition: "COMMITTED",
+        evidenceRef: "local-observation:current",
+        evidenceDigest: digest,
+        provenance: "LOCAL_OBSERVATION_ONLY",
+      }],
+    });
+
+    expect(result.status).toBe("BLOCKED");
+    expect(result.reasons).toContain("PATH_DISPOSITION_NOT_AUTHORITATIVE");
   });
 });

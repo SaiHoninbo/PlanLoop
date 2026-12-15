@@ -1,5 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdtempSync, realpathSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   RepositoryWorktreeCustodyInventory,
   evaluateWorktreeLifecycleIdentity,
@@ -52,6 +56,15 @@ function binding(overrides: Partial<WorktreeCustodyBinding> & Pick<WorktreeCusto
     writerCustody: "ACTIVE",
     ...overrides,
   };
+}
+
+function sha256(value: string | Uint8Array): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+function rawStatusResult(stdoutBytes: Uint8Array): WorktreeInventoryCommandResult {
+  const bytes = Buffer.from(stdoutBytes);
+  return { stdout: bytes.toString("utf8"), stdoutBytes: bytes, stderr: "", exitCode: 0, truncated: false };
 }
 
 test("parses NUL-delimited worktree metadata and preserves unknown fields as errors", () => {
@@ -274,4 +287,167 @@ test("fails closed for ambiguous duplicate bindings, duplicate worktree paths, a
   const malformed = await new RepositoryWorktreeCustodyInventory(fakeRunner("HEAD nope\u0000\u0000", {}, [])).inspect({ repositoryPath: "/repo" });
   assert.equal(malformed.status, "FAIL_CLOSED");
   assert.equal(malformed.destructiveActionAttempted, false);
+});
+
+test("V2 exposes canonical path identity and the exact porcelain status digest while preserving V1 fields", async () => {
+  const repositoryPath = mkdtempSync(join(tmpdir(), "planloop-worktree-inventory-v2-"));
+  const canonicalPath = realpathSync(repositoryPath);
+  const rawStatus = Buffer.from(
+    "M  staged.ts\u0000 M unstaged.ts\u0000?? new.ts\u0000R  renamed.ts\u0000old.ts\u0000",
+    "utf8",
+  );
+  const runner: WorktreeInventoryCommandRunner = async args => args[0] === "worktree"
+    ? { stdout: list(worktree(canonicalPath, headMain, "refs/heads/main")), stderr: "", exitCode: 0, truncated: false }
+    : rawStatusResult(rawStatus);
+  const custodyBinding = binding({
+    worktreePath: canonicalPath,
+    goalId: "current-goal",
+    expectedBranchRef: "refs/heads/main",
+    expectedHead: headMain,
+    repositoryBindingId: "repository-binding-1",
+    goalVersionId: "goal-version-1",
+    custodyRevision: 7,
+    writerLeaseId: "writer-lease-1",
+    writerEpoch: 3,
+    writerFencingToken: 11,
+    authorityDigest: "d".repeat(64),
+  });
+
+  try {
+    const inventory = new RepositoryWorktreeCustodyInventory(runner);
+    const v2 = await inventory.inspectV2({
+      repositoryPath,
+      bindings: [custodyBinding],
+      now: () => observedAt,
+    });
+    const item = v2.worktrees[0];
+    const metadata = statSync(canonicalPath, { bigint: true });
+
+    assert.equal(v2.contractVersion, 2);
+    assert.equal(v2.status, "PASS");
+    assert.equal(v2.completeness, "COMPLETE");
+    assert.equal(v2.repositoryPathDigest, sha256(canonicalPath));
+    assert.equal(item?.canonicalPathDigest, sha256(canonicalPath));
+    assert.equal(item?.device, String(metadata.dev));
+    assert.equal(item?.inode, String(metadata.ino));
+    assert.equal(item?.identityStatus, "PROVEN");
+    assert.equal(item?.rawStatusDigest, sha256(rawStatus));
+    assert.equal(item?.head, headMain);
+    assert.equal(item?.statusCompleteness, "COMPLETE");
+    assert.deepEqual(item?.changedPaths, ["new.ts", "old.ts", "renamed.ts", "staged.ts", "unstaged.ts"]);
+    assert.deepEqual(item?.stagedPaths, ["renamed.ts", "staged.ts"]);
+    assert.deepEqual(item?.unstagedPaths, ["unstaged.ts"]);
+    assert.deepEqual(item?.untrackedPaths, ["new.ts"]);
+    assert.equal(item?.owner, "CURRENT_GOAL");
+    assert.equal(item?.goalId, "current-goal");
+    assert.equal(item?.goalState, "ACTIVE");
+    assert.equal(item?.writerCustody, "ACTIVE");
+    assert.deepEqual(item?.binding, {
+      repositoryBindingId: "repository-binding-1",
+      goalId: "current-goal",
+      goalVersionId: "goal-version-1",
+      custodyRevision: 7,
+      writerLeaseId: "writer-lease-1",
+      writerEpoch: 3,
+      writerFencingToken: 11,
+      authorityDigest: "d".repeat(64),
+    });
+    assert.deepEqual(Object.keys(v2).sort(), [
+      "completeness",
+      "contractVersion",
+      "observedAt",
+      "repositoryPath",
+      "repositoryPathDigest",
+      "status",
+      "worktrees",
+    ]);
+    assert.doesNotThrow(() => JSON.stringify(v2));
+
+    const v1 = await inventory.inspect({ repositoryPath, bindings: [custodyBinding], now: () => observedAt });
+    assert.equal(v1.contractVersion, 1);
+    assert.equal(v1.status, "PASS");
+    assert.equal(v1.completeness, "COMPLETE");
+    assert.equal("repositoryPathDigest" in v1, false);
+    assert.equal("canonicalPathDigest" in (v1.worktrees[0] ?? {}), false);
+    assert.equal("rawStatusDigest" in (v1.worktrees[0] ?? {}), false);
+  } finally {
+    rmSync(repositoryPath, { recursive: true, force: true });
+  }
+});
+
+test("V2 keeps missing identity and truncated status PARTIAL/NOT_PROVEN", async () => {
+  const repositoryPath = mkdtempSync(join(tmpdir(), "planloop-worktree-inventory-v2-partial-"));
+  const missingWorktreePath = join(repositoryPath, "missing-worktree");
+  const truncatedStatus: WorktreeInventoryCommandResult = {
+    stdout: "M  huge.ts\u0000",
+    stdoutBytes: Buffer.from("M  huge.ts\u0000", "utf8"),
+    stderr: "",
+    exitCode: null,
+    truncated: true,
+  };
+  const runner: WorktreeInventoryCommandRunner = async args => args[0] === "worktree"
+    ? { stdout: list(worktree(missingWorktreePath, headMain, "refs/heads/main")), stderr: "", exitCode: 0, truncated: false }
+    : truncatedStatus;
+
+  try {
+    const v2 = await new RepositoryWorktreeCustodyInventory(runner).inspectV2({
+      repositoryPath,
+      now: () => observedAt,
+    });
+    const item = v2.worktrees[0];
+    assert.equal(v2.status, "PARTIAL");
+    assert.equal(v2.completeness, "PARTIAL");
+    assert.equal(item?.identityStatus, "NOT_PROVEN");
+    assert.equal(item?.canonicalPathDigest, null);
+    assert.equal(item?.device, null);
+    assert.equal(item?.inode, null);
+    assert.equal(item?.statusCompleteness, "PARTIAL");
+    assert.equal(item?.rawStatusDigest, null);
+    assert.match(item?.statusError ?? "", /STATUS_OUTPUT_TRUNCATED/u);
+    assert.equal(item?.binding, undefined);
+    assert.deepEqual(Object.keys(v2).sort(), [
+      "completeness",
+      "contractVersion",
+      "observedAt",
+      "repositoryPath",
+      "repositoryPathDigest",
+      "status",
+      "worktrees",
+    ]);
+
+    const noRawBytesRunner: WorktreeInventoryCommandRunner = async args => args[0] === "worktree"
+      ? { stdout: list(worktree(repositoryPath, headMain, "refs/heads/main")), stderr: "", exitCode: 0, truncated: false }
+      : { stdout: " M text-only.ts\u0000", stderr: "", exitCode: 0, truncated: false };
+    const textOnly = await new RepositoryWorktreeCustodyInventory(noRawBytesRunner).inspectV2({
+      repositoryPath,
+      now: () => observedAt,
+    });
+    assert.equal(textOnly.status, "PARTIAL");
+    assert.equal(textOnly.completeness, "PARTIAL");
+    assert.equal(textOnly.worktrees[0]?.identityStatus, "PROVEN");
+    assert.equal(textOnly.worktrees[0]?.rawStatusDigest, null);
+    assert.match(textOnly.worktrees[0]?.statusError ?? "", /RAW_STATUS_BYTES_UNAVAILABLE/u);
+  } finally {
+    rmSync(repositoryPath, { recursive: true, force: true });
+  }
+});
+
+test("V2 marks lossy UTF-8 status output partial while hashing exact raw bytes", async () => {
+  const repositoryPath = mkdtempSync(join(tmpdir(), "planloop-worktree-inventory-v2-lossy-"));
+  const canonicalPath = realpathSync(repositoryPath);
+  const rawStatus = Buffer.from([0x4d, 0x20, 0x20, 0x70, 0x61, 0x74, 0x68, 0xff, 0x00]);
+  const runner: WorktreeInventoryCommandRunner = async args => args[0] === "worktree"
+    ? { stdout: list(worktree(canonicalPath, headMain, "refs/heads/main")), stderr: "", exitCode: 0, truncated: false }
+    : rawStatusResult(rawStatus);
+
+  try {
+    const v2 = await new RepositoryWorktreeCustodyInventory(runner).inspectV2({ repositoryPath, now: () => observedAt });
+    assert.equal(v2.status, "PARTIAL");
+    assert.equal(v2.completeness, "PARTIAL");
+    assert.equal(v2.worktrees[0]?.rawStatusDigest, sha256(rawStatus));
+    assert.equal(v2.worktrees[0]?.statusCompleteness, "PARTIAL");
+    assert.equal(v2.worktrees[0]?.statusError, "STATUS_OUTPUT_UTF8_LOSSY");
+  } finally {
+    rmSync(repositoryPath, { recursive: true, force: true });
+  }
 });

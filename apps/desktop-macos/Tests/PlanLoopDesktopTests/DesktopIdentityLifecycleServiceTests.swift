@@ -429,6 +429,82 @@ struct DesktopIdentityLifecycleServiceTests {
     }
 
     @Test
+    func unprovenMCPWriterIdentityBlocksNewV2EvidenceWithoutEnteringLegacyV1Queue() async throws {
+        let cloud = MockLifecycleCloudWithExecutionJobs()
+        let (service, rootURL) = try await startGenesisAuthorizedLifecycle(cloud: cloud)
+        defer {
+            service.stop()
+            try? FileManager.default.removeItem(at: rootURL)
+        }
+        let authority = try #require(service.currentAuthority)
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopV2AnchorBlock-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        let store = DesktopStore(
+            identityLifecycleService: service,
+            configurationURL: directory.appendingPathComponent("configuration.json"),
+        )
+        defer {
+            store.stopEverything()
+            try? FileManager.default.removeItem(at: directory)
+        }
+
+        var context = makeTerminalContext(authority: authority)
+        let writerPathDigest = context.workspaceObservation?.workspaceIdentity?.pathDigest ?? String(repeating: "4", count: 64)
+        context.companionInventoryStatus = .pass
+        context.companionInventory = DesktopGoalGitCustodyObservationV2CompanionInventory(
+            contractVersion: 2,
+            repositoryPathDigest: context.repositoryObservation!.worktreeIdentity.pathDigest,
+            observedAt: "2026-12-15T00:00:00.000Z",
+            status: "PASS",
+            completeness: "COMPLETE",
+            worktrees: [DesktopGoalGitCustodyObservationV2Worktree(
+                head: context.canonicalHead,
+                branchRef: context.workspaceObservation?.branchRef,
+                detached: false,
+                bare: false,
+                locked: false,
+                prunable: false,
+                statusCompleteness: "COMPLETE",
+                cleanliness: "DIRTY",
+                stagedPaths: [],
+                unstagedPaths: ["src/file.ts"],
+                untrackedPaths: [],
+                changedPaths: ["src/file.ts"],
+                changedPathDigest: String(repeating: "5", count: 64),
+                owner: "CURRENT_GOAL",
+                bindingStatus: "MATCHED",
+                goalId: context.goalId,
+                goalState: "ACTIVE",
+                writerCustody: "ACTIVE",
+                overlap: "NONE",
+                retirement: "BLOCKED_DIRTY",
+                canonicalPathDigest: writerPathDigest,
+                device: "1",
+                inode: "3",
+                rawStatusDigest: String(repeating: "6", count: 64),
+                identityStatus: "PROVEN",
+                binding: nil,
+            )],
+        )
+        context.readObservationAnchors = DesktopMCPReadObservationAnchorsV2(
+            observedAt: "2026-12-15T00:00:00.000Z",
+            headAnchor: nil,
+            statusDigest: nil,
+            observationId: nil,
+            observationCoherence: "NOT_PROVEN",
+            gitProbeStatus: "FAILED",
+            worktreeIdentity: .init(status: "NOT_PROVEN", pathDigest: nil, device: nil, inode: nil),
+        )
+
+        #expect(context.hasV2CompanionEvidence)
+        #expect(context.v2ObservationBlocker(now: Date(timeIntervalSince1970: Date.now.timeIntervalSince1970 + 1)) == "MCP_WRITER_IDENTITY_NOT_PROVEN")
+        store.retainVerifiedTerminalExecutionContext(context)
+        await store.refreshPendingGoalGitCustodyPmReadbacks()
+        #expect(cloud.pmAcceptanceReadbackRequestCount == 0)
+    }
+
+    @Test
     func terminalResultPersistsWhileExactWriterLeaseRemainsActive() async throws {
         let cloud = MockLifecycleCloudWithExecutionJobs()
         let configuration = Self.configuration()

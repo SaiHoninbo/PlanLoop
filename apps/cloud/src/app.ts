@@ -20,11 +20,11 @@ import { parseCandidateIntegrityEvidenceEnvelopeV1, parseEngineeringIntentByVers
 import { createGoalSuccessor, getGoalLifecycle, readGoalLifecycleByProviderIdentity, terminalizeBlockedGoal } from "./goalService.js";
 import { createGoalLifecycleCloseout } from "./goalLifecycleCloseoutService.js";
 import { readGoalGitCustody } from "./goalGitCustodyService.js";
-import { issueGoalGitCustodyPushAuthorityV1 } from "./goalGitCustodyPushAuthorityService.js";
+import { persistGoalGitCustodyPushAuthority } from "./goalGitCustodyPushAuthorityService.js";
 import { recordEngineeringExecutionPmAcceptance, readEngineeringExecutionPmAcceptance } from "./engineeringExecutionPmAcceptanceService.js";
 import { composeAcceptedCandidateEscrowAuthority, readAcceptedCandidateEscrowAuthority } from "./acceptedCandidateEscrowAuthorityService.js";
 import { composeExternalDurableEscrowAdmission, readExternalDurableEscrowAdmission, type ExternalDurableEscrowProviderVerifier } from "./externalDurableEscrowAdmissionService.js";
-import { readGoalGitCustodyObservationReceipt, recordGoalGitCustodyObservation } from "./goalGitCustodyObservationService.js";
+import { readGoalGitCustodyObservationReceipt, readGoalGitCustodyObservationV2Receipt, recordGoalGitCustodyObservation } from "./goalGitCustodyObservationService.js";
 import {
   expectedCommitTreeAuthorityMatchesFacts,
   readExpectedCommitTreeAuthority,
@@ -35,8 +35,8 @@ import { validateCloudflareAccessAssertion, type ProviderCandidateStore, type Va
 import { approveEnrollmentRequest, requestDeviceEnrollment, recordHeartbeat, type DeviceStore } from "./deviceService.js";
 import { issueAuthoritySnapshot, type AuthoritySnapshotStore } from "./authoritySnapshotService.js";
 import type { DesktopConcurrencyStore } from "./desktopConcurrencyService.js";
-import { parseAuthoritySnapshotRequest, parseControlAccessExchangeRequest, parseControlAuthoritySnapshotV2, parseExecutionAdmissionRequestV1, parseProviderGoalBindingAttestationRequest, parseGoalLifecycleCloseoutAttestationRequest, parseGoalGitCustodyObservationV1 } from "@planloop/shared-contracts";
-import { verifySignedRepositoryObservationV2, GOAL_GIT_CUSTODY_OBSERVATION_V1_PROFILE } from "./repositoryObservationV2.js";
+import { parseAuthoritySnapshotRequest, parseControlAccessExchangeRequest, parseControlAuthoritySnapshotV2, parseExecutionAdmissionRequestV1, parseProviderGoalBindingAttestationRequest, parseGoalLifecycleCloseoutAttestationRequest, parseGoalGitCustodyObservationV1, parseGoalGitCustodyObservationV2 } from "@planloop/shared-contracts";
+import { verifySignedRepositoryObservationV2, GOAL_GIT_CUSTODY_OBSERVATION_V1_PROFILE, GOAL_GIT_CUSTODY_OBSERVATION_V2_PROFILE } from "./repositoryObservationV2.js";
 import { issueDeviceRepoDiscoveryExchange } from "./workspaceRepoDiscoveryService.js";
 import { bindDeclaredRepository, declareRepositoryForDevice, listDeclaredRepositories, resolveDeclaredRepositoryAlias } from "./repoLocalAuthorityService.js";
 import { executeOwnerSubjectReadback, executeOwnerSubjectRebind, type OwnerSubjectReadbackRuntime, type OwnerSubjectRebindRuntime } from "./ownerSubjectRebindService.js";
@@ -4543,6 +4543,78 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     }
   });
 
+  app.post<{ Params: { goalId: string } }>("/v2/goals/:goalId/git-custody/observations", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.goalBindingPrisma || !dependencies.controlPlaneStore || !dependencies.authoritySnapshotStore || !dependencies.writerLeaseCustody) {
+        throw new CloudDomainError("RUNTIME_NOT_READY", "signed Goal Git custody V2 observation is not configured", 503);
+      }
+      const params = goalLifecyclePathSchema.parse(request.params);
+      const envelope = parseGoalGitCustodyObservationV2(request.body);
+      const facts = envelope.facts;
+      if (facts.goalId !== params.goalId.toLowerCase()) throw new CloudDomainError("GOAL_PATH_BINDING_MISMATCH", "the signed V2 custody observation does not match the request Goal", 400);
+      const session = await dependencies.controlPlaneStore.getSession(facts.sessionId);
+      if (!session || session.status !== "ACTIVE") throw new CloudDomainError("CONTROL_SESSION_NOT_ACTIVE", "an active signed custody Control Session is required", 401);
+      if (
+        session.organizationId !== facts.organizationId
+        || session.workspaceId !== facts.workspaceId
+        || session.deviceId !== facts.deviceId
+        || session.repositoryId !== facts.repositoryId
+        || session.currentGoalRepoBindingId !== facts.repositoryBindingId
+      ) {
+        throw new CloudDomainError("CONTROL_SESSION_BINDING_MISMATCH", "the signed V2 custody observation does not match the active Control Session", 401);
+      }
+      const device = await dependencies.deviceStore.getDevice(facts.deviceId);
+      if (
+        !device
+        || device.status !== "ACTIVE"
+        || !device.membershipId
+        || device.organizationId !== facts.organizationId
+        || device.workspaceId !== facts.workspaceId
+        || device.membershipId !== session.membershipId
+      ) {
+        throw new CloudDomainError("DEVICE_NOT_ACTIVE", "the signed V2 custody device does not have the active session membership binding", 403);
+      }
+      // Authenticate the exact signed request before checking for a replayed
+      // receipt. A new write consumes the nonce only after the Desktop lease
+      // has been revalidated.
+      const preflight = await verifySignedRepositoryObservationV2({
+        profile: GOAL_GIT_CUSTODY_OBSERVATION_V2_PROFILE,
+        envelope,
+        session,
+        deviceStore: dependencies.deviceStore,
+        nonceStore: dependencies.authoritySnapshotStore,
+        consumeNonce: false,
+        enforceFreshness: false,
+      });
+      const priorReceipt = await readGoalGitCustodyObservationV2Receipt(dependencies.goalBindingPrisma, envelope);
+      if (priorReceipt) return reply.code(200).send(priorReceipt);
+      await requireActiveDesktopLease(dependencies, {
+        organizationId: facts.organizationId,
+        workspaceId: facts.workspaceId,
+        membershipId: device.membershipId,
+        deviceId: facts.deviceId,
+      });
+      const verified = await verifySignedRepositoryObservationV2({
+        profile: GOAL_GIT_CUSTODY_OBSERVATION_V2_PROFILE,
+        envelope: { ...envelope, facts: preflight.facts },
+        session,
+        deviceStore: dependencies.deviceStore,
+        nonceStore: dependencies.authoritySnapshotStore,
+      });
+      const result = await recordGoalGitCustodyObservation({
+        prisma: dependencies.goalBindingPrisma,
+        writerLeaseCustody: dependencies.writerLeaseCustody,
+        envelope: { ...envelope, facts: verified.facts },
+        session,
+      });
+      return reply.code(201).send(result);
+    } catch (error) {
+      const domain = asCloudError(error, "GOAL_GIT_CUSTODY_V2_OBSERVATION_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
   // The historical direct revision route accepted caller-supplied proof booleans.
   // Keep the route as an explicit fail-closed compatibility response; all writes
   // must pass through the purpose-bound device observation composition above.
@@ -4608,7 +4680,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       }
       const identity = await validateHumanBearer(request, dependencies);
       const membership = await dependencies.resolveMembership(identity, query.workspaceId);
-      if (!membership.membershipActive || !membership.membershipId) {
+      if (!membership.membershipActive || !membership.membershipId || !membership.userId) {
         throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active exact Desktop membership is required", 403);
       }
 
@@ -4689,10 +4761,12 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         throw new CloudDomainError("GOAL_GIT_CUSTODY_PUSH_AUTHORITY_JOB_INVALID", "the completed Job no longer matches the exact signed custody observation", 409);
       }
 
-      return reply.send(issueGoalGitCustodyPushAuthorityV1({
+      return reply.send(await persistGoalGitCustodyPushAuthority({
+        prisma: dependencies.goalBindingPrisma,
         readback,
         registeredRemoteIdentity: binding.canonicalRemoteIdentity,
         registeredDefaultBranch: binding.branch,
+        actorUserId: membership.userId,
       }));
     } catch (error) {
       const domain = asCloudError(error, "GOAL_GIT_CUSTODY_PUSH_AUTHORITY_REJECTED", 400);

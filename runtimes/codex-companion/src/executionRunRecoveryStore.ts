@@ -1,6 +1,10 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
+import {
+  parseExecutionOwnerV2CompanionInventoryEvidence,
+  type GoalGitCustodyObservationV2CompanionInventory,
+} from "@planloop/shared-contracts";
 import type { ExecutorProcessIdentityV1 } from "./orphanDispositionEvidence.js";
 import {
   inspectLocalProcessInstanceV1,
@@ -68,6 +72,8 @@ export interface ExecutionRunRecoveryPendingTerminalProofV1 {
       readonly currentHead: string;
       readonly workspaceIdentity: { readonly pathDigest: string; readonly device: string; readonly inode: string } | null;
     };
+    readonly companionInventory?: GoalGitCustodyObservationV2CompanionInventory;
+    readonly companionInventoryStatus?: "PASS" | "PARTIAL" | "FAIL_CLOSED";
   };
 }
 
@@ -138,7 +144,14 @@ function validateRecoveryTerminalProof(value: unknown): asserts value is Executi
   const evidence = proof.terminalEvidence;
   if (!evidence || typeof evidence !== "object" || Array.isArray(evidence)) fail("PENDING_TERMINAL_EVIDENCE_INVALID");
   const terminalEvidence = evidence as Record<string, unknown>;
-  exactKeys(terminalEvidence, ["canonicalHead", "changedPaths", "workspaceObservation"], "PENDING_TERMINAL_EVIDENCE");
+  const hasCompanionInventory = Object.prototype.hasOwnProperty.call(terminalEvidence, "companionInventory");
+  const hasCompanionInventoryStatus = Object.prototype.hasOwnProperty.call(terminalEvidence, "companionInventoryStatus");
+  if (hasCompanionInventory && !hasCompanionInventoryStatus) fail("PENDING_TERMINAL_COMPANION_INVENTORY_STATUS_MISSING");
+  exactKeys(terminalEvidence, [
+    "canonicalHead", "changedPaths", "workspaceObservation",
+    ...(hasCompanionInventory ? ["companionInventory"] : []),
+    ...(hasCompanionInventoryStatus ? ["companionInventoryStatus"] : []),
+  ], "PENDING_TERMINAL_EVIDENCE");
   if (typeof terminalEvidence.canonicalHead !== "string" || !HEAD.test(terminalEvidence.canonicalHead)) fail("PENDING_TERMINAL_CANONICAL_HEAD_INVALID");
   if (!Array.isArray(terminalEvidence.changedPaths) || terminalEvidence.changedPaths.length > 256
     || terminalEvidence.changedPaths.some((item: unknown) => typeof item !== "string" || item.length < 1 || item.length > 512
@@ -164,6 +177,21 @@ function validateRecoveryTerminalProof(value: unknown): asserts value is Executi
     digest(workspaceIdentity.pathDigest, "PENDING_TERMINAL_WORKSPACE_PATH_DIGEST");
     for (const key of ["device", "inode"] as const) {
       if (typeof workspaceIdentity[key] !== "string" || !/^\d{1,32}$/u.test(workspaceIdentity[key] as string)) fail(`PENDING_TERMINAL_WORKSPACE_${key.toUpperCase()}_INVALID`);
+    }
+  }
+  if (hasCompanionInventoryStatus) {
+    const status = terminalEvidence.companionInventoryStatus;
+    if (status !== "PASS" && status !== "PARTIAL" && status !== "FAIL_CLOSED") fail("PENDING_TERMINAL_COMPANION_INVENTORY_STATUS_INVALID");
+    if (hasCompanionInventory) {
+      let inventory: GoalGitCustodyObservationV2CompanionInventory;
+      try {
+        inventory = parseExecutionOwnerV2CompanionInventoryEvidence(terminalEvidence.companionInventory);
+      } catch {
+        fail("PENDING_TERMINAL_COMPANION_INVENTORY_INVALID");
+      }
+      if (inventory.status !== status) fail("PENDING_TERMINAL_COMPANION_INVENTORY_STATUS_MISMATCH");
+    } else if (status === "PASS") {
+      fail("PENDING_TERMINAL_COMPANION_INVENTORY_MISSING");
     }
   }
 }

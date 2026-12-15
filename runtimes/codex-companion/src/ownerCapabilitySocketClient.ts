@@ -21,6 +21,7 @@ import {
   parseCandidateIntegrityRunEvidenceReadbackV1,
   parseExecutionAdmissionBinding,
   parseExecutionOwnerV2Response,
+  parseExecutionOwnerV2CompanionInventoryEvidence,
   type ExecutionAdmissionBinding,
   type ExecutionOwnerV2Request,
   type ExecutionOwnerV2Response,
@@ -471,7 +472,7 @@ export class ExecutionOwnerV2SocketClient {
     return readback;
   }
 
-  async recordTerminalAfterTurn(proof: { readonly threadId: string; readonly turnId: string; readonly status: "completed" | "interrupted" | "failed" | "cancelled"; readonly canonicalHead: string; readonly changedPaths: readonly string[]; readonly testSummary?: string; readonly buildSummary?: string; readonly candidateContentDigest?: string; readonly workspaceObservation?: { readonly branchRef: string | null; readonly worktreeStatusDigest: string | null; readonly worktreeState: "CLEAN" | "DIRTY"; readonly indexState: "EMPTY" | "CONTAMINATED" | "UNKNOWN"; readonly currentHead: string; readonly workspaceIdentity: { readonly pathDigest: string; readonly device: string; readonly inode: string } | null } }): Promise<void> {
+  async recordTerminalAfterTurn(proof: { readonly threadId: string; readonly turnId: string; readonly status: "completed" | "interrupted" | "failed" | "cancelled"; readonly canonicalHead: string; readonly changedPaths: readonly string[]; readonly testSummary?: string; readonly buildSummary?: string; readonly candidateContentDigest?: string; readonly workspaceObservation?: { readonly branchRef: string | null; readonly worktreeStatusDigest: string | null; readonly worktreeState: "CLEAN" | "DIRTY"; readonly indexState: "EMPTY" | "CONTAMINATED" | "UNKNOWN"; readonly currentHead: string; readonly workspaceIdentity: { readonly pathDigest: string; readonly device: string; readonly inode: string } | null }; readonly companionInventory?: import("@planloop/shared-contracts").GoalGitCustodyObservationV2CompanionInventory; readonly companionInventoryStatus?: "PASS" | "PARTIAL" | "FAIL_CLOSED" }): Promise<void> {
     const planVersionId = this.requirePlanVersionId();
     const testSummary = proof.testSummary ?? null;
     const buildSummary = proof.buildSummary ?? null;
@@ -491,6 +492,13 @@ export class ExecutionOwnerV2SocketClient {
         throw new OwnerCapabilitySocketClientError("BINDING_MISMATCH");
       }
     }
+    let companionInventory = proof.companionInventory === undefined
+      ? undefined
+      : parseExecutionOwnerV2CompanionInventoryEvidence(proof.companionInventory);
+    let companionInventoryStatus = proof.companionInventoryStatus;
+    if (companionInventory && !companionInventoryStatus) throw new OwnerCapabilitySocketClientError("BINDING_MISMATCH");
+    if (!companionInventory && companionInventoryStatus === "PASS") throw new OwnerCapabilitySocketClientError("BINDING_MISMATCH");
+    if (companionInventory && companionInventory.status !== companionInventoryStatus) throw new OwnerCapabilitySocketClientError("BINDING_MISMATCH");
     const terminalProofPayload = {
       threadId: proof.threadId,
       turnId: proof.turnId,
@@ -500,20 +508,39 @@ export class ExecutionOwnerV2SocketClient {
       ...(proof.candidateContentDigest !== undefined ? { candidateContentDigest: proof.candidateContentDigest } : {}),
       ...(proof.workspaceObservation !== undefined ? { workspaceObservation: proof.workspaceObservation } : {}),
     };
-    const terminalProof = {
-      threadId: proof.threadId,
-      turnId: proof.turnId,
-      status: proof.status,
-      expectedLeaseDigest: computeWriterLeaseDigest(this.admission.writerLease),
-      terminalProofDigest: computePayloadDigest(terminalProofPayload),
-      canonicalHead: proof.canonicalHead,
-      changedPathsDigest: computePayloadDigest({ changedPaths: [...proof.changedPaths].sort() }),
-      testSummary,
-      buildSummary,
-      ...(proof.candidateContentDigest !== undefined ? { candidateContentDigest: proof.candidateContentDigest } : {}),
-      ...(proof.workspaceObservation !== undefined ? { workspaceObservation: proof.workspaceObservation } : {}),
+    const terminalProofDigest = computePayloadDigest(terminalProofPayload);
+    const buildRequest = (): ExecutionOwnerV2Request => {
+      const terminalProof = {
+        threadId: proof.threadId,
+        turnId: proof.turnId,
+        status: proof.status,
+        expectedLeaseDigest: computeWriterLeaseDigest(this.admission.writerLease),
+        terminalProofDigest,
+        canonicalHead: proof.canonicalHead,
+        changedPathsDigest: computePayloadDigest({ changedPaths: [...proof.changedPaths].sort() }),
+        testSummary,
+        buildSummary,
+        ...(proof.candidateContentDigest !== undefined ? { candidateContentDigest: proof.candidateContentDigest } : {}),
+        ...(proof.workspaceObservation !== undefined ? { workspaceObservation: proof.workspaceObservation } : {}),
+        ...(companionInventoryStatus ? { companionInventoryStatus } : {}),
+        ...(companionInventory ? { companionInventory } : {}),
+      };
+      return this.request("execution.authority.terminal", planVersionId, { terminalProof });
     };
-    const request = this.request("execution.authority.terminal", planVersionId, { terminalProof });
+    let request = buildRequest();
+    if (Buffer.byteLength(`${JSON.stringify(request)}\n`, "utf8") > OWNER_CAPABILITY_SOCKET_MAX_FRAME_BYTES
+      && (companionInventory || companionInventoryStatus)) {
+      // Preserve the full legacy terminal proof, omit the whole V2 inventory,
+      // and make the V2 evidence boundary explicitly incomplete. Nothing is
+      // truncated and the V1 terminalProofDigest remains byte-for-byte based
+      // on its original payload fields.
+      companionInventory = undefined;
+      companionInventoryStatus = "PARTIAL";
+      request = buildRequest();
+    }
+    if (Buffer.byteLength(`${JSON.stringify(request)}\n`, "utf8") > OWNER_CAPABILITY_SOCKET_MAX_FRAME_BYTES) {
+      throw new OwnerCapabilitySocketClientError("INVALID_REQUEST");
+    }
     const response = await this.exchange(request);
     if (response.result !== "OK" || response.operation !== request.operation) throw new OwnerCapabilitySocketClientError("INVALID_RESPONSE");
   }

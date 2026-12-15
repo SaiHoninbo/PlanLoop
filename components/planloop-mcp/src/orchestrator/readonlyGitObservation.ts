@@ -161,6 +161,7 @@ export const REMOVED_GIT_ENVIRONMENT_NAMES = [
   "GIT_ASKPASS", "SSH_ASKPASS", "SSH_ASKPASS_REQUIRE", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_SSH_VARIANT",
   "GIT_PROXY_COMMAND", "GIT_ATTR_SOURCE", "GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS",
   "GIT_ICASE_PATHSPECS", "GIT_REF_PARANOIA",
+  "PLANLOOP_MCP_DESKTOP_ANCHOR_BRIDGE_TOKEN",
 ] as const;
 const REMOVED_ENV = new Set<string>(REMOVED_GIT_ENVIRONMENT_NAMES);
 const REMOVED_PREFIXES = ["GIT_CONFIG_", "GIT_TRACE", "DYLD_", "LD_"] as const;
@@ -271,18 +272,41 @@ export async function runBoundedProcess(input: { executable: string; argv: reado
     let child: ChildProcess;
     try { child = (input.spawnProcess ?? productionSpawn)(input.executable, input.argv, { env: input.env }); }
     catch { resolve({ primaryOutcome:"SPAWN_FAILED", semanticOutcome:"COMMAND_FAILED", stdout, stderr, exitCode:null, terminationSignal:null, stdoutLimitExceeded:false, stderrLimitExceeded:false, timeoutTriggered:false, semanticOutputUsable:false }); return; }
-    const stop = (): void => { if (!child.killed) child.kill("SIGTERM"); };
+    let killTimer: NodeJS.Timeout | null = null;
+    let stopTimer: NodeJS.Timeout | null = null;
+    let timer: NodeJS.Timeout;
+    const finish = (code: number | null, signal: NodeJS.Signals | null): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      if (stopTimer) clearTimeout(stopTimer);
+      const primaryOutcome = terminal ?? (signal ? "TERMINATED_BY_SIGNAL" : code === 0 ? "SUCCESS" : "NONZERO_EXIT");
+      const semanticOutputUsable = primaryOutcome === "SUCCESS" && !stdoutLimitExceeded && !stderrLimitExceeded && !timeoutTriggered;
+      const semanticOutcome: CommandSemanticOutcome = stdoutLimitExceeded || stderrLimitExceeded ? "OUTPUT_LIMIT_EXCEEDED" : timeoutTriggered ? "COMMAND_TIMED_OUT" : primaryOutcome === "SUCCESS" ? "RESOLVED" : "COMMAND_FAILED";
+      resolve({ primaryOutcome, semanticOutcome, stdout, stderr, exitCode: code, terminationSignal: signal, stdoutLimitExceeded, stderrLimitExceeded, timeoutTriggered, semanticOutputUsable });
+    };
+    const forceStop = (): void => {
+      if (settled) return;
+      try { child.kill("SIGKILL"); } catch { /* process already exited */ }
+      // Descendants may retain the pipe after the direct child exits. Do not
+      // wait indefinitely for its close event or use the partial output.
+      child.stdout?.destroy?.();
+      child.stderr?.destroy?.();
+      child.unref?.();
+      finish(null, null);
+    };
+    const stop = (): void => { try { if (!child.killed) child.kill("SIGTERM"); } catch { /* process already exited */ } };
     const scheduleStop = (): void => {
       if (terminationScheduled) return;
       terminationScheduled=true;
-      setTimeout(() => {
+      stopTimer = setTimeout(() => {
         stop();
-        killTimer ??= setTimeout(() => child.kill("SIGKILL"), input.budget.killGraceMs);
+        killTimer ??= setTimeout(forceStop, input.budget.killGraceMs);
         killTimer.unref();
       }, 10).unref();
     };
-    const timer = setTimeout(() => { timeoutTriggered = true; latch("TIMED_OUT"); stop(); killTimer = setTimeout(() => child.kill("SIGKILL"), input.budget.killGraceMs); killTimer.unref(); }, input.budget.timeoutMs);
-    let killTimer: NodeJS.Timeout | null = null;
+    timer = setTimeout(() => { timeoutTriggered = true; latch("TIMED_OUT"); stop(); killTimer ??= setTimeout(forceStop, input.budget.killGraceMs); killTimer.unref(); }, input.budget.timeoutMs);
     const append = (stream: "stdout" | "stderr", chunk: Buffer): void => {
       if (stream === "stdout") {
         const prior = stdout.length;
@@ -296,13 +320,7 @@ export async function runBoundedProcess(input: { executable: string; argv: reado
     child.stdout?.on("data", chunk => append("stdout", Buffer.from(chunk)));
     child.stderr?.on("data", chunk => append("stderr", Buffer.from(chunk)));
     child.once("error", () => latch("SPAWN_FAILED"));
-    child.once("close", (code, signal) => {
-      if (settled) return; settled = true; clearTimeout(timer); if (killTimer) clearTimeout(killTimer);
-      const primaryOutcome = terminal ?? (signal ? "TERMINATED_BY_SIGNAL" : code === 0 ? "SUCCESS" : "NONZERO_EXIT");
-      const semanticOutputUsable = primaryOutcome === "SUCCESS" && !stdoutLimitExceeded && !stderrLimitExceeded && !timeoutTriggered;
-      const semanticOutcome: CommandSemanticOutcome = stdoutLimitExceeded || stderrLimitExceeded ? "OUTPUT_LIMIT_EXCEEDED" : timeoutTriggered ? "COMMAND_TIMED_OUT" : primaryOutcome === "SUCCESS" ? "RESOLVED" : "COMMAND_FAILED";
-      resolve({ primaryOutcome, semanticOutcome, stdout, stderr, exitCode:code, terminationSignal:signal, stdoutLimitExceeded, stderrLimitExceeded, timeoutTriggered, semanticOutputUsable });
-    });
+    child.once("close", finish);
   });
 }
 
@@ -384,11 +402,9 @@ async function observeReadAnchorsAtCanonicalRoot(
   }
 
   try {
-    const [headBefore, status, headAfter] = await Promise.all([
-      run(canonicalRoot, ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"], SCALAR_BUDGET),
-      run(canonicalRoot, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], READ_ANCHOR_STATUS_BUDGET),
-      run(canonicalRoot, ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"], SCALAR_BUDGET),
-    ]);
+    const headBefore = await run(canonicalRoot, ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"], SCALAR_BUDGET);
+    const status = await run(canonicalRoot, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], READ_ANCHOR_STATUS_BUDGET);
+    const headAfter = await run(canonicalRoot, ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"], SCALAR_BUDGET);
     const headBeforeValue = validScalar(headBefore);
     const headAfterValue = validScalar(headAfter);
     const statusDigest = status.semanticOutputUsable ? genesisInheritedStatusDigest(status.stdout) : null;
@@ -462,6 +478,134 @@ export async function observeReadAnchors(
     return await pending;
   } finally {
     if (readAnchorFlights.get(canonicalRoot) === pending) readAnchorFlights.delete(canonicalRoot);
+  }
+}
+
+/**
+ * Observe only the registered worktree identified by Desktop's active lease.
+ * The caller supplies an identity, never a filesystem path. Git supplies the
+ * paths, and only the matching entry is resolved or inspected.
+ */
+async function desktopStatusProbeIsSafe(root: string): Promise<boolean> {
+  // Git status can invoke clean filters or inspect submodules. A Desktop
+  // anchor request grants neither external execution nor recursion.
+  const filters = await runGit(root, ["config", "--includes", "--null", "--name-only", "--get-regexp", "^filter\\."], SCALAR_BUDGET);
+  const noFilters = filters.primaryOutcome === "NONZERO_EXIT" && filters.exitCode === 1 && filters.stdout.length === 0
+    && filters.stderr.length === 0 && !filters.timeoutTriggered && !filters.stdoutLimitExceeded && !filters.stderrLimitExceeded;
+  if (!noFilters && !filters.semanticOutputUsable) return false;
+  const index = await runGit(root, ["ls-files", "--stage", "-z"], PATH_SET_BUDGET);
+  if (!index.semanticOutputUsable) return false;
+  const paths: string[] = [];
+  for (const record of splitNul(index.stdout)) {
+    const text = record.toString("utf8");
+    if (!Buffer.from(text, "utf8").equals(record)) return false;
+    const match = /^(?:100644|100755|120000) (?:[a-f0-9]{40}|[a-f0-9]{64}) 0\t(.+)$/su.exec(text);
+    if (!match) return false;
+    paths.push(match[1]!);
+  }
+  if (noFilters || paths.length === 0) return true;
+
+  // Global Git LFS configuration is common even in repositories that do not
+  // use it. Inspect attributes without executing filters. Bound argument size
+  // and reject incomplete responses or any path with a filter attribute.
+  const batches: string[][] = [];
+  let batch: string[] = [], bytes = 0;
+  for (const file of paths) {
+    const size = Buffer.byteLength(file, "utf8") + 1;
+    if (size > 16 * 1024) return false;
+    if (bytes + size > 16 * 1024 && batch.length > 0) {
+      batches.push(batch); batch = []; bytes = 0;
+    }
+    batch.push(file); bytes += size;
+  }
+  if (batch.length) batches.push(batch);
+  if (batches.length > 64) return false;
+  for (let offset = 0; offset < batches.length; offset += 4) {
+    const group = batches.slice(offset, offset + 4);
+    const results = await Promise.all(group.map(files => runGit(root, ["check-attr", "-z", "filter", "--", ...files], PATH_SET_BUDGET)));
+    for (let index = 0; index < results.length; index += 1) {
+      const result = results[index]!, files = group[index]!;
+      if (!result.semanticOutputUsable) return false;
+      const values = splitNul(result.stdout);
+      if (values.length !== files.length * 3) return false;
+      for (let n = 0; n < files.length; n += 1) {
+        if (values[n * 3]!.toString("utf8") !== files[n]
+          || values[n * 3 + 1]!.toString("utf8") !== "filter"
+          || !["unspecified", "unset"].includes(values[n * 3 + 2]!.toString("utf8"))) return false;
+      }
+    }
+  }
+  return true;
+}
+
+/** Desktop's bounded root observation excludes configured Git filters. */
+export async function observeDesktopRootReadAnchors(root: string): Promise<ReadObservationAnchors | null> {
+  try {
+    if (await fs.realpath(root) !== root || !await desktopStatusProbeIsSafe(root)) return null;
+    return await observeReadAnchors(root);
+  } catch {
+    return null;
+  }
+}
+
+export async function observeRegisteredWriterReadAnchors(input: {
+  readonly repositoryRoot: string;
+  readonly writerIdentity: { readonly pathDigest: string; readonly device: string; readonly inode: string };
+  readonly expectedHead: string;
+}): Promise<ReadObservationAnchors | null> {
+  const { repositoryRoot, writerIdentity, expectedHead } = input;
+  if (!/^[a-f0-9]{64}$/u.test(writerIdentity.pathDigest)
+    || !/^\d{1,32}$/u.test(writerIdentity.device) || !/^\d{1,32}$/u.test(writerIdentity.inode)
+    || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(expectedHead)) return null;
+  try {
+    const root = await fs.realpath(repositoryRoot);
+    if (root !== repositoryRoot) return null;
+    const findWriter = async (): Promise<string[] | null> => {
+      const listed = await runGit(root, ["worktree", "list", "--porcelain", "-z"], PATH_SET_BUDGET);
+      if (!listed.semanticOutputUsable || !Buffer.from(listed.stdout.toString("utf8"), "utf8").equals(listed.stdout)) return null;
+      const text = listed.stdout.toString("utf8");
+      if (!text.endsWith("\0\0")) return null;
+      const entries = text.slice(0, -2).split("\0\0").map(entry => entry.split("\0"));
+      const matches = entries.filter(fields => {
+        const entry = fields[0];
+        if (!entry?.startsWith("worktree ")) return false;
+        const candidate = entry.slice("worktree ".length);
+        return path.isAbsolute(candidate) && path.resolve(candidate) === candidate
+          && createHash("sha256").update(candidate, "utf8").digest("hex") === writerIdentity.pathDigest;
+      });
+      return matches.length === 1 ? matches[0]! : null;
+    };
+    const fields = await findWriter();
+    if (!fields) return null;
+    const candidate = path.resolve(fields[0]!.slice("worktree ".length));
+    if (candidate === root || fields.some(field => field === "bare" || field.startsWith("prunable") || field.startsWith("locked"))
+      || fields.filter(field => field.startsWith("HEAD ")).length !== 1
+      || fields.find(field => field.startsWith("HEAD ")) !== `HEAD ${expectedHead}`) return null;
+    const canonical = await fs.realpath(candidate);
+    if (canonical !== candidate) return null;
+    const stat = await fs.stat(canonical, { bigint: true });
+    if (!stat.isDirectory() || String(stat.dev) !== writerIdentity.device || String(stat.ino) !== writerIdentity.inode) return null;
+    const commonDir = async (rootPath: string): Promise<string | null> => {
+      const value = validScalar(await runGit(rootPath, ["rev-parse", "--path-format=absolute", "--git-common-dir"], SCALAR_BUDGET));
+      return value && path.isAbsolute(value) ? await fs.realpath(value) : null;
+    };
+    const repositoryCommon = await commonDir(root);
+    if (!repositoryCommon || await commonDir(canonical) !== repositoryCommon) return null;
+    if (!await desktopStatusProbeIsSafe(canonical)) return null;
+    const anchors = await observeReadAnchors(canonical);
+    const after = await fs.stat(canonical, { bigint: true });
+    const finalFields = await findWriter();
+    if (!finalFields || JSON.stringify(finalFields) !== JSON.stringify(fields)
+      || await fs.realpath(canonical) !== canonical || after.dev !== stat.dev || after.ino !== stat.ino
+      || await commonDir(canonical) !== repositoryCommon || await commonDir(root) !== repositoryCommon
+      || anchors.observationCoherence !== "COHERENT" || anchors.gitProbeStatus !== "COMPLETE"
+      || anchors.headAnchor !== expectedHead || anchors.worktreeIdentity.status !== "PROVEN"
+      || anchors.worktreeIdentity.pathDigest !== writerIdentity.pathDigest
+      || anchors.worktreeIdentity.device !== writerIdentity.device
+      || anchors.worktreeIdentity.inode !== writerIdentity.inode) return null;
+    return anchors;
+  } catch {
+    return null;
   }
 }
 

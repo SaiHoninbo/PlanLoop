@@ -3,10 +3,13 @@ import {
   canonicalEngineeringWorkStatusObservationV2Bytes,
   canonicalExecutionAdmissionObservationV1Bytes,
   canonicalGoalGitCustodyObservationV1Bytes,
+  canonicalGoalGitCustodyObservationV2Bytes,
   EXECUTION_ADMISSION_OBSERVATION_V1_PURPOSE,
   GOAL_GIT_CUSTODY_OBSERVATION_V1_PURPOSE,
+  GOAL_GIT_CUSTODY_OBSERVATION_V2_PURPOSE as GOAL_GIT_CUSTODY_OBSERVATION_V2_PURPOSE_CONTRACT,
   type EngineeringWorkStatusObservationV2ProofPayload,
   type GoalGitCustodyObservationV1Facts,
+  type GoalGitCustodyObservationV2Facts,
   type UnstartedExecutionAdmissionObservationV1,
 } from "@planloop/shared-contracts";
 import { CloudDomainError } from "./errors.js";
@@ -16,6 +19,7 @@ import type { RepositoryObservationNonceStore } from "./authoritySnapshotService
 export const ENGINEERING_WORK_STATUS_OBSERVATION_PURPOSE = "ENGINEERING_WORK_STATUS_OBSERVATION" as const;
 export const EXECUTION_ADMISSION_OBSERVATION_PURPOSE = EXECUTION_ADMISSION_OBSERVATION_V1_PURPOSE;
 export const GOAL_GIT_CUSTODY_OBSERVATION_PURPOSE = GOAL_GIT_CUSTODY_OBSERVATION_V1_PURPOSE;
+export const GOAL_GIT_CUSTODY_OBSERVATION_V2_PURPOSE = GOAL_GIT_CUSTODY_OBSERVATION_V2_PURPOSE_CONTRACT;
 
 const DEVICE_PROOF_CLOCK_WINDOW_MS = 5 * 60_000;
 const OBSERVATION_PROOF_NONCE_RETENTION_MS = 15 * 60_000;
@@ -125,6 +129,15 @@ export const GOAL_GIT_CUSTODY_OBSERVATION_V1_PROFILE: RepositoryObservationV2Pur
 > = {
   purpose: GOAL_GIT_CUSTODY_OBSERVATION_PURPOSE,
   canonicalBytes: facts => canonicalGoalGitCustodyObservationV1Bytes(facts),
+};
+
+/** V2 custody observations have a separate purpose/domain/canonical contract. */
+export const GOAL_GIT_CUSTODY_OBSERVATION_V2_PROFILE: RepositoryObservationV2PurposeProfile<
+  typeof GOAL_GIT_CUSTODY_OBSERVATION_V2_PURPOSE,
+  GoalGitCustodyObservationV2Facts
+> = {
+  purpose: GOAL_GIT_CUSTODY_OBSERVATION_V2_PURPOSE,
+  canonicalBytes: facts => canonicalGoalGitCustodyObservationV2Bytes(facts),
 };
 
 export interface RepositoryObservationSessionBinding {

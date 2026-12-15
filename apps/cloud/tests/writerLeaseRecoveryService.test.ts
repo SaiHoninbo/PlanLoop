@@ -700,6 +700,19 @@ describe("Writer lease orphan recovery authority", () => {
       now,
     });
     expect(released).toMatchObject({ resolutionStatus: "FENCED", writerAuthority: "RELEASED", reason: "LEASE_RELEASED", nextGoalAdmission: "ALLOWED_AFTER_FRESH_BASELINE" });
+    const retry = {
+      organizationId, workspaceId, repositoryBindingId, leaseId: lease.leaseId,
+      expectedEpoch: lease.epoch, expectedFencingToken: lease.fencingToken,
+      expectedLeaseDigest: computeWriterLeaseDigest(lease), ...terminalFacts,
+      integrationProofRequest: integration, now: now + 1_000,
+    };
+    await expect(releaseWriterLease(store, retry)).resolves.toEqual(released);
+    await expect(releaseWriterLease(store, {
+      ...retry, integrationProofRequest: { ...integration, integrationCustodyRevision: 2 },
+    })).rejects.toMatchObject({ code: "WRITER_LEASE_ALREADY_FENCED" });
+    await expect(releaseWriterLease(store, {
+      ...retry, candidateContentDigest: "0".repeat(64),
+    })).rejects.toMatchObject({ code: "WRITER_LEASE_ALREADY_FENCED" });
     await expect(store.listEvents({ organizationId, workspaceId, repositoryBindingId })).resolves.toContainEqual(expect.objectContaining({
       action: "WRITER_LEASE_RELEASED",
       terminal: expect.objectContaining({ executionStatus: "completed" }),

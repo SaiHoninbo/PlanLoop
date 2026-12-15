@@ -1,5 +1,12 @@
 import { createHash } from "node:crypto";
 import { canonicalJson } from "./goalBinding.js";
+import {
+  canonicalGoalGitCustodyObservationV2Bytes,
+  parseGoalGitCustodyObservationV2,
+  type GoalGitCustodyObservationV2Envelope,
+  type GoalGitCustodyObservationV2WriterWorktreeIdentity,
+  type GoalGitCustodyObservationV2WorktreeBinding,
+} from "./goalGitCustodyObservation.js";
 
 /**
  * Thin, evidence-only lifecycle contracts layered on top of GoalGitCustody and
@@ -328,6 +335,9 @@ export function evaluateGoalGitLifecycleReconciliation(input: GoalGitLifecycleRe
   const generatedUnresolved = classifications.filter(item => item.ownership === "GENERATED_DISPOSABLE" && !["CLEANED", "EXPLICITLY_RETAINED"].includes(item.disposition)).length;
   const supersededUnresolved = classifications.filter(item => item.ownership === "SUPERSEDED" && !["RETIRED", "EXPLICITLY_RETAINED"].includes(item.disposition)).length;
   const unknownNonOverlappingUnresolved = classifications.filter(item => item.ownership === "UNKNOWN_ORPHANED" && item.overlap === "NON_OVERLAPPING" && !["REBIND_TO_PROVEN_CUSTODY", "DURABLE_ORPHAN_RECOVERY"].includes(item.disposition)).length;
+  const nonAuthoritativeTerminalClassifications = classifications.filter(item =>
+    item.provenance !== "AUTHORITATIVE_EVIDENCE" && item.disposition !== "UNRESOLVED",
+  ).length;
   const reasons: string[] = [];
   if (!input.sourceCustodyClosed) reasons.push("SOURCE_CUSTODY_NOT_CLOSED");
   if (currentGoalUnresolvedDirty > 0) reasons.push("CURRENT_GOAL_UNRESOLVED_DIRTY");
@@ -337,6 +347,7 @@ export function evaluateGoalGitLifecycleReconciliation(input: GoalGitLifecycleRe
   if (generatedUnresolved > 0) reasons.push("GENERATED_NOT_DISPOSITIONED");
   if (supersededUnresolved > 0) reasons.push("SUPERSEDED_NOT_DISPOSITIONED");
   if (unknownNonOverlappingUnresolved > 0) reasons.push("UNKNOWN_NON_OVERLAPPING_NOT_DURABLE");
+  if (nonAuthoritativeTerminalClassifications > 0) reasons.push("PATH_DISPOSITION_NOT_AUTHORITATIVE");
   const base = {
     contractVersion: GOAL_GIT_LIFECYCLE_CONTRACT_VERSION,
     status: reasons.length === 0 ? "PASS" as const : "BLOCKED" as const,
@@ -354,7 +365,398 @@ export function evaluateGoalGitLifecycleReconciliation(input: GoalGitLifecycleRe
   return { ...base, contentDigest: contentDigest(base) };
 }
 
-/** Closeout requires both source custody and lifecycle reconciliation. */
-export function assertGoalGitLifecycleCloseout(input: GoalGitLifecycleReconciliation): void {
-  if (input.status !== "PASS" || !input.sourceCustodyClosed) throw new Error(`GOAL_GIT_LIFECYCLE_CLOSEOUT_BLOCKED:${input.reasons.join(",") || "RECONCILIATION_NOT_PROVEN"}`);
+
+export const GOAL_GIT_LIFECYCLE_V2_CONTRACT_VERSION = "GOAL_GIT_LIFECYCLE_V2" as const;
+export const GOAL_GIT_LIFECYCLE_V2_MAX_CLASSIFICATIONS = 16_384;
+/** Matches the existing five-minute custody/remote-readback freshness window. */
+export const GOAL_GIT_LIFECYCLE_V2_MAX_OBSERVATION_AGE_MS = 5 * 60 * 1_000;
+
+export interface GoalGitLifecycleReconciliationV2Input {
+  readonly deviceAttestation: GoalGitCustodyObservationV2Envelope;
+  readonly classifications: readonly GitPathOwnershipClassification[];
+}
+
+export interface GoalGitLifecycleObservationBindingV2 {
+  readonly digest: string;
+  readonly repositoryBindingId: string;
+  readonly goalId: string;
+  readonly goalVersionId: string;
+  readonly custodyRevision: number;
+  readonly writerLeaseId: string;
+  readonly writerWorktreeIdentity: GoalGitCustodyObservationV2WriterWorktreeIdentity;
+  readonly head: string | null;
+  readonly statusDigest: string | null;
+  readonly writerBinding: GoalGitCustodyObservationV2WorktreeBinding | null;
+}
+
+export interface GoalGitLifecycleReconciliationV2 {
+  readonly contractVersion: typeof GOAL_GIT_LIFECYCLE_V2_CONTRACT_VERSION;
+  readonly status: "PASS" | "BLOCKED";
+  readonly sourceCustodyClosed: boolean;
+  readonly observationCompleteness: "COMPLETE" | "PARTIAL";
+  readonly evaluatedAt: string;
+  readonly observationFreshUntil: string;
+  readonly observationBinding: GoalGitLifecycleObservationBindingV2;
+  readonly classificationPathSetDigest: string;
+  readonly currentGoalUnresolvedDirty: number;
+  /** Null means NOT_PROVEN until per-path byte-size evidence is supplied. */
+  readonly currentGoalUncommittedBytes: null;
+  readonly unknownOverlappingCustody: number;
+  readonly otherGoalUnresolved: number;
+  readonly unrelatedUnresolved: number;
+  readonly generatedUnresolved: number;
+  readonly supersededUnresolved: number;
+  readonly unknownNonOverlappingUnresolved: number;
+  readonly reasons: readonly string[];
+  readonly contentDigest: string;
+}
+
+function lifecycleObject(value: unknown, name: string, keys: readonly string[]): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) fail(name + "_MUST_BE_OBJECT");
+  const result = value as Record<string, unknown>;
+  if (Object.keys(result).length !== keys.length || Object.keys(result).some(key => !keys.includes(key))) fail(name + "_UNKNOWN_OR_MISSING_FIELD");
+  return result;
+}
+
+function lifecycleNonNegativeInteger(value: unknown, name: string): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) fail(name + "_MUST_BE_NON_NEGATIVE_INTEGER");
+  return value;
+}
+
+function lifecycleEnum<T extends string>(value: unknown, name: string, allowed: readonly T[]): T {
+  if (typeof value !== "string" || !allowed.includes(value as T)) fail(name + "_UNSUPPORTED");
+  return value as T;
+}
+
+function lifecycleWriterIdentity(value: unknown): GoalGitCustodyObservationV2WriterWorktreeIdentity {
+  const root = lifecycleObject(value, "observationBinding.writerWorktreeIdentity", ["pathDigest", "device", "inode"]);
+  const device = text(root.device, "observationBinding.writerWorktreeIdentity.device", 32);
+  const inode = text(root.inode, "observationBinding.writerWorktreeIdentity.inode", 32);
+  if (!/^\d{1,32}$/u.test(device) || !/^\d{1,32}$/u.test(inode)) fail("observationBinding.writerWorktreeIdentity_DEVICE_INODE_INVALID");
+  return {
+    pathDigest: digest(root.pathDigest, "observationBinding.writerWorktreeIdentity.pathDigest"),
+    device,
+    inode,
+  };
+}
+
+function lifecycleV2ObservationBindingDigest(envelope: GoalGitCustodyObservationV2Envelope): string {
+  return createHash("sha256").update(canonicalGoalGitCustodyObservationV2Bytes(envelope.facts)).digest("hex");
+}
+
+function lifecycleV2ObservationBinding(envelope: GoalGitCustodyObservationV2Envelope): GoalGitLifecycleObservationBindingV2 {
+  const facts = envelope.facts;
+  const writer = facts.companionInventory.worktrees.find(item => item.canonicalPathDigest === facts.writerWorktreeIdentity.pathDigest
+    && item.device === facts.writerWorktreeIdentity.device && item.inode === facts.writerWorktreeIdentity.inode);
+  return {
+    digest: lifecycleV2ObservationBindingDigest(envelope),
+    repositoryBindingId: facts.repositoryBindingId,
+    goalId: facts.goalId,
+    goalVersionId: facts.goalVersionId,
+    custodyRevision: facts.custodyRevision,
+    writerLeaseId: facts.writerLeaseId,
+    writerWorktreeIdentity: facts.writerWorktreeIdentity,
+    head: facts.readObservationAnchors.headAnchor,
+    statusDigest: facts.readObservationAnchors.statusDigest,
+    writerBinding: writer?.binding ?? null,
+  };
+}
+
+function lifecycleV2ObservationFreshness(envelope: GoalGitCustodyObservationV2Envelope, nowMs: number): {
+  readonly fresh: boolean;
+  readonly evaluatedAt: string;
+  readonly observationFreshUntil: string;
+} {
+  const timestamps = [
+    Date.parse(envelope.facts.issuedAt),
+    Date.parse(envelope.facts.readObservationAnchors.observedAt),
+    Date.parse(envelope.facts.companionInventory.observedAt),
+  ];
+  const valid = timestamps.every(Number.isFinite);
+  const minimum = valid ? Math.min(...timestamps) : Number.NaN;
+  const maximum = valid ? Math.max(...timestamps) : Number.NaN;
+  const fresh = valid
+    && timestamps.every(timestamp => timestamp <= nowMs && nowMs - timestamp <= GOAL_GIT_LIFECYCLE_V2_MAX_OBSERVATION_AGE_MS)
+    && maximum - minimum <= GOAL_GIT_LIFECYCLE_V2_MAX_OBSERVATION_AGE_MS;
+  return {
+    fresh,
+    evaluatedAt: new Date(nowMs).toISOString(),
+    observationFreshUntil: valid ? new Date(minimum + GOAL_GIT_LIFECYCLE_V2_MAX_OBSERVATION_AGE_MS).toISOString() : new Date(0).toISOString(),
+  };
+}
+
+function lifecycleV2ObservationComplete(envelope: GoalGitCustodyObservationV2Envelope): boolean {
+  const facts = envelope.facts;
+  const anchors = facts.readObservationAnchors;
+  const inventory = facts.companionInventory;
+  const writerMatches = inventory.worktrees.filter(item => item.canonicalPathDigest === facts.writerWorktreeIdentity.pathDigest
+    && item.device === facts.writerWorktreeIdentity.device && item.inode === facts.writerWorktreeIdentity.inode);
+  if (writerMatches.length !== 1) return false;
+  const writer = writerMatches[0];
+  const binding = writer?.binding;
+  return anchors.gitProbeStatus === "COMPLETE"
+    && anchors.observationCoherence === "COHERENT"
+    && anchors.worktreeIdentity.status === "PROVEN"
+    && anchors.headAnchor !== null
+    && anchors.statusDigest !== null
+    && inventory.status === "PASS"
+    && inventory.completeness === "COMPLETE"
+    && inventory.worktrees.every(item => item.statusCompleteness === "COMPLETE"
+      && item.rawStatusDigest !== null && item.changedPathDigest !== null)
+    && writer?.identityStatus === "PROVEN"
+    && writer.statusCompleteness === "COMPLETE"
+    && writer.rawStatusDigest !== null
+    && writer.changedPathDigest !== null
+    && writer.bindingStatus === "MATCHED"
+    && binding !== undefined
+    && writer.owner === "CURRENT_GOAL"
+    && writer.goalId === facts.goalId
+    && writer.goalState === "ACTIVE"
+    && writer.head === facts.observation.currentHead
+    && facts.observation.currentHead !== null
+    && writer.canonicalPathDigest === facts.writerWorktreeIdentity.pathDigest
+    && writer.device === facts.writerWorktreeIdentity.device
+    && writer.inode === facts.writerWorktreeIdentity.inode
+    && binding.repositoryBindingId === facts.repositoryBindingId
+    && binding.goalId === facts.goalId
+    && binding.goalVersionId === facts.goalVersionId
+    && binding.custodyRevision === facts.custodyRevision
+    && binding.writerLeaseId === facts.writerLeaseId;
+}
+
+function lifecycleV2PathSet(paths: readonly string[]): string[] {
+  return [...new Set(paths.map(path => text(path, "lifecycleV2Path", 4096)))].sort();
+}
+
+function lifecycleV2Classifications(input: readonly GitPathOwnershipClassification[]): GitPathOwnershipClassification[] {
+  if (!Array.isArray(input) || input.length > GOAL_GIT_LIFECYCLE_V2_MAX_CLASSIFICATIONS) fail("lifecycleV2_classifications_MUST_BE_BOUNDED_ARRAY");
+  return input.map((item, index) => {
+    if (!item || typeof item !== "object") fail("lifecycleV2_classifications[" + index + "]_MUST_BE_OBJECT");
+    const evidence = parseOwnershipEvidence(item);
+    if (item.provenance !== "AUTHORITATIVE_EVIDENCE" && item.provenance !== "LOCAL_OBSERVATION_ONLY") fail("lifecycleV2_classification_provenance_UNSUPPORTED");
+    return { ...evidence, provenance: item.provenance };
+  });
+}
+
+/** V2 requires one complete signed observation before a clean empty path set can pass. */
+export function evaluateGoalGitLifecycleReconciliationV2(input: GoalGitLifecycleReconciliationV2Input): GoalGitLifecycleReconciliationV2 {
+  const envelope = parseGoalGitCustodyObservationV2(input.deviceAttestation);
+  const facts = envelope.facts;
+  const inventory = facts.companionInventory;
+  const classifications = lifecycleV2Classifications(input.classifications);
+  const expectedPaths = lifecycleV2PathSet(inventory.worktrees.flatMap(item => item.changedPaths));
+  const actualPaths = classifications.map(item => item.path).sort();
+  const duplicateClassificationPaths = new Set(actualPaths).size !== actualPaths.length;
+  const pathSetMatches = !duplicateClassificationPaths
+    && expectedPaths.length === actualPaths.length
+    && expectedPaths.every((path, index) => path === actualPaths[index]);
+  const reasons: string[] = [];
+  const evaluatedAtMs = Date.now();
+  const freshness = lifecycleV2ObservationFreshness(envelope, evaluatedAtMs);
+  const observationCompleteness = lifecycleV2ObservationComplete(envelope) ? "COMPLETE" as const : "PARTIAL" as const;
+  if (observationCompleteness !== "COMPLETE") reasons.push("SOURCE_OBSERVATION_NOT_COMPLETE");
+  if (!freshness.fresh) reasons.push("SOURCE_OBSERVATION_NOT_FRESH");
+  if (!pathSetMatches) reasons.push("CLASSIFICATION_PATH_SET_MISMATCH");
+  const pathOccurrences = new Map<string, number>();
+  for (const item of inventory.worktrees) for (const path of item.changedPaths) {
+    pathOccurrences.set(path, (pathOccurrences.get(path) ?? 0) + 1);
+  }
+  if (classifications.some(item => pathOccurrences.get(item.path)! > 1 && item.overlap === "NON_OVERLAPPING")) {
+    reasons.push("OVERLAPPING_PATH_MISCLASSIFIED");
+  }
+  if (expectedPaths.length === 0 && inventory.worktrees.some(item => item.cleanliness !== "CLEAN"
+    || item.stagedPaths.length > 0 || item.unstagedPaths.length > 0 || item.untrackedPaths.length > 0)) {
+    reasons.push("EMPTY_CLASSIFICATIONS_WITH_DIRTY_INVENTORY");
+  }
+  const currentGoalUnresolvedDirty = classifications.filter(item => item.ownership === "CURRENT_GOAL" && item.disposition !== "COMMITTED").length;
+  const currentGoalUncommittedBytes = null;
+  const unknownOverlappingCustody = classifications.filter(item => item.ownership === "UNKNOWN_ORPHANED" && item.overlap !== "NON_OVERLAPPING").length;
+  const otherGoalUnresolved = classifications.filter(item => item.ownership === "OTHER_ACTIVE_GOAL" && !["REBIND_TO_PROVEN_CUSTODY", "ISOLATED"].includes(item.disposition)).length;
+  const unrelatedUnresolved = classifications.filter(item => item.ownership === "UNRELATED_PROVEN" && item.disposition !== "EXPLICITLY_DISPOSITIONED").length;
+  const generatedUnresolved = classifications.filter(item => item.ownership === "GENERATED_DISPOSABLE" && !["CLEANED", "EXPLICITLY_RETAINED"].includes(item.disposition)).length;
+  const supersededUnresolved = classifications.filter(item => item.ownership === "SUPERSEDED" && !["RETIRED", "EXPLICITLY_RETAINED"].includes(item.disposition)).length;
+  const unknownNonOverlappingUnresolved = classifications.filter(item => item.ownership === "UNKNOWN_ORPHANED" && item.overlap === "NON_OVERLAPPING" && !["REBIND_TO_PROVEN_CUSTODY", "DURABLE_ORPHAN_RECOVERY"].includes(item.disposition)).length;
+  const nonAuthoritativeTerminalClassifications = classifications.filter(item =>
+    item.provenance !== "AUTHORITATIVE_EVIDENCE" && item.disposition !== "UNRESOLVED",
+  ).length;
+  if (currentGoalUnresolvedDirty > 0) reasons.push("CURRENT_GOAL_UNRESOLVED_DIRTY");
+  if (unknownOverlappingCustody > 0) reasons.push("UNKNOWN_OVERLAPPING_CUSTODY");
+  if (otherGoalUnresolved > 0) reasons.push("OTHER_GOAL_NOT_REBOUND_OR_ISOLATED");
+  if (unrelatedUnresolved > 0) reasons.push("UNRELATED_NOT_EXPLICITLY_DISPOSITIONED");
+  if (generatedUnresolved > 0) reasons.push("GENERATED_NOT_DISPOSITIONED");
+  if (supersededUnresolved > 0) reasons.push("SUPERSEDED_NOT_DISPOSITIONED");
+  if (unknownNonOverlappingUnresolved > 0) reasons.push("UNKNOWN_NON_OVERLAPPING_NOT_DURABLE");
+  if (nonAuthoritativeTerminalClassifications > 0) reasons.push("PATH_DISPOSITION_NOT_AUTHORITATIVE");
+  const sourceCustodyClosed = observationCompleteness === "COMPLETE" && reasons.length === 0;
+  const base = {
+    contractVersion: GOAL_GIT_LIFECYCLE_V2_CONTRACT_VERSION,
+    status: sourceCustodyClosed ? "PASS" as const : "BLOCKED" as const,
+    sourceCustodyClosed,
+    observationCompleteness,
+    evaluatedAt: freshness.evaluatedAt,
+    observationFreshUntil: freshness.observationFreshUntil,
+    observationBinding: lifecycleV2ObservationBinding(envelope),
+    classificationPathSetDigest: contentDigest(actualPaths),
+    currentGoalUnresolvedDirty,
+    currentGoalUncommittedBytes,
+    unknownOverlappingCustody,
+    otherGoalUnresolved,
+    unrelatedUnresolved,
+    generatedUnresolved,
+    supersededUnresolved,
+    unknownNonOverlappingUnresolved,
+    reasons,
+  };
+  return { ...base, contentDigest: contentDigest(base) };
+}
+
+function parseLifecycleV2Binding(value: unknown): GoalGitLifecycleObservationBindingV2 {
+  const root = lifecycleObject(value, "lifecycleV2.observationBinding", [
+    "digest", "repositoryBindingId", "goalId", "goalVersionId", "custodyRevision", "writerLeaseId", "writerWorktreeIdentity",
+    "head", "statusDigest", "writerBinding",
+  ]);
+  const writerBinding = root.writerBinding === null ? null : (() => {
+    const b = lifecycleObject(root.writerBinding, "lifecycleV2.observationBinding.writerBinding", [
+      "repositoryBindingId", "goalId", "goalVersionId", "custodyRevision", "writerLeaseId", "writerEpoch", "writerFencingToken", "authorityDigest",
+    ]);
+    return {
+      repositoryBindingId: text(b.repositoryBindingId, "lifecycleV2.observationBinding.writerBinding.repositoryBindingId", 256),
+      goalId: text(b.goalId, "lifecycleV2.observationBinding.writerBinding.goalId", 256),
+      goalVersionId: text(b.goalVersionId, "lifecycleV2.observationBinding.writerBinding.goalVersionId", 256),
+      custodyRevision: nonNegativeInteger(b.custodyRevision, "lifecycleV2.observationBinding.writerBinding.custodyRevision"),
+      writerLeaseId: text(b.writerLeaseId, "lifecycleV2.observationBinding.writerBinding.writerLeaseId", 128),
+      writerEpoch: nonNegativeInteger(b.writerEpoch, "lifecycleV2.observationBinding.writerBinding.writerEpoch"),
+      writerFencingToken: nonNegativeInteger(b.writerFencingToken, "lifecycleV2.observationBinding.writerBinding.writerFencingToken"),
+      authorityDigest: digest(b.authorityDigest, "lifecycleV2.observationBinding.writerBinding.authorityDigest"),
+    };
+  })();
+  return {
+    digest: digest(root.digest, "lifecycleV2.observationBinding.digest"),
+    repositoryBindingId: text(root.repositoryBindingId, "lifecycleV2.observationBinding.repositoryBindingId", 256),
+    goalId: text(root.goalId, "lifecycleV2.observationBinding.goalId", 256),
+    goalVersionId: text(root.goalVersionId, "lifecycleV2.observationBinding.goalVersionId", 256),
+    custodyRevision: nonNegativeInteger(root.custodyRevision, "lifecycleV2.observationBinding.custodyRevision"),
+    writerLeaseId: text(root.writerLeaseId, "lifecycleV2.observationBinding.writerLeaseId", 128),
+    writerWorktreeIdentity: lifecycleWriterIdentity(root.writerWorktreeIdentity),
+    head: root.head === null ? null : commit(root.head, "lifecycleV2.observationBinding.head"),
+    statusDigest: root.statusDigest === null ? null : digest(root.statusDigest, "lifecycleV2.observationBinding.statusDigest"),
+    writerBinding,
+  };
+}
+
+export function parseGoalGitLifecycleReconciliationV2(value: unknown): GoalGitLifecycleReconciliationV2 {
+  if (!value || typeof value !== "object" || Array.isArray(value)) fail("lifecycleV2_MUST_BE_OBJECT");
+  const root = value as Record<string, unknown>;
+  const expectedKeys = [
+    "contractVersion", "status", "sourceCustodyClosed", "observationCompleteness", "evaluatedAt", "observationFreshUntil", "observationBinding", "classificationPathSetDigest",
+    "currentGoalUnresolvedDirty", "currentGoalUncommittedBytes", "unknownOverlappingCustody", "otherGoalUnresolved", "unrelatedUnresolved",
+    "generatedUnresolved", "supersededUnresolved", "unknownNonOverlappingUnresolved", "reasons", "contentDigest",
+  ] as const;
+  for (const key of Object.keys(root)) if (!expectedKeys.includes(key as typeof expectedKeys[number])) fail("lifecycleV2_UNKNOWN_FIELD_" + key);
+  if (root.contractVersion !== GOAL_GIT_LIFECYCLE_V2_CONTRACT_VERSION) fail("lifecycleV2_CONTRACT_VERSION_UNSUPPORTED");
+  if (root.status !== "PASS" && root.status !== "BLOCKED") fail("lifecycleV2_STATUS_UNSUPPORTED");
+  if (typeof root.sourceCustodyClosed !== "boolean") fail("lifecycleV2_sourceCustodyClosed_MUST_BE_BOOLEAN");
+  const status = root.status;
+  const sourceCustodyClosed = root.sourceCustodyClosed;
+  const observationCompleteness = lifecycleEnum(root.observationCompleteness, "lifecycleV2.observationCompleteness", ["COMPLETE", "PARTIAL"] as const);
+  const evaluatedAt = timestamp(root.evaluatedAt, "lifecycleV2.evaluatedAt");
+  const observationFreshUntil = timestamp(root.observationFreshUntil, "lifecycleV2.observationFreshUntil");
+  const observationBinding = parseLifecycleV2Binding(root.observationBinding);
+  if (status === "PASS" && Date.parse(observationFreshUntil) <= Date.parse(evaluatedAt)) fail("lifecycleV2_FRESHNESS_WINDOW_INVALID");
+  if (status === "PASS" && (!sourceCustodyClosed || observationCompleteness !== "COMPLETE")) fail("lifecycleV2_PASS_REQUIRES_COMPLETE_OBSERVATION");
+  if (status === "BLOCKED" && sourceCustodyClosed) fail("lifecycleV2_BLOCKED_CUSTODY_MUST_REMAIN_OPEN");
+  if (root.currentGoalUncommittedBytes !== null) fail("lifecycleV2_CURRENT_GOAL_BYTES_NOT_PROVEN");
+  const base = {
+    contractVersion: GOAL_GIT_LIFECYCLE_V2_CONTRACT_VERSION,
+    status,
+    sourceCustodyClosed,
+    observationCompleteness,
+    evaluatedAt,
+    observationFreshUntil,
+    observationBinding,
+    classificationPathSetDigest: digest(root.classificationPathSetDigest, "lifecycleV2.classificationPathSetDigest"),
+    currentGoalUnresolvedDirty: nonNegativeInteger(root.currentGoalUnresolvedDirty, "lifecycleV2.currentGoalUnresolvedDirty"),
+    currentGoalUncommittedBytes: null,
+    unknownOverlappingCustody: nonNegativeInteger(root.unknownOverlappingCustody, "lifecycleV2.unknownOverlappingCustody"),
+    otherGoalUnresolved: nonNegativeInteger(root.otherGoalUnresolved, "lifecycleV2.otherGoalUnresolved"),
+    unrelatedUnresolved: nonNegativeInteger(root.unrelatedUnresolved, "lifecycleV2.unrelatedUnresolved"),
+    generatedUnresolved: nonNegativeInteger(root.generatedUnresolved, "lifecycleV2.generatedUnresolved"),
+    supersededUnresolved: nonNegativeInteger(root.supersededUnresolved, "lifecycleV2.supersededUnresolved"),
+    unknownNonOverlappingUnresolved: nonNegativeInteger(root.unknownNonOverlappingUnresolved, "lifecycleV2.unknownNonOverlappingUnresolved"),
+    reasons: reasons(root.reasons),
+  } as const;
+  const suppliedDigest = digest(root.contentDigest, "lifecycleV2.contentDigest");
+  if (suppliedDigest !== contentDigest(base)) fail("lifecycleV2_CONTENT_DIGEST_MISMATCH");
+  if (status === "PASS" && base.reasons.length !== 0) fail("lifecycleV2_PASS_HAS_REASONS");
+  return { ...base, contentDigest: suppliedDigest };
+}
+
+export function goalGitLifecycleReconciliationV2MatchesObservation(
+  reconciliation: GoalGitLifecycleReconciliationV2,
+  observation: GoalGitCustodyObservationV2Envelope,
+): boolean {
+  try {
+    const parsedResult = parseGoalGitLifecycleReconciliationV2(reconciliation);
+    const parsedObservation = parseGoalGitCustodyObservationV2(observation);
+    const facts = parsedObservation.facts;
+    const evaluationTime = Date.parse(parsedResult.evaluatedAt);
+    const now = Date.now();
+    const expectedFreshness = lifecycleV2ObservationFreshness(parsedObservation, evaluationTime);
+    const expectedBinding = lifecycleV2ObservationBinding(parsedObservation);
+    const inventoryPaths = lifecycleV2PathSet(facts.companionInventory.worktrees.flatMap(item => item.changedPaths));
+    const emptyInventoryIsClean = facts.companionInventory.worktrees.every(item => item.cleanliness === "CLEAN"
+      && item.stagedPaths.length === 0 && item.unstagedPaths.length === 0 && item.untrackedPaths.length === 0
+      && item.changedPaths.length === 0);
+    const left = parsedResult.observationBinding;
+    return expectedFreshness.fresh
+      && expectedFreshness.observationFreshUntil === parsedResult.observationFreshUntil
+      && now >= evaluationTime && now <= Date.parse(parsedResult.observationFreshUntil)
+      && parsedResult.observationCompleteness === "COMPLETE"
+      && lifecycleV2ObservationComplete(parsedObservation)
+      && parsedResult.status === "PASS"
+      && parsedResult.sourceCustodyClosed
+      && parsedResult.classificationPathSetDigest === contentDigest(inventoryPaths)
+      && (inventoryPaths.length > 0 || emptyInventoryIsClean)
+      && parsedResult.currentGoalUnresolvedDirty === 0
+      && parsedResult.unknownOverlappingCustody === 0
+      && parsedResult.otherGoalUnresolved === 0
+      && parsedResult.unrelatedUnresolved === 0
+      && parsedResult.generatedUnresolved === 0
+      && parsedResult.supersededUnresolved === 0
+      && parsedResult.unknownNonOverlappingUnresolved === 0
+      && left.digest === expectedBinding.digest
+      && left.repositoryBindingId === expectedBinding.repositoryBindingId
+      && left.goalId === expectedBinding.goalId
+      && left.goalVersionId === expectedBinding.goalVersionId
+      && left.custodyRevision === expectedBinding.custodyRevision
+      && left.writerLeaseId === expectedBinding.writerLeaseId
+      && left.writerWorktreeIdentity.pathDigest === facts.writerWorktreeIdentity.pathDigest
+      && left.writerWorktreeIdentity.device === facts.writerWorktreeIdentity.device
+      && left.writerWorktreeIdentity.inode === facts.writerWorktreeIdentity.inode
+      && left.head === expectedBinding.head
+      && left.statusDigest === expectedBinding.statusDigest
+      && JSON.stringify(left.writerBinding) === JSON.stringify(expectedBinding.writerBinding);
+  } catch {
+    return false;
+  }
+}
+
+/** V1 results remain parseable but have no observation binding and cannot close custody. */
+export function assertGoalGitLifecycleCloseout(input: GoalGitLifecycleReconciliation): never {
+  void input;
+  throw new Error("GOAL_GIT_LIFECYCLE_CLOSEOUT_BLOCKED:V1_OBSERVATION_BINDING_NOT_PROVEN");
+}
+
+/** This assertion requires the same V2 envelope used to generate the lifecycle result. */
+export function assertGoalGitLifecycleCloseoutV2(
+  input: GoalGitLifecycleReconciliationV2,
+  observation: GoalGitCustodyObservationV2Envelope,
+): void {
+  const parsed = parseGoalGitLifecycleReconciliationV2(input);
+  if (!goalGitLifecycleReconciliationV2MatchesObservation(parsed, observation)) {
+    throw new Error("GOAL_GIT_LIFECYCLE_CLOSEOUT_BLOCKED:OBSERVATION_BINDING_MISMATCH");
+  }
+  if (parsed.status !== "PASS" || !parsed.sourceCustodyClosed) {
+    throw new Error("GOAL_GIT_LIFECYCLE_CLOSEOUT_BLOCKED:" + (parsed.reasons.join(",") || "RECONCILIATION_NOT_PROVEN"));
+  }
 }
