@@ -189,6 +189,9 @@ test("dirty worktree content drift is rejected even when HEAD and status classif
     const dirtySnapshot = await observeReadonlyGit({ rootPath: root, comparisonRef: "HEAD" });
     assert.equal(dirtySnapshot.completeness, "COMPLETE");
     assert.equal(dirtySnapshot.cleanliness, "DIRTY");
+    const missingComparison = await observeReadonlyGit({ rootPath: root, comparisonRef: "missing-ref" });
+    assert.equal(missingComparison.completeness, "PARTIAL");
+    assert.equal(missingComparison.cleanliness, "UNKNOWN");
     await fs.writeFile(file, "base\n", "utf8");
     const unknownSnapshot = await observeReadonlyGit({ rootPath: root, comparisonRef: "missing-ref" });
     assert.equal(unknownSnapshot.completeness, "PARTIAL");

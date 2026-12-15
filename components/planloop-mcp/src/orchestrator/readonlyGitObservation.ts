@@ -733,7 +733,7 @@ export async function observeReadonlyGit(input: { rootPath: string; comparisonRe
     .update("\0").update(headAfter.stdout).update("\0").update(comparisonAfter.stdout).update("\0").update(observedAt)
     .digest("hex");
   return { rootPath,comparisonRef:input.comparisonRef,branch,headBefore,comparisonBefore,status,unstagedDiff,stagedDiff,headAfter,comparisonAfter,
-    completeness:complete?"COMPLETE":"PARTIAL",cleanliness:observationComplete?(dirty?"DIRTY":anchorsComplete?"CLEAN":"UNKNOWN"):"UNKNOWN",
+    completeness:complete?"COMPLETE":"PARTIAL",cleanliness:observationCoherence==="COHERENT"?(dirty?"DIRTY":"CLEAN"):"UNKNOWN",
     headStability:stability(headBefore,headAfter),comparisonRefStability:stability(comparisonBefore,comparisonAfter),alignment:head&&comparison?head===comparison?"EQUAL":"DIFFERENT":"UNKNOWN",
     observationId, observedAt, observationSource:"LOCAL_READONLY_GIT", observationCoherence, statusDigest,
     localVsComparisonRef: localVsComparison(relationship), worktreeIdentity };

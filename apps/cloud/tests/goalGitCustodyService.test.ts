@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { Prisma } from "@prisma/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  canonicalJson,
   computeWriterLeaseDigest,
   evaluateGoalGitLifecycleReconciliation,
   evaluateGoalGitLifecycleReconciliationV2,
@@ -502,7 +503,15 @@ describe("Phase B durable custody reconciled with Phase A", () => {
     const prisma: any = makePrisma();
     addWriterAudit(prisma);
     const envelope = signedObservation("v1-cannot-closeout");
-    const lifecycleReconciliation = evaluateGoalGitLifecycleReconciliation({ sourceCustodyClosed: true, classifications: [] });
+    const { contentDigest: _digest, ...summary } = evaluateGoalGitLifecycleReconciliation({
+      sourceCustodyClosed: true, classifications: [],
+    });
+    // Historical V1 records can contain PASS; new evaluations fail closed.
+    const historical = { ...summary, status: "PASS" as const, sourceCustodyClosed: true, reasons: [] };
+    const lifecycleReconciliation = {
+      ...historical,
+      contentDigest: createHash("sha256").update(canonicalJson(historical), "utf8").digest("hex"),
+    };
 
     await expect(recordGoalGitCustodyRevision(prisma, {
       organizationId: ids.organizationId,
