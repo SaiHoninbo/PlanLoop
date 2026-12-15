@@ -88,6 +88,7 @@ export type GoalGitCustodyReasonCode = typeof GOAL_GIT_CUSTODY_REASON_CODES[numb
 
 const SHA256 = /^[a-f0-9]{64}$/i;
 const COMMIT = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 export interface GoalGitCustodyIdentity {
   repositoryBindingId: string;
@@ -196,6 +197,30 @@ export type GoalGitCustodyEvaluationInput =
       goalId: string;
       goalVersionId: string;
       explicitTerminalProof: true;
+    }
+  | {
+      mode: "NO_SOURCE_CHANGE";
+      schemaVersion: 2;
+      repositoryBindingId: string;
+      goalId: string;
+      goalVersionId: string;
+      explicitTerminalProof: true;
+      closureEventId: string;
+      closureDigest: string;
+      terminalAuditEventId: string;
+      terminalEventDigest: string;
+      terminalProofDigest: string;
+      observationDigest: string;
+      requestId: string;
+      requestDigest: string;
+      writerLeaseId: string;
+      writerEpoch: number;
+      writerFencingToken: number;
+      writerLeaseDigest: string;
+      jobId: string;
+      executionRunId: string;
+      repositoryId: string;
+      baselineHead: string;
     };
 
 export interface GoalGitCustodyDecision {
@@ -226,6 +251,12 @@ function exact(value: Record<string, unknown>, keys: readonly string[], name: st
 function text(value: unknown, name: string): string {
   if (typeof value !== "string" || value.trim().length === 0) fail(name + "_REQUIRED");
   return value.trim();
+}
+
+function uuid(value: unknown, name: string): string {
+  const normalized = text(value, name).toLowerCase();
+  if (!UUID.test(normalized)) fail(name + "_MUST_BE_UUID");
+  return normalized;
 }
 
 function nullableText(value: unknown, name: string): string | null {
@@ -401,6 +432,37 @@ export function parseGoalGitCustodyEvaluationInput(value: unknown): GoalGitCusto
   const root = record(value, "goalGitCustodyEvaluationInput");
   const mode = enumValue(root.mode, ["SOURCE_CHANGE", "NO_SOURCE_CHANGE"] as const, "mode");
   if (mode === "NO_SOURCE_CHANGE") {
+    if (root.schemaVersion === 2) {
+      exact(root, ["mode", "schemaVersion", "repositoryBindingId", "goalId", "goalVersionId", "explicitTerminalProof",
+        "closureEventId", "closureDigest", "terminalAuditEventId", "terminalEventDigest", "terminalProofDigest", "observationDigest",
+        "requestId", "requestDigest", "writerLeaseId", "writerEpoch", "writerFencingToken", "writerLeaseDigest", "jobId",
+        "executionRunId", "repositoryId", "baselineHead"], "goalGitCustodyEvaluationInput");
+      if (root.explicitTerminalProof !== true) fail("explicitTerminalProof_MUST_BE_TRUE");
+      return {
+        mode,
+        schemaVersion: 2,
+        repositoryBindingId: uuid(root.repositoryBindingId, "repositoryBindingId"),
+        goalId: uuid(root.goalId, "goalId"),
+        goalVersionId: uuid(root.goalVersionId, "goalVersionId"),
+        explicitTerminalProof: true,
+        closureEventId: uuid(root.closureEventId, "closureEventId"),
+        closureDigest: digest(root.closureDigest, "closureDigest"),
+        terminalAuditEventId: uuid(root.terminalAuditEventId, "terminalAuditEventId"),
+        terminalEventDigest: digest(root.terminalEventDigest, "terminalEventDigest"),
+        terminalProofDigest: digest(root.terminalProofDigest, "terminalProofDigest"),
+        observationDigest: digest(root.observationDigest, "observationDigest"),
+        requestId: text(root.requestId, "requestId"),
+        requestDigest: digest(root.requestDigest, "requestDigest"),
+        writerLeaseId: text(root.writerLeaseId, "writerLeaseId"),
+        writerEpoch: positive(root.writerEpoch, "writerEpoch"),
+        writerFencingToken: positive(root.writerFencingToken, "writerFencingToken"),
+        writerLeaseDigest: digest(root.writerLeaseDigest, "writerLeaseDigest"),
+        jobId: uuid(root.jobId, "jobId"),
+        executionRunId: uuid(root.executionRunId, "executionRunId"),
+        repositoryId: uuid(root.repositoryId, "repositoryId"),
+        baselineHead: commit(root.baselineHead, "baselineHead"),
+      };
+    }
     exact(root, ["mode", "repositoryBindingId", "goalId", "goalVersionId", "explicitTerminalProof"], "goalGitCustodyEvaluationInput");
     if (root.explicitTerminalProof !== true) fail("explicitTerminalProof_MUST_BE_TRUE");
     return {
@@ -584,6 +646,12 @@ function lifecycleV2CloseoutMatchesCustody(
 export function evaluateGoalGitCustody(input: GoalGitCustodyEvaluationInput): GoalGitCustodyDecision {
   const parsed = parseGoalGitCustodyEvaluationInput(input);
   if (parsed.mode === "NO_SOURCE_CHANGE") {
+    if ("schemaVersion" in parsed && parsed.schemaVersion === 2) {
+      return decision("SOURCE_CUSTODY_CLOSED", false, false, true, false, "ALLOWED", { NO_SOURCE_CHANGE_TERMINAL: true });
+    }
+    // Legacy pre-binding terminal records have no Writer Lease to close. Cloud
+    // successor admission separately checks the current lease ledger so this
+    // remains compatible without letting an active lease bypass V2 closure.
     return decision("WORKING", false, false, false, false, "ALLOWED", { NO_SOURCE_CHANGE_TERMINAL: true });
   }
 

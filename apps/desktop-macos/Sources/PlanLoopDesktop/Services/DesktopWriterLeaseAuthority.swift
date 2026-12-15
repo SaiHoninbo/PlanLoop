@@ -26,6 +26,11 @@ protocol DesktopWriterLeaseAuthorityCloudAPI: Sendable {
         buildSummary: String?,
     ) async throws -> DesktopWriterLeaseCustodyReadback
 
+    func closeNoChangeWriterLease(
+        accessToken: String,
+        facts: WriterLeaseNoChangeObservationFactsV1,
+    ) async throws -> DesktopWriterLeaseCustodyReadback
+
     func releaseWriterLease(
         accessToken: String,
         workspaceId: String,
@@ -46,6 +51,15 @@ protocol DesktopWriterLeaseAuthorityCloudAPI: Sendable {
         buildSummary: String?,
         integrationCustodyRevision: Int,
     ) async throws -> DesktopWriterLeaseCustodyReadback
+}
+
+extension DesktopWriterLeaseAuthorityCloudAPI {
+    func closeNoChangeWriterLease(
+        accessToken: String,
+        facts: WriterLeaseNoChangeObservationFactsV1,
+    ) async throws -> DesktopWriterLeaseCustodyReadback {
+        throw CloudDeviceClientError.invalidResponse
+    }
 }
 
 struct EngineeringExecutionJobClaim: Decodable, Equatable, Sendable {
@@ -430,6 +444,7 @@ protocol DesktopEngineeringExecutionJobCloudAPI: Sendable {
         testSummary: String?,
         buildSummary: String?,
         failureReason: String?,
+        workspaceObservation: DesktopExecutionOwnerProtocolV2.WorkspaceObservation?,
     ) async throws -> EngineeringExecutionJobResultReadback
 
     func fetchEngineeringExecutionPmAcceptance(
@@ -613,6 +628,7 @@ struct DesktopWriterLeaseCustodyReadback: Decodable, Equatable, Sendable {
         case leaseExpiredAndFenced = "LEASE_EXPIRED_AND_FENCED"
         case leaseSupersededAndFenced = "LEASE_SUPERSEDED_AND_FENCED"
         case leaseReleased = "LEASE_RELEASED"
+        case noChangeClosed = "NO_CHANGE_CLOSED"
         case leaseNotFound = "LEASE_NOT_FOUND"
         case leaseAlreadyFenced = "LEASE_ALREADY_FENCED"
     }
@@ -721,6 +737,37 @@ struct DesktopWriterLeaseCustodyReadback: Decodable, Equatable, Sendable {
         }
     }
 
+    struct NoChangeClosure: Decodable, Equatable, Sendable {
+        let eventId: String
+        let closureDigest: String
+        let requestId: String
+        let requestDigest: String
+        let terminalAuditEventId: String
+        let terminalEventDigest: String
+        let terminalProofDigest: String
+        let observationDigest: String
+        let occurredAt: String
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: StrictLeaseCodingKey.self)
+            try requireExactKeys(container, ["eventId", "closureDigest", "requestId", "requestDigest", "terminalAuditEventId", "terminalEventDigest", "terminalProofDigest", "observationDigest", "occurredAt"], decoder: decoder)
+            eventId = try container.decode(String.self, forKey: leaseKey("eventId"))
+            closureDigest = try container.decode(String.self, forKey: leaseKey("closureDigest"))
+            requestId = try container.decode(String.self, forKey: leaseKey("requestId"))
+            requestDigest = try container.decode(String.self, forKey: leaseKey("requestDigest"))
+            terminalAuditEventId = try container.decode(String.self, forKey: leaseKey("terminalAuditEventId"))
+            terminalEventDigest = try container.decode(String.self, forKey: leaseKey("terminalEventDigest"))
+            terminalProofDigest = try container.decode(String.self, forKey: leaseKey("terminalProofDigest"))
+            observationDigest = try container.decode(String.self, forKey: leaseKey("observationDigest"))
+            occurredAt = try container.decode(String.self, forKey: leaseKey("occurredAt"))
+            guard UUID(uuidString: eventId) != nil,
+                  UUID(uuidString: terminalAuditEventId) != nil,
+                  isDigest(closureDigest), isIdentifier(requestId), isDigest(requestDigest),
+                  isDigest(terminalEventDigest), isDigest(terminalProofDigest), isDigest(observationDigest),
+                  Lease.timestamp(occurredAt) != nil else { throw invalidLease(decoder) }
+        }
+    }
+
     let repositoryBindingId: String
     let resolutionStatus: ResolutionStatus
     let lease: Lease?
@@ -732,6 +779,7 @@ struct DesktopWriterLeaseCustodyReadback: Decodable, Equatable, Sendable {
     let predecessor: Predecessor
     let nextGoalAdmission: NextGoalAdmission
     let recovery: Recovery?
+    let noChangeClosure: NoChangeClosure?
 
     /// The Cloud contract names this scope explicitly. It must never be
     /// interpreted as proof that a run was admitted or authorized to execute.
@@ -739,11 +787,14 @@ struct DesktopWriterLeaseCustodyReadback: Decodable, Equatable, Sendable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: StrictLeaseCodingKey.self)
-        try requireExactKeys(container, [
+        let baseKeys = [
             "contractVersion", "messageType", "repositoryBindingId", "resolutionStatus", "lease",
             "writerAuthority", "authorityScope", "reason", "currentEpoch", "currentFencingToken",
             "renewalAfterRenewByObserved", "predecessor", "nextGoalAdmission", "recovery",
-        ], decoder: decoder)
+        ]
+        let actualKeys = Set(container.allKeys.map(\.stringValue))
+        let baseSet = Set(baseKeys)
+        guard actualKeys == baseSet || actualKeys == baseSet.union(["noChangeClosure"]) else { throw invalidLease(decoder) }
         guard try container.decode(Int.self, forKey: leaseKey("contractVersion")) == 1,
               try container.decode(String.self, forKey: leaseKey("messageType")) == "writer.lease.custody.readback" else {
             throw invalidLease(decoder)
@@ -771,30 +822,33 @@ struct DesktopWriterLeaseCustodyReadback: Decodable, Equatable, Sendable {
         predecessor = try container.decode(Predecessor.self, forKey: leaseKey("predecessor"))
         lease = try container.decodeIfPresent(Lease.self, forKey: leaseKey("lease"))
         recovery = try container.decodeIfPresent(Recovery.self, forKey: leaseKey("recovery"))
+        noChangeClosure = try container.decodeIfPresent(NoChangeClosure.self, forKey: leaseKey("noChangeClosure"))
 
         switch resolutionStatus {
         case .notFound:
             guard lease == nil, writerAuthority == .unproven, reason == .leaseNotFound,
-                  currentEpoch == nil, currentFencingToken == nil, recovery == nil, nextGoalAdmission == .hold else {
+                  currentEpoch == nil, currentFencingToken == nil, recovery == nil, noChangeClosure == nil, nextGoalAdmission == .hold else {
                 throw invalidLease(decoder)
             }
         case .active:
             guard let lease, lease.repositoryBindingId == repositoryBindingId,
                   writerAuthority == .active, reason == .leaseActive,
                   currentEpoch == lease.epoch, currentFencingToken == lease.fencingToken,
-                  recovery == nil, nextGoalAdmission == .hold else { throw invalidLease(decoder) }
+                  recovery == nil, noChangeClosure == nil, nextGoalAdmission == .hold else { throw invalidLease(decoder) }
         case .expired:
             guard let lease, lease.repositoryBindingId == repositoryBindingId,
                   writerAuthority == .unproven, reason == .leaseExpiredRequiresFencing,
-                  currentEpoch != nil, currentFencingToken != nil, recovery == nil, nextGoalAdmission == .hold else {
+                  currentEpoch != nil, currentFencingToken != nil, recovery == nil, noChangeClosure == nil, nextGoalAdmission == .hold else {
                 throw invalidLease(decoder)
             }
         case .fenced:
             guard let lease, lease.repositoryBindingId == repositoryBindingId,
                   writerAuthority == .released, currentEpoch != nil, currentFencingToken != nil,
                   nextGoalAdmission == .allowedAfterFreshBaseline,
-                  [.leaseExpiredAndFenced, .leaseSupersededAndFenced, .leaseReleased, .leaseAlreadyFenced].contains(reason),
-                  (reason == .leaseReleased ? recovery == nil : recovery != nil),
+                  [.leaseExpiredAndFenced, .leaseSupersededAndFenced, .leaseReleased, .noChangeClosed, .leaseAlreadyFenced].contains(reason),
+                  (reason == .leaseReleased ? recovery == nil && noChangeClosure == nil
+                    : reason == .noChangeClosed ? recovery == nil && noChangeClosure != nil
+                    : recovery != nil && noChangeClosure == nil),
                   !renewalAfterRenewByObserved,
                   currentEpoch! > lease.epoch, currentFencingToken! > lease.fencingToken else {
                 throw invalidLease(decoder)

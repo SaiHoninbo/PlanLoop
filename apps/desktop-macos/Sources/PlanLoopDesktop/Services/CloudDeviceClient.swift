@@ -184,6 +184,52 @@ struct GoalGitCustodyObservationV1Request: Codable, Equatable, Sendable {
     }
 }
 
+struct WriterLeaseNoChangeObservationRequestV1: Codable, Equatable, Sendable {
+    let requestVersion: Int
+    let purpose: String
+    let facts: WriterLeaseNoChangeObservationFactsV1
+    let signature: String
+}
+
+private indirect enum NoChangeHTTPJSONValue: Decodable {
+    case object([String: NoChangeHTTPJSONValue])
+    case array([NoChangeHTTPJSONValue])
+    case string(String)
+    case number(Double)
+    case bool(Bool)
+    case null
+
+    init(from decoder: Decoder) throws {
+        if let container = try? decoder.container(keyedBy: DynamicCodingKey.self) {
+            var object: [String: NoChangeHTTPJSONValue] = [:]
+            for key in container.allKeys { object[key.stringValue] = try container.decode(NoChangeHTTPJSONValue.self, forKey: key) }
+            self = .object(object)
+        } else if var container = try? decoder.unkeyedContainer() {
+            var values: [NoChangeHTTPJSONValue] = []
+            while !container.isAtEnd { values.append(try container.decode(NoChangeHTTPJSONValue.self)) }
+            self = .array(values)
+        } else {
+            let container = try decoder.singleValueContainer()
+            if container.decodeNil() { self = .null }
+            else if let value = try? container.decode(Bool.self) { self = .bool(value) }
+            else if let value = try? container.decode(Double.self) { self = .number(value) }
+            else { self = .string(try container.decode(String.self)) }
+        }
+    }
+
+    private struct DynamicCodingKey: CodingKey {
+        let stringValue: String
+        let intValue: Int?
+        init?(stringValue: String) { self.stringValue = stringValue; self.intValue = nil }
+        init?(intValue: Int) { self.stringValue = String(intValue); self.intValue = intValue }
+    }
+}
+
+private struct WriterLeaseNoChangeClosureHTTPResponseV1: Decodable {
+    let closure: DesktopWriterLeaseCustodyReadback
+    let custody: NoChangeHTTPJSONValue
+}
+
 /// Keeps the exact device-signed bytes available for a safe retry after an
 /// ambiguous response. No human bearer or credential is included.
 struct PreparedGoalGitCustodyObservationRequest: Codable, Equatable, Sendable {
@@ -1924,6 +1970,7 @@ private enum CloudRequestOperation {
     case writerLeaseAuthority
     case dispatchedRunReconciliation
     case writerLeaseTerminal
+    case writerLeaseNoChangeClosure
     case writerLeaseRelease
     case engineeringExecutionJobClaim
     case engineeringExecutionJobResult
@@ -1975,6 +2022,7 @@ private enum CloudRequestOperation {
         case .writerLeaseAuthority: return "writerLeaseAuthority"
         case .dispatchedRunReconciliation: return "dispatchedRunReconciliation"
         case .writerLeaseTerminal: return "writerLeaseTerminal"
+        case .writerLeaseNoChangeClosure: return "writerLeaseNoChangeClosure"
         case .writerLeaseRelease: return "writerLeaseRelease"
         case .engineeringExecutionJobClaim: return "engineeringExecutionJobClaim"
         case .engineeringExecutionJobResult: return "engineeringExecutionJobResult"
@@ -2027,6 +2075,7 @@ private enum CloudRequestOperation {
         case .writerLeaseAuthority: return "/v1/writer-leases/authority"
         case .dispatchedRunReconciliation: return "/v1/engineering-execution-jobs/:jobId/recovery-readback"
         case .writerLeaseTerminal: return "/v1/writer-leases/terminal"
+        case .writerLeaseNoChangeClosure: return "/v1/goals/:goalId/writer-lease/no-change-closures"
         case .writerLeaseRelease: return "/v1/writer-leases/release"
         case .engineeringExecutionJobClaim: return "/v1/engineering-execution-jobs/claim"
         case .engineeringExecutionJobResult: return "/v1/engineering-execution-jobs/:jobId/result"
@@ -2111,12 +2160,14 @@ private struct EngineeringExecutionJobTerminalResultBody: Encodable {
     let writerLeaseId: String
     let status: String
     let finalHead: String
+    let changedPaths: [String]?
     let changedPathsDigest: String
     let terminalProofDigest: String
     let candidateContentDigest: String?
     let testSummary: String?
     let buildSummary: String?
     let failureReason: String?
+    let workspaceObservation: DesktopExecutionOwnerProtocolV2.WorkspaceObservation?
 }
 
 private struct AcceptedCandidateEscrowAuthorityComposeBody: Encodable {
@@ -2733,6 +2784,173 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
         return try await execute(request, operation: .writerLeaseTerminal, redactingCredential: accessToken)
     }
 
+    func closeNoChangeWriterLease(
+        accessToken: String,
+        facts: WriterLeaseNoChangeObservationFactsV1,
+    ) async throws -> DesktopWriterLeaseCustodyReadback {
+        let status = facts.sourceStatus
+        let changedPathsDigest = try WriterLeaseNoChangeObservationV1Producer.pathDigest(field: "changedPaths", paths: status.changedPaths)
+        let generatedMetadataPathsDigest = try WriterLeaseNoChangeObservationV1Producer.pathDigest(field: "generatedMetadataPaths", paths: status.generatedMetadataPaths)
+        let untrackedPathsDigest = try WriterLeaseNoChangeObservationV1Producer.pathDigest(field: "untrackedPaths", paths: status.untrackedPaths)
+        let ignoredPathsDigest = try WriterLeaseNoChangeObservationV1Producer.pathDigest(field: "ignoredPaths", paths: status.ignoredPaths)
+        guard isBoundedOpaqueValue(accessToken, maximumUTF8Length: 4_096),
+              [facts.organizationId, facts.workspaceId, facts.sessionId, facts.deviceId, facts.repositoryId, facts.goalId,
+               facts.goalVersionId, facts.engineeringExecutionJobId, facts.executionRunId].allSatisfy({ UUID(uuidString: $0) != nil }),
+              facts.intentId.range(of: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$", options: .regularExpression) != nil,
+              facts.repositoryBindingId.range(of: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$", options: .regularExpression) != nil,
+              facts.writerLeaseId.range(of: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$", options: .regularExpression) != nil,
+              facts.requestId.range(of: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$", options: .regularExpression) != nil,
+              facts.nonce.range(of: "^[A-Za-z0-9_-]{8,256}$", options: .regularExpression) != nil,
+              facts.branch.range(of: "^[A-Za-z0-9._/-]{1,255}$", options: .regularExpression) != nil,
+              facts.head.range(of: "^(?:[a-f0-9]{40}|[a-f0-9]{64})$", options: .regularExpression) != nil,
+              facts.expectedHead.caseInsensitiveCompare(facts.head) == .orderedSame,
+              facts.statusDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              facts.terminalStatus == "completed",
+              facts.writerEpoch > 0, facts.writerFencingToken > 0,
+              facts.worktreeIdentity.pathDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              facts.worktreeIdentity.device.range(of: "^[0-9]{1,32}$", options: .regularExpression) != nil,
+              facts.worktreeIdentity.inode.range(of: "^[0-9]{1,32}$", options: .regularExpression) != nil,
+              facts.worktreeIdentity.locationRevision > 0,
+              facts.writerLeaseDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              facts.terminalProofDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              facts.terminalChangedPathsDigest == changedPathsDigest,
+              status.gitStatusOutputDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              status.submoduleStatusDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              status.indexState == "EMPTY", status.worktreeState == "CLEAN", status.changedPaths.isEmpty,
+              status.changedPathsDigest == changedPathsDigest,
+              status.generatedMetadataPaths.count <= 4_096,
+              status.generatedMetadataPathsDigest == generatedMetadataPathsDigest,
+              status.untrackedState == "NONE", status.untrackedPaths.isEmpty,
+              status.untrackedPathsDigest == untrackedPathsDigest,
+              status.ignoredPaths.count <= 4_096,
+              status.ignoredPathsDigest == ignoredPathsDigest,
+              status.submoduleState == "CLEAN",
+              (try? WriterLeaseNoChangeObservationV1Producer.statusDigest(status)) == facts.statusDigest else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        let bytes = ProviderContractV11.writerLeaseNoChangeObservationV1Bytes(facts: facts)
+        let signature: String
+        if let asyncIdentity = identity as? any AsyncDeviceProofSigner {
+            signature = try await asyncIdentity.signAsync(bytes)
+        } else {
+            signature = try identity.sign(bytes)
+        }
+        guard signature.range(of: "^[A-Za-z0-9_-]{86}$", options: .regularExpression) != nil else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        let envelope = WriterLeaseNoChangeObservationRequestV1(
+            requestVersion: 1,
+            purpose: "WRITER_LEASE_NO_CHANGE_OBSERVATION",
+            facts: facts,
+            signature: signature,
+        )
+        let body = try JSONEncoder().encode(envelope)
+        guard body.count <= 512_000,
+              let goalId = UUID(uuidString: facts.goalId)?.uuidString.lowercased() else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        var request = bearerRequest(
+            path: "v1/goals/\(goalId)/writer-lease/no-change-closures",
+            accessToken: accessToken,
+        )
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        request.httpBody = body
+        let response: WriterLeaseNoChangeClosureHTTPResponseV1
+        do {
+            response = try await execute(
+                request,
+                operation: .writerLeaseNoChangeClosure,
+                requestID: facts.requestId,
+                redactingCredential: accessToken,
+            )
+        } catch {
+            let retryableCloudFailure = (error as? CloudDeviceClientError).map { ($0.statusCode ?? 0) >= 500 } ?? false
+            guard retryableCloudFailure || error is URLError else { throw error }
+            // The exact same signed body is replayed. Cloud atomically commits
+            // nonce, closure, fencing, and Goal custody, so a rolled-back
+            // failure or a lost success response converges on one receipt.
+            response = try await execute(
+                request,
+                operation: .writerLeaseNoChangeClosure,
+                requestID: facts.requestId,
+                redactingCredential: accessToken,
+            )
+        }
+        guard let closureProjection = response.closure.noChangeClosure,
+              case let .object(custodyFields) = response.custody,
+              case let .string(custodyMode)? = custodyFields["mode"], custodyMode == "NO_SOURCE_CHANGE",
+              case let .string(custodyGoalId)? = custodyFields["goalId"], custodyGoalId.caseInsensitiveCompare(facts.goalId) == .orderedSame,
+              case let .string(custodyBindingId)? = custodyFields["repositoryBindingId"], custodyBindingId.caseInsensitiveCompare(facts.repositoryBindingId) == .orderedSame,
+              case let .string(custodyEventId)? = custodyFields["writerLeaseAuditEventId"],
+              case let .object(evaluation)? = custodyFields["evaluation"],
+              case let .string(evaluationEventId)? = evaluation["closureEventId"],
+              case let .string(evaluationClosureDigest)? = evaluation["closureDigest"],
+              case let .string(evaluationTerminalEventId)? = evaluation["terminalAuditEventId"],
+              case let .string(evaluationTerminalEventDigest)? = evaluation["terminalEventDigest"],
+              case let .string(evaluationTerminalProofDigest)? = evaluation["terminalProofDigest"],
+              case let .string(evaluationObservationDigest)? = evaluation["observationDigest"],
+              case let .string(evaluationRequestId)? = evaluation["requestId"],
+              case let .string(evaluationRequestDigest)? = evaluation["requestDigest"],
+              case let .string(evaluationWriterLeaseId)? = evaluation["writerLeaseId"],
+              case let .string(evaluationWriterLeaseDigest)? = evaluation["writerLeaseDigest"],
+              case let .string(evaluationJobId)? = evaluation["jobId"],
+              case let .string(evaluationRunId)? = evaluation["executionRunId"],
+              case let .string(evaluationRepositoryId)? = evaluation["repositoryId"],
+              case let .string(evaluationGoalVersionId)? = evaluation["goalVersionId"],
+              case let .string(evaluationBaselineHead)? = evaluation["baselineHead"],
+              case let .number(evaluationSchemaVersion)? = evaluation["schemaVersion"],
+              case let .number(evaluationEpoch)? = evaluation["writerEpoch"],
+              case let .number(evaluationFencingToken)? = evaluation["writerFencingToken"] else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        func custodyNumber(_ name: String) -> Int? {
+            guard case let .number(number)? = custodyFields[name], number.rounded() == number else { return nil }
+            return Int(number)
+        }
+        guard case let .object(custodyFields) = response.custody,
+              response.closure.repositoryBindingId == facts.repositoryBindingId,
+              response.closure.resolutionStatus == .fenced,
+              response.closure.writerAuthority == .released,
+              response.closure.reason == .noChangeClosed,
+              response.closure.nextGoalAdmission == .allowedAfterFreshBaseline,
+              let lease = response.closure.lease,
+              lease.leaseId == facts.writerLeaseId,
+              lease.executionRunId == facts.executionRunId,
+              lease.epoch == facts.writerEpoch,
+              lease.fencingToken == facts.writerFencingToken,
+              response.closure.currentEpoch ?? 0 > facts.writerEpoch,
+              response.closure.currentFencingToken ?? 0 > facts.writerFencingToken,
+              closureProjection.requestId == facts.requestId,
+              closureProjection.terminalProofDigest == facts.terminalProofDigest,
+              custodyEventId == closureProjection.eventId,
+              evaluationEventId == closureProjection.eventId,
+              evaluationClosureDigest == closureProjection.closureDigest,
+              evaluationTerminalEventId == closureProjection.terminalAuditEventId,
+              evaluationTerminalEventDigest == closureProjection.terminalEventDigest,
+              evaluationTerminalProofDigest == closureProjection.terminalProofDigest,
+              evaluationObservationDigest == closureProjection.observationDigest,
+              evaluationRequestId == closureProjection.requestId,
+              evaluationRequestDigest == closureProjection.requestDigest,
+              evaluationWriterLeaseId == facts.writerLeaseId,
+              Int(evaluationEpoch) == facts.writerEpoch,
+              Int(evaluationFencingToken) == facts.writerFencingToken,
+              evaluationWriterLeaseDigest == facts.writerLeaseDigest,
+              evaluationJobId == facts.engineeringExecutionJobId,
+              evaluationRunId == facts.executionRunId,
+              evaluationRepositoryId == facts.repositoryId,
+              evaluationGoalVersionId == facts.goalVersionId,
+              evaluationBaselineHead.caseInsensitiveCompare(facts.expectedHead) == .orderedSame,
+              Int(evaluationSchemaVersion) == 2,
+              let custodyRevision = custodyNumber("revision"), custodyRevision > 0,
+              custodyNumber("currentRevision") == custodyRevision,
+              case let .string(identityDigest)? = custodyFields["identityDigest"], identityDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        return response.closure
+    }
+
     func releaseWriterLease(
         accessToken: String,
         workspaceId: String,
@@ -2883,6 +3101,7 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
         testSummary: String?,
         buildSummary: String?,
         failureReason: String?,
+        workspaceObservation: DesktopExecutionOwnerProtocolV2.WorkspaceObservation?,
     ) async throws -> EngineeringExecutionJobResultReadback {
         guard UUID(uuidString: jobId) != nil,
               UUID(uuidString: workspaceId) != nil,
@@ -2907,12 +3126,18 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
             writerLeaseId: writerLeaseId,
             status: status,
             finalHead: finalHead,
+            changedPaths: status == "COMPLETED"
+                && candidateContentDigest == nil
+                && changedPathsDigest.caseInsensitiveCompare(ProviderContractV11.payloadDigest(canonicalJSON: "{\"changedPaths\":[]}")) == .orderedSame
+                ? []
+                : nil,
             changedPathsDigest: changedPathsDigest,
             terminalProofDigest: terminalProofDigest,
             candidateContentDigest: candidateContentDigest,
             testSummary: testSummary,
             buildSummary: buildSummary,
             failureReason: failureReason,
+            workspaceObservation: workspaceObservation,
         )
         var request = URLRequest(url: baseURL.appendingPathComponent("v1/engineering-execution-jobs/\(jobId)/result"))
         request.httpMethod = "POST"

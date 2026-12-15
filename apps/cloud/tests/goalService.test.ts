@@ -64,6 +64,11 @@ function fakePrisma(actorUserId = ids.actorUserId) {
     auditEvent: {
       create: async ({ data }: any) => { state.audits.push(data); return data; },
       findUnique: async ({ where }: any) => state.audits.find((event: any) => event.id === where.id) ?? null,
+      findMany: async ({ where }: any) => state.audits.filter((event: any) =>
+        (!where.organizationId || event.organizationId === where.organizationId)
+        && (!where.resourceType || event.resourceType === where.resourceType)
+        && (!where.resourceId || event.resourceId === where.resourceId)
+        && (!where.action?.in || where.action.in.includes(event.action))),
     },
   };
   tx._state = state;

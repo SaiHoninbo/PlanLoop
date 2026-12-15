@@ -15,6 +15,7 @@ import {
   assertAuthoritativeCloseoutCustody,
   assertAuthoritativePredecessorCustody,
   finalizeGoalGitCustodyAfterWriterRelease,
+  assertNoChangeClosureIsCurrent,
   readGoalGitCustody,
   recordGoalGitCustodyRevision,
 } from "../src/goalGitCustodyService.js";
@@ -677,6 +678,59 @@ describe("Phase B durable custody reconciled with Phase A", () => {
     expect(result.decision.state).toBe("WORKING");
     expect(result.decision.successorAdmission).toBe("ALLOWED");
     expect([...prisma._state.custodies.values()][0].acceptedIdentity).toBe(Prisma.DbNull);
+  });
+
+  it("blocks a previously exact no-change closure after a later WriterLease event", () => {
+    const evaluation = {
+      mode: "NO_SOURCE_CHANGE",
+      schemaVersion: 2,
+      repositoryBindingId: ids.repositoryBindingId,
+      goalId: ids.goalId,
+      goalVersionId: ids.goalVersionId,
+      explicitTerminalProof: true,
+      closureEventId: ids.writerAuditId,
+      closureDigest: HASH,
+      terminalAuditEventId: "99999999-9999-4999-8999-999999999999",
+      terminalEventDigest: HASH_B,
+      terminalProofDigest: HASH,
+      observationDigest: HASH_B,
+      requestId: "no-change-request-1",
+      requestDigest: HASH,
+      writerLeaseId: LEASE.leaseId,
+      writerEpoch: LEASE.epoch,
+      writerFencingToken: LEASE.fencingToken,
+      writerLeaseDigest: computeWriterLeaseDigest(LEASE as any),
+      jobId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      executionRunId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      repositoryId: ids.repositoryId,
+      baselineHead: BASELINE,
+    } as any;
+    const currentReadback = {
+      resolutionStatus: "FENCED",
+      reason: "NO_CHANGE_CLOSED",
+      nextGoalAdmission: "ALLOWED_AFTER_FRESH_BASELINE",
+      lease: LEASE,
+      currentEpoch: LEASE.epoch + 1,
+      currentFencingToken: LEASE.fencingToken + 1,
+      noChangeClosure: {
+        eventId: evaluation.closureEventId,
+        closureDigest: evaluation.closureDigest,
+        terminalProofDigest: evaluation.terminalProofDigest,
+        observationDigest: evaluation.observationDigest,
+      },
+    } as any;
+    expect(() => assertNoChangeClosureIsCurrent(currentReadback, evaluation)).not.toThrow();
+    expect(() => assertNoChangeClosureIsCurrent({
+      ...currentReadback,
+      resolutionStatus: "ACTIVE",
+      reason: "LEASE_ACTIVE",
+      nextGoalAdmission: "HOLD",
+      noChangeClosure: undefined,
+    }, evaluation)).toThrow(/later WriterLease event/u);
+    expect(() => assertNoChangeClosureIsCurrent({
+      ...currentReadback,
+      noChangeClosure: { ...currentReadback.noChangeClosure, eventId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" },
+    }, evaluation)).toThrow(/later WriterLease event/u);
   });
 
   it("is idempotent and rejects altered evaluation for the same key", async () => {

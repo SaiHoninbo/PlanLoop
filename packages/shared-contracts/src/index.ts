@@ -8,6 +8,7 @@ export * from "./authoritySnapshot.js";
 export * from "./executionCompanionBridge.js";
 export * from "./executionCompanionBridgeV2.js";
 export * from "./writerLeaseRecovery.js";
+export * from "./writerLeaseNoChangeObservationV1.js";
 export * from "./goalBinding.js";
 export * from "./goalExecutableVerifierBindingV1.js";
 export * from "./candidateIntegrityEvidenceV1.js";

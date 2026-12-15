@@ -1434,10 +1434,6 @@ final class DesktopStore: ObservableObject {
         guard root.path == BundleRuntimeLocator.canonicalFilesystemPath(configuredRoot.path),
               configuredRoot.normalizedRemoteIdentity == nil
                 || root.normalizedRemoteIdentity == configuredRoot.normalizedRemoteIdentity,
-              configuredRoot.filesystemDeviceId == nil
-                || root.filesystemDeviceId == configuredRoot.filesystemDeviceId,
-              configuredRoot.filesystemInode == nil
-                || root.filesystemInode == configuredRoot.filesystemInode,
               let branch = try Self.currentCheckoutBranch(for: root.path),
               let head = root.observedHead,
               head.range(of: "^[a-f0-9]{40}$", options: .regularExpression) != nil,
@@ -3909,6 +3905,28 @@ final class DesktopStore: ObservableObject {
                 localObservation: observation,
                 terminalProof: terminalProof,
             )
+            if recorded.reason == .noChangeClosed {
+                guard activeCompanionOwnerBinding == owner,
+                      acceptedExecutionAdmission == admission,
+                      terminalProof.status == "completed",
+                      terminalProof.candidateContentDigest == nil,
+                      let closure = recorded.noChangeClosure,
+                      closure.terminalProofDigest == terminalProof.terminalProofDigest,
+                      let closedLease = recorded.lease,
+                      closedLease.leaseId == admission.writerLease.leaseId else {
+                    throw DesktopExecutionOwnerCallbackError("TERMINAL_REJECTED")
+                }
+                writerLeaseCustodyReadback = recorded
+                return try Self.callbackPayloadData([
+                    "terminalRecorded": true,
+                    "released": false,
+                    "noChangeClosed": true,
+                    "closureEventId": closure.eventId,
+                    "leaseId": closedLease.leaseId,
+                    "epoch": recorded.currentEpoch ?? closedLease.epoch,
+                    "fencingToken": recorded.currentFencingToken ?? closedLease.fencingToken,
+                ])
+            }
             guard activeCompanionOwnerBinding == owner,
                   acceptedExecutionAdmission == admission,
                   recorded.resolutionStatus == .active,
@@ -3955,8 +3973,29 @@ final class DesktopStore: ObservableObject {
                     }
                 }
             }
-            writerLeaseCustodyReadback = recorded
-            if let terminalContext = makeVerifiedTerminalExecutionContext(
+            var finalReadback = recorded
+            let emptyChangedPathsDigest = ProviderContractV11.payloadDigest(canonicalJSON: "{\"changedPaths\":[]}")
+            let noChangeTerminal = terminalProof.status == "completed"
+                && terminalProof.candidateContentDigest == nil
+                && terminalProof.changedPathsDigest.caseInsensitiveCompare(emptyChangedPathsDigest) == .orderedSame
+            var noChangeClosed = false
+            if noChangeTerminal {
+                // Re-materialize after the immutable terminal and Job result
+                // have reached Cloud. The signed no-change status is from this
+                // fresh root, never the earlier admission snapshot alone.
+                let closureObservation = try currentFreshExecutionAdmissionObservation()
+                if let closureReadback = try await identityLifecycleService.closeNoChangeWriterLeaseAfterVerifiedTerminal(
+                    for: owner,
+                    admission: admission,
+                    localObservation: closureObservation,
+                    terminalProof: terminalProof,
+                ) {
+                    finalReadback = closureReadback
+                    noChangeClosed = true
+                }
+            }
+            writerLeaseCustodyReadback = finalReadback
+            if !noChangeTerminal, let terminalContext = makeVerifiedTerminalExecutionContext(
                 ownerBinding: owner,
                 admission: admission,
                 terminalProof: terminalProof,
@@ -3974,13 +4013,18 @@ final class DesktopStore: ObservableObject {
                     schedulePendingGoalGitCustodyPmReadback()
                 }
             }
-            return try Self.callbackPayloadData([
+            var response: [String: Any] = [
                 "terminalRecorded": true,
                 "released": false,
                 "leaseId": lease.leaseId,
                 "epoch": lease.epoch,
                 "fencingToken": lease.fencingToken,
-            ])
+            ]
+            if noChangeClosed, let closure = finalReadback.noChangeClosure {
+                response["noChangeClosed"] = true
+                response["closureEventId"] = closure.eventId
+            }
+            return try Self.callbackPayloadData(response)
 
         case "execution.authority.release":
             guard let terminalProof = request.terminalProof,

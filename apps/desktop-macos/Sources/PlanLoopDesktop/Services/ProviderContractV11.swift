@@ -19,6 +19,68 @@ enum ProviderContractV11 {
         return data
     }
 
+    static func payloadDigest(canonicalJSON: String) -> String {
+        let bytes = canonicalBytes(domain: "EXECUTION_COMPANION_BRIDGE", fields: [("payload", canonicalJSON)])
+        return SHA256.hash(data: bytes).map { String(format: "%02x", Int($0)) }.joined()
+    }
+
+    /// Canonical bytes for a candidate-free Writer Lease no-change observation.
+    /// This field order and header match the Shared Contracts verifier exactly.
+    static func writerLeaseNoChangeObservationV1Bytes(facts: WriterLeaseNoChangeObservationFactsV1) -> Data {
+        let status = facts.sourceStatus
+        return canonicalBytes(header: "PLANLOOP_WRITER_LEASE_NO_CHANGE_OBSERVATION_V1", fields: [
+            ("request_version", "1"),
+            ("purpose", "WRITER_LEASE_NO_CHANGE_OBSERVATION"),
+            ("organization_id", facts.organizationId.lowercased()),
+            ("workspace_id", facts.workspaceId.lowercased()),
+            ("session_id", facts.sessionId.lowercased()),
+            ("device_id", facts.deviceId.lowercased()),
+            ("intent_id", facts.intentId),
+            ("repository_id", facts.repositoryId.lowercased()),
+            ("goal_id", facts.goalId.lowercased()),
+            ("goal_version_id", facts.goalVersionId.lowercased()),
+            ("repository_binding_id", facts.repositoryBindingId.lowercased()),
+            ("branch", facts.branch),
+            ("head", facts.head.lowercased()),
+            ("status_digest", facts.statusDigest.lowercased()),
+            ("worktree_path_digest", facts.worktreeIdentity.pathDigest.lowercased()),
+            ("worktree_device", facts.worktreeIdentity.device),
+            ("worktree_inode", facts.worktreeIdentity.inode),
+            ("worktree_location_revision", String(facts.worktreeIdentity.locationRevision)),
+            ("request_id", facts.requestId.lowercased()),
+            ("nonce", facts.nonce),
+            ("issued_at", facts.issuedAt),
+            ("engineering_execution_job_id", facts.engineeringExecutionJobId.lowercased()),
+            ("execution_run_id", facts.executionRunId.lowercased()),
+            ("writer_lease_id", facts.writerLeaseId),
+            ("writer_epoch", String(facts.writerEpoch)),
+            ("writer_fencing_token", String(facts.writerFencingToken)),
+            ("writer_lease_digest", facts.writerLeaseDigest.lowercased()),
+            ("expected_head", facts.expectedHead.lowercased()),
+            ("terminal_proof_digest", facts.terminalProofDigest.lowercased()),
+            ("terminal_status", facts.terminalStatus),
+            ("terminal_changed_paths_digest", facts.terminalChangedPathsDigest.lowercased()),
+            ("terminal_workspace_observation_digest", facts.terminalWorkspaceObservationDigest.lowercased()),
+            ("status_policy_version", status.policyVersion),
+            ("git_status_output_digest", status.gitStatusOutputDigest.lowercased()),
+            ("index_state", status.indexState),
+            ("worktree_state", status.worktreeState),
+            ("changed_paths", compactJSONStringArray(status.changedPaths)),
+            ("changed_paths_digest", status.changedPathsDigest.lowercased()),
+            ("generated_metadata_paths", compactJSONStringArray(status.generatedMetadataPaths)),
+            ("generated_metadata_paths_digest", status.generatedMetadataPathsDigest.lowercased()),
+            ("untracked_state", status.untrackedState),
+            ("untracked_paths", compactJSONStringArray(status.untrackedPaths)),
+            ("untracked_paths_digest", status.untrackedPathsDigest.lowercased()),
+            ("ignored_paths", compactJSONStringArray(status.ignoredPaths)),
+            ("ignored_paths_digest", status.ignoredPathsDigest.lowercased()),
+            ("submodule_state", status.submoduleState),
+            ("submodule_status_digest", status.submoduleStatusDigest.lowercased()),
+            ("http_method", "POST"),
+            ("request_path", "/v1/goals/\(facts.goalId.lowercased())/writer-lease/no-change-closures"),
+        ])
+    }
+
     static func deviceProofBytes(
         organizationId: String,
         workspaceId: String,
