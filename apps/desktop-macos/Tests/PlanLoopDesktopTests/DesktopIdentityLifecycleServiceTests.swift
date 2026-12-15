@@ -505,6 +505,243 @@ struct DesktopIdentityLifecycleServiceTests {
     }
 
     @Test
+    func terminalRetryRecoversAnAlreadyCommittedNoChangeClosureWithoutReopeningLease() async throws {
+        let cloud = MockLifecycleCloudWithExecutionJobs()
+        let configuration = Self.configuration()
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: try Self.boundTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            heartbeatIntervalNanoseconds: 30_000_000_000,
+        )
+        service.start(configuration: configuration)
+        defer { service.stop() }
+        try await waitUntil { service.snapshot.state == .active }
+
+        let now = Date()
+        let authority = try #require(service.currentAuthority)
+        let owner = try makeOwnerBinding(authority: authority, now: now)
+        let jobId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        let runId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+        let admissionReadback = try makeTerminalContextAdmission(
+            ownerBinding: owner,
+            jobId: jobId,
+            runId: runId,
+            leaseId: owner.writerLeaseId,
+            scopeDigest: String(repeating: "a", count: 64),
+            now: now,
+        )
+        let localRootURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopNoChangeReplay-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: localRootURL, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: localRootURL) }
+        let localRoot = RepoRoot(alias: "planloop", path: localRootURL.path, filesystemDeviceId: "88", filesystemInode: "99")
+        let localPathDigest = repositoryPathHash(URL(fileURLWithPath: localRoot.path))
+        let repositoryObservation = DesktopExecutionAdmissionRepositoryObservation(
+            branch: "main",
+            head: owner.expectedHead,
+            statusDigest: String(repeating: "5", count: 64),
+            worktreeIdentity: ExecutionAdmissionObservationV1WorktreeIdentity(
+                pathDigest: localPathDigest,
+                device: "1",
+                inode: "2",
+                locationRevision: 1,
+            ),
+        )
+        let admission = try #require(DesktopExecutionAdmissionBinding(
+            ownerBinding: owner,
+            readback: admissionReadback,
+            repositoryObservation: repositoryObservation,
+            intentId: configuration.projectRef,
+            now: now,
+        ))
+        let terminalDigest = String(repeating: "d", count: 64)
+        let closureEventId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+        let requestId = "99999999-9999-4999-8999-999999999999"
+        cloud.writerLeaseCustodyReadback = try makeWriterLeaseReadback(
+            for: owner,
+            leaseId: owner.writerLeaseId,
+            ownerId: owner.deviceId,
+            executionRunId: runId,
+            scopeDigest: String(repeating: "a", count: 64),
+            resolutionStatus: "FENCED",
+            writerAuthority: "RELEASED",
+            currentEpoch: owner.writerEpoch + 1,
+            currentFencingToken: owner.writerFencingToken + 1,
+            noChangeClosure: [
+                "eventId": closureEventId,
+                "closureDigest": String(repeating: "1", count: 64),
+                "requestId": requestId,
+                "requestDigest": String(repeating: "2", count: 64),
+                "terminalAuditEventId": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+                "terminalEventDigest": String(repeating: "3", count: 64),
+                "terminalProofDigest": terminalDigest,
+                "observationDigest": String(repeating: "4", count: 64),
+                "occurredAt": {
+                    let formatter = ISO8601DateFormatter()
+                    formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+                    return formatter.string(from: now)
+                }(),
+            ],
+        )
+        let proof = DesktopExecutionOwnerProtocolV2.TerminalProof(
+            threadId: "thread-no-change",
+            turnId: "turn-no-change",
+            status: "completed",
+            expectedLeaseDigest: String(repeating: "b", count: 64),
+            terminalProofDigest: terminalDigest,
+            canonicalHead: owner.expectedHead,
+            changedPathsDigest: ProviderContractV11.payloadDigest(canonicalJSON: "{\"changedPaths\":[]}"),
+            testSummary: nil,
+            buildSummary: nil,
+            candidateContentDigest: nil,
+            workspaceObservation: DesktopExecutionOwnerProtocolV2.WorkspaceObservation(
+                branchRef: "main",
+                worktreeStatusDigest: String(repeating: "6", count: 64),
+                worktreeState: "CLEAN",
+                indexState: "EMPTY",
+                currentHead: owner.expectedHead,
+                workspaceIdentity: DesktopExecutionOwnerProtocolV2.WorkspaceIdentity(
+                    pathDigest: localPathDigest,
+                    device: "44",
+                    inode: "55",
+                ),
+            ),
+        )
+        let emptyChangedPathsDigest = ProviderContractV11.payloadDigest(canonicalJSON: "{\"changedPaths\":[]}")
+        let sourceStatus = WriterLeaseNoChangeSourceStatusV1(
+            policyVersion: "PLANLOOP_WRITER_LEASE_NO_CHANGE_SOURCE_STATUS_V1",
+            gitStatusOutputDigest: String(repeating: "a", count: 64),
+            indexState: "EMPTY",
+            worktreeState: "CLEAN",
+            changedPaths: [],
+            changedPathsDigest: emptyChangedPathsDigest,
+            generatedMetadataPaths: [],
+            generatedMetadataPathsDigest: ProviderContractV11.payloadDigest(canonicalJSON: "{\"generatedMetadataPaths\":[]}"),
+            untrackedState: "NONE",
+            untrackedPaths: [],
+            untrackedPathsDigest: ProviderContractV11.payloadDigest(canonicalJSON: "{\"untrackedPaths\":[]}"),
+            ignoredPaths: [],
+            ignoredPathsDigest: ProviderContractV11.payloadDigest(canonicalJSON: "{\"ignoredPaths\":[]}"),
+            submoduleState: "CLEAN",
+            submoduleStatusDigest: String(repeating: "b", count: 64),
+        )
+        let issuedFormatter = ISO8601DateFormatter()
+        issuedFormatter.timeZone = TimeZone(secondsFromGMT: 0)
+        issuedFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let pendingFacts = WriterLeaseNoChangeObservationFactsV1(
+            organizationId: owner.organizationId,
+            workspaceId: owner.workspaceId,
+            sessionId: owner.sessionId,
+            deviceId: owner.deviceId,
+            intentId: configuration.projectRef,
+            repositoryId: owner.repositoryId,
+            goalId: owner.goalId,
+            goalVersionId: owner.goalVersionId,
+            repositoryBindingId: owner.goalRepoBindingId,
+            branch: "main",
+            head: owner.expectedHead,
+            statusDigest: try WriterLeaseNoChangeObservationV1Producer.statusDigest(sourceStatus),
+            worktreeIdentity: WriterLeaseNoChangeWorktreeIdentityV1(
+                pathDigest: localPathDigest,
+                device: "1",
+                inode: "2",
+                locationRevision: 1,
+            ),
+            requestId: requestId,
+            nonce: "nonce-nochange-123456",
+            issuedAt: issuedFormatter.string(from: now),
+            engineeringExecutionJobId: jobId,
+            executionRunId: runId,
+            writerLeaseId: owner.writerLeaseId,
+            writerEpoch: owner.writerEpoch,
+            writerFencingToken: owner.writerFencingToken,
+            writerLeaseDigest: proof.expectedLeaseDigest,
+            expectedHead: owner.expectedHead,
+            terminalProofDigest: terminalDigest,
+            terminalStatus: "completed",
+            terminalChangedPathsDigest: emptyChangedPathsDigest,
+            terminalWorkspaceObservationDigest: try WriterLeaseNoChangeObservationV1Producer.terminalWorkspaceObservationDigest(try #require(proof.workspaceObservation)),
+            sourceStatus: sourceStatus,
+        )
+        service.pendingNoChangeClosureFacts[DesktopIdentityLifecycleService.noChangeClosureRetryKey(jobId: jobId, terminalProofDigest: terminalDigest)] = pendingFacts
+
+        let replay = try await service.recordVerifiedTerminalResultWhileLeaseActive(
+            for: owner,
+            admission: admission,
+            localObservation: EngineeringRepositoryObservation(
+                root: localRoot,
+                currentBranch: "main",
+                currentHead: owner.expectedHead,
+                currentStatusDigest: String(repeating: "5", count: 64),
+                status: .fresh,
+                reason: "no-change closure replay fixture",
+            ),
+            terminalProof: proof,
+            now: now,
+        )
+
+        #expect(replay.reason == .noChangeClosed)
+        #expect(replay.noChangeClosure?.eventId == closureEventId)
+        #expect(replay.currentEpoch == owner.writerEpoch + 1)
+        #expect(replay.currentFencingToken == owner.writerFencingToken + 1)
+        #expect(cloud.writerLeaseTerminalRecordCount == 0)
+        #expect(cloud.terminalJobResultRequestCount == 0)
+        #expect(cloud.noChangeClosureRequestCount == 1)
+        #expect(cloud.lastNoChangeClosureFacts == pendingFacts)
+    }
+
+    @Test
+    func noChangeWorktreeIdentityBindsRegisteredPathAndAllowsIsolatedWorkspaceOnRemount() throws {
+        let rootURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopNoChangeIdentity-\(UUID().uuidString)", isDirectory: true)
+        let registeredURL = rootURL.appendingPathComponent("registered", isDirectory: true)
+        let remountedURL = rootURL.appendingPathComponent("remounted", isDirectory: true)
+        let otherURL = rootURL.appendingPathComponent("other", isDirectory: true)
+        try FileManager.default.createDirectory(at: registeredURL, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: remountedURL, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: otherURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: rootURL) }
+        let path = registeredURL.path
+        let pathDigest = repositoryPathHash(URL(fileURLWithPath: path))
+        let admitted = ExecutionAdmissionObservationV1WorktreeIdentity(
+            pathDigest: pathDigest,
+            device: "1",
+            inode: "2",
+            locationRevision: 7,
+        )
+        let currentRoot = RepoRoot(alias: "planloop", path: path, filesystemDeviceId: "88", filesystemInode: "99")
+        let remountedWorkspace = DesktopExecutionOwnerProtocolV2.WorkspaceIdentity(
+            pathDigest: repositoryPathHash(remountedURL),
+            device: "100",
+            inode: "200",
+        )
+
+        #expect(DesktopIdentityLifecycleService.noChangeWorktreeIdentityMatches(
+            root: currentRoot,
+            admitted: admitted,
+            workspace: remountedWorkspace,
+        ))
+
+        let otherWorkspace = DesktopExecutionOwnerProtocolV2.WorkspaceIdentity(
+            pathDigest: repositoryPathHash(otherURL),
+            device: "88",
+            inode: "99",
+        )
+        #expect(DesktopIdentityLifecycleService.noChangeWorktreeIdentityMatches(
+            root: currentRoot,
+            admitted: admitted,
+            workspace: otherWorkspace,
+        ))
+        #expect(!DesktopIdentityLifecycleService.noChangeWorktreeIdentityMatches(
+            root: RepoRoot(alias: "planloop", path: otherURL.path, filesystemDeviceId: "88", filesystemInode: "99"),
+            admitted: admitted,
+            workspace: remountedWorkspace,
+        ))
+    }
+
+    @Test
     func terminalResultPersistsWhileExactWriterLeaseRemainsActive() async throws {
         let cloud = MockLifecycleCloudWithExecutionJobs()
         let configuration = Self.configuration()
@@ -5780,6 +6017,7 @@ struct DesktopIdentityLifecycleServiceTests {
         writerAuthority: String = "ACTIVE",
         currentEpoch: Int? = nil,
         currentFencingToken: Int? = nil,
+        noChangeClosure: [String: Any]? = nil,
     ) throws -> DesktopWriterLeaseCustodyReadback {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -5800,7 +6038,7 @@ struct DesktopIdentityLifecycleServiceTests {
             "epoch": ownerBinding.writerEpoch,
             "fencingToken": ownerBinding.writerFencingToken,
         ]
-        let object: [String: Any] = [
+        var object: [String: Any] = [
             "contractVersion": 1,
             "messageType": "writer.lease.custody.readback",
             "repositoryBindingId": ownerBinding.goalRepoBindingId,
@@ -5808,7 +6046,7 @@ struct DesktopIdentityLifecycleServiceTests {
             "lease": lease,
             "writerAuthority": writerAuthority,
             "authorityScope": "CUSTODY_LEDGER_ONLY",
-            "reason": resolutionStatus == "FENCED" ? "LEASE_RELEASED" : "LEASE_ACTIVE",
+            "reason": resolutionStatus == "FENCED" ? (noChangeClosure == nil ? "LEASE_RELEASED" : "NO_CHANGE_CLOSED") : "LEASE_ACTIVE",
             "currentEpoch": currentEpoch ?? ownerBinding.writerEpoch,
             "currentFencingToken": currentFencingToken ?? ownerBinding.writerFencingToken,
             "renewalAfterRenewByObserved": false,
@@ -5820,6 +6058,7 @@ struct DesktopIdentityLifecycleServiceTests {
             "nextGoalAdmission": resolutionStatus == "FENCED" ? "ALLOWED_AFTER_FRESH_BASELINE" : "HOLD",
             "recovery": NSNull(),
         ]
+        if let noChangeClosure { object["noChangeClosure"] = noChangeClosure }
         return try JSONDecoder().decode(
             DesktopWriterLeaseCustodyReadback.self,
             from: JSONSerialization.data(withJSONObject: object),
@@ -6022,6 +6261,8 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
     var writerLeaseReadbackRepositoryBindingId: String?
     var writerLeaseTerminalRecordCount = 0
     var writerLeaseTerminalCandidateContentDigest: String?
+    var noChangeClosureRequestCount = 0
+    var lastNoChangeClosureFacts: WriterLeaseNoChangeObservationFactsV1?
     var terminalOperationOrder: [String] = []
 
     static func discoveryEntry(
@@ -6143,6 +6384,16 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
         guard let writerLeaseCustodyReadback else {
             throw CloudDeviceClientError.invalidResponse
         }
+        return writerLeaseCustodyReadback
+    }
+
+    func closeNoChangeWriterLease(
+        accessToken: String,
+        facts: WriterLeaseNoChangeObservationFactsV1,
+    ) async throws -> DesktopWriterLeaseCustodyReadback {
+        noChangeClosureRequestCount += 1
+        lastNoChangeClosureFacts = facts
+        guard let writerLeaseCustodyReadback else { throw CloudDeviceClientError.invalidResponse }
         return writerLeaseCustodyReadback
     }
 
@@ -6864,6 +7115,7 @@ private final class MockLifecycleCloudWithExecutionJobs: MockLifecycleCloud, Des
         testSummary: String?,
         buildSummary: String?,
         failureReason: String?,
+        workspaceObservation: DesktopExecutionOwnerProtocolV2.WorkspaceObservation?,
     ) async throws -> EngineeringExecutionJobResultReadback {
         terminalJobResultRequestCount += 1
         terminalOperationOrder.append("engineeringExecutionJob.persistResult")

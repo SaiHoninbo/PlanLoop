@@ -42,7 +42,19 @@ function sameTerminalResult(value: unknown, expected: Record<string, unknown>): 
   const existing = value as Record<string, unknown>;
   const expectedKeys = Object.keys(expected);
   return Object.keys(existing).length === expectedKeys.length
-    && expectedKeys.every(key => JSON.stringify(existing[key]) === JSON.stringify(expected[key]));
+    && expectedKeys.every(key => canonicalJson(existing[key]) === canonicalJson(expected[key]));
+}
+
+/** PostgreSQL jsonb preserves values but not object-key order. */
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, item]) => item !== undefined)
+      .sort(([left], [right]) => left.localeCompare(right));
+    return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`).join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
 }
 
 function canonicalRequestedPaths(value: readonly string[]): string[] {
@@ -930,6 +942,14 @@ export interface EngineeringExecutionTerminalResultInput {
   changedPaths?: readonly string[];
   changedPathsDigest: string;
   terminalProofDigest: string;
+  workspaceObservation?: {
+    branchRef?: string | null;
+    worktreeStatusDigest?: string | null;
+    worktreeState: "CLEAN" | "DIRTY" | "UNKNOWN";
+    indexState: "EMPTY" | "CONTAMINATED" | "UNKNOWN";
+    currentHead: string;
+    workspaceIdentity?: { pathDigest: string; device: string; inode: string } | null;
+  };
   candidateContentDigest?: string;
   testSummary: string | null;
   buildSummary: string | null;
@@ -952,6 +972,16 @@ export async function persistEngineeringExecutionTerminalResult(input: {
   if (result.changedPaths !== undefined
     && computePayloadDigest({ changedPaths: [...result.changedPaths].sort() }) !== result.changedPathsDigest) {
     fail("EXECUTION_JOB_TERMINAL_PROOF_INVALID", "changed paths do not match their terminal digest", 400);
+  }
+  if (result.workspaceObservation !== undefined) {
+    const observation = result.workspaceObservation;
+    const identity = observation.workspaceIdentity;
+    if (observation.branchRef !== undefined && observation.branchRef !== null && (typeof observation.branchRef !== "string" || !/^[A-Za-z0-9._/-]{1,255}$/u.test(observation.branchRef))
+      || observation.worktreeStatusDigest !== undefined && observation.worktreeStatusDigest !== null && !DIGEST.test(observation.worktreeStatusDigest)
+      || !HEAD.test(observation.currentHead) || observation.currentHead.toLowerCase() !== result.finalHead.toLowerCase()
+      || identity !== undefined && identity !== null && (!DIGEST.test(identity.pathDigest) || !/^\d{1,32}$/u.test(identity.device) || !/^[1-9]\d{0,31}$/u.test(identity.inode))) {
+      fail("EXECUTION_JOB_TERMINAL_PROOF_INVALID", "the terminal workspace observation is malformed or does not match final HEAD", 400);
+    }
   }
 
   const scope = { organizationId: result.organizationId, workspaceId: result.workspaceId, repositoryBindingId: result.repositoryBindingId };
@@ -1004,6 +1034,7 @@ export async function persistEngineeringExecutionTerminalResult(input: {
       buildSummary: result.buildSummary,
       failureReason: result.failureReason,
       terminalProofDigest: result.terminalProofDigest,
+      ...(result.workspaceObservation !== undefined ? { workspaceObservation: result.workspaceObservation } : {}),
       ...(result.candidateContentDigest !== undefined ? { candidateContentDigest: result.candidateContentDigest.toLowerCase() } : {}),
       // The durable Job constraint reserves this reference namespace for the
       // terminal/release proof pair; terminalAt may be recorded before the

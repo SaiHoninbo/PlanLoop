@@ -73,7 +73,7 @@ describe("Writer lease orphan recovery contract", () => {
       currentFencingToken: 8,
       renewalAfterRenewByObserved: false,
       predecessor: { completion: "NOT_CLAIMED", pmPass: "NOT_CLAIMED", disposition: "INTERRUPTED_ORPHANED" },
-      nextGoalAdmission: "ALLOWED_AFTER_FRESH_BASELINE",
+      nextGoalAdmission: "HOLD",
       recovery: { recoveryId: "recovery-0809", idempotencyKey: "recovery-idempotency-0809", requestDigest: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", occurredAt: "2026-08-28T00:00:01.000Z" },
     });
     expect(readback.predecessor.pmPass).toBe("NOT_CLAIMED");
@@ -131,7 +131,7 @@ describe("Writer lease orphan recovery contract", () => {
       currentFencingToken: 8,
       renewalAfterRenewByObserved: false,
       predecessor: { completion: "NOT_CLAIMED", pmPass: "NOT_CLAIMED", disposition: "INTERRUPTED_ORPHANED", unexpected: true },
-      nextGoalAdmission: "ALLOWED_AFTER_FRESH_BASELINE",
+      nextGoalAdmission: "HOLD",
       recovery: { recoveryId: "recovery-0809", idempotencyKey: "recovery-idempotency-0809", requestDigest: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", occurredAt: "2026-08-28T00:00:01.000Z" },
     })).toThrow(/predecessor.*unknown/i);
   });

@@ -8,7 +8,12 @@ import {
   parseGoalGitCustodyObservationV2,
   goalGitLifecycleReconciliationV2MatchesObservation,
   parseWriterLease,
+  parseWriterLeaseNoChangeObservationV1,
+  parseWriterLeaseNoChangeTerminalWorkspaceObservation,
+  writerLeaseNoChangeObservationV1EnvelopeDigest,
   type WriterLease,
+  type WriterLeaseNoChangeObservationV1Envelope,
+  type WriterLeaseNoChangeTerminalWorkspaceObservationV1,
 } from "@planloop/shared-contracts";
 import {
   computeWriterLeaseDigest,
@@ -20,6 +25,7 @@ import {
   type WriterLeaseRecoveryRequest,
 } from "@planloop/shared-contracts";
 import { CloudDomainError } from "./errors.js";
+import type { RepositoryObservationNonceInput } from "./authoritySnapshotService.js";
 
 export const WRITER_LEASE_LEDGER_ACTIONS = [
   "WRITER_LEASE_ISSUED",
@@ -27,6 +33,7 @@ export const WRITER_LEASE_LEDGER_ACTIONS = [
   "WRITER_LEASE_TERMINAL_RECORDED",
   "WRITER_LEASE_FENCED",
   "WRITER_LEASE_RELEASED",
+  "WRITER_LEASE_NO_CHANGE_CLOSED",
 ] as const;
 export type WriterLeaseLedgerAction = typeof WRITER_LEASE_LEDGER_ACTIONS[number];
 export const WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS = "WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS";
@@ -42,6 +49,7 @@ const WRITER_LEASE_REPLACEMENT_KEYS = new Set([...WRITER_LEASE_LEDGER_V3_KEYS, "
 const FIRST_REPLACEMENT_KEYS = new Set(["jobId", "predecessorLeaseId", "fenceRecoveryId", "companionObservationDigest"]);
 const SECOND_REPLACEMENT_KEYS = new Set([...FIRST_REPLACEMENT_KEYS, "recoveryStage", "authorizationRef"]);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
+const WRITER_LEASE_LEDGER_V10_KEYS = new Set([...WRITER_LEASE_LEDGER_KEYS, "noChangeClosure"]);
 const WRITER_LEASE_RECOVERY_KEYS = new Set(["recoveryId", "idempotencyKey", "requestDigest", "reason", "canonicalHead", "canonicalStatusDigest", "fencedWorktreeDigests", "overlappingPaths"]);
 const WRITER_LEASE_TERMINAL_KEYS = new Set(["terminalProofDigest", "canonicalHead", "changedPathsDigest", "terminalAt"]);
 const WRITER_LEASE_TERMINAL_V4_KEYS = new Set([...WRITER_LEASE_TERMINAL_KEYS, "executionStatus"]);
@@ -51,6 +59,10 @@ const WRITER_LEASE_INTEGRATION_PROOF_KEYS = new Set([
   "organizationId", "workspaceId", "repositoryBindingId", "goalId", "jobId", "executionRunId",
   "writerLeaseId", "writerEpoch", "writerFencingToken", "terminalProofDigest", "candidateContentDigest", "custodyId",
   "revision", "decisionDigest", "observedAt",
+]);
+const WRITER_LEASE_NO_CHANGE_CLOSURE_KEYS = new Set([
+  "schemaVersion", "closureEventId", "closureDigest", "closedAt", "requestId", "requestDigest",
+  "terminalAuditEventId", "terminalEventDigest", "terminalProofDigest", "observationDigest", "observation",
 ]);
 const RFC3339_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 const PATH = /^[^\u0000\u0001-\u001f\u007f\\]+$/;
@@ -90,6 +102,24 @@ export interface WriterLeaseLedgerEvent {
   /** Present on new releases after Cloud has read the exact latest integration custody revision. */
   integrationProof?: WriterLeaseIntegrationProof;
   replacement?: UnstartedWriterLeaseReplacement;
+  /** Present only on a candidate-free WRITER_LEASE_NO_CHANGE_CLOSED V10 event. */
+  noChangeClosure?: WriterLeaseNoChangeClosure;
+  /** Persisted AuditEvent row ID; omitted from the legacy event metadata payload. */
+  auditEventId?: string;
+}
+
+export interface WriterLeaseNoChangeClosure {
+  schemaVersion: 1;
+  closureEventId: string;
+  closureDigest: string;
+  closedAt: string;
+  requestId: string;
+  requestDigest: string;
+  terminalAuditEventId: string;
+  terminalEventDigest: string;
+  terminalProofDigest: string;
+  observationDigest: string;
+  observation: WriterLeaseNoChangeObservationV1Envelope;
 }
 
 export type UnstartedWriterLeaseReplacement = {
@@ -164,6 +194,8 @@ export interface WriterLeaseLedgerStore {
   findAdmissionIssue?(input: { organizationId: string; requestId: string }): Promise<WriterLeaseLedgerEvent | null>;
   withScopeLock?<T>(scope: WriterLeaseCustodyScope, work: (store: WriterLeaseLedgerStore) => Promise<T>): Promise<T>;
   readIntegrationProof?(input: WriterLeaseIntegrationProofRequest): Promise<WriterLeaseIntegrationProof | null>;
+  readNoChangeTerminalBinding?(input: WriterLeaseNoChangeTerminalBindingQuery): Promise<WriterLeaseNoChangeTerminalBinding | null>;
+  consumeNoChangeObservationNonce?(input: RepositoryObservationNonceInput): Promise<void>;
 }
 export type WriterLeaseCustodyStore = WriterLeaseLedgerStore;
 export type WriterLeaseCustodyReadStore = Pick<WriterLeaseLedgerStore, "listEvents"> & {
@@ -183,7 +215,8 @@ function scopeKey(scope: WriterLeaseCustodyScope): string {
   return `${scope.organizationId}:${scope.workspaceId}:${scope.repositoryBindingId}`;
 }
 
-function eventSchemaVersion(event: WriterLeaseLedgerEvent): 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 {
+function eventSchemaVersion(event: WriterLeaseLedgerEvent): 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 {
+  if (event.noChangeClosure !== undefined) return 10;
   if (event.replacement?.recoveryStage === 2) return 9;
   if (event.replacement !== undefined) return 8;
   if (event.integrationProof !== undefined) return 7;
@@ -209,11 +242,89 @@ function eventMetadata(event: WriterLeaseLedgerEvent): Record<string, unknown> {
     ...(event.admission ? { admission: event.admission } : {}),
     ...(event.integrationProof ? { integrationProof: event.integrationProof } : {}),
     ...(event.replacement ? { replacement: event.replacement } : {}),
+    ...(event.noChangeClosure ? { noChangeClosure: event.noChangeClosure } : {}),
   };
 }
 
+function noChangeClosureRequestDigest(observationDigest: string): string {
+  return computePayloadDigest({
+    domain: "WRITER_LEASE_NO_CHANGE_CLOSURE_REQUEST_V1",
+    observationDigest,
+  });
+}
+
+function noChangeClosureEventDigest(closure: WriterLeaseNoChangeClosure): string {
+  const { closureDigest: _closureDigest, ...payload } = closure;
+  return computePayloadDigest({
+    domain: "WRITER_LEASE_NO_CHANGE_CLOSED_EVENT_V1",
+    ...payload,
+  });
+}
+
+export function computeWriterLeaseTerminalEventDigest(event: WriterLeaseLedgerEvent): string {
+  if (!event.auditEventId) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "terminal WriterLease event has no persisted AuditEvent identity", 500);
+  return computePayloadDigest({
+    domain: "WRITER_LEASE_TERMINAL_AUDIT_EVENT_V1",
+    auditEventId: event.auditEventId,
+    action: event.action,
+    organizationId: event.organizationId,
+    workspaceId: event.workspaceId,
+    repositoryBindingId: event.repositoryBindingId,
+    lease: event.lease,
+    occurredAt: event.occurredAt,
+    actorUserId: event.actorUserId,
+    currentEpoch: event.currentEpoch,
+    currentFencingToken: event.currentFencingToken,
+    recovery: event.recovery,
+    terminal: event.terminal,
+  });
+}
+
+function parseNoChangeClosure(value: unknown): WriterLeaseNoChangeClosure {
+  if (!isRecord(value) || !hasExactKeys(value, WRITER_LEASE_NO_CHANGE_CLOSURE_KEYS)) {
+    throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "no-change closure metadata has missing or unknown fields", 500);
+  }
+  let observation: WriterLeaseNoChangeObservationV1Envelope;
+  try {
+    observation = parseWriterLeaseNoChangeObservationV1(value.observation);
+  } catch {
+    throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "no-change closure observation is invalid", 500);
+  }
+  const closure: WriterLeaseNoChangeClosure = {
+    schemaVersion: value.schemaVersion as 1,
+    closureEventId: value.closureEventId as string,
+    closureDigest: value.closureDigest as string,
+    closedAt: value.closedAt as string,
+    requestId: value.requestId as string,
+    requestDigest: value.requestDigest as string,
+    terminalAuditEventId: value.terminalAuditEventId as string,
+    terminalEventDigest: value.terminalEventDigest as string,
+    terminalProofDigest: value.terminalProofDigest as string,
+    observationDigest: value.observationDigest as string,
+    observation,
+  };
+  const isUUID = (candidate: unknown) => typeof candidate === "string"
+    && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(candidate);
+  if (closure.schemaVersion !== 1 || !isUUID(closure.closureEventId) || !isUUID(closure.terminalAuditEventId)
+    || closure.closedAt !== strictTimestamp(closure.closedAt, "no-change closure closedAt")
+    || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/u.test(closure.requestId)
+    || !/^[a-f0-9]{64}$/u.test(closure.requestDigest)
+    || !/^[a-f0-9]{64}$/u.test(closure.terminalEventDigest)
+    || !/^[a-f0-9]{64}$/u.test(closure.terminalProofDigest)
+    || !/^[a-f0-9]{64}$/u.test(closure.observationDigest)
+    || closure.requestId !== observation.facts.requestId
+    || closure.terminalProofDigest !== observation.facts.terminalProofDigest
+    || closure.observationDigest !== writerLeaseNoChangeObservationV1EnvelopeDigest(observation)
+    || closure.requestDigest !== noChangeClosureRequestDigest(closure.observationDigest)
+    || closure.closureDigest !== noChangeClosureEventDigest(closure)) {
+    throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "no-change closure event identity or digest is invalid", 500);
+  }
+  return closure;
+}
+
 function parseLedgerEventForWrite(event: WriterLeaseLedgerEvent): WriterLeaseLedgerEvent {
-  return parseLedgerEvent({ schemaVersion: eventSchemaVersion(event), ...event });
+  const { auditEventId: _auditEventId, ...persisted } = event;
+  return parseLedgerEvent({ schemaVersion: eventSchemaVersion(event), ...persisted });
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -254,7 +365,9 @@ function strictTimestamp(value: unknown, field: string): string {
 function parseLedgerEvent(value: unknown): WriterLeaseLedgerEvent {
   if (!isRecord(value)) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease ledger event is invalid", 500);
   const schemaVersion = value.schemaVersion;
-  const allowedKeys = schemaVersion === 8 || schemaVersion === 9
+  const allowedKeys = schemaVersion === 10
+    ? WRITER_LEASE_LEDGER_V10_KEYS
+    : schemaVersion === 8 || schemaVersion === 9
     ? WRITER_LEASE_REPLACEMENT_KEYS
     : schemaVersion === 7
     ? WRITER_LEASE_LEDGER_V7_KEYS
@@ -278,6 +391,8 @@ function parseLedgerEvent(value: unknown): WriterLeaseLedgerEvent {
     if (!hasExactKeys(value, v2RequiredKeys)) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease ledger V2 event has missing field", 500);
   } else if (schemaVersion === 7 || schemaVersion === 8 || schemaVersion === 9) {
     if (!hasExactKeys(value, allowedKeys)) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease ledger event has missing field", 500);
+  } else if (schemaVersion === 10) {
+    if (!hasExactKeys(value, WRITER_LEASE_LEDGER_V10_KEYS)) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease ledger V10 no-change event has missing field", 500);
   } else if (schemaVersion === 4 || schemaVersion === 5 || schemaVersion === 6) {
     const keysWithAdmission = new Set([...WRITER_LEASE_LEDGER_KEYS, "admission"]);
     if (!hasExactKeys(value, WRITER_LEASE_LEDGER_KEYS) && !hasExactKeys(value, keysWithAdmission)) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease ledger V4 event has missing field", 500);
@@ -300,7 +415,7 @@ function parseLedgerEvent(value: unknown): WriterLeaseLedgerEvent {
   if (Date.parse(occurredAt) < Date.parse(lease.issuedAt)) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease event predates lease issuance", 500);
   if (action === "WRITER_LEASE_ISSUED" || action === "WRITER_LEASE_RENEWED") {
     if (value.currentEpoch !== lease.epoch || value.currentFencingToken !== lease.fencingToken) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease issue or renewal counters must equal lease counters", 500);
-  } else if ((action === "WRITER_LEASE_FENCED" || action === "WRITER_LEASE_RELEASED") && (value.currentEpoch <= lease.epoch || value.currentFencingToken <= lease.fencingToken)) {
+  } else if ((action === "WRITER_LEASE_FENCED" || action === "WRITER_LEASE_RELEASED" || action === "WRITER_LEASE_NO_CHANGE_CLOSED") && (value.currentEpoch <= lease.epoch || value.currentFencingToken <= lease.fencingToken)) {
     throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease fence counters must advance beyond the lease", 500);
   }
   let recovery: WriterLeaseLedgerEvent["recovery"] = null;
@@ -328,23 +443,24 @@ function parseLedgerEvent(value: unknown): WriterLeaseLedgerEvent {
   if (rawTerminal !== undefined && rawTerminal !== null) {
     if (!isRecord(rawTerminal) || (!hasExactKeys(rawTerminal, WRITER_LEASE_TERMINAL_KEYS) && !hasExactKeys(rawTerminal, WRITER_LEASE_TERMINAL_V4_KEYS) && !hasExactKeys(rawTerminal, WRITER_LEASE_TERMINAL_V5_KEYS) && !hasExactKeys(rawTerminal, WRITER_LEASE_TERMINAL_V6_KEYS)) || typeof rawTerminal.terminalProofDigest !== "string" || !/^[a-f0-9]{64}$/.test(rawTerminal.terminalProofDigest) || typeof rawTerminal.canonicalHead !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(rawTerminal.canonicalHead) || typeof rawTerminal.changedPathsDigest !== "string" || !/^[a-f0-9]{64}$/.test(rawTerminal.changedPathsDigest)) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease terminal metadata is invalid", 500);
     if (schemaVersion === 4 && action === "WRITER_LEASE_RELEASED" && !Object.prototype.hasOwnProperty.call(rawTerminal, "executionStatus")) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "V4 writer lease release requires the Companion execution status", 500);
-    if ((schemaVersion === 5 || schemaVersion === 6 || schemaVersion === 7) && (action === "WRITER_LEASE_RELEASED" || action === "WRITER_LEASE_TERMINAL_RECORDED") && (!Object.prototype.hasOwnProperty.call(rawTerminal, "executionStatus") || !Object.prototype.hasOwnProperty.call(rawTerminal, "testSummary") || !Object.prototype.hasOwnProperty.call(rawTerminal, "buildSummary"))) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "V5+ terminal writer lease evidence requires execution status and bounded verification summaries", 500);
+    if ((schemaVersion === 5 || schemaVersion === 6 || schemaVersion === 7 || schemaVersion === 10) && (action === "WRITER_LEASE_RELEASED" || action === "WRITER_LEASE_TERMINAL_RECORDED" || action === "WRITER_LEASE_NO_CHANGE_CLOSED") && (!Object.prototype.hasOwnProperty.call(rawTerminal, "executionStatus") || !Object.prototype.hasOwnProperty.call(rawTerminal, "testSummary") || !Object.prototype.hasOwnProperty.call(rawTerminal, "buildSummary"))) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "V5+ terminal writer lease evidence requires execution status and bounded verification summaries", 500);
     if (schemaVersion < 4 && Object.prototype.hasOwnProperty.call(rawTerminal, "executionStatus")) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease execution status requires ledger V4", 500);
     if (schemaVersion < 5 && (Object.prototype.hasOwnProperty.call(rawTerminal, "testSummary") || Object.prototype.hasOwnProperty.call(rawTerminal, "buildSummary"))) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease verification summaries require ledger V5", 500);
     if (rawTerminal.executionStatus !== undefined && !["completed", "interrupted", "failed", "cancelled"].includes(String(rawTerminal.executionStatus))) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease execution status is invalid", 500);
-    if (schemaVersion === 5 || schemaVersion === 6) {
+    if (schemaVersion === 5 || schemaVersion === 6 || schemaVersion === 7 || schemaVersion === 10) {
       if ([rawTerminal.testSummary, rawTerminal.buildSummary].some((summary) => summary !== null && (typeof summary !== "string" || summary.length === 0 || summary.length > 512))) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease verification summary is invalid", 500);
     }
-    if (schemaVersion >= 6 && (typeof rawTerminal.candidateContentDigest !== "string" || !/^[a-f0-9]{64}$/.test(rawTerminal.candidateContentDigest))) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease candidate content identity is invalid", 500);
+    if ((schemaVersion === 6 || schemaVersion === 7) && (typeof rawTerminal.candidateContentDigest !== "string" || !/^[a-f0-9]{64}$/.test(rawTerminal.candidateContentDigest))) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease candidate content identity is invalid", 500);
+    if (schemaVersion === 10 && action === "WRITER_LEASE_NO_CHANGE_CLOSED" && Object.prototype.hasOwnProperty.call(rawTerminal, "candidateContentDigest")) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "no-change closure cannot contain a candidate content identity", 500);
     if (schemaVersion < 6 && Object.prototype.hasOwnProperty.call(rawTerminal, "candidateContentDigest")) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "candidate content identity requires writer lease ledger V6", 500);
     const terminalAt = strictTimestamp(rawTerminal.terminalAt, "terminalAt");
     if (Date.parse(terminalAt) < Date.parse(lease.issuedAt) || Date.parse(terminalAt) > Date.parse(occurredAt)) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease terminal timestamp is outside the transition window", 500);
-    terminal = { terminalProofDigest: rawTerminal.terminalProofDigest, canonicalHead: rawTerminal.canonicalHead, changedPathsDigest: rawTerminal.changedPathsDigest, terminalAt, ...(rawTerminal.executionStatus !== undefined ? { executionStatus: rawTerminal.executionStatus as NonNullable<WriterLeaseLedgerEvent["terminal"]>["executionStatus"] } : {}), ...(schemaVersion >= 5 ? { testSummary: rawTerminal.testSummary as string | null, buildSummary: rawTerminal.buildSummary as string | null } : {}), ...(schemaVersion >= 6 ? { candidateContentDigest: rawTerminal.candidateContentDigest as string } : {}) };
+    terminal = { terminalProofDigest: rawTerminal.terminalProofDigest, canonicalHead: rawTerminal.canonicalHead, changedPathsDigest: rawTerminal.changedPathsDigest, terminalAt, ...(rawTerminal.executionStatus !== undefined ? { executionStatus: rawTerminal.executionStatus as NonNullable<WriterLeaseLedgerEvent["terminal"]>["executionStatus"] } : {}), ...(schemaVersion >= 5 ? { testSummary: rawTerminal.testSummary as string | null, buildSummary: rawTerminal.buildSummary as string | null } : {}), ...((schemaVersion === 6 || schemaVersion === 7) ? { candidateContentDigest: rawTerminal.candidateContentDigest as string } : {}) };
   }
   if (action === "WRITER_LEASE_FENCED" && recovery === null) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "a fenced writer lease event requires recovery metadata", 500);
   if (action !== "WRITER_LEASE_FENCED" && recovery !== null) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "only a fenced writer lease event may carry recovery metadata", 500);
-  if ((action === "WRITER_LEASE_RELEASED" || action === "WRITER_LEASE_TERMINAL_RECORDED") && terminal === null) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "a terminal writer lease event requires terminal metadata", 500);
-  if (action !== "WRITER_LEASE_RELEASED" && action !== "WRITER_LEASE_TERMINAL_RECORDED" && terminal !== null) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "only a terminal writer lease event may carry terminal metadata", 500);
+  if ((action === "WRITER_LEASE_RELEASED" || action === "WRITER_LEASE_TERMINAL_RECORDED" || action === "WRITER_LEASE_NO_CHANGE_CLOSED") && terminal === null) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "a terminal writer lease event requires terminal metadata", 500);
+  if (action !== "WRITER_LEASE_RELEASED" && action !== "WRITER_LEASE_TERMINAL_RECORDED" && action !== "WRITER_LEASE_NO_CHANGE_CLOSED" && terminal !== null) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "only a terminal writer lease event may carry terminal metadata", 500);
   let admission: WriterLeaseAdmissionReceipt | undefined;
   if (schemaVersion === 2 || schemaVersion === 3 || schemaVersion === 8 || schemaVersion === 9 || ((schemaVersion === 4 || schemaVersion === 5 || schemaVersion === 6 || schemaVersion === 7) && Object.prototype.hasOwnProperty.call(value, "admission"))) {
     const valueAdmission = value.admission;
@@ -438,6 +554,29 @@ function parseLedgerEvent(value: unknown): WriterLeaseLedgerEvent {
     };
     replacement = schemaVersion === 9 ? { ...base, recoveryStage: 2, authorizationRef: raw.authorizationRef as string } : base;
   }
+  let noChangeClosure: WriterLeaseNoChangeClosure | undefined;
+  if (schemaVersion === 10) {
+    if (action !== "WRITER_LEASE_NO_CHANGE_CLOSED" || integrationProof !== undefined) {
+      throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "V10 is reserved for no-change closure events", 500);
+    }
+    noChangeClosure = parseNoChangeClosure(value.noChangeClosure);
+    const facts = noChangeClosure.observation.facts;
+    if (!terminal || terminal.executionStatus !== "completed" || terminal.candidateContentDigest !== undefined
+      || terminal.terminalProofDigest !== noChangeClosure.terminalProofDigest
+      || facts.organizationId !== organizationId || facts.workspaceId !== workspaceId
+      || facts.repositoryBindingId !== repositoryBindingId || facts.writerLeaseId !== lease.leaseId
+      || facts.writerEpoch !== lease.epoch || facts.writerFencingToken !== lease.fencingToken
+      || facts.writerLeaseDigest !== computeWriterLeaseDigest(lease) || facts.executionRunId !== lease.executionRunId
+      || facts.expectedHead.toLowerCase() !== lease.expectedHead.toLowerCase()
+      || facts.head.toLowerCase() !== lease.expectedHead.toLowerCase()
+      || facts.expectedHead.toLowerCase() !== terminal.canonicalHead.toLowerCase()
+      || facts.terminalChangedPathsDigest !== terminal.changedPathsDigest
+      || noChangeClosure.closedAt !== occurredAt) {
+      throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "no-change closure event does not bind the candidate-free completed terminal", 500);
+    }
+  } else if (Object.prototype.hasOwnProperty.call(value, "noChangeClosure")) {
+    throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "no-change closure requires WriterLease ledger V10", 500);
+  }
   return {
     action: action as WriterLeaseLedgerAction,
     organizationId,
@@ -453,6 +592,7 @@ function parseLedgerEvent(value: unknown): WriterLeaseLedgerEvent {
     ...(admission ? { admission } : {}),
     ...(integrationProof ? { integrationProof } : {}),
     ...(replacement ? { replacement } : {}),
+    ...(noChangeClosure ? { noChangeClosure } : {}),
   };
 }
 
@@ -486,10 +626,11 @@ interface LeaseState {
   lease: WriterLease;
   fenced: boolean;
   lastAction: WriterLeaseLedgerAction;
-  terminalReason: "LEASE_RELEASED" | null;
+  terminalReason: "LEASE_RELEASED" | "NO_CHANGE_CLOSED" | null;
   terminal: WriterLeaseLedgerEvent["terminal"];
   recovery: WriterLeaseLedgerEvent["recovery"];
   recoveryOccurredAt: string | null;
+  noChangeClosure: WriterLeaseNoChangeClosure | null;
   issuedOccurredAt: string;
   issuedActorUserId: string | null;
   admission?: WriterLeaseAdmissionReceipt;
@@ -562,16 +703,16 @@ function replay(events: readonly WriterLeaseLedgerEvent[], now: number): ReplayS
       replacedLeaseIds.add(predecessor.lease.leaseId);
     }
     if (event.action === "WRITER_LEASE_ISSUED" && !existing && [...leases.values()].some((entry) =>
-      entry.fenced && entry.terminalReason !== "LEASE_RELEASED" && !replacedLeaseIds.has(entry.lease.leaseId))) {
+      entry.fenced && entry.terminalReason !== "LEASE_RELEASED" && entry.terminalReason !== "NO_CHANGE_CLOSED" && !replacedLeaseIds.has(entry.lease.leaseId))) {
       throw domain("WRITER_LEASE_SUCCESSOR_OUT_OF_SCOPE", "V1 does not permit successor issuance after a fenced predecessor", 409);
     }
     if (event.action === "WRITER_LEASE_ISSUED" && !existing && [...leases.values()].some((entry) => !entry.fenced)) {
       throw domain("WRITER_LEASE_MULTIPLE_UNFENCED", "a second unfenced writer lease cannot be issued for the repository binding", 409);
     }
-    if ((event.action === "WRITER_LEASE_FENCED" || event.action === "WRITER_LEASE_RELEASED") && (event.currentEpoch <= previousEpoch || event.currentFencingToken <= previousFencingToken)) {
+    if ((event.action === "WRITER_LEASE_FENCED" || event.action === "WRITER_LEASE_RELEASED" || event.action === "WRITER_LEASE_NO_CHANGE_CLOSED") && (event.currentEpoch <= previousEpoch || event.currentFencingToken <= previousFencingToken)) {
       throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "a writer lease fence did not advance the scope fence counters", 500);
     }
-    if ((event.action === "WRITER_LEASE_FENCED" || event.action === "WRITER_LEASE_RELEASED") && (event.currentEpoch <= event.lease.epoch || event.currentFencingToken <= event.lease.fencingToken)) {
+    if ((event.action === "WRITER_LEASE_FENCED" || event.action === "WRITER_LEASE_RELEASED" || event.action === "WRITER_LEASE_NO_CHANGE_CLOSED") && (event.currentEpoch <= event.lease.epoch || event.currentFencingToken <= event.lease.fencingToken)) {
       throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "a writer lease fence did not advance beyond the lease counters", 500);
     }
     previousEpoch = event.currentEpoch;
@@ -602,7 +743,7 @@ function replay(events: readonly WriterLeaseLedgerEvent[], now: number): ReplayS
     }
     const state: LeaseState = existing ?? {
       lease: event.lease, fenced: false, lastAction: event.action, terminalReason: null, terminal: null,
-      recovery: null, recoveryOccurredAt: null, issuedOccurredAt: event.occurredAt,
+      recovery: null, recoveryOccurredAt: null, noChangeClosure: null, issuedOccurredAt: event.occurredAt,
       issuedActorUserId: event.actorUserId, admission: event.admission, replacement: event.replacement,
     };
     if (event.action === "WRITER_LEASE_RENEWED") {
@@ -627,6 +768,17 @@ function replay(events: readonly WriterLeaseLedgerEvent[], now: number): ReplayS
       }
       state.fenced = true;
       state.terminalReason = "LEASE_RELEASED";
+    } else if (event.action === "WRITER_LEASE_NO_CHANGE_CLOSED") {
+      if (!state.terminal || state.terminal.executionStatus !== "completed" || state.terminal.candidateContentDigest !== undefined
+        || !sameTerminalFacts(state.terminal, event.terminal) || !event.noChangeClosure) {
+        throw domain("WRITER_LEASE_TERMINAL_NOT_RECORDED", "no-change closure requires the exact candidate-free completed terminal", 409);
+      }
+      if (event.noChangeClosure.terminalProofDigest !== state.terminal.terminalProofDigest) {
+        throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "no-change closure terminal proof does not match its predecessor", 500);
+      }
+      state.fenced = true;
+      state.terminalReason = "NO_CHANGE_CLOSED";
+      state.noChangeClosure = event.noChangeClosure;
     } else if (event.action === "WRITER_LEASE_TERMINAL_RECORDED") {
       if (state.terminal && !sameTerminalFacts(state.terminal, event.terminal)) {
         throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "WriterLease terminal facts are immutable", 500);
@@ -703,7 +855,7 @@ function readbackFromState(scope: WriterLeaseCustodyScope, state: ReplayState, n
   const candidates = [...state.leases.values()];
   const active = candidates.filter((entry) => !entry.fenced && Date.parse(entry.lease.expiresAt) > now);
   if (active.length > 1) throw domain("WRITER_LEASE_MULTIPLE_ACTIVE", "more than one active writer lease exists for the repository binding", 409);
-  if (active.length > 0 && candidates.some((entry) => entry.fenced && entry.terminalReason !== "LEASE_RELEASED"
+  if (active.length > 0 && candidates.some((entry) => entry.fenced && entry.terminalReason !== "LEASE_RELEASED" && entry.terminalReason !== "NO_CHANGE_CLOSED"
     && !state.replacedLeaseIds.has(entry.lease.leaseId))) throw domain("WRITER_LEASE_MULTIPLE_ACTIVE", "an active writer lease coexists with a fenced lease transition", 409);
   const latest = candidates.sort((left, right) => (right.lease.epoch - left.lease.epoch) || (right.lease.fencingToken - left.lease.fencingToken))[0];
   if (!latest) return {
@@ -735,8 +887,21 @@ function readbackFromState(scope: WriterLeaseCustodyScope, state: ReplayState, n
     currentFencingToken: state.currentFencingToken,
     renewalAfterRenewByObserved: state.renewalAfterRenewByObserved,
     predecessor: predecessor(),
-    nextGoalAdmission: "ALLOWED_AFTER_FRESH_BASELINE",
+    nextGoalAdmission: latest.terminalReason === "LEASE_RELEASED" || latest.terminalReason === "NO_CHANGE_CLOSED"
+      ? "ALLOWED_AFTER_FRESH_BASELINE"
+      : "HOLD",
     recovery: latest.recovery ? { recoveryId: latest.recovery.recoveryId, idempotencyKey: latest.recovery.idempotencyKey, requestDigest: latest.recovery.requestDigest, occurredAt: latest.recoveryOccurredAt ?? new Date(now).toISOString() } : null,
+    ...(latest.noChangeClosure ? { noChangeClosure: {
+      eventId: latest.noChangeClosure.closureEventId,
+      closureDigest: latest.noChangeClosure.closureDigest,
+      requestId: latest.noChangeClosure.requestId,
+      requestDigest: latest.noChangeClosure.requestDigest,
+      terminalAuditEventId: latest.noChangeClosure.terminalAuditEventId,
+      terminalEventDigest: latest.noChangeClosure.terminalEventDigest,
+      terminalProofDigest: latest.noChangeClosure.terminalProofDigest,
+      observationDigest: latest.noChangeClosure.observationDigest,
+      occurredAt: latest.noChangeClosure.closedAt,
+    } } : {}),
   } as WriterLeaseCustodyReadback;
   if (Date.parse(latest.lease.expiresAt) <= now) return {
     contractVersion: 1,
@@ -987,7 +1152,7 @@ export async function issueWriterLeaseWithinLockedTransaction(
   const unfenced = [...state.leases.values()].filter(entry => !entry.fenced);
   if (unfenced.some(entry => Date.parse(entry.lease.expiresAt) > now)) throw domain("WRITER_LEASE_ACTIVE", "an active writer lease still owns this repository binding", 409);
   if (unfenced.length > 0) throw domain("WRITER_LEASE_EXPIRED_REQUIRES_FENCING", "an expired writer lease must be fenced before a successor can be issued", 409);
-  if ([...state.leases.values()].some(entry => entry.fenced && entry.terminalReason !== "LEASE_RELEASED"
+  if ([...state.leases.values()].some(entry => entry.fenced && entry.terminalReason !== "LEASE_RELEASED" && entry.terminalReason !== "NO_CHANGE_CLOSED"
     && !state.replacedLeaseIds.has(entry.lease.leaseId) && entry.lease.leaseId !== input.replacement?.predecessorLeaseId)) {
     throw domain("WRITER_LEASE_SUCCESSOR_OUT_OF_SCOPE", "V1 does not permit successor issuance after a fenced predecessor", 409);
   }
@@ -1064,6 +1229,256 @@ export interface WriterLeaseReleaseInput {
   now?: number;
 }
 
+export interface WriterLeaseNoChangeClosureInput {
+  observation: WriterLeaseNoChangeObservationV1Envelope;
+  /** Digest and key identity returned by the pre-transaction signature verifier. */
+  verifiedObservationDigest: string;
+  verifiedDevicePublicKeyHash: string;
+  actorUserId?: string | null;
+  now?: number;
+}
+
+/** Exact immutable terminal facts read from the persisted Job/Goal binding. */
+export interface WriterLeaseNoChangeTerminalBindingQuery {
+  organizationId: string;
+  workspaceId: string;
+  sessionId: string;
+  now: number;
+  observationIssuedAt: string;
+  worktreePathDigest: string;
+  worktreeLocationRevision: number;
+  verifiedDevicePublicKeyHash: string;
+  jobId: string;
+  executionRunId: string;
+  deviceId: string;
+  writerLeaseId: string;
+}
+
+export interface WriterLeaseNoChangeTerminalBinding extends Omit<WriterLeaseNoChangeTerminalBindingQuery, "now"> {
+  repositoryId: string;
+  intentId: string;
+  repositoryBindingId: string;
+  goalId: string;
+  goalVersionId: string;
+  branch: string;
+  repositoryObservationId: string;
+  repositoryObservationDigest: string;
+  repositoryObservationHead: string;
+  repositoryObservationBranch: string;
+  terminalAt: string;
+  terminalProofDigest: string;
+  terminalWorkspaceObservationDigest: string;
+  terminalWorkspaceObservation: WriterLeaseNoChangeTerminalWorkspaceObservationV1 | null;
+  finalHead: string;
+  changedPaths: readonly string[];
+  changedPathsDigest: string;
+  executionStatus: string;
+  evidenceReference: string;
+  candidateContentDigestPresent: boolean;
+  terminalResultPresent: boolean;
+  sessionActive: boolean;
+  sessionBindingValid: boolean;
+  deviceActive: boolean;
+  desktopLeaseActive: boolean;
+  devicePublicKeyHash: string;
+  repositoryLocationValid: boolean;
+}
+
+export async function readNoChangeWriterLeaseClosureReceipt(
+  store: WriterLeaseLedgerStore,
+  scope: WriterLeaseCustodyScope,
+  observationInput: WriterLeaseNoChangeObservationV1Envelope,
+  now = Date.now(),
+): Promise<WriterLeaseCustodyReadback | null> {
+  const observation = parseWriterLeaseNoChangeObservationV1(observationInput);
+  if (observation.facts.organizationId !== scope.organizationId || observation.facts.workspaceId !== scope.workspaceId
+    || observation.facts.repositoryBindingId !== scope.repositoryBindingId) {
+    throw domain("WRITER_LEASE_NO_CHANGE_SCOPE_MISMATCH", "signed no-change observation is outside the requested lease scope", 409);
+  }
+  const read = async (lockedStore: WriterLeaseLedgerStore): Promise<WriterLeaseCustodyReadback | null> => {
+    const events = scopeEvents(await lockedStore.listEvents(scope), scope);
+    const matching = events.filter(event => event.action === "WRITER_LEASE_NO_CHANGE_CLOSED"
+      && event.noChangeClosure?.requestId === observation.facts.requestId);
+    if (matching.length > 1) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "duplicate no-change closure receipts exist for one request", 500);
+    if (matching.length === 0) return null;
+    const receipt = matching[0]!.noChangeClosure!;
+    const digest = writerLeaseNoChangeObservationV1EnvelopeDigest(observation);
+    if (receipt.observationDigest !== digest || receipt.requestDigest !== noChangeClosureRequestDigest(digest)) {
+      throw domain("WRITER_LEASE_NO_CHANGE_REQUEST_CONFLICT", "the no-change request ID was replayed with different signed evidence", 409);
+    }
+    const closureIndex = events.indexOf(matching[0]!);
+    return readbackFromState(scope, replay(events.slice(0, closureIndex + 1), now), now);
+  };
+  return store.withScopeLock ? store.withScopeLock(scope, read) : read(store);
+}
+
+/**
+ * Consumes a fresh signed no-change observation and closes its exact active
+ * candidate-free terminal in one WriterLease scope transaction. Signature and
+ * session verification are performed by the HTTP boundary before this call;
+ * the nonce insert, terminal/job re-read, fencing append, and closure receipt
+ * are serialized together here.
+ */
+export async function closeNoChangeWriterLease(
+  store: WriterLeaseLedgerStore,
+  input: WriterLeaseNoChangeClosureInput,
+): Promise<WriterLeaseCustodyReadback> {
+  const observation = parseWriterLeaseNoChangeObservationV1(input.observation);
+  const facts = observation.facts;
+  const scope: WriterLeaseCustodyScope = {
+    organizationId: facts.organizationId,
+    workspaceId: facts.workspaceId,
+    repositoryBindingId: facts.repositoryBindingId,
+  };
+  const withScopeLock = requireScopeLock(store);
+  const now = input.now ?? Date.now();
+  const observedAt = Date.parse(facts.issuedAt);
+  const observationDigest = writerLeaseNoChangeObservationV1EnvelopeDigest(observation);
+  if (input.verifiedObservationDigest !== observationDigest
+    || typeof input.verifiedDevicePublicKeyHash !== "string" || input.verifiedDevicePublicKeyHash.length < 16) {
+    throw domain("INVALID_DEVICE_PROOF", "no-change signature verification does not match the exact observation or device key", 401);
+  }
+
+  return withScopeLock(scope, async lockedStore => {
+    const events = scopeEvents(await lockedStore.listEvents(scope), scope);
+    const replayed = replay(events, now);
+    const requestDigest = noChangeClosureRequestDigest(observationDigest);
+    const prior = events.filter(event => event.action === "WRITER_LEASE_NO_CHANGE_CLOSED"
+      && event.noChangeClosure?.requestId === facts.requestId);
+    if (prior.length > 1) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "duplicate no-change closure receipts exist for one request", 500);
+    if (prior.length === 1) {
+      const receipt = prior[0]!.noChangeClosure!;
+      if (receipt.requestDigest !== requestDigest || receipt.observationDigest !== observationDigest) {
+        throw domain("WRITER_LEASE_NO_CHANGE_REQUEST_CONFLICT", "the no-change request ID was replayed with different signed evidence", 409);
+      }
+      const closureIndex = events.indexOf(prior[0]!);
+      return readbackFromState(scope, replay(events.slice(0, closureIndex + 1), now), now);
+    }
+
+    if (!Number.isFinite(observedAt) || observedAt > now || now - observedAt > 5 * 60_000) {
+      throw domain("STALE_DEVICE_PROOF", "no-change observation is outside the bounded freshness window", 401);
+    }
+
+    const target = replayed.leases.get(facts.writerLeaseId);
+    if (!target) throw domain("WRITER_LEASE_NOT_FOUND", "the signed observation WriterLease was not found", 404);
+    if (target.fenced || target.terminalReason !== null) throw domain("WRITER_LEASE_NOT_ACTIVE", "no-change closure requires the exact unfenced WriterLease", 409);
+    if (Date.parse(target.lease.expiresAt) <= now) throw domain("WRITER_LEASE_EXPIRED", "expired WriterLease cannot be closed as a normal no-change completion", 409);
+    if (target.lease.epoch !== facts.writerEpoch || target.lease.fencingToken !== facts.writerFencingToken
+      || target.lease.leaseId !== facts.writerLeaseId || target.lease.executionRunId !== facts.executionRunId
+      || target.lease.ownerId !== facts.deviceId || target.lease.expectedHead.toLowerCase() !== facts.expectedHead.toLowerCase()
+      || computeWriterLeaseDigest(target.lease) !== facts.writerLeaseDigest) {
+      throw domain("WRITER_LEASE_TARGET_CHANGED", "signed no-change evidence does not match the exact active WriterLease", 409);
+    }
+
+    const terminalEvents = events.filter(event => event.lease.leaseId === facts.writerLeaseId
+      && event.action === "WRITER_LEASE_TERMINAL_RECORDED" && event.terminal !== null && event.terminal !== undefined);
+    if (terminalEvents.length !== 1) throw domain("WRITER_LEASE_TERMINAL_NOT_RECORDED", "no-change closure requires exactly one immutable terminal record", 409);
+    const terminalEvent = terminalEvents[0]!;
+    const terminal = terminalEvent.terminal!;
+    const emptyChangedPathsDigest = computePayloadDigest({ changedPaths: [] });
+    if (terminal.executionStatus !== "completed" || terminal.candidateContentDigest !== undefined
+      || terminal.terminalProofDigest !== facts.terminalProofDigest
+      || terminal.canonicalHead.toLowerCase() !== facts.expectedHead.toLowerCase()
+      || terminal.changedPathsDigest !== emptyChangedPathsDigest
+      || facts.terminalChangedPathsDigest !== emptyChangedPathsDigest
+      || Date.parse(facts.issuedAt) < Date.parse(terminal.terminalAt)) {
+      throw domain("WRITER_LEASE_NO_CHANGE_TERMINAL_MISMATCH", "the terminal is not the exact completed candidate-free no-change result", 409);
+    }
+
+    if (!lockedStore.readNoChangeTerminalBinding) {
+      throw domain("WRITER_LEASE_TERMINAL_BINDING_UNAVAILABLE", "authoritative terminal Job readback is unavailable", 503);
+    }
+    const job = await lockedStore.readNoChangeTerminalBinding({
+      organizationId: facts.organizationId,
+      workspaceId: facts.workspaceId,
+      sessionId: facts.sessionId,
+      now,
+      observationIssuedAt: facts.issuedAt,
+      worktreePathDigest: facts.worktreeIdentity.pathDigest,
+      worktreeLocationRevision: facts.worktreeIdentity.locationRevision,
+      verifiedDevicePublicKeyHash: input.verifiedDevicePublicKeyHash,
+      jobId: facts.engineeringExecutionJobId,
+      executionRunId: facts.executionRunId,
+      deviceId: facts.deviceId,
+      writerLeaseId: facts.writerLeaseId,
+    });
+    if (!job || job.organizationId !== facts.organizationId || job.workspaceId !== facts.workspaceId
+      || job.sessionId !== facts.sessionId || !job.sessionActive || !job.sessionBindingValid
+      || !job.deviceActive || !job.desktopLeaseActive
+      || job.repositoryId !== facts.repositoryId || job.intentId !== facts.intentId
+      || job.repositoryBindingId !== facts.repositoryBindingId || job.goalId !== facts.goalId
+      || job.goalVersionId !== facts.goalVersionId || job.branch !== facts.branch
+      || job.repositoryObservationId.length === 0 || !/^[a-f0-9]{64}$/u.test(job.repositoryObservationDigest)
+      || job.repositoryObservationHead.toLowerCase() !== facts.expectedHead.toLowerCase()
+      || job.repositoryObservationBranch !== facts.branch
+      || job.jobId !== facts.engineeringExecutionJobId || job.executionRunId !== facts.executionRunId
+      || job.deviceId !== facts.deviceId || job.writerLeaseId !== facts.writerLeaseId
+      || Date.parse(job.terminalAt) !== Date.parse(terminal.terminalAt)
+      || job.terminalProofDigest !== facts.terminalProofDigest
+      || job.terminalWorkspaceObservationDigest !== facts.terminalWorkspaceObservationDigest
+      || !job.terminalWorkspaceObservation
+      || job.terminalWorkspaceObservation.branchRef !== facts.branch
+      || job.terminalWorkspaceObservation.currentHead.toLowerCase() !== facts.expectedHead.toLowerCase()
+      || job.finalHead.toLowerCase() !== facts.expectedHead.toLowerCase()
+      || job.changedPaths.length !== 0 || job.changedPathsDigest !== emptyChangedPathsDigest
+      || job.executionStatus !== "COMPLETED" || job.evidenceReference !== `writer-lease-release:${facts.writerLeaseId}:${facts.terminalProofDigest}`
+      || job.candidateContentDigestPresent || !job.terminalResultPresent
+      || job.devicePublicKeyHash !== input.verifiedDevicePublicKeyHash || !job.repositoryLocationValid) {
+      throw domain("WRITER_LEASE_NO_CHANGE_JOB_MISMATCH", "the persisted terminal Job does not prove the signed no-change result", 409);
+    }
+    if (facts.sourceStatus.ignoredPaths.some(path => pathWithinLease(path, target.lease.allowedRelativePaths))) {
+      throw domain("WRITER_LEASE_NO_CHANGE_IGNORED_SOURCE", "ignored files overlap the WriterLease source scope", 409);
+    }
+
+    if (!lockedStore.consumeNoChangeObservationNonce) {
+      throw domain("WRITER_LEASE_NONCE_PERSISTENCE_UNAVAILABLE", "transactional no-change observation nonce persistence is unavailable", 503);
+    }
+    await lockedStore.consumeNoChangeObservationNonce({
+      deviceId: facts.deviceId,
+      sessionId: facts.sessionId,
+      requestId: facts.requestId,
+      nonce: facts.nonce,
+      purpose: observation.purpose,
+      issuedAt: observedAt,
+      retentionExpiresAt: now + 15 * 60_000,
+    });
+
+    const closureBase: Omit<WriterLeaseNoChangeClosure, "closureDigest"> = {
+      schemaVersion: 1,
+      closureEventId: randomUUID(),
+      closedAt: new Date(now).toISOString(),
+      requestId: facts.requestId,
+      requestDigest,
+      terminalAuditEventId: terminalEvent.auditEventId ?? "",
+      terminalEventDigest: computeWriterLeaseTerminalEventDigest(terminalEvent),
+      terminalProofDigest: facts.terminalProofDigest,
+      observationDigest,
+      observation,
+    };
+    const closure = {
+      ...closureBase,
+      closureDigest: noChangeClosureEventDigest({ ...closureBase, closureDigest: "" }),
+    } satisfies WriterLeaseNoChangeClosure;
+    const event: WriterLeaseLedgerEvent = {
+      action: "WRITER_LEASE_NO_CHANGE_CLOSED",
+      organizationId: scope.organizationId,
+      workspaceId: scope.workspaceId,
+      repositoryBindingId: scope.repositoryBindingId,
+      lease: target.lease,
+      occurredAt: closure.closedAt,
+      actorUserId: input.actorUserId ?? null,
+      currentEpoch: replayed.currentEpoch + 1,
+      currentFencingToken: replayed.currentFencingToken + 1,
+      recovery: null,
+      terminal,
+      noChangeClosure: closure,
+    };
+    const next = replay([...events, parseLedgerEventForWrite(event)], now);
+    await lockedStore.appendEvent(event);
+    return readbackFromState(scope, next, now);
+  });
+}
+
 /** Records verified terminal facts without changing the active WriterLease.
  * Commit, push and integration custody must complete under this exact lease;
  * the separate release transition happens only after integration. */
@@ -1085,6 +1500,12 @@ export async function recordWriterLeaseTerminal(
     const state = replay(scopedEvents, now);
     const target = state.leases.get(input.leaseId);
     if (!target) throw domain("WRITER_LEASE_NOT_FOUND", "writer lease was not found", 404);
+    if (target.lease.repositoryBindingId !== input.repositoryBindingId
+      || target.lease.epoch !== input.expectedEpoch
+      || target.lease.fencingToken !== input.expectedFencingToken
+      || computeWriterLeaseDigest(target.lease) !== input.expectedLeaseDigest) {
+      throw domain("WRITER_LEASE_TARGET_CHANGED", "WriterLease terminal target no longer matches the requested lease identity", 409);
+    }
 
     if (!/^[a-f0-9]{64}$/.test(input.terminalProofDigest)
       || !/^[a-f0-9]{64}$/.test(input.changedPathsDigest)
@@ -1242,7 +1663,9 @@ export async function releaseWriterLease(store: WriterLeaseLedgerStore, input: W
 export class InMemoryWriterLeaseCustodyStore implements WriterLeaseLedgerStore {
   private readonly events: WriterLeaseLedgerEvent[] = [];
   private readonly locks = new Map<string, Promise<void>>();
+  private readonly consumedNoChangeNonces = new Set<string>();
   private integrationProofForTests: WriterLeaseIntegrationProof | null = null;
+  private noChangeTerminalBindingForTests: WriterLeaseNoChangeTerminalBinding | null = null;
 
   setIntegrationProofForTests(proof: WriterLeaseIntegrationProof): void {
     this.integrationProofForTests = { ...proof };
@@ -1253,14 +1676,39 @@ export class InMemoryWriterLeaseCustodyStore implements WriterLeaseLedgerStore {
     return proof && integrationProofMatchesRequest(proof, input) ? { ...proof } : null;
   }
 
+  setNoChangeTerminalBindingForTests(binding: WriterLeaseNoChangeTerminalBinding): void {
+    this.noChangeTerminalBindingForTests = { ...binding, changedPaths: [...binding.changedPaths] };
+  }
+
+  async readNoChangeTerminalBinding(input: WriterLeaseNoChangeTerminalBindingQuery): Promise<WriterLeaseNoChangeTerminalBinding | null> {
+    const binding = this.noChangeTerminalBindingForTests;
+    return binding && binding.organizationId === input.organizationId && binding.workspaceId === input.workspaceId
+      && binding.sessionId === input.sessionId
+      && binding.jobId === input.jobId && binding.executionRunId === input.executionRunId
+      && binding.deviceId === input.deviceId && binding.writerLeaseId === input.writerLeaseId
+      && binding.worktreePathDigest === input.worktreePathDigest
+      && binding.worktreeLocationRevision === input.worktreeLocationRevision
+      && binding.devicePublicKeyHash === input.verifiedDevicePublicKeyHash
+      ? { ...binding, changedPaths: [...binding.changedPaths] }
+      : null;
+  }
+
+  async consumeNoChangeObservationNonce(input: RepositoryObservationNonceInput): Promise<void> {
+    const key = `${input.deviceId}\u0000${input.nonce}`;
+    if (this.consumedNoChangeNonces.has(key)) {
+      throw domain("REPOSITORY_OBSERVATION_PROOF_REPLAY", "repository observation proof nonce was already consumed", 409);
+    }
+    this.consumedNoChangeNonces.add(key);
+  }
+
   seedLease(input: { organizationId: string; workspaceId: string; lease: WriterLease; occurredAt?: string }): void {
     const event = { action: "WRITER_LEASE_ISSUED" as const, organizationId: input.organizationId, workspaceId: input.workspaceId, repositoryBindingId: input.lease.repositoryBindingId, lease: parseWriterLease(input.lease), occurredAt: input.occurredAt ?? input.lease.issuedAt, actorUserId: null, currentEpoch: input.lease.epoch, currentFencingToken: input.lease.fencingToken, recovery: null, terminal: null };
     const parsed = parseLedgerEventForWrite(event);
-    this.events.push({ ...parsed, lease: { ...parsed.lease, allowedRelativePaths: [...parsed.lease.allowedRelativePaths] }, recovery: null, terminal: null });
+    this.events.push({ ...parsed, auditEventId: randomUUID(), lease: { ...parsed.lease, allowedRelativePaths: [...parsed.lease.allowedRelativePaths] }, recovery: null, terminal: null });
   }
 
   async listEvents(scope: WriterLeaseCustodyScope): Promise<readonly WriterLeaseLedgerEvent[]> {
-  return this.events.filter((event) => event.organizationId === scope.organizationId && event.workspaceId === scope.workspaceId && event.repositoryBindingId === scope.repositoryBindingId).map((event) => ({ ...event, lease: { ...event.lease, allowedRelativePaths: [...event.lease.allowedRelativePaths] }, recovery: event.recovery ? { ...event.recovery, fencedWorktreeDigests: [...event.recovery.fencedWorktreeDigests], overlappingPaths: [...event.recovery.overlappingPaths] } : null, terminal: event.terminal ? { ...event.terminal } : null, ...(event.integrationProof ? { integrationProof: { ...event.integrationProof } } : {}) }));
+  return this.events.filter((event) => event.organizationId === scope.organizationId && event.workspaceId === scope.workspaceId && event.repositoryBindingId === scope.repositoryBindingId).map((event) => ({ ...event, lease: { ...event.lease, allowedRelativePaths: [...event.lease.allowedRelativePaths] }, recovery: event.recovery ? { ...event.recovery, fencedWorktreeDigests: [...event.recovery.fencedWorktreeDigests], overlappingPaths: [...event.recovery.overlappingPaths] } : null, terminal: event.terminal ? { ...event.terminal } : null, ...(event.integrationProof ? { integrationProof: { ...event.integrationProof } } : {}), ...(event.noChangeClosure ? { noChangeClosure: { ...event.noChangeClosure, observation: { ...event.noChangeClosure.observation, facts: { ...event.noChangeClosure.observation.facts } } } } : {}) }));
   }
 
   async appendEvent(event: WriterLeaseLedgerEvent): Promise<void> {
@@ -1269,10 +1717,12 @@ export class InMemoryWriterLeaseCustodyStore implements WriterLeaseLedgerStore {
     replay([...existing, parsed], Date.now());
     this.events.push({
       ...parsed,
+      auditEventId: parsed.noChangeClosure?.closureEventId ?? randomUUID(),
       lease: { ...parsed.lease, allowedRelativePaths: [...parsed.lease.allowedRelativePaths] },
       recovery: parsed.recovery ? { ...parsed.recovery, fencedWorktreeDigests: [...parsed.recovery.fencedWorktreeDigests], overlappingPaths: [...parsed.recovery.overlappingPaths] } : null,
       terminal: parsed.terminal ? { ...parsed.terminal } : null,
       ...(parsed.integrationProof ? { integrationProof: { ...parsed.integrationProof } } : {}),
+      ...(parsed.noChangeClosure ? { noChangeClosure: { ...parsed.noChangeClosure, observation: { ...parsed.noChangeClosure.observation, facts: { ...parsed.noChangeClosure.observation.facts } } } } : {}),
     });
   }
 
@@ -1451,6 +1901,131 @@ class PrismaWriterLeaseLedgerStore implements WriterLeaseLedgerStore {
     };
   }
 
+  async readNoChangeTerminalBinding(input: WriterLeaseNoChangeTerminalBindingQuery): Promise<WriterLeaseNoChangeTerminalBinding | null> {
+    if (!this.db.$queryRaw || !this.db.engineeringExecutionJob?.findUnique || !this.db.goalRepoBinding?.findUnique
+      || !this.db.deviceRepositoryLocation?.findUnique) return null;
+    const seed = await this.db.engineeringExecutionJob.findUnique({ where: { id: input.jobId } });
+    if (!seed || seed.organizationId !== input.organizationId || seed.workspaceId !== input.workspaceId
+      || seed.executionRunId !== input.executionRunId || seed.targetDeviceId !== input.deviceId
+      || seed.writerLeaseId !== input.writerLeaseId) return null;
+    await this.db.$queryRaw`SELECT "id" FROM "Goal" WHERE "id" = ${seed.goalId}::uuid FOR UPDATE`;
+    await this.db.$queryRaw`SELECT "id" FROM "EngineeringExecutionJob" WHERE "id" = ${input.jobId}::uuid FOR UPDATE`;
+    const job = await this.db.engineeringExecutionJob.findUnique({ where: { id: input.jobId } });
+    if (!job || job.organizationId !== input.organizationId || job.workspaceId !== input.workspaceId
+      || job.executionRunId !== input.executionRunId || job.targetDeviceId !== input.deviceId
+      || job.goalId !== seed.goalId || job.goalVersionId !== seed.goalVersionId
+      || job.repositoryBindingId !== seed.repositoryBindingId || job.repositoryId !== seed.repositoryId
+      || job.writerLeaseId !== input.writerLeaseId || job.status !== "COMPLETED") return null;
+    const binding = await this.db.goalRepoBinding.findUnique({ where: { id: job.repositoryBindingId } });
+    if (!binding || binding.organizationId !== input.organizationId || binding.workspaceId !== input.workspaceId
+      || binding.sessionId !== input.sessionId || binding.goalId !== job.goalId
+      || binding.goalVersionId !== job.goalVersionId || binding.repositoryId !== job.repositoryId) return null;
+    await this.db.$queryRaw`SELECT "id" FROM "ControlSession" WHERE "id" = ${input.sessionId}::uuid FOR UPDATE`;
+    await this.db.$queryRaw`SELECT "id" FROM "Device" WHERE "id" = ${input.deviceId}::uuid FOR UPDATE`;
+    await this.db.$queryRaw`SELECT "id" FROM "DeviceRepositoryLocation" WHERE "deviceId" = ${input.deviceId}::uuid AND "repositoryId" = ${job.repositoryId}::uuid FOR UPDATE`;
+    const session = this.db.controlSession?.findUnique ? await this.db.controlSession.findUnique({ where: { id: input.sessionId } }) : null;
+    const device = this.db.device?.findUnique ? await this.db.device.findUnique({ where: { id: input.deviceId } }) : null;
+    const location = await this.db.deviceRepositoryLocation.findUnique({ where: { deviceId_repositoryId: { deviceId: input.deviceId, repositoryId: job.repositoryId } } });
+    const terminal = isRecord(job.terminalResult) ? job.terminalResult : null;
+    let terminalWorkspaceObservation: WriterLeaseNoChangeTerminalWorkspaceObservationV1 | null = null;
+    try {
+      terminalWorkspaceObservation = parseWriterLeaseNoChangeTerminalWorkspaceObservation(terminal?.workspaceObservation);
+    } catch {
+      // A candidate-less no-change terminal must persist its exact clean
+      // managed-worktree observation. Missing or malformed legacy payloads
+      // remain terminal-only and cannot close the lease.
+    }
+    const terminalWorkspaceObservationDigest = terminalWorkspaceObservation
+      ? computePayloadDigest(terminalWorkspaceObservation)
+      : "";
+    const changedPaths = terminal && Array.isArray(terminal.changedPaths)
+      && terminal.changedPaths.every((path: unknown) => typeof path === "string")
+      ? terminal.changedPaths as string[]
+      : ["<missing-or-invalid-changed-paths>"];
+    const jobTerminalAt = job.terminalAt instanceof Date ? job.terminalAt.toISOString() : String(job.terminalAt ?? "");
+    const resultTerminalAt = terminal && typeof terminal.terminalAt === "string" ? terminal.terminalAt : "";
+    return {
+      organizationId: job.organizationId,
+      workspaceId: job.workspaceId,
+      repositoryId: job.repositoryId,
+      intentId: job.intentId,
+      repositoryBindingId: job.repositoryBindingId,
+      goalId: job.goalId,
+      goalVersionId: job.goalVersionId,
+      branch: binding.branch,
+      observationIssuedAt: input.observationIssuedAt,
+      worktreePathDigest: input.worktreePathDigest,
+      worktreeLocationRevision: input.worktreeLocationRevision,
+      verifiedDevicePublicKeyHash: input.verifiedDevicePublicKeyHash,
+      repositoryObservationId: typeof job.repositoryObservationId === "string" ? job.repositoryObservationId : "",
+      repositoryObservationDigest: typeof job.repositoryObservationDigest === "string" ? job.repositoryObservationDigest : "",
+      repositoryObservationHead: typeof job.repositoryObservationHead === "string" ? job.repositoryObservationHead : "",
+      repositoryObservationBranch: typeof job.repositoryObservationBranch === "string" ? job.repositoryObservationBranch : "",
+      jobId: job.id,
+      sessionId: input.sessionId,
+      executionRunId: job.executionRunId,
+      deviceId: job.targetDeviceId,
+      writerLeaseId: job.writerLeaseId,
+      terminalAt: resultTerminalAt || jobTerminalAt,
+      terminalProofDigest: terminal && typeof terminal.terminalProofDigest === "string" ? terminal.terminalProofDigest : "",
+      terminalWorkspaceObservationDigest,
+      terminalWorkspaceObservation,
+      finalHead: terminal && typeof terminal.finalHead === "string" ? terminal.finalHead : "",
+      changedPaths,
+      changedPathsDigest: terminal && typeof terminal.changedPathsDigest === "string" ? terminal.changedPathsDigest : "",
+      executionStatus: terminal && typeof terminal.status === "string" ? terminal.status : "",
+      evidenceReference: terminal && typeof terminal.evidenceReference === "string" ? terminal.evidenceReference : "",
+      candidateContentDigestPresent: Boolean(terminal && Object.prototype.hasOwnProperty.call(terminal, "candidateContentDigest")),
+      terminalResultPresent: terminal !== null && Array.isArray(terminal.changedPaths)
+        && typeof terminal.terminalAt === "string" && terminal.terminalAt === jobTerminalAt,
+      sessionActive: session?.status === "ACTIVE",
+      sessionBindingValid: Boolean(session && session.organizationId === input.organizationId
+        && session.workspaceId === input.workspaceId && session.deviceId === input.deviceId
+        && session.repositoryId === job.repositoryId && session.currentGoalRepoBindingId === binding.id
+        && session.currentGoalRepoBindingOrganizationId === input.organizationId
+        && session.currentGoalRepoBindingWorkspaceId === input.workspaceId
+        && session.authorityRevision === binding.authorityRevision
+        && session.activeGoalRef === binding.legacyActiveGoalRef
+        && session.membershipId !== null && session.membershipId === device?.membershipId),
+      deviceActive: device?.status === "ACTIVE" && device.organizationId === input.organizationId
+        && device.workspaceId === input.workspaceId,
+      desktopLeaseActive: device?.desktopLeaseExpiresAt instanceof Date
+        && device.desktopLeaseExpiresAt.getTime() > input.now,
+      devicePublicKeyHash: typeof device?.publicKeyHash === "string" ? device.publicKeyHash : "",
+      repositoryLocationValid: Boolean(location && location.organizationId === input.organizationId
+        && location.workspaceId === input.workspaceId && location.membershipId === session?.membershipId
+        && location.deviceId === input.deviceId && location.repositoryId === job.repositoryId
+        && location.canonicalRepoPathHash?.toLowerCase() === input.worktreePathDigest.toLowerCase()
+        && location.locationRevision === input.worktreeLocationRevision
+        && location.observedAt instanceof Date && location.observedAt.getTime() <= Date.parse(input.observationIssuedAt)),
+    };
+  }
+
+  async consumeNoChangeObservationNonce(input: RepositoryObservationNonceInput): Promise<void> {
+    try {
+      await this.db.authoritySnapshotNonce.create({
+        data: {
+          id: randomUUID(),
+          deviceId: input.deviceId,
+          sessionId: input.sessionId,
+          nonce: input.nonce,
+          requestId: input.requestId,
+          runId: input.requestId,
+          purpose: input.purpose,
+          expectedAuthorityRevision: null,
+          issuedAt: new Date(input.issuedAt),
+          retentionExpiresAt: new Date(input.retentionExpiresAt),
+          consumedAt: new Date(),
+        },
+      });
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
+        throw domain("REPOSITORY_OBSERVATION_PROOF_REPLAY", "repository observation proof nonce was already consumed", 409);
+      }
+      throw error;
+    }
+  }
+
   private async readLedger(scope: WriterLeaseCustodyScope): Promise<{ events: WriterLeaseLedgerEvent[]; lastCreatedAt: number | null }> {
     const rows = await this.db.auditEvent.findMany({ where: { organizationId: scope.organizationId, resourceType: "WRITER_LEASE", resourceId: scope.repositoryBindingId, action: { in: [...WRITER_LEASE_LEDGER_ACTIONS] } }, orderBy: [{ createdAt: "asc" }, { id: "asc" }] });
     let lastCreatedAt: number | null = null;
@@ -1469,7 +2044,11 @@ class PrismaWriterLeaseLedgerStore implements WriterLeaseLedgerStore {
       }
       lastCreatedAt = createdAt;
       const occurredAt = row.metadata.occurredAt ?? (row.createdAt instanceof Date ? row.createdAt.toISOString() : String(row.createdAt));
-      return parseLedgerEvent({ ...row.metadata, actorUserId: row.actorUserId, occurredAt });
+      const event = parseLedgerEvent({ ...row.metadata, actorUserId: row.actorUserId, occurredAt });
+      if (event.noChangeClosure && event.noChangeClosure.closureEventId !== row.id) {
+        throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "no-change closure event ID does not match its immutable AuditEvent row", 500);
+      }
+      return { ...event, auditEventId: row.id };
     });
     return { events, lastCreatedAt };
   }
@@ -1493,7 +2072,7 @@ class PrismaWriterLeaseLedgerStore implements WriterLeaseLedgerStore {
     // millisecond precision, so reserve a distinct append key even if two
     // writes happen within the same millisecond or the wall clock regresses.
     const createdAt = new Date(Math.max(now, (ledger.lastCreatedAt ?? now - 1) + 1));
-    const audit = await this.db.auditEvent.create({ data: { organizationId: parsed.organizationId, actorUserId: parsed.actorUserId, action: parsed.action, resourceType: "WRITER_LEASE", resourceId: parsed.repositoryBindingId, metadata: eventMetadata(parsed), createdAt } });
+    const audit = await this.db.auditEvent.create({ data: { ...(parsed.noChangeClosure ? { id: parsed.noChangeClosure.closureEventId } : {}), organizationId: parsed.organizationId, actorUserId: parsed.actorUserId, action: parsed.action, resourceType: "WRITER_LEASE", resourceId: parsed.repositoryBindingId, metadata: eventMetadata(parsed), createdAt } });
     if (parsed.action === "WRITER_LEASE_RELEASED" && parsed.integrationProof) {
       const source = await this.db.goalGitCustodyRevision.findUnique({
         where: { custodyId_revision: { custodyId: parsed.integrationProof.custodyId, revision: parsed.integrationProof.revision } },
