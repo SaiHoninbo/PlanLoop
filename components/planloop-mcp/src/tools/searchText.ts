@@ -29,6 +29,7 @@ import type {
   SearchResultRecord,
   ToolEnvelope,
 } from "../types.js";
+import { CODEX_CONFIG_DIAGNOSTICS_ALIAS, isCodexDiagnosticsReference } from "../codexConfigDiagnostics.js";
 import {
   assertSourceAvailable,
   sourceAuthorityError,
@@ -622,6 +623,9 @@ export function registerSearchTextTool(server: McpServer, context: PolicyContext
       let sourceAuthority: SourceAuthorityEnvelope = sourceAuthorityError(context, source_scope);
 
       try {
+        if (!context.rootByAlias.has(CODEX_CONFIG_DIAGNOSTICS_ALIAS) && isCodexDiagnosticsReference(repository_alias, relative_path ?? "")) {
+          throw new PolicyError("codex_diagnostics_read_file_only", "Masked Codex config diagnostics cannot be searched.");
+        }
         sourceAuthority = sourceAuthorityFor(context, { requestedScope: source_scope });
         assertSourceAvailable(sourceAuthority);
         if (sourceAuthority.resolution === "PARTIAL") {
@@ -686,6 +690,10 @@ export function registerSearchTextTool(server: McpServer, context: PolicyContext
           }
         }
 
+        state.warnings.push({
+          code: "repository_state_not_observed",
+          message: "search_text completeness describes content scope only; HEAD and repository-wide Git status are not collected. Use repo_git_snapshot_get for a complete fresh Git snapshot.",
+        });
         const budgetedData = enforceSearchOutputBudget(
           normalizedQuery,
           matches,

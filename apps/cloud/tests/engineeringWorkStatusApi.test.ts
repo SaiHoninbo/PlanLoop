@@ -7,7 +7,7 @@ import path from "node:path";
 import { SignJWT } from "jose";
 import { Prisma } from "@prisma/client";
 import { describe, expect, it } from "vitest";
-import { canonicalEngineeringWorkStatusObservationBytes, canonicalEngineeringWorkStatusObservationV2Bytes, canonicalExecutionAdmissionObservationV1Bytes, canonicalGoalVersionBytes, computePayloadDigest, computeWriterLeaseDigest, engineeringIntentDigest, engineeringIntentToGoalContractPayloadV2, GOAL_CONTRACT_SCHEMA_VERSION_V2, type ExecutionAdmissionObservationV1ProofPayload, type GoalContractPayload, type EngineeringWorkStatusObservationV2ProofPayload } from "@planloop/shared-contracts";
+import { candidateContentIdentityV1Digest, canonicalEngineeringWorkStatusObservationBytes, canonicalEngineeringWorkStatusObservationV2Bytes, canonicalExecutionAdmissionObservationV1Bytes, canonicalGoalVersionBytes, computePayloadDigest, computeWriterLeaseDigest, engineeringIntentDigest, engineeringIntentToGoalContractPayloadV2, GOAL_CONTRACT_SCHEMA_VERSION_V2, type ExecutionAdmissionObservationV1ProofPayload, type GoalContractPayload, type EngineeringWorkStatusObservationV2ProofPayload } from "@planloop/shared-contracts";
 import { buildCloudApp } from "../src/app.js";
 import { InMemoryDeviceStore } from "../src/deviceService.js";
 import { InMemoryAuthoritySnapshotStore } from "../src/authoritySnapshotService.js";
@@ -592,6 +592,21 @@ describe("Engineering Work Status read-only API", () => {
       buildSummary,
     })).digest("hex");
     const terminalAt = new Date(issuedAtMs + 1_000).toISOString();
+    const candidateBytes = Buffer.from("export const fixture = true;\n");
+    const candidatePatch = Buffer.from([
+      "diff --git a/src/fixture.ts b/src/fixture.ts",
+      "--- a/src/fixture.ts",
+      "+++ b/src/fixture.ts",
+      "@@ -1 +1 @@",
+      "-export const fixture = false;",
+      "+export const fixture = true;",
+      "",
+    ].join("\n"));
+    const candidateContentDigest = candidateContentIdentityV1Digest({
+      baselineCommit: repositoryHead,
+      binaryPatch: candidatePatch,
+      files: [{ path: "src/fixture.ts", bytes: candidateBytes }],
+    });
     const terminalCustody = await recordWriterLeaseTerminal(writerLeaseCustody, {
       organizationId,
       workspaceId,
@@ -606,6 +621,7 @@ describe("Engineering Work Status read-only API", () => {
       terminalAt,
       occurredAt: terminalAt,
       executionStatus: "completed",
+      candidateContentDigest,
       testSummary,
       buildSummary,
       now: Date.parse(terminalAt),
@@ -628,12 +644,14 @@ describe("Engineering Work Status read-only API", () => {
         changedPaths,
         changedPathsDigest,
         terminalProofDigest,
+        candidateContentDigest,
         testSummary,
         buildSummary,
         failureReason: null,
       },
     });
     expect(persistedResult).toMatchObject({ id: pendingJob.id, executionRunId: admission.executionRunId, status: "COMPLETED" });
+    expect(persistedResult.terminalResult).toMatchObject({ candidateContentDigest });
 
     const repoLocalAuthorityPrisma = {
       $transaction: async (callback: (tx: any) => unknown) => callback({
@@ -776,6 +794,7 @@ describe("Engineering Work Status read-only API", () => {
           terminalAt,
         },
       });
+      expect(readback?.data.executionJob.terminalResult).not.toHaveProperty("candidateContentDigest");
 
       const requiredCloudRequests = [
         "POST /v1/control-access/exchange",

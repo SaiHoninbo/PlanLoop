@@ -1,5 +1,11 @@
+import { execFile as nodeExecFile } from "node:child_process";
+import { promisify } from "node:util";
 import { resolve } from "node:path";
-import { computePayloadDigest, isRelativePathWithinAllowedPath } from "@planloop/shared-contracts";
+import {
+  computePayloadDigest,
+  isRelativePathWithinAllowedPath,
+  type GoalGitCustodyObservationV2CompanionInventory,
+} from "@planloop/shared-contracts";
 import {
   assertCandidateBytesSnapshotV1Integrity,
   captureCandidateBytesSnapshotV1,
@@ -15,6 +21,17 @@ import {
   type FileExecutionRunRecoveryStoreV1,
 } from "./executionRunRecoveryStore.js";
 import { verifyLocalWriterProcessGroupStoppedV1 } from "./localProcessRecoverySafety.js";
+import {
+  RepositoryWorktreeCustodyInventory,
+  WORKTREE_INVENTORY_MAX_OUTPUT_BYTES,
+  type WorktreeCustodyBinding,
+  type WorktreeCustodyInventoryV2,
+  type WorktreeInventoryCommandRunner,
+} from "./worktreeCustodyInventory.js";
+
+const execFile = promisify(nodeExecFile);
+const COMPANION_INVENTORY_BUDGET_MS = 15_000;
+const COMPANION_INVENTORY_COMMAND_TIMEOUT_MS = 2_000;
 
 /**
  * Owner-held lease scope passed only after the trusted directive executor has
@@ -32,6 +49,8 @@ export interface ManagedExecutionWriterLeaseScope {
 
 /** The immutable Goal/repository identity admitted for one managed run. */
 export interface ManagedExecutionRunBinding {
+  /** Cloud-admitted Goal identity used only to classify the current writer item. */
+  goalId?: string;
   /** Present only when the exact Cloud admission is bound to an EngineeringExecutionJob. */
   engineeringExecutionJobId?: string;
   goalVersionId: string;
@@ -102,6 +121,8 @@ export type ManagedExecutionRecoverySafetyVerifier = (
 export interface VerifiedWriterLeaseTerminalEvidence {
   readonly canonicalHead: string;
   readonly changedPaths: readonly string[];
+  readonly companionInventory?: GoalGitCustodyObservationV2CompanionInventory;
+  readonly companionInventoryStatus?: "PASS" | "PARTIAL" | "FAIL_CLOSED";
   readonly workspaceObservation: {
     readonly branchRef: string | null;
     readonly worktreeStatusDigest: string | null;
@@ -115,6 +136,8 @@ export interface VerifiedWriterLeaseTerminalEvidence {
 export interface ManagedExecutionWorkspaceLifecycleOptions {
   provider: IsolatedWorkspaceProvider;
   authority: ManagedExecutionAuthorityPort;
+  /** Tests may provide a bounded deterministic inventory runner. */
+  worktreeInventory?: (repositoryPath: string) => RepositoryWorktreeCustodyInventory;
   recoveryStore?: FileExecutionRunRecoveryStoreV1;
   /** Trusted OS/Supervisor check. Missing adapter keeps in-flight recovery fail-closed. */
   recoverySafetyVerifier?: ManagedExecutionRecoverySafetyVerifier;
@@ -122,6 +145,106 @@ export interface ManagedExecutionWorkspaceLifecycleOptions {
 
 function nonEmpty(value: string, name: string): void {
   if (typeof value !== "string" || value.trim() === "") throw new Error(`${name} must be non-empty.`);
+}
+
+function companionInventoryRunner(): WorktreeInventoryCommandRunner {
+  const deadline = Date.now() + COMPANION_INVENTORY_BUDGET_MS;
+  return async (args, cwd, maxOutputBytes = WORKTREE_INVENTORY_MAX_OUTPUT_BYTES) => {
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) return { stdout: "", stdoutBytes: Buffer.alloc(0), stderr: "", exitCode: null, truncated: false };
+
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
+    try {
+      // inspectV2 prefixes status reads with the exact fixed readonly flags
+      // used by MCP. Do not prepend a second set here: stdoutBytes must hash
+      // the same single command output that Desktop asks MCP to observe.
+      const result = await execFile("git", [...args], {
+        cwd,
+        env,
+        encoding: "buffer",
+        maxBuffer: maxOutputBytes,
+        timeout: Math.min(COMPANION_INVENTORY_COMMAND_TIMEOUT_MS, remainingMs),
+      });
+      const stdoutBytes = Buffer.from(result.stdout);
+      return {
+        stdout: stdoutBytes.toString("utf8"),
+        stdoutBytes,
+        stderr: Buffer.from(result.stderr).toString("utf8"),
+        exitCode: 0,
+        truncated: false,
+      };
+    } catch (error) {
+      const value = error as NodeJS.ErrnoException & { stdout?: string | Buffer; stderr?: string | Buffer; code?: string | number };
+      const stdoutBytes = value.stdout === undefined
+        ? undefined
+        : Buffer.isBuffer(value.stdout) ? Buffer.from(value.stdout) : Buffer.from(value.stdout, "utf8");
+      const stderr = value.stderr === undefined
+        ? ""
+        : Buffer.isBuffer(value.stderr) ? value.stderr.toString("utf8") : String(value.stderr);
+      return {
+        stdout: stdoutBytes?.toString("utf8") ?? "",
+        ...(stdoutBytes === undefined ? {} : { stdoutBytes }),
+        stderr,
+        exitCode: typeof value.code === "number" ? value.code : null,
+        truncated: value.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"
+          || (stdoutBytes?.length ?? 0) >= maxOutputBytes,
+      };
+    }
+  };
+}
+
+function safeInventoryRelativePath(value: string): boolean {
+  return value.length > 0 && value.length <= 512 && !value.startsWith("/") && !value.includes("\\")
+    && value.split("/").every(part => part.length > 0 && part !== "." && part !== "..");
+}
+
+function projectCompanionInventoryV2(
+  inventory: WorktreeCustodyInventoryV2,
+): GoalGitCustodyObservationV2CompanionInventory | null {
+  if (!inventory.repositoryPathDigest || inventory.worktrees.length === 0) return null;
+  const worktrees: GoalGitCustodyObservationV2CompanionInventory["worktrees"][number][] = [];
+  for (const item of inventory.worktrees) {
+    const paths = [...item.stagedPaths, ...item.unstagedPaths, ...item.untrackedPaths, ...item.changedPaths];
+    if (item.identityStatus !== "PROVEN" || !item.canonicalPathDigest || !item.device || !item.inode
+      || paths.some(path => !safeInventoryRelativePath(path))) return null;
+    worktrees.push({
+      head: item.head?.toLowerCase() ?? null,
+      branchRef: item.branchRef,
+      detached: item.detached,
+      bare: item.bare,
+      locked: item.locked,
+      prunable: item.prunable,
+      statusCompleteness: item.statusCompleteness,
+      cleanliness: item.cleanliness,
+      stagedPaths: [...item.stagedPaths],
+      unstagedPaths: [...item.unstagedPaths],
+      untrackedPaths: [...item.untrackedPaths],
+      changedPaths: [...item.changedPaths],
+      changedPathDigest: item.changedPathDigest,
+      owner: item.owner,
+      bindingStatus: item.bindingStatus,
+      goalId: item.goalId,
+      goalState: item.goalState,
+      writerCustody: item.writerCustody,
+      overlap: item.overlap,
+      retirement: item.retirement,
+      canonicalPathDigest: item.canonicalPathDigest,
+      device: item.device,
+      inode: item.inode,
+      rawStatusDigest: item.rawStatusDigest,
+      identityStatus: item.identityStatus,
+      ...(item.binding ? { binding: item.binding } : {}),
+    });
+  }
+  worktrees.sort((left, right) => left.canonicalPathDigest.localeCompare(right.canonicalPathDigest));
+  return {
+    contractVersion: 2,
+    repositoryPathDigest: inventory.repositoryPathDigest,
+    observedAt: inventory.observedAt,
+    status: inventory.status,
+    completeness: inventory.completeness,
+    worktrees,
+  };
 }
 
 function assertRunBinding(input: ManagedExecutionRunBinding): void {
@@ -251,6 +374,7 @@ export class ManagedExecutionWorkspaceLifecycle {
     let callbackStarted = false;
     let verifiedTerminalEvidence: VerifiedWriterLeaseTerminalEvidence | undefined;
     let terminalHead: string | undefined;
+    let initialAuthorityReadback: ManagedExecutionAuthorityReadback | undefined;
     const configuredRecoveryStore = this.options.recoveryStore;
     const recoveryIdentity = bindingInput.recoveryIdentity;
     if (recoveryIdentity && !configuredRecoveryStore) {
@@ -368,6 +492,7 @@ export class ManagedExecutionWorkspaceLifecycle {
 
       const binding = createExecutionBinding(bindingInput.execution);
       const authorityReadback = await this.options.authority.read(binding, workspace, bindingInput.expectedBranch, bindingInput.branchRef);
+      initialAuthorityReadback = authorityReadback;
       assertAuthorityReadback(authorityReadback, binding, workspace, bindingInput.expectedBranch);
 
       if (recoveryStore && recoveryIdentity) {
@@ -476,9 +601,56 @@ export class ManagedExecutionWorkspaceLifecycle {
           const workspaceIdentity = this.options.provider.readWorkspaceIdentity
             ? await this.options.provider.readWorkspaceIdentity(workspace.path)
             : null;
+          let companionInventoryStatus: "PASS" | "PARTIAL" | "FAIL_CLOSED" | undefined;
+          let companionInventory: GoalGitCustodyObservationV2CompanionInventory | undefined;
+          if (bindingInput.writerLeaseScope && bindingInput.goalId) {
+            const scope = bindingInput.writerLeaseScope;
+            const authorityReadback = initialAuthorityReadback;
+            const admittedLease = authorityReadback?.custody.lease;
+            const leaseMatches = authorityReadback !== undefined
+              && authorityReadback.custody.writerAuthority === "ACTIVE"
+              && admittedLease?.status === "ACTIVE"
+              && admittedLease.leaseId === scope.leaseId
+              && admittedLease.leaseId === bindingInput.execution.leaseId
+              && admittedLease.epoch === bindingInput.execution.epoch
+              && admittedLease.fencingToken === bindingInput.execution.fencingToken
+              && scope.executionRunId === bindingInput.execution.executionRunId
+              && scope.repositoryBindingId === bindingInput.repositoryBindingId
+              && scope.expectedHead.toLowerCase() === bindingInput.execution.expectedHead.toLowerCase()
+              && scope.expectedHead.toLowerCase() === terminalHead.toLowerCase();
+            if (!leaseMatches) {
+              companionInventoryStatus = "FAIL_CLOSED";
+            } else {
+              try {
+                const inventoryRunner = this.options.worktreeInventory
+                  ?? (() => new RepositoryWorktreeCustodyInventory(companionInventoryRunner()));
+                const inventory = await inventoryRunner(workspace.canonicalPath).inspectV2({
+                  repositoryPath: workspace.canonicalPath,
+                  bindings: [{
+                    worktreePath: workspace.path,
+                    owner: "CURRENT_GOAL",
+                    goalId: bindingInput.goalId,
+                    goalState: "ACTIVE",
+                    writerCustody: "ACTIVE",
+                    expectedBranchRef: branchRef === null ? null
+                      : branchRef.startsWith("refs/") ? branchRef : `refs/heads/${branchRef}`,
+                    expectedHead: terminalHead,
+                  } satisfies WorktreeCustodyBinding],
+                });
+                companionInventoryStatus = inventory.status;
+                const projected = projectCompanionInventoryV2(inventory);
+                if (projected) companionInventory = projected;
+                else companionInventoryStatus = inventory.status === "FAIL_CLOSED" ? "FAIL_CLOSED" : "PARTIAL";
+              } catch {
+                companionInventoryStatus = "PARTIAL";
+              }
+            }
+          }
           verifiedTerminalEvidence = {
             canonicalHead: terminalHead,
             changedPaths: [...changedPaths].sort(),
+            ...(companionInventory ? { companionInventory } : {}),
+            ...(companionInventoryStatus ? { companionInventoryStatus } : {}),
             workspaceObservation: {
               branchRef,
               worktreeStatusDigest,

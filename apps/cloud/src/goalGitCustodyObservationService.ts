@@ -2,16 +2,26 @@ import { createHash } from "node:crypto";
 import type { PrismaClient } from "@prisma/client";
 import {
   canonicalGoalGitCustodyObservationV1Bytes,
+  canonicalGoalGitCustodyObservationV2Bytes,
   canonicalContractBytes,
+  canonicalJson,
   computeWriterLeaseDigest,
   evaluateGoalGitCustody,
+  evaluateGoalGitLifecycleReconciliationV2,
   isRelativePathWithinAllowedPath,
   parseGoalGitCustodyObservationV1,
+  parseGoalGitCustodyObservationV2,
   verifyAcceptedCandidateEscrowManifestV2,
+  goalGitCustodyIdentityDigest,
   type GoalGitCustodyEvaluationInput,
+  type GoalGitCustodyIdentity,
   type GoalGitCustodyWriterAuthority,
   type GoalGitCustodyObservationV1Envelope,
   type GoalGitCustodyObservationV1Facts,
+  type GoalGitCustodyObservationV2Envelope,
+  type GoalGitCustodyObservationV2Facts,
+  type GoalGitLifecycleReconciliationV2,
+  type GitPathOwnershipClassification,
 } from "@planloop/shared-contracts";
 import { CloudDomainError } from "./errors.js";
 import { readAcceptedCandidateEscrowAuthority } from "./acceptedCandidateEscrowAuthorityService.js";
@@ -22,7 +32,8 @@ import {
   readExpectedCommitTreeAuthority,
 } from "./expectedCommitTreeAuthorityService.js";
 import { materializeEngineeringExecutionPmAcceptanceV2Evidence } from "./engineeringExecutionPmAcceptanceService.js";
-import { recordGoalGitCustodyRevision } from "./goalGitCustodyService.js";
+import { recordGoalGitCustodyRevision, verifyGoalGitCustodyRevisionReceipt } from "./goalGitCustodyService.js";
+import { hasGoalGitCustodyIssuedPushAuthority } from "./goalGitCustodyPushAuthorityService.js";
 import { readWriterLeaseCustody, type WriterLeaseCustodyScope, type WriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
 
 type Db = PrismaClient & Record<string, any>;
@@ -31,6 +42,7 @@ type JsonRecord = Record<string, any>;
 const SHA256 = /^[a-f0-9]{64}$/i;
 const MAX_EVIDENCE_AGE_MS = 24 * 60 * 60 * 1_000;
 const MAX_REMOTE_READBACK_AGE_MS = 5 * 60 * 1_000;
+const BRANCH_NAME = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,254}$/u;
 
 function reject(code: string, message: string, status = 409): never {
   throw new CloudDomainError(code, message, status);
@@ -126,8 +138,83 @@ export function deriveGoalGitCustodyCommitProofs(
   };
 }
 
+/** An exact, independently anchored direct child is the expected local
+ * commit step. Other canonical movement still requires reconciliation. */
+export function goalGitCustodyCanonicalLineageAdvanced(input: {
+  facts: GoalGitCustodyObservationV1Facts;
+  commitProofs: ReturnType<typeof deriveGoalGitCustodyCommitProofs>;
+  expectedTreeAuthorityMatches: boolean;
+  integrationContainmentProven: boolean;
+}): boolean {
+  const { facts, commitProofs, expectedTreeAuthorityMatches, integrationContainmentProven } = input;
+  const observation = facts.observation;
+  if (observation.canonicalHead === null || observation.canonicalHead === facts.baselineCommit) return false;
+  const exactExpectedCommit = expectedTreeAuthorityMatches
+    && commitProofs.matchingCommitObserved && commitProofs.commitTreeMatchesAcceptedRevision
+    && commitProofs.expectedParentMatches && observation.committedSha !== null
+    && observation.currentHead === observation.committedSha
+    && observation.canonicalHead === observation.committedSha
+    && observation.uniqueCommits.length <= 1
+    && observation.uniqueCommits.every(commit => commit === observation.committedSha);
+  return integrationContainmentProven || !exactExpectedCommit;
+}
+
+/** The terminal HEAD anchors the pre-commit candidate. A later HEAD requires
+ * the exact previously persisted tree authority and a single direct child. */
+export function goalGitCustodyTerminalHeadMatchesObservation(input: {
+  terminal: JsonRecord;
+  facts: GoalGitCustodyObservationV1Facts;
+  expectedTreeAuthority: unknown;
+  writerLease: { leaseId: string; epoch: number; fencingToken: number };
+  acceptedAuthorityId: string;
+}): boolean {
+  const { terminal, facts, expectedTreeAuthority, writerLease, acceptedAuthorityId } = input;
+  if (typeof terminal.finalHead !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(terminal.finalHead)) return false;
+  const terminalHead = terminal.finalHead.toLowerCase();
+  const observation = facts.observation;
+  if (observation.committedSha === null && observation.commitTree === null && observation.expectedParent === null) {
+    return observation.currentHead === terminalHead;
+  }
+  return observation.committedSha !== null
+    && observation.currentHead === observation.committedSha
+    && observation.canonicalHead === observation.committedSha
+    && observation.expectedParent === terminalHead
+    && terminalHead === facts.baselineCommit
+    && observation.commitTree === facts.expectedCommitTreeOid
+    && observation.uniqueCommits.length <= 1
+    && observation.uniqueCommits.every(commit => commit === observation.committedSha)
+    && expectedCommitTreeAuthorityMatchesFacts(expectedTreeAuthority, facts, writerLease, acceptedAuthorityId);
+}
+
 function sameStrings(left: readonly string[], right: readonly string[]): boolean {
   return JSON.stringify(sortedUnique(left)) === JSON.stringify(sortedUnique(right));
+}
+
+function validShortBranchName(value: string): boolean {
+  const segments = value.split("/");
+  return BRANCH_NAME.test(value)
+    && !value.includes("..")
+    && !value.includes("//")
+    && !value.includes("@{")
+    && !value.endsWith(".")
+    && segments.every(segment => segment.length > 0
+      && segment !== "."
+      && segment !== ".."
+      && !segment.startsWith(".")
+      && !segment.endsWith(".lock"));
+}
+
+/** Git's worktree porcelain reports attached branches as full refs. Preserve the
+ * observation's short branch spelling and strip only the exact heads prefix. */
+function normalizeCompanionBranchRef(value: string | null): string | null | undefined {
+  if (value === null) return null;
+  const headsPrefix = "refs/heads/";
+  if (value.startsWith(headsPrefix)) {
+    const shortName = value.slice(headsPrefix.length);
+    return validShortBranchName(shortName) ? shortName : undefined;
+  }
+  if (value.startsWith("refs/")) return undefined;
+  return validShortBranchName(value) ? value : undefined;
 }
 
 function sameEscrowFiles(
@@ -253,12 +340,82 @@ export async function readGoalGitCustodyObservationReceipt(
   } catch {
     reject("GOAL_GIT_CUSTODY_IDEMPOTENCY_CONFLICT", "the prior request does not contain matching signed custody facts", 409);
   }
+  if (evaluation.lifecycleReconciliation?.status === "PASS"
+    || row.sourceCustodyClosed === true || row.retirementEligible === true
+    || row.decision.sourceCustodyClosed === true || row.decision.retirementEligible === true
+    || ["SOURCE_CUSTODY_CLOSED", "RETIREMENT_ELIGIBLE", "RETIRED"].includes(String(row.state))) {
+    reject("GOAL_GIT_CUSTODY_V1_CANNOT_AUTHORIZE_LIFECYCLE_CLOSEOUT", "V1 custody receipts cannot authorize lifecycle closeout");
+  }
   const priorCanonical = Buffer.from(canonicalGoalGitCustodyObservationV1Bytes(priorEnvelope.facts));
   const incomingCanonical = Buffer.from(canonicalGoalGitCustodyObservationV1Bytes(facts));
   if (priorEnvelope.signature !== envelope.signature || !priorCanonical.equals(incomingCanonical)) {
     reject("GOAL_GIT_CUSTODY_IDEMPOTENCY_CONFLICT", "requestId was reused with different signed custody facts", 409);
   }
 
+  return {
+    custodyId: String(row.custodyId),
+    revisionId: String(row.id),
+    revision: Number(row.revision),
+    state: String(row.state),
+    decisionDigest: String(row.decisionDigest),
+  };
+}
+
+/** V2 exact-request recovery; V1 parsing and canonical bytes remain untouched. */
+export async function readGoalGitCustodyObservationV2Receipt(
+  prisma: PrismaClient,
+  envelope: GoalGitCustodyObservationV2Envelope,
+): Promise<GoalGitCustodyObservationReceipt | null> {
+  const facts = envelope.facts;
+  const rows = await (prisma as Db).goalGitCustodyRevision.findMany({
+    where: {
+      organizationId: facts.organizationId,
+      workspaceId: facts.workspaceId,
+      goalId: facts.goalId,
+      idempotencyKey: facts.requestId,
+    },
+    include: { custody: true },
+    orderBy: { revision: "desc" },
+    take: 2,
+  });
+  if (!Array.isArray(rows) || rows.length === 0) return null;
+  if (rows.length !== 1) reject("GOAL_GIT_CUSTODY_IDEMPOTENCY_AMBIGUOUS", "the request identity matches more than one custody aggregate", 409);
+
+  const row = rows[0] as JsonRecord;
+  const custody = isRecord(row.custody) ? row.custody : await (prisma as Db).goalGitCustody.findUnique({ where: { id: row.custodyId } });
+  if (!custody || custody.organizationId !== facts.organizationId || custody.workspaceId !== facts.workspaceId
+    || custody.goalId !== facts.goalId || custody.repositoryBindingId !== facts.repositoryBindingId
+    || custody.goalVersionId !== facts.goalVersionId || custody.repositoryId !== facts.repositoryId) {
+    reject("GOAL_GIT_CUSTODY_IDEMPOTENCY_CONFLICT", "the request identity was already used for a different custody identity", 409);
+  }
+
+  const evaluation = row.evaluation as JsonRecord;
+  if (!isRecord(evaluation) || !digestText(row.evaluationDigest) || jsonDigest(evaluation) !== row.evaluationDigest
+    || !digestText(row.decisionDigest) || jsonDigest(row.decision) !== row.decisionDigest
+    || !isRecord(row.decision) || row.decision.state !== row.state) {
+    reject("GOAL_GIT_CUSTODY_LEDGER_INTEGRITY_FAILURE", "the prior custody receipt failed its persisted digest checks", 500);
+  }
+  const lifecycleReconciliation = evaluation.lifecycleReconciliation;
+  if (!isRecord(lifecycleReconciliation) || lifecycleReconciliation.contractVersion !== "GOAL_GIT_LIFECYCLE_V2"
+    || (lifecycleReconciliation.status !== "PASS" && lifecycleReconciliation.status !== "BLOCKED")
+    || (row.decision.sourceCustodyClosed === true && lifecycleReconciliation.status !== "PASS")
+    || (row.decision.lifecycleReconciliation !== undefined
+      && stableSerialize(row.decision.lifecycleReconciliation) !== stableSerialize(lifecycleReconciliation))) {
+    reject("GOAL_GIT_CUSTODY_LEDGER_INTEGRITY_FAILURE", "the V2 custody receipt is missing its signed lifecycle result", 500);
+  }
+  let priorEnvelope: GoalGitCustodyObservationV2Envelope;
+  try {
+    priorEnvelope = parseGoalGitCustodyObservationV2(evaluation.deviceAttestation);
+  } catch {
+    reject("GOAL_GIT_CUSTODY_IDEMPOTENCY_CONFLICT", "the prior request does not contain matching signed V2 custody facts", 409);
+  }
+  const priorCanonical = Buffer.from(canonicalGoalGitCustodyObservationV2Bytes(priorEnvelope.facts));
+  const incomingCanonical = Buffer.from(canonicalGoalGitCustodyObservationV2Bytes(facts));
+  if (priorEnvelope.signature !== envelope.signature || !priorCanonical.equals(incomingCanonical)) {
+    reject("GOAL_GIT_CUSTODY_IDEMPOTENCY_CONFLICT", "requestId was reused with different signed V2 custody facts", 409);
+  }
+
+  await verifyGoalGitCustodyRevisionReceipt(prisma, custody, row);
   return {
     custodyId: String(row.custodyId),
     revisionId: String(row.id),
@@ -354,6 +511,143 @@ function currentWriterAuthority(input: {
   };
 }
 
+function freshObservationAt(value: string, now: number): boolean {
+  const observedAt = Date.parse(value);
+  return Number.isFinite(observedAt) && observedAt <= now && now - observedAt <= MAX_REMOTE_READBACK_AGE_MS;
+}
+
+/**
+ * Produces lifecycle evidence only from the complete signed V2 envelope and
+ * Cloud-read authority. Every Companion dirty path is represented separately
+ * by canonical worktree identity; paths remain relative and no local absolute
+ * path is added to the persisted evaluation.
+ */
+export function deriveGoalGitCustodyLifecycleV2(input: {
+  envelope: GoalGitCustodyObservationV2Envelope;
+  acceptedIdentity: GoalGitCustodyIdentity;
+  writerAuthority: GoalGitCustodyWriterAuthority;
+  now: number;
+}): GoalGitLifecycleReconciliationV2 {
+  const { envelope, acceptedIdentity, writerAuthority, now } = input;
+  const facts: GoalGitCustodyObservationV2Facts = envelope.facts;
+  const inventory = facts.companionInventory;
+  const anchors = facts.readObservationAnchors;
+  const writerIdentity = facts.writerWorktreeIdentity;
+  const blockers = new Set<string>();
+  const acceptedAuthorityDigest = goalGitCustodyIdentityDigest(acceptedIdentity);
+
+  if (envelope.requestVersion !== 2 || envelope.purpose !== "GOAL_GIT_CUSTODY_OBSERVATION_V2") blockers.add("V2_SIGNED_OBSERVATION_REQUIRED");
+  if (!freshObservationAt(facts.issuedAt, now)
+    || !freshObservationAt(anchors.observedAt, now)
+    || !freshObservationAt(inventory.observedAt, now)) blockers.add("V2_OBSERVATION_STALE_OR_FUTURE");
+  if (inventory.repositoryPathDigest !== facts.worktreeIdentity.pathDigest) blockers.add("COMPANION_REPOSITORY_IDENTITY_MISMATCH");
+
+  const anchorIdentity = anchors.worktreeIdentity;
+  if (anchors.gitProbeStatus !== "COMPLETE") blockers.add(anchors.gitProbeStatus === "NOT_REQUESTED" ? "MCP_OBSERVATION_NOT_REQUESTED" : "MCP_GIT_PROBE_NOT_COMPLETE");
+  if (anchors.observationCoherence !== "COHERENT" || anchors.observationId === null) blockers.add("MCP_OBSERVATION_NOT_COHERENT");
+  if (anchorIdentity.status !== "PROVEN"
+    || anchorIdentity.pathDigest !== writerIdentity.pathDigest
+    || anchorIdentity.device !== writerIdentity.device
+    || anchorIdentity.inode !== writerIdentity.inode) blockers.add("MCP_WRITER_IDENTITY_NOT_PROVEN");
+  if (anchors.headAnchor === null || anchors.headAnchor !== facts.observation.currentHead) blockers.add("MCP_HEAD_ANCHOR_MISMATCH");
+  if (anchors.statusDigest === null) blockers.add("MCP_STATUS_ANCHOR_MISSING");
+
+  if (inventory.status !== "PASS" || inventory.completeness !== "COMPLETE") blockers.add("COMPANION_INVENTORY_NOT_COMPLETE");
+  if (writerAuthority.status === "UNPROVEN") blockers.add("WRITER_AUTHORITY_NOT_PROVEN");
+  if (writerAuthority.supersedingWriterActive) blockers.add("SUPERSEDING_WRITER_ACTIVE");
+  const writerMatches = inventory.worktrees.filter(item => item.canonicalPathDigest === writerIdentity.pathDigest
+    && item.device === writerIdentity.device && item.inode === writerIdentity.inode);
+  if (writerMatches.length !== 1) blockers.add("COMPANION_WRITER_IDENTITY_NOT_UNIQUE");
+  const writerWorktree = writerMatches.length === 1 ? writerMatches[0] : null;
+  let writerAuthorityMatches = false;
+  if (writerWorktree) {
+    if (writerWorktree.head !== facts.observation.currentHead || writerWorktree.head !== anchors.headAnchor) blockers.add("COMPANION_WRITER_HEAD_MISMATCH");
+    const companionBranchRef = normalizeCompanionBranchRef(writerWorktree.branchRef);
+    const observationBranchRef = normalizeCompanionBranchRef(facts.observation.branchRef);
+    if (companionBranchRef === undefined || observationBranchRef === undefined
+      || companionBranchRef !== observationBranchRef
+      || writerWorktree.detached !== (writerWorktree.branchRef === null)) blockers.add("COMPANION_WRITER_BRANCH_MISMATCH");
+    if (writerWorktree.identityStatus !== "PROVEN") blockers.add("COMPANION_WRITER_IDENTITY_NOT_PROVEN");
+    if (writerWorktree.statusCompleteness !== "COMPLETE" || writerWorktree.cleanliness === "UNKNOWN") blockers.add("COMPANION_WRITER_STATUS_NOT_COMPLETE");
+    if (writerWorktree.rawStatusDigest === null) blockers.add("COMPANION_WRITER_RAW_STATUS_DIGEST_MISSING");
+    if (anchors.statusDigest !== null && writerWorktree.rawStatusDigest !== null
+      && anchors.statusDigest !== writerWorktree.rawStatusDigest) blockers.add("MCP_COMPANION_RAW_STATUS_MISMATCH");
+    const binding = writerWorktree.binding;
+    writerAuthorityMatches = Boolean(binding
+      && binding.repositoryBindingId === facts.repositoryBindingId
+      && binding.goalId === facts.goalId
+      && binding.goalVersionId === facts.goalVersionId
+      && binding.custodyRevision === facts.custodyRevision
+      && binding.writerLeaseId === acceptedIdentity.writerLease.leaseId
+      && binding.writerEpoch === acceptedIdentity.writerLease.epoch
+      && binding.writerFencingToken === acceptedIdentity.writerLease.fencingToken
+      && binding.authorityDigest === acceptedAuthorityDigest
+      && writerWorktree.owner === "CURRENT_GOAL"
+      && writerWorktree.goalId === facts.goalId
+      && writerWorktree.goalState === "ACTIVE"
+      && writerWorktree.bindingStatus === "MATCHED"
+      && writerWorktree.writerCustody === writerAuthority.status);
+    if (!writerAuthorityMatches) blockers.add(binding ? "COMPANION_WRITER_AUTHORITY_MISMATCH" : "COMPANION_WRITER_AUTHORITY_NOT_BOUND");
+  }
+
+  const pathsByRelativePath = new Map<string, Array<GoalGitCustodyObservationV2Facts["companionInventory"]["worktrees"][number]>>();
+  for (const item of inventory.worktrees) {
+    if (item.identityStatus !== "PROVEN") blockers.add("COMPANION_WORKTREE_IDENTITY_INCOMPLETE");
+    if (item.statusCompleteness !== "COMPLETE" || item.cleanliness === "UNKNOWN") blockers.add("COMPANION_WORKTREE_STATUS_INCOMPLETE");
+    if (item.bindingStatus === "MISMATCH" || item.bindingStatus === "AMBIGUOUS") blockers.add("COMPANION_WORKTREE_BINDING_MISMATCH");
+    const statusPaths = sortedUnique([...item.stagedPaths, ...item.unstagedPaths, ...item.untrackedPaths]);
+    if (!sameStrings(statusPaths, item.changedPaths)) blockers.add("COMPANION_PATH_SET_MISMATCH");
+    if (item.cleanliness === "CLEAN" && statusPaths.length > 0) blockers.add("COMPANION_CLEAN_STATUS_HAS_PATHS");
+    const paths = sortedUnique([...statusPaths, ...item.changedPaths]);
+    for (const path of paths) {
+      const group = pathsByRelativePath.get(path) ?? [];
+      group.push(item);
+      pathsByRelativePath.set(path, group);
+    }
+  }
+  const classifications: GitPathOwnershipClassification[] = [...pathsByRelativePath.entries()]
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([path, occurrences]) => {
+      const matchingWriter = occurrences.filter(item => item.canonicalPathDigest === writerIdentity.pathDigest
+        && item.device === writerIdentity.device && item.inode === writerIdentity.inode);
+      const isAuthoritativeWriter = occurrences.length === 1 && matchingWriter.length === 1 && writerAuthorityMatches;
+      const worktreeDigests = [...new Set(occurrences.map(item => item.canonicalPathDigest))].sort();
+      const authorityDigests = [...new Set(occurrences.map(item => item.binding?.authorityDigest ?? "UNBOUND"))].sort();
+      const evidenceDigest = jsonDigest({
+        path,
+        worktrees: occurrences.map(item => ({
+          canonicalPathDigest: item.canonicalPathDigest,
+          rawStatusDigest: item.rawStatusDigest,
+          changedPathDigest: item.changedPathDigest,
+        })).sort((left, right) => left.canonicalPathDigest.localeCompare(right.canonicalPathDigest)),
+      });
+      return {
+        path,
+        ownership: isAuthoritativeWriter ? "CURRENT_GOAL" as const : "UNKNOWN_ORPHANED" as const,
+        overlap: occurrences.length > 1 || isAuthoritativeWriter ? "OVERLAPPING_CURRENT_GOAL" as const : "UNKNOWN" as const,
+        disposition: "UNRESOLVED" as const,
+        evidenceRef: `companion-v2-path-owners:${jsonDigest({ worktreeDigests, authorityDigests })}`,
+        evidenceDigest,
+        provenance: isAuthoritativeWriter ? "AUTHORITATIVE_EVIDENCE" as const : "LOCAL_OBSERVATION_ONLY" as const,
+      };
+    });
+  const evaluated = evaluateGoalGitLifecycleReconciliationV2({
+    deviceAttestation: envelope,
+    classifications,
+  });
+  if (blockers.size === 0) return evaluated;
+  const reasons = sortedUnique([...evaluated.reasons, ...blockers]);
+  const { contentDigest: _discardedDigest, ...base } = evaluated;
+  const blocked = {
+    ...base,
+    status: "BLOCKED" as const,
+    sourceCustodyClosed: false,
+    reasons,
+  };
+  const contentDigest = createHash("sha256").update(canonicalJson(blocked), "utf8").digest("hex");
+  return { ...blocked, contentDigest };
+}
+
 /**
  * Builds the custody evaluation exclusively from a device-signed observation
  * plus Cloud-owned Job, PM acceptance, Verification, Evidence and WriterLease
@@ -362,7 +656,7 @@ function currentWriterAuthority(input: {
 export async function recordGoalGitCustodyObservation(input: {
   prisma: PrismaClient;
   writerLeaseCustody: WriterLeaseCustodyStore;
-  envelope: GoalGitCustodyObservationV1Envelope;
+  envelope: GoalGitCustodyObservationV1Envelope | GoalGitCustodyObservationV2Envelope;
   session: { id: string; organizationId: string; workspaceId: string; deviceId: string; repositoryId: string | null; currentGoalRepoBindingId?: string | null };
   now?: number;
 }): Promise<{ custodyId: string; revisionId: string; revision: number; state: string; decisionDigest: string }> {
@@ -390,8 +684,7 @@ export async function recordGoalGitCustodyObservation(input: {
   if (!terminal || terminal.executionRunId !== facts.executionRunId || terminal.jobId !== job.id || terminal.deviceId !== facts.deviceId
     || terminal.repositoryBindingId !== facts.repositoryBindingId || terminal.terminalProofDigest !== facts.terminalProofDigest
     || !digestText(terminal.changedPathsDigest) || terminal.changedPathsDigest.toLowerCase() !== facts.changedPathsDigest
-    || typeof terminal.finalHead !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(terminal.finalHead)
-    || terminal.finalHead.toLowerCase() !== facts.observation.currentHead) {
+    || typeof terminal.finalHead !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(terminal.finalHead)) {
     reject("GOAL_GIT_CUSTODY_TERMINAL_BINDING_MISMATCH", "the signed observation does not match the persisted terminal proof", 409);
   }
 
@@ -540,6 +833,19 @@ export async function recordGoalGitCustodyObservation(input: {
   if (!issued || !terminalEvent || !issued.admission?.scopeDigest || issued.lease.expectedHead.toLowerCase() !== acceptance.reviewedBaselineCommit.toLowerCase()) {
     reject("GOAL_GIT_CUSTODY_WRITER_LEDGER_MISMATCH", "the exact admission and immutable terminal facts are not present in Cloud WriterLease custody", 409);
   }
+  if (!goalGitCustodyTerminalHeadMatchesObservation({
+    terminal,
+    facts,
+    expectedTreeAuthority,
+    writerLease: {
+      leaseId: terminalEvent.lease.leaseId,
+      epoch: terminalEvent.lease.epoch,
+      fencingToken: terminalEvent.lease.fencingToken,
+    },
+    acceptedAuthorityId: String(escrowAuthority.id),
+  })) {
+    reject("GOAL_GIT_CUSTODY_TERMINAL_BINDING_MISMATCH", "the observed HEAD does not match the terminal baseline or its exact persisted commit tree", 409);
+  }
   const acceptedLease = terminalEvent.lease as unknown as JsonRecord;
   const leaseDigest = computeWriterLeaseDigest(terminalEvent.lease);
   const auditCandidates = await prisma.auditEvent.findMany({
@@ -615,6 +921,12 @@ export async function recordGoalGitCustodyObservation(input: {
       changedPathsDigest: acceptance.reviewedChangedPathsDigest.toLowerCase(),
     },
   };
+  const explicitPushAuthority = input.envelope.requestVersion === 2 && integrationContainment && remoteFresh
+    && typeof binding.canonicalRemoteIdentity === "string" && typeof binding.branch === "string"
+    && await hasGoalGitCustodyIssuedPushAuthority({
+      prisma: input.prisma, facts, acceptedIdentity: identity,
+      registeredRemoteIdentity: binding.canonicalRemoteIdentity, registeredDefaultBranch: binding.branch,
+    });
   const writerAuthority = currentWriterAuthority({
     acceptedLease,
     custody: writerReadback,
@@ -622,6 +934,47 @@ export async function recordGoalGitCustodyObservation(input: {
     terminalProofDigest: facts.terminalProofDigest,
     integrationObservedAt: remoteContainsCommit ? facts.observation.remoteObservedAt : null,
   });
+  const proofs = {
+    pmAcceptance: pmAcceptanceProof,
+    verifier: "PASS" as const,
+    durableEscrowVerified: externalEscrowVerified,
+    currentCandidateBytesMatchEscrow: candidateBytesMatchEscrow,
+    observedGoalOwnedDeltaMatches: observedDeltaMatches,
+    outOfScopeBytes: !pathSubset,
+    overlappingWriter: activeSuccessor,
+    canonicalAncestryAdmissible: facts.observation.canonicalAncestors.includes(facts.baselineCommit)
+      || facts.observation.canonicalHead === facts.baselineCommit,
+    matchingCommitObserved,
+    commitTreeMatchesAcceptedRevision: commitProofs.commitTreeMatchesAcceptedRevision,
+    expectedParentMatches: commitProofs.expectedParentMatches,
+    extraLocalCommits: facts.observation.uniqueCommits.length > 1,
+    freshRemoteReadback: remoteFresh,
+    remoteContainsMatchingCommit: remoteContainsCommit,
+    forcePushRequired: facts.observation.remoteHead !== null && facts.observation.remoteHead !== facts.baselineCommit
+      && !facts.observation.canonicalAncestors.includes(facts.observation.remoteHead),
+    explicitPushAuthority,
+    canonicalLineageAdvanced: goalGitCustodyCanonicalLineageAdvanced({
+      facts, commitProofs, expectedTreeAuthorityMatches, integrationContainmentProven: integrationContainment,
+    }),
+    remoteLineageAdvanced: facts.observation.remoteHead !== null && facts.observation.remoteHead !== facts.baselineCommit,
+    integrationContainmentProven: integrationContainment,
+    remoteContainmentProven: remoteContainment,
+    ambiguousUniqueSourceBytes: !candidateBytesMatchEscrow || facts.observation.uniqueCommits.length > 1,
+    // V1 has no bounded successor-anchor readback here. Treat an unknown
+    // child reference as present so this observation can never infer retirement.
+    childGoalReferencesCustody: true,
+    durableEscrowOutsideDisposableWorkspace: externalEscrowVerified,
+    retirementObserved: facts.observation.retirementObservedAt !== null && facts.observation.retirementReferenceDigest !== null,
+  };
+  const v2Envelope = input.envelope.requestVersion === 2 ? input.envelope : null;
+  const lifecycleReconciliation = v2Envelope
+    ? deriveGoalGitCustodyLifecycleV2({
+      envelope: v2Envelope,
+      acceptedIdentity: identity,
+      writerAuthority,
+      now,
+    })
+    : undefined;
   const evaluation: GoalGitCustodyEvaluationInput = {
     mode: "SOURCE_CHANGE",
     acceptedIdentity: identity,
@@ -647,36 +1000,8 @@ export async function recordGoalGitCustodyObservation(input: {
       uniqueCommits: facts.observation.uniqueCommits,
       untrackedState: facts.observation.worktreeState === "UNKNOWN" ? "UNKNOWN" : facts.observation.worktreeState === "CLEAN" && facts.observation.indexState === "EMPTY" ? "NONE" : "PRESENT",
     },
-    proofs: {
-      pmAcceptance: pmAcceptanceProof,
-      verifier: "PASS",
-      durableEscrowVerified: externalEscrowVerified,
-      currentCandidateBytesMatchEscrow: candidateBytesMatchEscrow,
-      observedGoalOwnedDeltaMatches: observedDeltaMatches,
-      outOfScopeBytes: !pathSubset,
-      overlappingWriter: activeSuccessor,
-      canonicalAncestryAdmissible: facts.observation.canonicalAncestors.includes(facts.baselineCommit)
-        || facts.observation.canonicalHead === facts.baselineCommit,
-      matchingCommitObserved,
-      commitTreeMatchesAcceptedRevision: commitProofs.commitTreeMatchesAcceptedRevision,
-      expectedParentMatches: commitProofs.expectedParentMatches,
-      extraLocalCommits: facts.observation.uniqueCommits.length > 1,
-      freshRemoteReadback: remoteFresh,
-      remoteContainsMatchingCommit: remoteContainsCommit,
-      forcePushRequired: facts.observation.remoteHead !== null && facts.observation.remoteHead !== facts.baselineCommit
-        && !facts.observation.canonicalAncestors.includes(facts.observation.remoteHead),
-      explicitPushAuthority: false,
-      canonicalLineageAdvanced: facts.observation.canonicalHead !== null && facts.observation.canonicalHead !== facts.baselineCommit,
-      remoteLineageAdvanced: facts.observation.remoteHead !== null && facts.observation.remoteHead !== facts.baselineCommit,
-      integrationContainmentProven: integrationContainment,
-      remoteContainmentProven: remoteContainment,
-      ambiguousUniqueSourceBytes: !candidateBytesMatchEscrow || facts.observation.uniqueCommits.length > 1,
-      // V1 has no bounded successor-anchor readback here. Treat an unknown
-      // child reference as present so this observation can never infer retirement.
-      childGoalReferencesCustody: true,
-      durableEscrowOutsideDisposableWorkspace: externalEscrowVerified,
-      retirementObserved: facts.observation.retirementObservedAt !== null && facts.observation.retirementReferenceDigest !== null,
-    },
+    proofs,
+    ...(lifecycleReconciliation ? { lifecycleReconciliation } : {}),
     deviceAttestation: input.envelope,
   };
   const decision = evaluateGoalGitCustody(evaluation);
@@ -693,7 +1018,9 @@ export async function recordGoalGitCustodyObservation(input: {
         fencingToken: terminalEvent.lease.fencingToken,
       },
       eligibilityDecisionDigest: jsonDigest(decision),
-      requestDigest: createHash("sha256").update(canonicalGoalGitCustodyObservationV1Bytes(facts)).digest("hex"),
+      requestDigest: createHash("sha256").update(v2Envelope
+        ? canonicalGoalGitCustodyObservationV2Bytes(v2Envelope.facts)
+        : canonicalGoalGitCustodyObservationV1Bytes(facts)).digest("hex"),
       observedAt: new Date(now),
     });
   }

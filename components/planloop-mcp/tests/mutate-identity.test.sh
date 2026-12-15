@@ -51,6 +51,27 @@ if (byAlias.get("manifest")?.classification_basis !== "source_manifest" || byAli
 if (byAlias.get("evidence")?.classification_basis !== "evidence_signal" || byAlias.get("evidence")?.kind !== "evidence") process.exit(1);
 NODE
 
+# A non-Git directory root requires an explicit type and confirmation, and
+# keeps only filesystem identity in the sidecar. The legacy pm_directory
+# evidence signal remains the default when no explicit root type is selected.
+DIRECTORY_ROOT="$TMP_ROOT/directory-root"
+mkdir -p "$DIRECTORY_ROOT/directory" "$DIRECTORY_ROOT/pm_directory"
+new_state "$DIRECTORY_ROOT"
+expect_rejected "$TMP_ROOT/directory-unconfirmed.out" add "$DIRECTORY_ROOT" engineering "$DIRECTORY_ROOT/directory" --root-type=directory
+grep -Fq -- '--root-type requires --confirm-root' "$TMP_ROOT/directory-unconfirmed.out"
+[[ "$(grep -Ev '^[[:space:]]*(#|$)' "$DIRECTORY_ROOT/mcp-roots.conf" | wc -l | tr -d ' ')" == 0 ]]
+MCP_ROOT_ALIAS=engineering node "$MUTATE" add "$DIRECTORY_ROOT/directory" "$DIRECTORY_ROOT/mcp-roots.conf" "$DIRECTORY_ROOT/mcp-project-targets.json" --root-type=directory --confirm-root
+MCP_ROOT_ALIAS=pm_directory node "$MUTATE" add "$DIRECTORY_ROOT/pm_directory" "$DIRECTORY_ROOT/mcp-roots.conf" "$DIRECTORY_ROOT/mcp-project-targets.json"
+node - "$DIRECTORY_ROOT/mcp-project-targets.json" <<'NODE'
+const fs = require("node:fs");
+const payload = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+const byAlias = new Map(payload.targets.map(target => [target.alias, target]));
+const directory = byAlias.get("engineering");
+if (directory?.kind !== "directory" || directory.status !== "ACTIVE" || directory.classification_basis !== "explicit_local_root" || directory.reason !== "EXPLICIT_DIRECTORY_ROOT") process.exit(1);
+if (directory.identity?.remote !== undefined || !directory.identity?.filesystem_device || !directory.identity?.filesystem_inode) process.exit(1);
+if (byAlias.get("pm_directory")?.kind !== "evidence" || byAlias.get("pm_directory")?.classification_basis !== "evidence_signal") process.exit(1);
+NODE
+
 # A linked worktree shares the transient Git common directory and must not be
 # silently materialized as a second ACTIVE root. The common-dir signal is not
 # persisted into the sidecar identity schema.
@@ -126,6 +147,21 @@ const fs = require("node:fs");
 const payload = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
 const repos = payload.targets.filter(target => target.kind === "repository");
 if (repos.length !== 2 || repos.some(target => target.status !== "ACTIVE")) process.exit(1);
+NODE
+
+# D14 can add a DIRECTORY only after a per-target selection and the existing
+# parent confirmation. Other ordinary folders remain excluded.
+D14_DIRECTORY="$TMP_ROOT/d14-directory"
+mkdir -p "$D14_DIRECTORY/parent/engineering-evidence"
+new_state "$D14_DIRECTORY"
+printf '1\n確認匯入\n' |
+  node "$SOURCE_ROOT/scripts/discover-mcp-projects.mjs" "$D14_DIRECTORY/parent" "$D14_DIRECTORY/mcp-roots.conf" "$D14_DIRECTORY/mcp-project-targets.json" >"$TMP_ROOT/d14-directory.out" 2>&1
+node - "$D14_DIRECTORY/mcp-roots.conf" "$D14_DIRECTORY/mcp-project-targets.json" <<'NODE'
+const fs = require("node:fs");
+const config = fs.readFileSync(process.argv[2], "utf8");
+const payload = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
+const root = payload.targets.find(target => target.kind === "directory");
+if (!root || root.status !== "ACTIVE" || root.reason !== "EXPLICIT_DIRECTORY_ROOT" || !config.includes(root.alias + "=" + root.canonical_path)) process.exit(1);
 NODE
 
 # A stale sidecar classification must not turn an ordinary folder into an

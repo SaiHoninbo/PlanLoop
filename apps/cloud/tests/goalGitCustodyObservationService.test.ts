@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
 import {
   deriveGoalGitCustodyDurableEscrowProof,
   deriveGoalGitCustodyCommitProofs,
@@ -6,9 +7,18 @@ import {
   deriveGoalGitCustodyEscrowProofs,
   externalDurableAdmissionMatchesCustody,
   goalGitCustodyPmAcceptanceProof,
+  goalGitCustodyTerminalHeadMatchesObservation,
+  goalGitCustodyCanonicalLineageAdvanced,
+  deriveGoalGitCustodyLifecycleV2,
 } from "../src/goalGitCustodyObservationService.js";
 import type { ExternalDurableEscrowAdmissionReadback } from "../src/externalDurableEscrowAdmissionService.js";
-import type { GoalGitCustodyObservationV1Facts } from "@planloop/shared-contracts";
+import {
+  goalGitCustodyIdentityDigest,
+  parseGoalGitCustodyObservationV1,
+  parseGoalGitCustodyObservationV2,
+  type GoalGitCustodyIdentity,
+  type GoalGitCustodyObservationV1Facts,
+} from "@planloop/shared-contracts";
 
 const candidateBytes = "a".repeat(64);
 const otherBytes = "b".repeat(64);
@@ -30,6 +40,187 @@ const acceptedEscrowDigest = "4".repeat(64);
 const baselineCommit = "5".repeat(40);
 const writerLeaseId = "lease-exact-1";
 const fileIdentities = [{ path: "Sources/example.swift", sha256: "6".repeat(64), byteLength: 12 }];
+
+function lifecycleV2Input(partial = false) {
+  const fixture = JSON.parse(readFileSync(new URL("../../../packages/shared-contracts/fixtures/goalGitCustodyObservationV1.json", import.meta.url), "utf8")) as { payload: unknown };
+  const issuedAt = new Date().toISOString();
+  const v1 = parseGoalGitCustodyObservationV1({
+    requestVersion: 1,
+    purpose: "GOAL_GIT_CUSTODY_OBSERVATION",
+    facts: { ...(fixture.payload as Record<string, unknown>), issuedAt },
+    signature: "A".repeat(86),
+  }).facts;
+  const writerWorktreeIdentity = { pathDigest: "a".repeat(64), device: "12", inode: "34" };
+  const acceptedIdentity: GoalGitCustodyIdentity = {
+    repositoryBindingId: v1.repositoryBindingId,
+    goalId: v1.goalId,
+    goalVersionId: v1.goalVersionId,
+    custodyRevision: v1.custodyRevision,
+    writerLease: {
+      leaseId: v1.writerLeaseId,
+      epoch: 3,
+      fencingToken: 7,
+      leaseDigest: "f".repeat(64),
+    },
+    acceptedCandidate: {
+      baselineCommit: v1.baselineCommit,
+      escrowDigest: v1.escrowDigest,
+      diffSha256: v1.diffSha256,
+      changedPathsDigest: v1.changedPathsDigest,
+    },
+  };
+  const authorityDigest = goalGitCustodyIdentityDigest(acceptedIdentity);
+  const writerAuthority = {
+    status: "ACTIVE" as const,
+    referencedLeaseId: acceptedIdentity.writerLease.leaseId,
+    referencedLeaseDigest: acceptedIdentity.writerLease.leaseDigest,
+    currentEpoch: acceptedIdentity.writerLease.epoch,
+    currentFencingToken: acceptedIdentity.writerLease.fencingToken,
+    transitionProof: { valid: true, transition: "NONE" as const, referencesAcceptedLease: true, occurredAfterIntegration: false },
+    supersedingWriterActive: false,
+  };
+  const binding = {
+    repositoryBindingId: v1.repositoryBindingId,
+    goalId: v1.goalId,
+    goalVersionId: v1.goalVersionId,
+    custodyRevision: v1.custodyRevision,
+    writerLeaseId: v1.writerLeaseId,
+    writerEpoch: acceptedIdentity.writerLease.epoch,
+    writerFencingToken: acceptedIdentity.writerLease.fencingToken,
+    authorityDigest,
+  };
+  const writerWorktree = {
+    head: v1.observation.currentHead,
+    branchRef: v1.observation.branchRef,
+    detached: false,
+    bare: false,
+    locked: false,
+    prunable: false,
+    statusCompleteness: "COMPLETE" as const,
+    cleanliness: "CLEAN" as const,
+    stagedPaths: [] as string[],
+    unstagedPaths: [] as string[],
+    untrackedPaths: [] as string[],
+    changedPaths: [] as string[],
+    changedPathDigest: "c".repeat(64),
+    owner: "CURRENT_GOAL" as const,
+    bindingStatus: "MATCHED" as const,
+    goalId: v1.goalId,
+    goalState: "ACTIVE" as const,
+    writerCustody: "ACTIVE" as const,
+    overlap: "NONE" as const,
+    retirement: "NOT_APPLICABLE" as const,
+    canonicalPathDigest: writerWorktreeIdentity.pathDigest,
+    device: writerWorktreeIdentity.device,
+    inode: writerWorktreeIdentity.inode,
+    rawStatusDigest: v1.statusDigest,
+    identityStatus: "PROVEN" as const,
+    binding,
+  };
+  const facts = {
+    ...v1,
+    writerWorktreeIdentity,
+    readObservationAnchors: {
+      observedAt: v1.issuedAt,
+      headAnchor: v1.observation.currentHead,
+      statusDigest: v1.statusDigest,
+      observationId: v1.requestId,
+      observationCoherence: "COHERENT" as const,
+      gitProbeStatus: "COMPLETE" as const,
+      worktreeIdentity: { status: "PROVEN" as const, ...writerWorktreeIdentity },
+    },
+    companionInventory: {
+      contractVersion: 2 as const,
+      repositoryPathDigest: v1.worktreeIdentity.pathDigest,
+      observedAt: v1.issuedAt,
+      status: "PASS" as const,
+      completeness: "COMPLETE" as const,
+      worktrees: [writerWorktree],
+    },
+  };
+  if (partial) {
+    const withoutBinding = Object.fromEntries(Object.entries(writerWorktree).filter(([key]) => key !== "binding"));
+    const inventoryItem = {
+      ...withoutBinding,
+      statusCompleteness: "PARTIAL" as const,
+      cleanliness: "UNKNOWN" as const,
+      changedPathDigest: null,
+      rawStatusDigest: null,
+      identityStatus: "PARTIAL" as const,
+      owner: "UNKNOWN_OWNER" as const,
+      bindingStatus: "NOT_PROVEN" as const,
+      goalId: null,
+      goalState: "UNKNOWN" as const,
+      writerCustody: "UNPROVEN" as const,
+    };
+    const partialFacts = {
+      ...facts,
+      readObservationAnchors: {
+        ...facts.readObservationAnchors,
+        headAnchor: null,
+        statusDigest: null,
+        observationId: null,
+        observationCoherence: "NOT_PROVEN" as const,
+        gitProbeStatus: "NOT_REQUESTED" as const,
+        worktreeIdentity: { status: "NOT_PROVEN" as const, pathDigest: null, device: null, inode: null },
+      },
+      companionInventory: {
+        ...facts.companionInventory,
+        status: "PARTIAL" as const,
+        completeness: "PARTIAL" as const,
+        worktrees: [inventoryItem],
+      },
+    };
+    return {
+      envelope: parseGoalGitCustodyObservationV2({
+        requestVersion: 2,
+        purpose: "GOAL_GIT_CUSTODY_OBSERVATION_V2",
+        facts: partialFacts,
+        signature: "A".repeat(86),
+      }),
+      acceptedIdentity,
+      writerAuthority,
+    };
+  }
+  return {
+    envelope: parseGoalGitCustodyObservationV2({
+      requestVersion: 2,
+      purpose: "GOAL_GIT_CUSTODY_OBSERVATION_V2",
+      facts,
+      signature: "A".repeat(86),
+    }),
+    acceptedIdentity,
+    writerAuthority,
+  };
+}
+
+function lifecycleV2ResultWithBranchRefs(
+  input: ReturnType<typeof lifecycleV2Input>,
+  companionBranchRef: string | null,
+  observationBranchRef: string | null,
+  detached: boolean,
+) {
+  const facts = {
+    ...input.envelope.facts,
+    observation: {
+      ...input.envelope.facts.observation,
+      branchRef: observationBranchRef,
+    },
+    companionInventory: {
+      ...input.envelope.facts.companionInventory,
+      worktrees: input.envelope.facts.companionInventory.worktrees.map((item, index) => index === 0
+        ? { ...item, branchRef: companionBranchRef, detached }
+        : item),
+    },
+  };
+  const envelope = parseGoalGitCustodyObservationV2({ ...input.envelope, facts });
+  return deriveGoalGitCustodyLifecycleV2({
+    envelope,
+    acceptedIdentity: input.acceptedIdentity,
+    writerAuthority: input.writerAuthority,
+    now: Date.parse(envelope.facts.issuedAt),
+  });
+}
 
 function externalDurableFacts() {
   return {
@@ -139,6 +330,113 @@ function escrow(overrides: Record<string, unknown> = {}) {
 }
 
 describe("Goal Git custody observation composition", () => {
+  it("passes V2 lifecycle only with a complete, identity-bound raw observation", () => {
+    const input = lifecycleV2Input();
+    const result = deriveGoalGitCustodyLifecycleV2({
+      envelope: input.envelope,
+      acceptedIdentity: input.acceptedIdentity,
+      writerAuthority: input.writerAuthority,
+      now: Date.parse(input.envelope.facts.issuedAt),
+    });
+
+    expect(result.status).toBe("PASS");
+    expect(result.sourceCustodyClosed).toBe(true);
+    expect(result.currentGoalUncommittedBytes).toBeNull();
+    expect(result.observationBinding).toMatchObject({
+      repositoryBindingId: input.envelope.facts.repositoryBindingId,
+      goalId: input.envelope.facts.goalId,
+      goalVersionId: input.envelope.facts.goalVersionId,
+      writerWorktreeIdentity: input.envelope.facts.writerWorktreeIdentity,
+      writerBinding: input.envelope.facts.companionInventory.worktrees[0].binding,
+    });
+  });
+
+  it("matches full and short heads refs on either observation source", () => {
+    const input = lifecycleV2Input();
+    const shortBranch = input.envelope.facts.observation.branchRef;
+    expect(shortBranch).not.toBeNull();
+    const fullBranch = `refs/heads/${shortBranch}`;
+    for (const [companion, observation] of [
+      [fullBranch, shortBranch], [fullBranch, fullBranch],
+      [shortBranch, fullBranch], [shortBranch, shortBranch],
+    ]) {
+      const result = lifecycleV2ResultWithBranchRefs(input, companion, observation, false);
+      expect(result.status).toBe("PASS");
+      expect(result.reasons).not.toContain("COMPANION_WRITER_BRANCH_MISMATCH");
+    }
+  });
+
+  it("matches detached worktrees only when both branch refs are null", () => {
+    const input = lifecycleV2Input();
+    const result = lifecycleV2ResultWithBranchRefs(input, null, null, true);
+
+    expect(result.status).toBe("PASS");
+    expect(result.reasons).not.toContain("COMPANION_WRITER_BRANCH_MISMATCH");
+  });
+
+  it("rejects tag refs, invalid branch refs, and branch mismatches", () => {
+    const input = lifecycleV2Input();
+    const shortBranch = input.envelope.facts.observation.branchRef;
+    const cases: Array<{ companionBranchRef: string | null; observationBranchRef: string | null; detached: boolean }> = [
+      { companionBranchRef: `refs/tags/${shortBranch}`, observationBranchRef: shortBranch, detached: false },
+      { companionBranchRef: shortBranch, observationBranchRef: `refs/tags/${shortBranch}`, detached: false },
+      { companionBranchRef: shortBranch, observationBranchRef: "refs/heads/", detached: false },
+      { companionBranchRef: "refs/heads/", observationBranchRef: shortBranch, detached: false },
+      { companionBranchRef: "refs/heads/other", observationBranchRef: shortBranch, detached: false },
+      { companionBranchRef: null, observationBranchRef: null, detached: false },
+    ];
+
+    for (const branchCase of cases) {
+      const result = lifecycleV2ResultWithBranchRefs(
+        input,
+        branchCase.companionBranchRef,
+        branchCase.observationBranchRef,
+        branchCase.detached,
+      );
+      expect(result.status).toBe("BLOCKED");
+      expect(result.reasons).toContain("COMPANION_WRITER_BRANCH_MISMATCH");
+    }
+  });
+
+  it("blocks lifecycle when MCP anchors were not requested or Companion inventory is partial", () => {
+    const input = lifecycleV2Input(true);
+    const result = deriveGoalGitCustodyLifecycleV2({
+      envelope: input.envelope,
+      acceptedIdentity: input.acceptedIdentity,
+      writerAuthority: input.writerAuthority,
+      now: Date.parse(input.envelope.facts.issuedAt),
+    });
+
+    expect(result.status).toBe("BLOCKED");
+    expect(result.sourceCustodyClosed).toBe(false);
+    expect(result.reasons).toContain("MCP_OBSERVATION_NOT_REQUESTED");
+    expect(result.reasons).toContain("COMPANION_INVENTORY_NOT_COMPLETE");
+  });
+
+  it("blocks lifecycle when Companion writer authority does not match the Cloud identity digest", () => {
+    const input = lifecycleV2Input();
+    const facts = {
+      ...input.envelope.facts,
+      companionInventory: {
+        ...input.envelope.facts.companionInventory,
+        worktrees: input.envelope.facts.companionInventory.worktrees.map(item => ({
+          ...item,
+          ...(item.binding ? { binding: { ...item.binding, authorityDigest: "0".repeat(64) } } : {}),
+        })),
+      },
+    };
+    const envelope = parseGoalGitCustodyObservationV2({ ...input.envelope, facts });
+    const result = deriveGoalGitCustodyLifecycleV2({
+      envelope,
+      acceptedIdentity: input.acceptedIdentity,
+      writerAuthority: input.writerAuthority,
+      now: Date.parse(envelope.facts.issuedAt),
+    });
+
+    expect(result.status).toBe("BLOCKED");
+    expect(result.reasons).toContain("COMPANION_WRITER_AUTHORITY_MISMATCH");
+  });
+
   it("binds candidate bytes to escrow bytes and the accepted identity to its manifest", () => {
     expect(escrow()).toEqual({ currentCandidateBytesMatchEscrow: true, durableEscrowVerified: true });
   });
@@ -288,5 +586,88 @@ describe("Goal Git custody observation composition", () => {
     for (const [label, makeInput] of mismatchCases) {
       expect(externalDurableAdmissionMatchesCustody(makeInput()), label).toBe(false);
     }
+  });
+});
+
+describe("terminal HEAD and persisted commit-tree authority", () => {
+  it("treats only the proven direct child as expected pre-integration canonical movement", () => {
+    const original = lifecycleV2Input().envelope.facts;
+    const committed = "9".repeat(40);
+    const facts = {
+      ...original,
+      observation: { ...original.observation, currentHead: committed, canonicalHead: committed,
+        committedSha: committed, commitTree: original.expectedCommitTreeOid,
+        expectedParent: original.baselineCommit, uniqueCommits: [committed] },
+    };
+    const advanced = (value: GoalGitCustodyObservationV1Facts, authority = true, integrated = false) =>
+      goalGitCustodyCanonicalLineageAdvanced({
+        facts: value, commitProofs: deriveGoalGitCustodyCommitProofs(value, authority ? value.expectedCommitTreeOid : null),
+        expectedTreeAuthorityMatches: authority, integrationContainmentProven: integrated,
+      });
+    expect(advanced(facts)).toBe(false);
+    expect(advanced(facts, true, true)).toBe(true);
+    expect(advanced(facts, false)).toBe(true);
+    for (const change of [
+      { expectedParent: "8".repeat(40) }, { commitTree: "8".repeat(40) },
+      { currentHead: "8".repeat(40) }, { canonicalHead: "8".repeat(40) },
+      { uniqueCommits: [committed, "8".repeat(40)] },
+    ]) expect(advanced({ ...facts, observation: { ...facts.observation, ...change } })).toBe(true);
+  });
+
+  it("accepts only the exact pre-commit baseline or its proven direct child", () => {
+    const original = lifecycleV2Input().envelope.facts;
+    const baseline = original.baselineCommit;
+    const committed = "9".repeat(40);
+    const writerLease = { leaseId: original.writerLeaseId, epoch: 3, fencingToken: 7 };
+    const terminal = { finalHead: baseline };
+    const pre = {
+      ...original,
+      observation: { ...original.observation, currentHead: baseline, canonicalHead: baseline,
+        committedSha: null, commitTree: null, expectedParent: null, uniqueCommits: [] },
+    };
+    const authority = {
+      schemaVersion: 1,
+      organizationId: original.organizationId, workspaceId: original.workspaceId,
+      goalId: original.goalId, goalVersionId: original.goalVersionId,
+      repositoryBindingId: original.repositoryBindingId, repositoryId: original.repositoryId,
+      deviceId: original.deviceId, acceptedCandidateEscrowAuthorityId: "accepted-escrow-1",
+      jobId: original.engineeringExecutionJobId, executionRunId: original.executionRunId,
+      writerLeaseId: writerLease.leaseId, writerEpoch: 3, writerFencingToken: 7,
+      terminalProofDigest: original.terminalProofDigest,
+      candidateContentDigest: original.observation.currentCandidateBytesDigest,
+      custodyRevision: original.custodyRevision, baselineCommit: baseline,
+      expectedCommitTreeOid: original.expectedCommitTreeOid,
+      acceptedEscrowDigest: original.escrowDigest, acceptedDiffSha256: original.diffSha256,
+      changedPathsDigest: original.changedPathsDigest, eligibilityDecisionDigest: "a".repeat(64),
+      requestDigest: "b".repeat(64), idempotencyKey: "precommit-request", auditEventId: "audit-1",
+    };
+    const post = {
+      ...pre,
+      observation: { ...pre.observation, currentHead: committed, canonicalHead: committed,
+        committedSha: committed, commitTree: original.expectedCommitTreeOid,
+        expectedParent: baseline, uniqueCommits: [committed] },
+    };
+    const check = (facts: GoalGitCustodyObservationV1Facts, expectedTreeAuthority: unknown = authority) =>
+      goalGitCustodyTerminalHeadMatchesObservation({
+        facts, terminal, expectedTreeAuthority, writerLease, acceptedAuthorityId: "accepted-escrow-1",
+      });
+    expect(check(pre, null)).toBe(true);
+    expect(check(post)).toBe(true);
+    expect(goalGitCustodyTerminalHeadMatchesObservation({
+      facts: post, terminal: { finalHead: "d".repeat(40) }, expectedTreeAuthority: authority,
+      writerLease, acceptedAuthorityId: "accepted-escrow-1",
+    })).toBe(false);
+    expect(check(post, null)).toBe(false);
+    expect(check(post, { ...authority, writerFencingToken: 8 })).toBe(false);
+    expect(check(post, { ...authority, terminalProofDigest: "f".repeat(64) })).toBe(false);
+    expect(check(post, { ...authority, acceptedCandidateEscrowAuthorityId: "different" })).toBe(false);
+    for (const change of [
+      { expectedParent: "8".repeat(40) }, { commitTree: "8".repeat(40) },
+      { currentHead: "8".repeat(40) }, { canonicalHead: "8".repeat(40) },
+      { uniqueCommits: [committed, "8".repeat(40)] },
+    ]) {
+      expect(check({ ...post, observation: { ...post.observation, ...change } })).toBe(false);
+    }
+    expect(check({ ...post, baselineCommit: "8".repeat(40) })).toBe(false);
   });
 });

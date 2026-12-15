@@ -25,7 +25,7 @@ const args = process.argv.slice(2);
 const operation = args.shift();
 const minimumArgs = operation === "remove-all" ? 1 : operation === "rename" ? 3 : 2;
 if (!["add", "remove", "rename", "remove-all"].includes(operation) || args.length < minimumArgs) {
-  console.error("usage: mutate-mcp-roots.mjs add PATH CONFIG [METADATA] [--confirm-identity-duplicate] | remove ALIAS CONFIG [METADATA] | rename OLD_ALIAS NEW_ALIAS CONFIG [METADATA] | remove-all CONFIG [METADATA]");
+  console.error("usage: mutate-mcp-roots.mjs add PATH CONFIG [METADATA] [--root-type=repository|evidence|directory --confirm-root] [--confirm-identity-duplicate] | remove ALIAS CONFIG [METADATA] | rename OLD_ALIAS NEW_ALIAS CONFIG [METADATA] | remove-all CONFIG [METADATA]");
   process.exit(2);
 }
 const value = operation === "remove-all" ? undefined : args.shift();
@@ -33,12 +33,28 @@ const nextValue = operation === "rename" ? args.shift() : undefined;
 const configArg = args.shift();
 const metadataArg = args.shift();
 const confirmIdentityDuplicate = args.includes("--confirm-identity-duplicate");
+const rootTypeOption = args.find(argument => argument.startsWith("--root-type="));
+const requestedRootType = rootTypeOption?.slice("--root-type=".length);
+const confirmRoot = args.includes("--confirm-root");
 if (!configArg) {
-  console.error("usage: mutate-mcp-roots.mjs add PATH CONFIG [METADATA] [--confirm-identity-duplicate] | remove ALIAS CONFIG [METADATA] | rename OLD_ALIAS NEW_ALIAS CONFIG [METADATA] | remove-all CONFIG [METADATA]");
+  console.error("usage: mutate-mcp-roots.mjs add PATH CONFIG [METADATA] [--root-type=repository|evidence|directory --confirm-root] [--confirm-identity-duplicate] | remove ALIAS CONFIG [METADATA] | rename OLD_ALIAS NEW_ALIAS CONFIG [METADATA] | remove-all CONFIG [METADATA]");
   process.exit(2);
 }
-if (args.some(argument => argument !== "--confirm-identity-duplicate")) {
+const allowedOptions = new Set(["--confirm-identity-duplicate", "--confirm-root", ...(rootTypeOption ? [rootTypeOption] : [])]);
+if (args.some(argument => !allowedOptions.has(argument)) || (operation !== "add" && (rootTypeOption || confirmRoot))) {
   console.error("unknown mutation option; no changes were made.");
+  process.exit(2);
+}
+if (requestedRootType && !["repository", "evidence", "directory"].includes(requestedRootType)) {
+  console.error("invalid --root-type; choose repository, evidence, or directory. No changes were made.");
+  process.exit(2);
+}
+if (requestedRootType && !confirmRoot) {
+  console.error("--root-type requires --confirm-root; no changes were made.");
+  process.exit(2);
+}
+if (confirmRoot && !requestedRootType) {
+  console.error("--confirm-root requires --root-type; no changes were made.");
   process.exit(2);
 }
 const configPath = path.resolve(configArg);
@@ -102,7 +118,13 @@ if (operation === "add") {
   if (configAliases.has(aliasKey) || (sidecarAliases.has(aliasKey) && !aliasOwnedByKnownPath)) fail(`Alias 已存在：${alias}`);
   let identity;
   try { identity = inspectFilesystemIdentity(real); } catch { fail(`無法讀取路徑 identity：${real}`); }
-  const classification = classifyFilesystemTarget(real, identity);
+  if (requestedRootType && identity.isRepository && requestedRootType !== "repository") {
+    fail("可驗證的 Git Repo 只能以 REPOSITORY 加入。");
+  }
+  if (requestedRootType === "repository" && !identity.isRepository) {
+    fail("此路徑不是可驗證的 Git Repo，拒絕以 REPOSITORY 加入。");
+  }
+  const classification = classifyFilesystemTarget(real, identity, requestedRootType);
   if (classification.kind === "excluded") {
     fail("拒絕加入普通資料夾：未偵測到 Git top-level、source manifest 或 evidence signal；請改用父資料夾 discovery。" );
   }
@@ -115,10 +137,10 @@ if (operation === "add") {
     if (inspected.stat.dev.toString() === identity.stat.dev.toString() && inspected.stat.ino.toString() === identity.stat.ino.toString()) {
       return { relation: "SAME_FILESYSTEM_IDENTITY", existing };
     }
-    if (identity.gitCommonDir && inspected.gitCommonDir && identity.gitCommonDir === inspected.gitCommonDir) {
+    if (identity.isRepository && inspected.isRepository && identity.gitCommonDir && inspected.gitCommonDir && identity.gitCommonDir === inspected.gitCommonDir) {
       return { relation: "SAME_REPO_WORKTREE", existing };
     }
-    if (identity.identity.remote && inspected.identity.remote && identity.identity.remote === inspected.identity.remote) {
+    if (identity.isRepository && inspected.isRepository && identity.identity.remote && inspected.identity.remote && identity.identity.remote === inspected.identity.remote) {
       return { relation: "SAME_LOGICAL_REPO", existing };
     }
     return undefined;
@@ -141,7 +163,10 @@ if (operation === "add") {
     const warning = `Alias 近似警告：${alias} 與既有 ${nearAlias} 僅有 bounded typo 差異；不會自動 merge。`;
     console.warn(warning);
   }
-  const remote = identity.identity.remote;
+  const targetIdentity = classification.kind === "directory" || classification.kind === "evidence"
+    ? { filesystem_device: identity.stat.dev.toString(), filesystem_inode: identity.stat.ino.toString() }
+    : identity.identity;
+  const remote = targetIdentity.remote;
   // Fresh filesystem classification is authoritative for this mutation. A
   // stale sidecar record may provide history, but it must not override a
   // current kind, basis, or reason after the path changes classification.
@@ -155,7 +180,7 @@ if (operation === "add") {
     status: "ACTIVE", canonical_path: real,
     canonical_path_digest: crypto.createHash("sha256").update(real, "utf8").digest("hex"),
     scan_depth: 1, scan_status: "SCANNED",
-    classification_basis: targetBasis, identity: identity.identity,
+    classification_basis: targetBasis, identity: targetIdentity,
     reason: targetReason, discovered_at: new Date().toISOString(),
   };
   const nextEntries = [...entries, { alias, path: path.resolve(value) }];

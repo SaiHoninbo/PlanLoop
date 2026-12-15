@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, realpath, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { computePayloadDigest } from "@planloop/shared-contracts";
@@ -20,6 +21,10 @@ import {
   type ExecutionRunRecoveryRecordV1,
   type ExecutorProcessIdentityV1,
 } from "../src/index.js";
+import {
+  RepositoryWorktreeCustodyInventory,
+  type WorktreeInventoryCommandRunner,
+} from "../src/worktreeCustodyInventory.js";
 
 const expectedHead = "a".repeat(40);
 const recoveryWorkspacePathDigest = "f".repeat(64);
@@ -129,6 +134,102 @@ test("managed lifecycle proves binding and active custody before invoking the ca
     `readChangedPathSnapshots:${admitted.canonicalPath}`,
     `dispose:${admitted.path}`,
   ]);
+});
+
+test("managed lifecycle carries a sanitized Companion V2 inventory tied to the exact writer identity", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "planloop-managed-inventory-v2-"));
+  const canonical = path.join(root, "repo");
+  const writer = path.join(root, "writer");
+  await mkdir(canonical);
+  await mkdir(writer);
+  try {
+    const writerStatus = Buffer.from(" M src/file.ts\u0000", "utf8");
+    const statusCwds: string[] = [];
+    const listOutput = [
+      `worktree ${canonical}\u0000HEAD ${expectedHead}\u0000branch refs/heads/main\u0000`,
+      `worktree ${writer}\u0000HEAD ${expectedHead}\u0000branch refs/heads/codex/planloop-run-terminal-v2\u0000`,
+    ].join("\u0000");
+    const inventoryRunner: WorktreeInventoryCommandRunner = async (args, cwd) => {
+      if (args[0] === "worktree" && args[1] === "list") {
+        return { stdout: listOutput, stdoutBytes: Buffer.from(listOutput, "utf8"), stderr: "", exitCode: 0, truncated: false };
+      }
+      if (args.includes("status")) {
+        assert.deepEqual(args.slice(0, 7), [
+          "--no-pager", "--no-optional-locks", "--no-lazy-fetch",
+          "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false",
+        ]);
+        statusCwds.push(cwd);
+        const stdoutBytes = path.resolve(cwd) === path.resolve(writer) ? writerStatus : Buffer.alloc(0);
+        return { stdout: stdoutBytes.toString("utf8"), stdoutBytes, stderr: "", exitCode: 0, truncated: false };
+      }
+      return { stdout: "", stdoutBytes: Buffer.alloc(0), stderr: "", exitCode: 0, truncated: false };
+    };
+    const pathIdentity = async (value: string) => {
+      const canonicalPath = await realpath(value);
+      const metadata = await stat(canonicalPath, { bigint: true });
+      return {
+        pathDigest: createHash("sha256").update(canonicalPath, "utf8").digest("hex"),
+        device: String(metadata.dev),
+        inode: String(metadata.ino),
+      };
+    };
+    const workspace = { path: writer, canonicalPath: canonical, baselineHead: expectedHead, branchRef: "codex/planloop-run-terminal-v2" };
+    let changedPathReadCount = 0;
+    const worktree = provider({
+      async create() { return workspace; },
+      async createNamed() { return workspace; },
+      async readHead() { return expectedHead; },
+      async readBranch() { return workspace.branchRef ?? null; },
+      async readWorktreeStatusDigest() { return "a".repeat(64); },
+      async readIndexState() { return "CONTAMINATED"; },
+      async readWorkspaceIdentity(value) { return pathIdentity(value); },
+      async readChangedPaths() {
+        changedPathReadCount += 1;
+        return changedPathReadCount === 1 ? [] : ["src/file.ts"];
+      },
+    });
+    const binding: ManagedExecutionRunBinding = {
+      ...runBinding,
+      goalId: "66666666-6666-4666-8666-666666666666",
+      expectedBranch: workspace.branchRef,
+      branchRef: workspace.branchRef,
+      writerLeaseScope: {
+        executionRunId: runBinding.execution.executionRunId,
+        leaseId: runBinding.execution.leaseId,
+        repositoryBindingId: runBinding.repositoryBindingId,
+        expectedHead,
+        scopeDigest: "b".repeat(64),
+        allowedRelativePaths: ["src"],
+      },
+    };
+    const evidence: Array<import("../src/managedExecutionWorkspace.js").VerifiedWriterLeaseTerminalEvidence> = [];
+    const lifecycle = new ManagedExecutionWorkspaceLifecycle({
+      provider: worktree,
+      authority: authority(),
+      worktreeInventory: () => new RepositoryWorktreeCustodyInventory(inventoryRunner),
+    });
+
+    const result = await lifecycle.run(binding, async () => "done", item => { evidence.push(item); });
+    assert.equal(result, "done");
+    assert.equal(evidence.length, 1);
+    const terminal = evidence[0];
+    assert.equal(terminal.companionInventoryStatus, "PASS");
+    assert.equal(terminal.companionInventory?.status, "PASS");
+    assert.equal(terminal.companionInventory?.completeness, "COMPLETE");
+    assert.equal(Object.prototype.hasOwnProperty.call(terminal.companionInventory, "repositoryPath"), false);
+    const writerIdentity = terminal.workspaceObservation.workspaceIdentity;
+    assert.ok(writerIdentity);
+    const writerItem = terminal.companionInventory?.worktrees.find(item =>
+      item.canonicalPathDigest === writerIdentity.pathDigest && item.device === writerIdentity.device && item.inode === writerIdentity.inode,
+    );
+    assert.ok(writerItem);
+    assert.equal(Object.prototype.hasOwnProperty.call(writerItem, "path"), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(writerItem, "statusError"), false);
+    assert.equal(writerItem.rawStatusDigest, createHash("sha256").update(writerStatus).digest("hex"), JSON.stringify({ writer, writerIdentity, writerItem, statusCwds }));
+    assert.deepEqual(writerItem.changedPaths, ["src/file.ts"]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test("managed lifecycle reattaches an exact retained Run/worktree/Thread only after Supervisor safety readback", async () => {

@@ -19,6 +19,10 @@ import {
 } from "./orphanGoalContinuationV2.js";
 import { canonicalGoalVersionBytes, canonicalJson } from "./goalBinding.js";
 import { parseGoalContractV2Payload } from "./goalContractV2.js";
+import type {
+  GoalGitCustodyObservationV2CompanionInventory,
+  GoalGitCustodyObservationV2Worktree,
+} from "./goalGitCustodyObservation.js";
 
 /**
  * Secret-free local Desktop owner callback used by the Companion source
@@ -116,6 +120,10 @@ export interface ExecutionOwnerV2TerminalProof {
   readonly candidateContentDigest?: string;
   /** Bounded metadata read from the exact isolated workspace before terminal recording. */
   readonly workspaceObservation?: ExecutionOwnerV2WorkspaceObservation;
+  /** Sanitized Companion V2 inventory; paths and raw error text are never carried on this wire. */
+  readonly companionInventory?: GoalGitCustodyObservationV2CompanionInventory;
+  /** Explicitly records a failed, incomplete, or frame-omitted inventory. */
+  readonly companionInventoryStatus?: "PASS" | "PARTIAL" | "FAIL_CLOSED";
 }
 
 const IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u;
@@ -132,9 +140,144 @@ const IDENTITY_KEYS = new Set([
   "deviceId", "executionRunId", "goalVersionId", "planVersionId", "repositoryBindingId", "leaseId", "scopeDigest", "expectedHead", "epoch", "fencingToken",
 ]);
 const TERMINAL_KEYS = new Set(["threadId", "turnId", "status", "expectedLeaseDigest", "terminalProofDigest", "canonicalHead", "changedPathsDigest", "testSummary", "buildSummary"]);
-const TERMINAL_KEYS_WITH_CANDIDATE = new Set([...TERMINAL_KEYS, "candidateContentDigest"]);
-const TERMINAL_KEYS_WITH_WORKSPACE = new Set([...TERMINAL_KEYS, "workspaceObservation"]);
-const TERMINAL_KEYS_WITH_CANDIDATE_AND_WORKSPACE = new Set([...TERMINAL_KEYS, "candidateContentDigest", "workspaceObservation"]);
+const TERMINAL_OPTIONAL_KEYS = new Set(["candidateContentDigest", "workspaceObservation", "companionInventory", "companionInventoryStatus"]);
+
+const COMPANION_INVENTORY_ITEM_KEYS = new Set([
+  "head", "branchRef", "detached", "bare", "locked", "prunable", "statusCompleteness", "cleanliness",
+  "stagedPaths", "unstagedPaths", "untrackedPaths", "changedPaths", "changedPathDigest", "owner", "bindingStatus",
+  "goalId", "goalState", "writerCustody", "overlap", "retirement", "canonicalPathDigest", "device", "inode",
+  "rawStatusDigest", "identityStatus", "binding",
+]);
+
+function inventoryPathList(value: unknown): readonly string[] {
+  if (!Array.isArray(value) || value.length > 20_000) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
+  const paths = value.map(item => {
+    if (typeof item !== "string" || item.length === 0 || item.length > 512 || item.startsWith("/") || item.includes("\\")
+      || item.split("/").some(part => part.length === 0 || part === "." || part === "..")) {
+      throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
+    }
+    return item;
+  });
+  if (new Set(paths).size !== paths.length) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
+  return paths;
+}
+
+function parseCompanionInventoryBinding(value: unknown): NonNullable<GoalGitCustodyObservationV2Worktree["binding"]> {
+  const root = record(value);
+  exactKeys(root, new Set(["repositoryBindingId", "goalId", "goalVersionId", "custodyRevision", "writerLeaseId", "writerEpoch", "writerFencingToken", "authorityDigest"]));
+  const nonNegativeInteger = (input: unknown): number => {
+    if (typeof input !== "number" || !Number.isSafeInteger(input) || input < 0) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
+    return input;
+  };
+  const uuid = (input: unknown): string => {
+    if (typeof input !== "string" || !UUID.test(input)) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
+    return input.toLowerCase();
+  };
+  return {
+    repositoryBindingId: uuid(root.repositoryBindingId),
+    goalId: uuid(root.goalId),
+    goalVersionId: uuid(root.goalVersionId),
+    custodyRevision: nonNegativeInteger(root.custodyRevision),
+    writerLeaseId: identifier(root.writerLeaseId),
+    writerEpoch: nonNegativeInteger(root.writerEpoch),
+    writerFencingToken: nonNegativeInteger(root.writerFencingToken),
+    authorityDigest: digest(root.authorityDigest),
+  };
+}
+
+function parseCompanionInventoryWorktree(value: unknown): GoalGitCustodyObservationV2Worktree {
+  const root = record(value);
+  const expectedKeys = new Set([...COMPANION_INVENTORY_ITEM_KEYS].filter(key => key !== "binding"));
+  const hasBinding = Object.prototype.hasOwnProperty.call(root, "binding");
+  exactKeys(root, hasBinding ? COMPANION_INVENTORY_ITEM_KEYS : expectedKeys);
+  const nullableCommit = (input: unknown): string | null => {
+    if (input === null) return null;
+    if (typeof input !== "string" || !HEAD.test(input)) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
+    return input.toLowerCase();
+  };
+  const nullableDigest = (input: unknown): string | null => input === null ? null : digest(input);
+  const nullableBranch = (input: unknown): string | null => {
+    if (input === null) return null;
+    if (typeof input !== "string" || !/^[A-Za-z0-9._/-]{1,255}$/u.test(input) || input.includes("..")) {
+      throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
+    }
+    return input;
+  };
+  const deviceOrInode = (input: unknown): string => {
+    if (typeof input !== "string" || !/^\d{1,32}$/u.test(input)) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
+    return input;
+  };
+  const enumValue = <T extends string>(input: unknown, choices: readonly T[]): T => {
+    if (typeof input !== "string" || !choices.includes(input as T)) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
+    return input as T;
+  };
+  const boolean = (input: unknown): boolean => {
+    if (typeof input !== "boolean") throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
+    return input;
+  };
+  const nullableGoalId = root.goalId === null ? null : typeof root.goalId === "string" && UUID.test(root.goalId) ? root.goalId.toLowerCase() : (() => { throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST"); })();
+  const canonicalPathDigest = digest(root.canonicalPathDigest);
+  const parsed: GoalGitCustodyObservationV2Worktree = {
+    head: nullableCommit(root.head),
+    branchRef: nullableBranch(root.branchRef),
+    detached: boolean(root.detached),
+    bare: boolean(root.bare),
+    locked: boolean(root.locked),
+    prunable: boolean(root.prunable),
+    statusCompleteness: enumValue(root.statusCompleteness, ["COMPLETE", "PARTIAL"] as const),
+    cleanliness: enumValue(root.cleanliness, ["CLEAN", "DIRTY", "UNKNOWN"] as const),
+    stagedPaths: inventoryPathList(root.stagedPaths),
+    unstagedPaths: inventoryPathList(root.unstagedPaths),
+    untrackedPaths: inventoryPathList(root.untrackedPaths),
+    changedPaths: inventoryPathList(root.changedPaths),
+    changedPathDigest: nullableDigest(root.changedPathDigest),
+    owner: enumValue(root.owner, ["CURRENT_GOAL", "OTHER_ACTIVE_GOAL", "UNKNOWN_OWNER"] as const),
+    bindingStatus: enumValue(root.bindingStatus, ["MATCHED", "MISMATCH", "AMBIGUOUS", "NOT_PROVEN"] as const),
+    goalId: nullableGoalId,
+    goalState: enumValue(root.goalState, ["ACTIVE", "CLOSED", "UNKNOWN"] as const),
+    writerCustody: enumValue(root.writerCustody, ["ACTIVE", "RELEASED", "FENCED", "SUPERSEDED", "UNPROVEN"] as const),
+    overlap: enumValue(root.overlap, ["NONE", "PATH_OVERLAP", "BRANCH_OVERLAP", "UNKNOWN"] as const),
+    retirement: enumValue(root.retirement, ["ELIGIBLE", "BLOCKED_DIRTY", "BLOCKED_CUSTODY", "BLOCKED_UNKNOWN", "NOT_APPLICABLE"] as const),
+    canonicalPathDigest,
+    device: deviceOrInode(root.device),
+    inode: deviceOrInode(root.inode),
+    rawStatusDigest: nullableDigest(root.rawStatusDigest),
+    identityStatus: enumValue(root.identityStatus, ["PROVEN", "PARTIAL", "NOT_PROVEN"] as const),
+    ...(hasBinding ? { binding: parseCompanionInventoryBinding(root.binding) } : {}),
+  };
+  if (parsed.identityStatus === "PROVEN" && (!parsed.canonicalPathDigest || !parsed.device || !parsed.inode)) {
+    throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
+  }
+  return parsed;
+}
+
+export function parseExecutionOwnerV2CompanionInventoryEvidence(value: unknown): GoalGitCustodyObservationV2CompanionInventory {
+  const root = record(value);
+  exactKeys(root, new Set(["contractVersion", "repositoryPathDigest", "observedAt", "status", "completeness", "worktrees"]));
+  if (root.contractVersion !== 2) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
+  if (!Array.isArray(root.worktrees) || root.worktrees.length < 1 || root.worktrees.length > 2_048) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
+  const status = root.status;
+  const completeness = root.completeness;
+  if (!["PASS", "PARTIAL", "FAIL_CLOSED"].includes(String(status))
+    || !["COMPLETE", "PARTIAL"].includes(String(completeness))) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
+  const worktrees = root.worktrees.map(parseCompanionInventoryWorktree).sort((left, right) =>
+    left.canonicalPathDigest < right.canonicalPathDigest ? -1 : left.canonicalPathDigest > right.canonicalPathDigest ? 1 : 0,
+  );
+  if (new Set(worktrees.map(item => item.canonicalPathDigest)).size !== worktrees.length) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
+  const inventory: GoalGitCustodyObservationV2CompanionInventory = {
+    contractVersion: 2,
+    repositoryPathDigest: digest(root.repositoryPathDigest),
+    observedAt: timestamp(root.observedAt),
+    status: status as GoalGitCustodyObservationV2CompanionInventory["status"],
+    completeness: completeness as GoalGitCustodyObservationV2CompanionInventory["completeness"],
+    worktrees,
+  };
+  const completeItems = inventory.worktrees.every(item => item.statusCompleteness === "COMPLETE"
+    && item.identityStatus === "PROVEN" && item.rawStatusDigest !== null && item.changedPathDigest !== null);
+  if (inventory.status === "PASS" && (inventory.completeness !== "COMPLETE" || !completeItems)) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
+  if (inventory.completeness === "COMPLETE" && inventory.worktrees.some(item => item.statusCompleteness !== "COMPLETE")) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
+  return inventory;
+}
 
 function record(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
@@ -143,6 +286,10 @@ function record(value: unknown): Record<string, unknown> {
 
 function exactKeys(value: Record<string, unknown>, expected: Set<string>): void {
   if (Object.keys(value).length !== expected.size || Object.keys(value).some(key => !expected.has(key))) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
+}
+
+function exactResponseKeys(value: Record<string, unknown>, expected: Set<string>): void {
+  if (Object.keys(value).length !== expected.size || Object.keys(value).some(key => !expected.has(key))) throw new Error("EXECUTION_OWNER_V2_INVALID_RESPONSE");
 }
 
 function identifier(value: unknown): string {
@@ -243,13 +390,14 @@ export function parseExecutionOwnerV2Request(input: unknown, now = Date.now()): 
   if (!(proof.status === "completed" || proof.status === "interrupted" || proof.status === "failed" || proof.status === "cancelled")) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
   const terminalStatus = proof.status as ExecutionOwnerV2TerminalProof["status"];
   const isRelease = value.operation === "execution.authority.release";
-  const proofKeySets = [TERMINAL_KEYS, TERMINAL_KEYS_WITH_CANDIDATE, TERMINAL_KEYS_WITH_WORKSPACE, TERMINAL_KEYS_WITH_CANDIDATE_AND_WORKSPACE];
-  const proofKeys = proofKeySets.find(keys => Object.keys(proof).length === keys.size && Object.keys(proof).every(key => keys.has(key)));
-  if (!proofKeys) {
-    throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
-  }
+  const proofKeys = new Set(TERMINAL_KEYS);
+  for (const key of TERMINAL_OPTIONAL_KEYS) if (Object.prototype.hasOwnProperty.call(proof, key)) proofKeys.add(key);
+  if (Object.keys(proof).length !== proofKeys.size || Object.keys(proof).some(key => !proofKeys.has(key))) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
   const hasCandidateContentDigest = Object.prototype.hasOwnProperty.call(proof, "candidateContentDigest");
   const hasWorkspaceObservation = Object.prototype.hasOwnProperty.call(proof, "workspaceObservation");
+  const hasCompanionInventory = Object.prototype.hasOwnProperty.call(proof, "companionInventory");
+  const hasCompanionInventoryStatus = Object.prototype.hasOwnProperty.call(proof, "companionInventoryStatus");
+  if (hasCompanionInventory && !hasCompanionInventoryStatus) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
   exactKeys(proof, proofKeys);
   const canonicalHead = typeof proof.canonicalHead === "string" && HEAD.test(proof.canonicalHead) ? proof.canonicalHead.toLowerCase() : (() => { throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST"); })();
   const candidateContentDigest = hasCandidateContentDigest ? digest(proof.candidateContentDigest) : undefined;
@@ -264,6 +412,14 @@ export function parseExecutionOwnerV2Request(input: unknown, now = Date.now()): 
   const buildSummary = summary("buildSummary");
   const isolatedWorkspaceObservation = hasWorkspaceObservation ? workspaceObservation(proof.workspaceObservation) : undefined;
   if (isolatedWorkspaceObservation && isolatedWorkspaceObservation.currentHead !== canonicalHead) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
+  const companionInventoryStatus: ExecutionOwnerV2TerminalProof["companionInventoryStatus"] = hasCompanionInventoryStatus
+    ? proof.companionInventoryStatus === "PASS" || proof.companionInventoryStatus === "PARTIAL" || proof.companionInventoryStatus === "FAIL_CLOSED"
+      ? proof.companionInventoryStatus as "PASS" | "PARTIAL" | "FAIL_CLOSED"
+      : (() => { throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST"); })()
+    : undefined;
+  const companionInventory = hasCompanionInventory ? parseExecutionOwnerV2CompanionInventoryEvidence(proof.companionInventory) : undefined;
+  if ((companionInventoryStatus === "PASS" && !companionInventory)
+    || (companionInventory && companionInventory.status !== companionInventoryStatus)) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
   const terminalProofBase = {
     threadId: identifier(proof.threadId), turnId: identifier(proof.turnId), status: terminalStatus,
     expectedLeaseDigest: digest(proof.expectedLeaseDigest), terminalProofDigest: digest(proof.terminalProofDigest),
@@ -272,6 +428,8 @@ export function parseExecutionOwnerV2Request(input: unknown, now = Date.now()): 
     ...(buildSummary !== undefined ? { buildSummary } : {}),
     ...(candidateContentDigest ? { candidateContentDigest } : {}),
     ...(isolatedWorkspaceObservation ? { workspaceObservation: isolatedWorkspaceObservation } : {}),
+    ...(companionInventoryStatus ? { companionInventoryStatus } : {}),
+    ...(companionInventory ? { companionInventory } : {}),
   };
   if (isRelease) {
     return {
@@ -731,9 +889,18 @@ export function parseExecutionOwnerV2Response(input: unknown, expectedRequest: E
       || lease.fencingToken !== expectedIdentity.fencingToken) {
       throw new Error("EXECUTION_OWNER_V2_INVALID_RESPONSE");
     }
+  } else if (value.operation === "execution.authority.terminal") {
+    exactResponseKeys(payload, new Set(["terminalRecorded", "released", "leaseId", "epoch", "fencingToken"]));
+    if (payload.terminalRecorded !== true || payload.released !== false
+      || payload.leaseId !== expectedRequest.identity.leaseId
+      || payload.epoch !== expectedRequest.identity.epoch
+      || payload.fencingToken !== expectedRequest.identity.fencingToken) throw new Error("EXECUTION_OWNER_V2_INVALID_RESPONSE");
   } else {
-    exactKeys(payload, new Set(["released", "leaseId", "epoch", "fencingToken"]));
-    if (payload.released !== true || typeof payload.leaseId !== "string" || !IDENTIFIER.test(payload.leaseId) || !Number.isSafeInteger(payload.epoch) || (payload.epoch as number) < 1 || !Number.isSafeInteger(payload.fencingToken) || (payload.fencingToken as number) < 1) throw new Error("EXECUTION_OWNER_V2_INVALID_RESPONSE");
+    exactResponseKeys(payload, new Set(["released", "leaseId", "epoch", "fencingToken"]));
+    if (payload.released !== true
+      || payload.leaseId !== expectedRequest.identity.leaseId
+      || payload.epoch !== expectedRequest.identity.epoch
+      || payload.fencingToken !== expectedRequest.identity.fencingToken) throw new Error("EXECUTION_OWNER_V2_INVALID_RESPONSE");
   }
   return { protocolVersion: 2, requestId: expectedRequest.requestId, operation: expectedRequest.operation, result: "OK", payload };
 }

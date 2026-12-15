@@ -225,6 +225,7 @@ export async function runCompanionProcess(input: CompanionProcessOwnerInput): Pr
           ...(admissionBinding.engineeringExecutionJobId
             ? { engineeringExecutionJobId: admissionBinding.engineeringExecutionJobId }
             : {}),
+          goalId: admissionBinding.goalId,
           goalVersionId: admissionBinding.goalVersionId,
           repositoryBindingId: admissionBinding.repositoryBindingId,
           expectedBranch: branchRef,
@@ -291,6 +292,8 @@ export async function runCompanionProcess(input: CompanionProcessOwnerInput): Pr
             canonicalHead: evidence.canonicalHead,
             changedPaths: evidence.changedPaths,
             workspaceObservation: evidence.workspaceObservation,
+            ...(evidence.companionInventory ? { companionInventory: evidence.companionInventory } : {}),
+            ...(evidence.companionInventoryStatus ? { companionInventoryStatus: evidence.companionInventoryStatus } : {}),
             testSummary: proof.testSummary,
             buildSummary: proof.buildSummary,
             candidateContentDigest: proof.candidateContentDigest,

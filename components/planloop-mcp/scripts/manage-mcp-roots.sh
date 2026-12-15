@@ -14,6 +14,7 @@ HEALTH_URL="http://127.0.0.1:$MANAGED_RUNTIME_PORT/health"
 STATUS_URL="http://127.0.0.1:$MANAGED_RUNTIME_PORT/status"
 EXPECTED_SERVER_BINARY="$ROOT_DIR/dist/index.js"
 ROOT_MUTATION_SCRIPT="$ROOT_DIR/scripts/mutate-mcp-roots.mjs"
+CODEX_DIAGNOSTICS_MANAGER="$ROOT_DIR/scripts/manage-codex-config-diagnostics.mjs"
 
 ensure_config() {
   if [[ ! -f "$CONFIG_PATH" ]]; then
@@ -168,6 +169,7 @@ list_roots() {
 append_repo_mapping() {
   local alias_name="$1"
   local repo_path="$2"
+  local root_type="$3"
   local existing_alias
 
   if existing_alias="$(find_existing_repo_alias_by_path "$repo_path")"; then
@@ -187,7 +189,7 @@ append_repo_mapping() {
   local mutation_output
   local mutation_status
   set +e
-  mutation_output="$(MCP_ROOT_ALIAS="$alias_name" "$node_bin" "$ROOT_MUTATION_SCRIPT" add "$repo_path" "$CONFIG_PATH" "$metadata_path" 2>&1)"
+  mutation_output="$(MCP_ROOT_ALIAS="$alias_name" "$node_bin" "$ROOT_MUTATION_SCRIPT" add "$repo_path" "$CONFIG_PATH" "$metadata_path" "--root-type=$root_type" --confirm-root 2>&1)"
   mutation_status=$?
   set -e
   if [[ -n "$mutation_output" ]]; then
@@ -202,7 +204,7 @@ append_repo_mapping() {
     confirmation="$(printf '%s' "$confirmation" | tr '[:upper:]' '[:lower:]')"
     confirmation="$(trim_line "$confirmation")"
     if [[ "$confirmation" == "y" ]]; then
-      MCP_ROOT_ALIAS="$alias_name" "$node_bin" "$ROOT_MUTATION_SCRIPT" add "$repo_path" "$CONFIG_PATH" "$metadata_path" --confirm-identity-duplicate
+      MCP_ROOT_ALIAS="$alias_name" "$node_bin" "$ROOT_MUTATION_SCRIPT" add "$repo_path" "$CONFIG_PATH" "$metadata_path" "--root-type=$root_type" --confirm-root --confirm-identity-duplicate
       return $?
     fi
     echo "已取消建立第二個 ACTIVE checkout。"
@@ -214,6 +216,9 @@ collect_alias_for_path() {
   local repo_path="$1"
   local alias_input
   local alias_name
+  local root_type_choice
+  local root_type
+  local confirmation
 
   read -r -p "請輸入 alias（留空自動產生）: " alias_input
   alias_input="$(trim_line "$alias_input")"
@@ -234,7 +239,22 @@ collect_alias_for_path() {
     fi
   fi
 
-  append_repo_mapping "$alias_name" "$repo_path"
+  read -r -p "Root 類型 [R]epository / [E]vidence / [D]irectory（其他輸入取消）: " root_type_choice || root_type_choice=""
+  root_type_choice="$(printf '%s' "$root_type_choice" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+  case "$root_type_choice" in
+    r|repository) root_type="repository" ;;
+    e|evidence) root_type="evidence" ;;
+    d|directory) root_type="directory" ;;
+    *) echo "已取消；沒有變更設定。"; return 1 ;;
+  esac
+  printf '將只授權這個精確路徑：%s\nRoot Type: %s\n' "$repo_path" "$root_type"
+  read -r -p "確認新增此 Root？[y/N] " confirmation || confirmation=""
+  confirmation="$(printf '%s' "$confirmation" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+  if [[ "$confirmation" != "y" && "$confirmation" != "yes" ]]; then
+    echo "已取消；沒有變更設定。"
+    return 1
+  fi
+  append_repo_mapping "$alias_name" "$repo_path" "$root_type"
 }
 
 add_repo_from_path() {
@@ -257,6 +277,44 @@ add_repo_from_path() {
   fi
 
   collect_alias_for_path "$repo_path"
+}
+
+manage_codex_config_diagnostics() {
+  ensure_config
+  local node_bin metadata_path binding_path target_json target_path choice confirmation
+  node_bin="$(find_node_bin)"
+  metadata_path="${MCP_PROJECT_TARGETS_FILE:-$(dirname "$CONFIG_PATH")/mcp-project-targets.json}"
+  binding_path="$(dirname "$CONFIG_PATH")/mcp-codex-config-diagnostics.json"
+  if [[ ! -f "$metadata_path" ]]; then
+    echo "project target metadata sidecar 尚不存在；請先建立 Root，再建立遮蔽診斷授權。"
+    return 1
+  fi
+  if ! target_json="$("$node_bin" "$CODEX_DIAGNOSTICS_MANAGER" inspect)"; then
+    echo "Codex config.toml 無法被安全辨識；沒有變更授權。"
+    return 1
+  fi
+  target_path="$(printf '%s' "$target_json" | "$node_bin" -e 'let s=""; process.stdin.on("data",x=>s+=x).on("end",()=>process.stdout.write(JSON.parse(s).canonicalPath))')"
+  echo "只會提供一個遮蔽式 config.toml 診斷投影；不會讀出原始設定值。"
+  echo "已檢查目標：$target_path"
+  read -r -p "選擇 [G]rant / [R]evoke / 其他取消: " choice || choice=""
+  choice="$(printf '%s' "$choice" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+  case "$choice" in
+    g|grant)
+      read -r -p "確認只授權上述精確檔案的遮蔽式讀取？[y/N] " confirmation || confirmation=""
+      confirmation="$(printf '%s' "$confirmation" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+      if [[ "$confirmation" != "y" && "$confirmation" != "yes" ]]; then
+        echo "已取消；沒有新增授權。"
+        return 0
+      fi
+      "$node_bin" "$CODEX_DIAGNOSTICS_MANAGER" grant "$binding_path" "$CONFIG_PATH" "$metadata_path" "$target_path"
+      ;;
+    r|revoke)
+      "$node_bin" "$CODEX_DIAGNOSTICS_MANAGER" revoke "$binding_path" "$CONFIG_PATH" "$metadata_path"
+      ;;
+    *)
+      echo "已取消；沒有變更授權。"
+      ;;
+  esac
 }
 
 add_repo_from_clipboard() {
@@ -532,9 +590,10 @@ run_repo_add_flow() {
 
   if "$add_command" "$@"; then
     echo
-    echo "Repo 已加入 legacy local compatibility 設定；這不是 public managed authority。"
-    echo "請改用 Desktop 的『加入本地 repo』完成 identity、branch 與 DeviceRepositoryLocation 宣告。"
-    echo "不會自動啟動 fixed-url 或 tunnel，避免讓未宣告 Repo 看起來已可供 Web GPT 使用。"
+    echo "Root 已加入 legacy local compatibility 設定；這不是 public managed authority。"
+    echo "Repository Root 仍須改用 Desktop 的『加入本地 repo』完成 identity、branch 與 DeviceRepositoryLocation 宣告。"
+    echo "Evidence / Directory Root 只提供本機唯讀檔案存取，不會成為 Repo authority。"
+    echo "不會自動啟動 fixed-url 或 tunnel。"
   fi
 }
 

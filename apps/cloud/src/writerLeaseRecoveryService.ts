@@ -5,6 +5,8 @@ import {
   isRelativePathWithinAllowedPath,
   parseGoalGitCustodyEvaluationInput,
   parseGoalGitCustodyObservationV1,
+  parseGoalGitCustodyObservationV2,
+  goalGitLifecycleReconciliationV2MatchesObservation,
   parseWriterLease,
   type WriterLease,
 } from "@planloop/shared-contracts";
@@ -1176,6 +1178,20 @@ export async function releaseWriterLease(store: WriterLeaseLedgerStore, input: W
     const target = state.leases.get(input.leaseId);
     if (!target) throw domain("WRITER_LEASE_NOT_FOUND", "writer lease was not found", 404);
     if (target.lease.epoch !== input.expectedEpoch || target.lease.fencingToken !== input.expectedFencingToken || computeWriterLeaseDigest(target.lease) !== input.expectedLeaseDigest) throw domain("WRITER_LEASE_TARGET_CHANGED", "writer lease target no longer matches the release request", 409);
+    if (target.fenced) {
+      const prior = scopedEvents.find(event => event.action === "WRITER_LEASE_RELEASED"
+        && event.lease.leaseId === input.leaseId && event.lease.executionRunId === target.lease.executionRunId);
+      if (prior?.integrationProof && input.integrationProofRequest
+        && integrationProofMatchesRequest(prior.integrationProof, input.integrationProofRequest)
+        && prior.actorUserId === (input.actorUserId ?? null)
+        && (input.occurredAt === undefined || input.occurredAt === prior.occurredAt)
+        && releaseRequestMatchesTerminal(prior.terminal, input)
+        && state.currentEpoch === prior.currentEpoch && state.currentFencingToken === prior.currentFencingToken) {
+        const readback = readbackFromState(scope, state, now);
+        if (readback.resolutionStatus === "FENCED" && readback.reason === "LEASE_RELEASED"
+          && readback.lease?.leaseId === target.lease.leaseId) return readback;
+      }
+    }
     if (target.fenced) throw domain("WRITER_LEASE_ALREADY_FENCED", "writer lease is already terminal", 409);
     if (Date.parse(target.lease.expiresAt) <= now) throw domain("WRITER_LEASE_EXPIRED", "expired writer lease requires orphan recovery", 409);
     if (Date.parse(occurredAt) > now) throw domain("WRITER_LEASE_TERMINAL_PROOF_INVALID", "WriterLease release timestamp is in the future", 400);
@@ -1332,6 +1348,8 @@ class PrismaWriterLeaseLedgerStore implements WriterLeaseLedgerStore {
       || typeof revision.decisionDigest !== "string" || !/^[a-f0-9]{64}$/u.test(revision.decisionDigest)
       || jsonDigest(revision.evaluation) !== revision.evaluationDigest || jsonDigest(revision.decision) !== revision.decisionDigest
       || !isRecord(revision.decision) || revision.decision.state !== "INTEGRATION_PROVEN") return null;
+    const { readGoalGitCustodyHistoricalRevision } = await import("./goalGitCustodyService.js");
+    await readGoalGitCustodyHistoricalRevision(this.db, aggregate, revision);
 
     let evaluation: ReturnType<typeof parseGoalGitCustodyEvaluationInput>;
     try { evaluation = parseGoalGitCustodyEvaluationInput(revision.evaluation); } catch { return null; }
@@ -1366,22 +1384,51 @@ class PrismaWriterLeaseLedgerStore implements WriterLeaseLedgerStore {
       || proofs.durableEscrowOutsideDisposableWorkspace !== true || proofs.overlappingWriter !== false
       || proofs.outOfScopeBytes !== false || proofs.extraLocalCommits !== false || proofs.forcePushRequired !== false) return null;
 
-    let attestation: ReturnType<typeof parseGoalGitCustodyObservationV1>;
+    let attestation: ReturnType<typeof parseGoalGitCustodyObservationV1> | ReturnType<typeof parseGoalGitCustodyObservationV2>;
     try {
       if (!evaluation.deviceAttestation) return null;
-      attestation = parseGoalGitCustodyObservationV1(evaluation.deviceAttestation);
+      attestation = evaluation.deviceAttestation.requestVersion === 2
+        ? parseGoalGitCustodyObservationV2(evaluation.deviceAttestation)
+        : parseGoalGitCustodyObservationV1(evaluation.deviceAttestation);
     } catch { return null; }
     const facts = attestation.facts;
+    const v2 = attestation.requestVersion === 2;
+    if (attestation.requestVersion === 2 && (!evaluation.lifecycleReconciliation
+      || evaluation.lifecycleReconciliation.contractVersion !== "GOAL_GIT_LIFECYCLE_V2"
+      || !goalGitLifecycleReconciliationV2MatchesObservation(evaluation.lifecycleReconciliation, attestation))) return null;
     if (facts.organizationId !== input.organizationId || facts.workspaceId !== input.workspaceId
       || facts.goalId !== input.goalId || facts.goalVersionId !== job.goalVersionId
       || facts.repositoryBindingId !== input.repositoryBindingId || facts.repositoryId !== job.repositoryId
       || facts.deviceId !== job.targetDeviceId || facts.engineeringExecutionJobId !== input.jobId
       || facts.executionRunId !== input.executionRunId || facts.writerLeaseId !== input.leaseId
       || facts.terminalProofDigest !== input.terminalProofDigest || facts.custodyRevision !== accepted.custodyRevision
-      || facts.observation.currentHead?.toLowerCase() !== terminal.finalHead.toLowerCase()
+      || (v2
+        ? facts.observation.expectedParent !== terminal.finalHead.toLowerCase()
+          || facts.baselineCommit !== terminal.finalHead.toLowerCase()
+          || facts.observation.committedSha === null
+          || facts.observation.currentHead !== facts.observation.committedSha
+          || facts.observation.canonicalHead !== facts.observation.committedSha
+          || facts.observation.commitTree !== facts.expectedCommitTreeOid
+          || facts.observation.uniqueCommits.length > 1
+          || facts.observation.uniqueCommits.some(commit => commit !== facts.observation.committedSha)
+        : facts.observation.currentHead?.toLowerCase() !== terminal.finalHead.toLowerCase())
       || facts.observation.changedPathsDigest !== terminal.changedPathsDigest
       || facts.observation.currentCandidateBytesDigest !== input.candidateContentDigest
       || facts.observation.escrowBytesDigest !== input.candidateContentDigest) return null;
+
+    if (v2) {
+      const binding = await this.db.goalRepoBinding?.findUnique({ where: { id: input.repositoryBindingId } });
+      if (!binding || binding.organizationId !== input.organizationId || binding.workspaceId !== input.workspaceId
+        || binding.goalId !== input.goalId || binding.goalVersionId !== job.goalVersionId
+        || binding.repositoryId !== job.repositoryId || binding.sessionId !== facts.sessionId
+        || typeof binding.canonicalRemoteIdentity !== "string" || typeof binding.branch !== "string") return null;
+      const { hasGoalGitCustodyIssuedPushAuthority } = await import("./goalGitCustodyPushAuthorityService.js");
+      if (!await hasGoalGitCustodyIssuedPushAuthority({
+        prisma: this.db, facts, acceptedIdentity: evaluation.acceptedIdentity,
+        registeredRemoteIdentity: binding.canonicalRemoteIdentity, registeredDefaultBranch: binding.branch,
+        committedRevision: revision.revision - 1,
+      })) return null;
+    }
 
     const observedAt = revision.observedAt instanceof Date ? revision.observedAt.toISOString() : String(revision.observedAt);
     if (!Number.isFinite(Date.parse(observedAt))) return null;
@@ -1446,7 +1493,16 @@ class PrismaWriterLeaseLedgerStore implements WriterLeaseLedgerStore {
     // millisecond precision, so reserve a distinct append key even if two
     // writes happen within the same millisecond or the wall clock regresses.
     const createdAt = new Date(Math.max(now, (ledger.lastCreatedAt ?? now - 1) + 1));
-    await this.db.auditEvent.create({ data: { organizationId: parsed.organizationId, actorUserId: parsed.actorUserId, action: parsed.action, resourceType: "WRITER_LEASE", resourceId: parsed.repositoryBindingId, metadata: eventMetadata(parsed), createdAt } });
+    const audit = await this.db.auditEvent.create({ data: { organizationId: parsed.organizationId, actorUserId: parsed.actorUserId, action: parsed.action, resourceType: "WRITER_LEASE", resourceId: parsed.repositoryBindingId, metadata: eventMetadata(parsed), createdAt } });
+    if (parsed.action === "WRITER_LEASE_RELEASED" && parsed.integrationProof) {
+      const source = await this.db.goalGitCustodyRevision.findUnique({
+        where: { custodyId_revision: { custodyId: parsed.integrationProof.custodyId, revision: parsed.integrationProof.revision } },
+      });
+      if (source?.evaluation?.deviceAttestation?.requestVersion === 2) {
+        const { finalizeGoalGitCustodyAfterWriterRelease } = await import("./goalGitCustodyService.js");
+        await finalizeGoalGitCustodyAfterWriterRelease(this.db, audit.id, parsed.integrationProof.custodyId, parsed.integrationProof.revision);
+      }
+    }
   }
 
   async findAdmissionIssue(input: { organizationId: string; requestId: string }): Promise<WriterLeaseLedgerEvent | null> {

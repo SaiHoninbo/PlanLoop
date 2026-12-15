@@ -3,7 +3,7 @@ import { McpServer as ModernMcpServer } from "@modelcontextprotocol/server";
 import { createMcpExpressApp } from "@modelcontextprotocol/express";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { Request, Response } from "express";
-import type { Server as HttpServer } from "node:http";
+import type { IncomingHttpHeaders, Server as HttpServer } from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -14,7 +14,7 @@ import { MCP_EXPRESS_JSON_LIMIT, MCP_MAX_REQUEST_BODY_BYTES, MCP_MAX_TOOL_INPUT_
 import {
   buildSafeDeviceRepoMappingsOverview,
 } from "./deviceRepoMappings.js";
-import { createControlledPolicyContext, createPolicyContext, PolicyError } from "./policy.js";
+import { createControlledPolicyContext, createPolicyContext, PolicyError, type PolicyContext } from "./policy.js";
 import {
   ControlledAuthorityError,
   createMcpTraceChannel,
@@ -45,6 +45,7 @@ import { registerReviewSkillsTools } from "./tools/reviewSkills.js";
 import { registerSearchTextTool } from "./tools/searchText.js";
 import { registerRepositorySelectionTools } from "./tools/repositorySelection.js";
 import { registerRepositoryGitSnapshotTool } from "./tools/repositoryGitSnapshot.js";
+import { observeDesktopRootReadAnchors, observeReadAnchors, observeRegisteredWriterReadAnchors, type ReadObservationAnchors } from "./orchestrator/readonlyGitObservation.js";
 import { registerPlanloopSemanticTools } from "./tools/planloopSemantic.js";
 import { registerPmInteractiveSurface } from "./apps/pmInteractiveSurface.js";
 import { registerGenesisAdmissionHandoff } from "./apps/genesisAdmissionHandoff.js";
@@ -87,6 +88,14 @@ import {
 
 const LOCALHOST_CONSOLE_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
 const REPOSITORY_ALIAS_HEADER = "x-planloop-repository-alias";
+const DESKTOP_ANCHOR_BRIDGE_PATH = "/internal/readonly-observation-anchors";
+const DESKTOP_ANCHOR_BRIDGE_TOKEN_ENV = "PLANLOOP_MCP_DESKTOP_ANCHOR_BRIDGE_TOKEN";
+// Capture the Desktop-only bearer before starting any child process. Keeping
+// it out of process.env prevents Git and other subprocesses from inheriting it.
+const desktopAnchorBridgeBearer = process.env[DESKTOP_ANCHOR_BRIDGE_TOKEN_ENV];
+delete process.env[DESKTOP_ANCHOR_BRIDGE_TOKEN_ENV];
+const DESKTOP_ANCHOR_BRIDGE_MAX_REQUEST_BYTES = 4 * 1024;
+const DESKTOP_ANCHOR_BRIDGE_MAX_RESPONSE_BYTES = 8 * 1024;
 
 function parseRequestedRepositoryAlias(value: string | string[] | undefined): string {
   if (typeof value !== "string") {
@@ -142,6 +151,164 @@ function extractPmBootstrapRequest(body: unknown): { intentId: string; workspace
 }
 
 export type RequestPolicyContext = Awaited<ReturnType<typeof createPolicyContext>>;
+
+export interface DesktopAnchorBridgeResult {
+  readonly httpStatus: number;
+  readonly body: ReadObservationAnchors | { readonly error: string };
+}
+
+function isLoopbackPeer(value: string | undefined): boolean {
+  return value === "127.0.0.1" || value === "::1" || value === "::ffff:127.0.0.1" || value === "[::1]";
+}
+
+function isLoopbackHost(value: string | undefined, port: number): boolean {
+  if (!value) return false;
+  const host = value.trim().toLowerCase();
+  return host === "127.0.0.1" || host === `127.0.0.1:${port}`
+    || host === "localhost" || host === `localhost:${port}`
+    || host === "[::1]" || host === `[::1]:${port}`;
+}
+
+function notProvenReadObservationAnchors(observedAt = new Date().toISOString()): ReadObservationAnchors {
+  return {
+    observedAt,
+    headAnchor: null,
+    statusDigest: null,
+    observationId: null,
+    observationCoherence: "NOT_PROVEN",
+    gitProbeStatus: "FAILED",
+    worktreeIdentity: { status: "NOT_PROVEN", pathDigest: null, device: null, inode: null },
+  };
+}
+
+function validBridgeBearerToken(value: string | undefined): value is string {
+  return typeof value === "string" && value.length >= 32 && value.length <= 256 && /^[A-Za-z0-9_-]+$/u.test(value);
+}
+
+/**
+ * Desktop-only bridge for one configured managed root and, when bound to an
+ * active writer lease by Desktop, its registered writer worktree. The caller
+ * can never supply a path. The short-lived bearer is passed in process environment by Desktop
+ * for this managed runtime only and is not the 8787 local-auth token.
+ */
+export async function resolveDesktopReadObservationAnchorsBridge(input: {
+  readonly config: AppConfig;
+  readonly context: PolicyContext;
+  readonly body: unknown;
+  readonly host: string | undefined;
+  readonly remoteAddress: string | undefined;
+  readonly authorization: string | string[] | undefined;
+  readonly bearerToken: string | undefined;
+  readonly observe?: typeof observeReadAnchors;
+}): Promise<DesktopAnchorBridgeResult> {
+  const reject = (httpStatus: number, error: string): DesktopAnchorBridgeResult => ({ httpStatus, body: { error } });
+  const token = input.bearerToken;
+  if (input.config.port !== MANAGED_RUNTIME_PORT || input.config.host !== "127.0.0.1"
+    || input.context.serverMode !== "controlled_readonly" || input.context.roots.length !== 1
+    || !validBridgeBearerToken(token)) {
+    return reject(404, "READ_OBSERVATION_BRIDGE_UNAVAILABLE");
+  }
+  if (!isLoopbackPeer(input.remoteAddress) || !isLoopbackHost(input.host, MANAGED_RUNTIME_PORT)) {
+    return reject(403, "READ_OBSERVATION_BRIDGE_LOOPBACK_REQUIRED");
+  }
+  const authHeaders: IncomingHttpHeaders = { authorization: Array.isArray(input.authorization) ? input.authorization[0] : input.authorization };
+  if (!localAuthTokenMatches(authHeaders, token)) return reject(401, "READ_OBSERVATION_BRIDGE_AUTH_REQUIRED");
+
+  let bodySize: number;
+  try {
+    bodySize = Buffer.byteLength(JSON.stringify(input.body), "utf8");
+  } catch {
+    return reject(400, "READ_OBSERVATION_BRIDGE_REQUEST_INVALID");
+  }
+  if (bodySize > DESKTOP_ANCHOR_BRIDGE_MAX_REQUEST_BYTES) return reject(413, "READ_OBSERVATION_BRIDGE_REQUEST_TOO_LARGE");
+  if (!input.body || typeof input.body !== "object" || Array.isArray(input.body)) return reject(400, "READ_OBSERVATION_BRIDGE_REQUEST_INVALID");
+  const body = input.body as Record<string, unknown>;
+  if ("writerWorktreeIdentity" in body || "writerLease" in body || "expectedHead" in body) {
+    const exactKeys = (value: Record<string, unknown>, keys: readonly string[]): boolean =>
+      Object.keys(value).length === keys.length && Object.keys(value).every(key => keys.includes(key));
+    const identity = body.writerWorktreeIdentity;
+    const lease = body.writerLease;
+    if (!exactKeys(body, ["repositoryAlias", "writerWorktreeIdentity", "expectedHead", "writerLease"])
+      || !identity || typeof identity !== "object" || Array.isArray(identity)
+      || !lease || typeof lease !== "object" || Array.isArray(lease)
+      || !exactKeys(identity as Record<string, unknown>, ["pathDigest", "device", "inode"])
+      || !exactKeys(lease as Record<string, unknown>, ["id", "epoch", "fencingToken"])) {
+      return reject(400, "READ_OBSERVATION_BRIDGE_REQUEST_INVALID");
+    }
+    const writer = identity as Record<string, unknown>;
+    const authority = lease as Record<string, unknown>;
+    if (typeof writer.pathDigest !== "string" || !/^[a-f0-9]{64}$/u.test(writer.pathDigest)
+      || typeof writer.device !== "string" || !/^\d{1,32}$/u.test(writer.device)
+      || typeof writer.inode !== "string" || !/^\d{1,32}$/u.test(writer.inode)
+      || typeof body.expectedHead !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(body.expectedHead)
+      || typeof authority.id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u.test(authority.id)
+      || typeof authority.epoch !== "number" || !Number.isSafeInteger(authority.epoch) || authority.epoch < 1
+      || typeof authority.fencingToken !== "number" || !Number.isSafeInteger(authority.fencingToken) || authority.fencingToken < 1) {
+      return reject(400, "READ_OBSERVATION_BRIDGE_IDENTITY_INVALID");
+    }
+    let alias: string;
+    try {
+      alias = parseRequestedRepositoryAlias(typeof body.repositoryAlias === "string" ? body.repositoryAlias : undefined);
+    } catch {
+      return reject(400, "READ_OBSERVATION_BRIDGE_REPOSITORY_INVALID");
+    }
+    const root = input.context.rootByAlias.get(alias);
+    if (!root || root.alias !== alias || !path.isAbsolute(root.rootRealPath)) {
+      return reject(403, "READ_OBSERVATION_BRIDGE_ROOT_NOT_CONFIGURED");
+    }
+    // The authenticated Desktop checks its active lease before and after this
+    // request. MCP verifies repository membership, identity and HEAD itself.
+    const observed = await observeRegisteredWriterReadAnchors({
+      repositoryRoot: root.rootRealPath,
+      writerIdentity: { pathDigest: writer.pathDigest, device: writer.device, inode: writer.inode },
+      expectedHead: body.expectedHead,
+    });
+    return { httpStatus: 200, body: observed ?? notProvenReadObservationAnchors() };
+  }
+  if (Object.keys(body).length !== 4 || Object.keys(body).some(key => !["repository_alias", "expected_path_digest", "expected_device", "expected_inode"].includes(key))) {
+    return reject(400, "READ_OBSERVATION_BRIDGE_REQUEST_INVALID");
+  }
+  let alias: string;
+  try {
+    alias = parseRequestedRepositoryAlias(typeof body.repository_alias === "string" ? body.repository_alias : undefined);
+  } catch {
+    return reject(400, "READ_OBSERVATION_BRIDGE_REPOSITORY_INVALID");
+  }
+  if (typeof body.expected_path_digest !== "string" || !/^[a-f0-9]{64}$/u.test(body.expected_path_digest)
+    || typeof body.expected_device !== "string" || !/^\d{1,32}$/u.test(body.expected_device)
+    || typeof body.expected_inode !== "string" || !/^\d{1,32}$/u.test(body.expected_inode)) {
+    return reject(400, "READ_OBSERVATION_BRIDGE_IDENTITY_INVALID");
+  }
+  const configuredRoot = input.context.rootByAlias.get(alias);
+  if (!configuredRoot || configuredRoot.alias !== alias || !path.isAbsolute(configuredRoot.rootRealPath)) {
+    return reject(403, "READ_OBSERVATION_BRIDGE_ROOT_NOT_CONFIGURED");
+  }
+
+  let anchors: ReadObservationAnchors;
+  try {
+    anchors = (await (input.observe ?? observeDesktopRootReadAnchors)(configuredRoot.rootRealPath))
+      ?? notProvenReadObservationAnchors();
+  } catch {
+    return { httpStatus: 200, body: notProvenReadObservationAnchors() };
+  }
+  const identity = anchors.worktreeIdentity;
+  if (identity.status !== "PROVEN"
+    || identity.pathDigest?.toLowerCase() !== body.expected_path_digest
+    || identity.device !== body.expected_device
+    || identity.inode !== body.expected_inode) {
+    anchors = notProvenReadObservationAnchors(anchors.observedAt);
+  }
+  let encoded: string;
+  try {
+    encoded = JSON.stringify(anchors);
+  } catch {
+    return reject(500, "READ_OBSERVATION_BRIDGE_RESULT_INVALID");
+  }
+  if (Buffer.byteLength(encoded, "utf8") > DESKTOP_ANCHOR_BRIDGE_MAX_RESPONSE_BYTES) {
+    return reject(413, "READ_OBSERVATION_BRIDGE_RESULT_TOO_LARGE");
+  }
+  return { httpStatus: 200, body: anchors };
+}
 
 /**
  * Enforce the Cloud-issued V2 policy at the formal managed request boundary.
@@ -906,6 +1073,24 @@ export function createReadonlyApp(
       next();
     });
   }
+
+  // This one-route bridge is available only to the Desktop child process on
+  // the managed loopback listener. It carries a per-runtime secret through
+  // memory/environment only and delegates to the existing readonly anchor
+  // observer. It never exposes the generic MCP tools/call surface.
+  app.post(DESKTOP_ANCHOR_BRIDGE_PATH, async (req: Request, res: Response) => {
+    const result = await resolveDesktopReadObservationAnchorsBridge({
+      config,
+      context: policyContext,
+      body: req.body,
+      host: req.headers.host,
+      remoteAddress: req.socket.remoteAddress,
+      authorization: req.headers.authorization,
+      bearerToken: desktopAnchorBridgeBearer,
+    });
+    res.setHeader("cache-control", "no-store");
+    return res.status(result.httpStatus).json(result.body);
+  });
 
   // Stateless carrier page for the explicit Desktop Genesis handoff.  This is
   // a GET-only presentation route; it does not grant authority or mutate MCP,

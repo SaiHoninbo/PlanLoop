@@ -15,10 +15,62 @@ import {
   MAX_PROJECT_TARGETS_BYTES,
   materializeApprovedTargets,
   canonicalPathDigest,
+  projectTargetToRoot,
   aliasesNear,
 } from "../src/projectDiscovery.js";
 
 const execFileAsync = promisify(execFile);
+
+test("explicit DIRECTORY root keeps its kind through discovery, sidecar materialization, and root conversion", async () => {
+  const parent = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-directory-discovery-"));
+  const root = path.join(parent, "engineering-evidence");
+  const metadata = path.join(parent, "mcp-project-targets.json");
+  try {
+    await fs.mkdir(root);
+    const canonical = await fs.realpath(root);
+    const stat = await fs.stat(canonical, { bigint: true });
+    const pathDigest = canonicalPathDigest(canonical);
+    const existingDirectory = {
+      project_identity: `path:${pathDigest}`,
+      display_name: "engineering-evidence",
+      selected_parent: parent,
+      alias: "engineering",
+      kind: "directory" as const,
+      status: "ACTIVE" as const,
+      canonical_path: canonical,
+      canonical_path_digest: pathDigest,
+      scan_depth: 1,
+      scan_status: "SCANNED" as const,
+      classification_basis: "explicit_local_root" as const,
+      identity: { filesystem_device: stat.dev.toString(), filesystem_inode: stat.ino.toString() },
+      reason: "EXPLICIT_DIRECTORY_ROOT",
+      discovered_at: new Date().toISOString(),
+    };
+    await fs.writeFile(metadata, `${JSON.stringify({ schemaVersion: 1, targets: [existingDirectory] })}\n`, { mode: 0o600 });
+
+    const discovery = await discoverProjectTargets(parent, {
+      existingRoots: [canonical],
+      existingRootKinds: new Map([[canonical, "directory"]]),
+    });
+    const candidate = discovery.targets.find(item => item.canonical_path === canonical);
+    assert.ok(candidate);
+    assert.equal(candidate.kind, "directory");
+    assert.equal(candidate.classification_basis, "explicit_local_root");
+    assert.equal(candidate.reason, "EXPLICIT_DIRECTORY_ROOT");
+    assert.equal(candidate.status, "ACTIVE");
+
+    const materialized = await materializeApprovedTargets(metadata, discovery, []);
+    const activeDirectory = materialized.find(item => item.canonical_path === canonical);
+    assert.equal(activeDirectory?.status, "ACTIVE");
+    assert.deepEqual(projectTargetToRoot(activeDirectory!), {
+      alias: "engineering",
+      path: canonical,
+      rootLabel: "ENGINEERING",
+    });
+  } finally {
+    await fs.rm(parent, { recursive: true, force: true });
+  }
+});
 
 test("Git probe timeout, spawn failure, and a normal no-ref exit stay distinct", () => {
   assert.equal(classifyGitProbeFailure(Object.assign(new Error("timed out"), { code: "ETIMEDOUT", killed: true, signal: "SIGTERM" })), "TIMED_OUT");

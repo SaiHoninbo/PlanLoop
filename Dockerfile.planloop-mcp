@@ -1,4 +1,4 @@
-FROM node:24-bookworm-slim
+FROM node:24-bookworm-slim AS build
 
 WORKDIR /app
 
@@ -20,7 +20,34 @@ RUN npm run build --prefix packages/planloop-review-skills
 RUN npm ci --prefix components/planloop-mcp
 RUN npm run build --prefix components/planloop-mcp
 
+# Keep build/test tooling out of the shipped runtime image.
+RUN npm prune --omit=dev --prefix packages/shared-contracts
+RUN npm prune --omit=dev --prefix packages/planloop-review-skills
+RUN npm prune --omit=dev --prefix components/planloop-mcp
+
+FROM node:24-bookworm-slim AS runtime
+
+WORKDIR /app
+
 ENV NODE_ENV=production
+
+# Preserve the exact local file: dependency paths used by the Native MCP
+# package, while copying only built packages, their runtime dependencies, and
+# the package-root JSON data imported by Review Skills.
+COPY --from=build /app/packages/shared-contracts/package.json /app/packages/shared-contracts/package.json
+COPY --from=build /app/packages/shared-contracts/dist /app/packages/shared-contracts/dist
+
+COPY --from=build /app/packages/planloop-review-skills/package.json /app/packages/planloop-review-skills/package.json
+COPY --from=build /app/packages/planloop-review-skills/node_modules /app/packages/planloop-review-skills/node_modules
+COPY --from=build /app/packages/planloop-review-skills/dist /app/packages/planloop-review-skills/dist
+COPY --from=build /app/packages/planloop-review-skills/compatibility /app/packages/planloop-review-skills/compatibility
+COPY --from=build /app/packages/planloop-review-skills/profiles /app/packages/planloop-review-skills/profiles
+COPY --from=build /app/packages/planloop-review-skills/schemas /app/packages/planloop-review-skills/schemas
+COPY --from=build /app/packages/planloop-review-skills/skills /app/packages/planloop-review-skills/skills
+
+COPY --from=build /app/components/planloop-mcp/package.json /app/components/planloop-mcp/package.json
+COPY --from=build /app/components/planloop-mcp/node_modules /app/components/planloop-mcp/node_modules
+COPY --from=build /app/components/planloop-mcp/dist /app/components/planloop-mcp/dist
 
 EXPOSE 8080
 

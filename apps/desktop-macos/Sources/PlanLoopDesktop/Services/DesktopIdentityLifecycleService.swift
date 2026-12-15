@@ -2092,14 +2092,14 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
         terminalProof: DesktopExecutionOwnerProtocolV2.TerminalProof,
         integrationReceipt: CloudVerifiedGoalGitCustodyIntegrationReceiptV1,
         integrationObservationReceipt: GoalGitCustodyObservationCloudReadback,
-        integrationPreparedRequest: PreparedGoalGitCustodyObservationRequest,
+        integrationPreparedRequest: GoalGitCustodyIntegrationPreparedRequest,
         terminalContext: DesktopVerifiedTerminalExecutionContext,
         now: Date = Date(),
     ) async throws -> DesktopWriterLeaseCustodyReadback {
         guard terminalContext.isValid,
               integrationReceipt.matches(
                   receipt: integrationObservationReceipt,
-                  preparedRequest: integrationPreparedRequest,
+                  request: integrationPreparedRequest,
                   terminalContext: terminalContext,
               ),
               terminalContext.organizationId == ownerBinding.organizationId,
@@ -2442,6 +2442,254 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
             throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
         }
         return readback
+    }
+
+    /// Fetches the current Cloud lease for exactly the retained terminal run.
+    /// The custody ledger readback grants no execution or Git authority.
+    func fetchGoalGitCustodyV2ActiveLease(
+        for context: DesktopVerifiedTerminalExecutionContext,
+    ) async throws -> DesktopWriterLeaseCustodyReadback {
+        guard context.isValid, context.hasV2CompanionEvidence, context.v2ObservationBlocker() == nil,
+              let authority = activeAuthority, Self.custodyAuthority(authority, matches: context),
+              let credential = activeCredential, credential.isReusable(),
+              activeLifecycleConfiguration?.workspaceId == context.workspaceId,
+              let cloud = activeCloud as? any DesktopWriterLeaseAuthorityCloudAPI else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+        let leaseReadback = try await cloud.fetchWriterLeaseAuthority(
+            accessToken: credential.tokens.accessToken, workspaceId: context.workspaceId,
+            repositoryBindingId: context.repositoryBindingId,
+        )
+        guard activeAuthority == authority, activeCredential?.tokens.accessToken == credential.tokens.accessToken,
+              activeLifecycleConfiguration?.workspaceId == context.workspaceId,
+              context.v2ObservationBlocker() == nil,
+              leaseReadback.authorityScope == "CUSTODY_LEDGER_ONLY",
+              leaseReadback.repositoryBindingId == context.repositoryBindingId,
+              leaseReadback.resolutionStatus == .active, leaseReadback.writerAuthority == .active,
+              let lease = leaseReadback.lease, lease.leaseId == context.writerLeaseId,
+              lease.ownerId == context.deviceId, lease.executionRunId == context.executionRunId,
+              lease.repositoryBindingId == context.repositoryBindingId,
+              lease.epoch == context.writerEpoch, lease.fencingToken == context.writerFencingToken,
+              lease.expectedHead == context.expectedHead, lease.expiresAtDate > Date(),
+              leaseReadback.currentEpoch == lease.epoch, leaseReadback.currentFencingToken == lease.fencingToken else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+        return leaseReadback
+    }
+
+    func prepareGoalGitCustodyObservationV2(
+        v1: GoalGitCustodyObservationV1Facts,
+        acceptedAuthority: AcceptedCandidateEscrowAuthorityReadback,
+        externalDurableAdmission: CloudVerifiedExternalDurableEscrowAdmissionV1,
+        terminalContext: DesktopVerifiedTerminalExecutionContext,
+    ) async throws -> (GoalGitCustodyObservationV2Facts, PreparedGoalGitCustodyObservationV2Request) {
+        guard let authority = activeAuthority, Self.custodyAuthority(authority, matches: terminalContext),
+              Self.custodyAcceptedAuthority(acceptedAuthority, matches: terminalContext),
+              externalDurableAdmission.matches(acceptedAuthority: acceptedAuthority, terminalContext: terminalContext),
+              externalDurableAdmission.authorizes(facts: v1, acceptedAuthority: acceptedAuthority, terminalContext: terminalContext),
+              let cloud = activeCloud as? any DesktopGoalGitCustodyV2CloudAPI else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+        let lease = try await fetchGoalGitCustodyV2ActiveLease(for: terminalContext)
+        let facts = try GoalGitCustodyObservationV2FactsProducer.produce(
+            v1: v1, terminalContext: terminalContext, activeLease: lease, acceptedAuthority: acceptedAuthority,
+        )
+        let prepared = try await cloud.prepareGoalGitCustodyObservationV2(
+            facts: facts, acceptedAuthority: acceptedAuthority, activeLease: lease,
+            externalDurableAdmission: externalDurableAdmission, terminalContext: terminalContext,
+        )
+        guard activeAuthority == authority, prepared.matches(facts) else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+        let finalLease = try await fetchGoalGitCustodyV2ActiveLease(for: terminalContext)
+        let finalFacts = try GoalGitCustodyObservationV2FactsProducer.produce(
+            v1: v1, terminalContext: terminalContext, activeLease: finalLease, acceptedAuthority: acceptedAuthority,
+        )
+        guard activeAuthority == authority, finalFacts == facts else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+        return (facts, prepared)
+    }
+
+    func submitGoalGitCustodyObservationV2(
+        _ prepared: PreparedGoalGitCustodyObservationV2Request,
+        facts: GoalGitCustodyObservationV2Facts,
+        acceptedAuthority: AcceptedCandidateEscrowAuthorityReadback,
+        externalDurableAdmission: CloudVerifiedExternalDurableEscrowAdmissionV1,
+        terminalContext: DesktopVerifiedTerminalExecutionContext,
+    ) async throws -> GoalGitCustodyObservationCloudReadback {
+        guard let authority = activeAuthority, Self.custodyAuthority(authority, matches: terminalContext),
+              Self.custodyAcceptedAuthority(acceptedAuthority, matches: terminalContext),
+              externalDurableAdmission.matches(acceptedAuthority: acceptedAuthority, terminalContext: terminalContext),
+              externalDurableAdmission.authorizes(facts: facts.v1, acceptedAuthority: acceptedAuthority, terminalContext: terminalContext),
+              prepared.matches(facts), let cloud = activeCloud as? any DesktopGoalGitCustodyV2CloudAPI else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+        let lease = try await fetchGoalGitCustodyV2ActiveLease(for: terminalContext)
+        let checked = try GoalGitCustodyObservationV2FactsProducer.produce(
+            v1: facts.v1, terminalContext: terminalContext, activeLease: lease, acceptedAuthority: acceptedAuthority,
+        )
+        guard checked == facts, activeAuthority == authority else { throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable }
+        let receipt = try await cloud.submitGoalGitCustodyObservationV2(prepared, facts: facts)
+        guard activeAuthority == authority, prepared.matches(facts) else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+        return receipt
+    }
+
+    /// Revalidates the exact V2 request against Cloud's current custody
+    /// revision before issuing the existing local commit permit projection.
+    func fetchGoalGitCustodyV2CommitAdmission(
+        receipt: GoalGitCustodyObservationCloudReadback,
+        prepared: PreparedGoalGitCustodyObservationV2Request,
+        facts: GoalGitCustodyObservationV2Facts,
+        acceptedAuthority: AcceptedCandidateEscrowAuthorityReadback,
+        externalDurableAdmission: CloudVerifiedExternalDurableEscrowAdmissionV1,
+        terminalContext: DesktopVerifiedTerminalExecutionContext,
+    ) async throws -> GoalGitCustodyCommitActionAdmissionV1 {
+        guard let authority = activeAuthority, Self.custodyAuthority(authority, matches: terminalContext),
+              Self.custodyAcceptedAuthority(acceptedAuthority, matches: terminalContext),
+              externalDurableAdmission.matches(acceptedAuthority: acceptedAuthority, terminalContext: terminalContext),
+              externalDurableAdmission.authorizes(facts: facts.v1, acceptedAuthority: acceptedAuthority, terminalContext: terminalContext),
+              prepared.matches(facts), let credential = activeCredential, credential.isReusable(),
+              activeLifecycleConfiguration?.workspaceId == terminalContext.workspaceId,
+              let cloud = activeCloud as? any DesktopGoalGitCustodyV2CloudAPI else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+        let lease = try await fetchGoalGitCustodyV2ActiveLease(for: terminalContext)
+        let checked = try GoalGitCustodyObservationV2FactsProducer.produce(
+            v1: facts.v1, terminalContext: terminalContext, activeLease: lease, acceptedAuthority: acceptedAuthority,
+        )
+        guard checked == facts, activeAuthority == authority else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+        let permit = try await cloud.fetchGoalGitCustodyV2CommitAdmission(
+            accessToken: credential.tokens.accessToken, receipt: receipt, prepared: prepared,
+            facts: facts, context: terminalContext,
+        )
+        let finalLease = try await fetchGoalGitCustodyV2ActiveLease(for: terminalContext)
+        let finalFacts = try GoalGitCustodyObservationV2FactsProducer.produce(
+            v1: facts.v1, terminalContext: terminalContext, activeLease: finalLease, acceptedAuthority: acceptedAuthority,
+        )
+        guard activeAuthority == authority, activeCredential?.tokens.accessToken == credential.tokens.accessToken,
+              activeLifecycleConfiguration?.workspaceId == terminalContext.workspaceId,
+              finalFacts == facts, permit.isFresh() else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+        return permit
+    }
+
+    func prepareGoalGitCustodyPostPushObservationV2(
+        original: GoalGitCustodyObservationV2Facts,
+        observed: GoalGitCustodyObservationV1Facts,
+        readback: GoalGitCustodyPostCommitReadbackV1,
+        anchors: DesktopMCPReadObservationAnchorsV2,
+        acceptedAuthority: AcceptedCandidateEscrowAuthorityReadback,
+        externalDurableAdmission: CloudVerifiedExternalDurableEscrowAdmissionV1,
+        terminalContext: DesktopVerifiedTerminalExecutionContext,
+    ) async throws -> (GoalGitCustodyObservationV2Facts, PreparedGoalGitCustodyObservationV2Request) {
+        guard let authority = activeAuthority, Self.custodyAuthority(authority, matches: terminalContext),
+              Self.custodyAcceptedAuthority(acceptedAuthority, matches: terminalContext),
+              externalDurableAdmission.authorizes(facts: observed, acceptedAuthority: acceptedAuthority, terminalContext: terminalContext),
+              let cloud = activeCloud as? any DesktopGoalGitCustodyV2CloudAPI else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+        let lease = try await fetchGoalGitCustodyV2ActiveLease(for: terminalContext)
+        let uniqueObservation = GoalGitCustodyObservationV2FactsProducer.reidentify(observed)
+        let facts = try GoalGitCustodyObservationV2FactsProducer.producePostPush(
+            original: original, observed: uniqueObservation, readback: readback, anchors: anchors,
+            activeLease: lease, acceptedAuthority: acceptedAuthority, terminalContext: terminalContext,
+        )
+        let prepared = try await cloud.prepareGoalGitCustodyPostPushObservationV2(
+            facts: facts, original: original, readback: readback, anchors: anchors, activeLease: lease,
+            acceptedAuthority: acceptedAuthority, externalDurableAdmission: externalDurableAdmission,
+            terminalContext: terminalContext,
+        )
+        let finalLease = try await fetchGoalGitCustodyV2ActiveLease(for: terminalContext)
+        let checked = try GoalGitCustodyObservationV2FactsProducer.producePostPush(
+            original: original, observed: facts.v1, readback: readback, anchors: anchors,
+            activeLease: finalLease, acceptedAuthority: acceptedAuthority, terminalContext: terminalContext,
+        )
+        guard activeAuthority == authority, checked == facts, prepared.matches(facts) else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+        return (facts, prepared)
+    }
+
+    func submitGoalGitCustodyPostPushObservationV2(
+        _ prepared: PreparedGoalGitCustodyObservationV2Request,
+        facts: GoalGitCustodyObservationV2Facts,
+        original: GoalGitCustodyObservationV2Facts,
+        observed: GoalGitCustodyObservationV1Facts,
+        readback: GoalGitCustodyPostCommitReadbackV1,
+        acceptedAuthority: AcceptedCandidateEscrowAuthorityReadback,
+        externalDurableAdmission: CloudVerifiedExternalDurableEscrowAdmissionV1,
+        terminalContext: DesktopVerifiedTerminalExecutionContext,
+    ) async throws -> GoalGitCustodyObservationCloudReadback {
+        guard let authority = activeAuthority, Self.custodyAuthority(authority, matches: terminalContext),
+              Self.custodyAcceptedAuthority(acceptedAuthority, matches: terminalContext),
+              externalDurableAdmission.authorizes(facts: facts.v1, acceptedAuthority: acceptedAuthority, terminalContext: terminalContext),
+              facts.v1.observation == observed.observation, facts.v1.requestId != observed.requestId,
+              prepared.matches(facts), let cloud = activeCloud as? any DesktopGoalGitCustodyV2CloudAPI else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+        let lease = try await fetchGoalGitCustodyV2ActiveLease(for: terminalContext)
+        let checked = try GoalGitCustodyObservationV2FactsProducer.producePostPush(
+            original: original, observed: facts.v1, readback: readback, anchors: facts.readObservationAnchors,
+            activeLease: lease, acceptedAuthority: acceptedAuthority, terminalContext: terminalContext,
+        )
+        guard checked == facts, activeAuthority == authority else { throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable }
+        let receipt = try await cloud.submitGoalGitCustodyObservationV2(prepared, facts: facts)
+        guard activeAuthority == authority, prepared.matches(facts),
+              receipt.state == "INTEGRATION_PROVEN" || receipt.state == "PUSH_OBSERVED" else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+        return receipt
+    }
+
+    func fetchGoalGitCustodyV2IntegrationReceipt(
+        receipt: GoalGitCustodyObservationCloudReadback,
+        prepared: PreparedGoalGitCustodyObservationV2Request,
+        facts: GoalGitCustodyObservationV2Facts,
+        original: GoalGitCustodyObservationV2Facts,
+        observed: GoalGitCustodyObservationV1Facts,
+        readback: GoalGitCustodyPostCommitReadbackV1,
+        acceptedAuthority: AcceptedCandidateEscrowAuthorityReadback,
+        externalDurableAdmission: CloudVerifiedExternalDurableEscrowAdmissionV1,
+        terminalContext: DesktopVerifiedTerminalExecutionContext,
+    ) async throws -> CloudVerifiedGoalGitCustodyIntegrationReceiptV1 {
+        guard receipt.state == "INTEGRATION_PROVEN",
+              let authority = activeAuthority, Self.custodyAuthority(authority, matches: terminalContext),
+              Self.custodyAcceptedAuthority(acceptedAuthority, matches: terminalContext),
+              externalDurableAdmission.authorizes(facts: facts.v1, acceptedAuthority: acceptedAuthority, terminalContext: terminalContext),
+              facts.v1.observation == observed.observation, prepared.matches(facts),
+              let credential = activeCredential, credential.isReusable(),
+              activeLifecycleConfiguration?.workspaceId == terminalContext.workspaceId,
+              let cloud = activeCloud as? any DesktopGoalGitCustodyV2CloudAPI else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+        let lease = try await fetchGoalGitCustodyV2ActiveLease(for: terminalContext)
+        let checked = try GoalGitCustodyObservationV2FactsProducer.producePostPush(
+            original: original, observed: facts.v1, readback: readback, anchors: facts.readObservationAnchors,
+            activeLease: lease, acceptedAuthority: acceptedAuthority, terminalContext: terminalContext,
+        )
+        guard checked == facts, activeAuthority == authority else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+        let result = try await cloud.fetchGoalGitCustodyV2IntegrationReceipt(
+            accessToken: credential.tokens.accessToken, receipt: receipt, prepared: prepared, facts: facts, context: terminalContext,
+        )
+        let finalLease = try await fetchGoalGitCustodyV2ActiveLease(for: terminalContext)
+        let finalFacts = try GoalGitCustodyObservationV2FactsProducer.producePostPush(
+            original: original, observed: facts.v1, readback: readback, anchors: facts.readObservationAnchors,
+            activeLease: finalLease, acceptedAuthority: acceptedAuthority, terminalContext: terminalContext,
+        )
+        guard activeAuthority == authority, activeCredential?.tokens.accessToken == credential.tokens.accessToken,
+              activeLifecycleConfiguration?.workspaceId == terminalContext.workspaceId, finalFacts == facts,
+              result.matches(receipt: receipt, request: .v2(prepared, facts), terminalContext: terminalContext) else {
+            throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
+        }
+        return result
     }
 
     /// Device-signs custody only after the authenticated 0032 admission and

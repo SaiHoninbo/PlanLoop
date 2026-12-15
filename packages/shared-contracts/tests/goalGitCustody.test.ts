@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { createHash } from "node:crypto";
+import { canonicalJson } from "../src/goalBinding.js";
 import {
   evaluateGoalGitCustody,
   goalGitCustodyIdentityDigest,
@@ -10,29 +12,47 @@ import {
   type GoalGitCustodyProofs,
   type GoalGitCustodyWriterAuthority,
 } from "../src/goalGitCustody.js";
+import {
+  evaluateGoalGitLifecycleReconciliation,
+  evaluateGoalGitLifecycleReconciliationV2,
+} from "../src/goalGitLifecycle.js";
+import { createCompleteV2Facts, createV2Envelope } from "./goalGitCustodyV2Fixture.js";
 
 const HASH = "a".repeat(64);
-const HASH_B = "b".repeat(64);
 const COMMIT = "c".repeat(40);
 const COMMIT_B = "d".repeat(40);
+const deviceAttestation = createV2Envelope(createCompleteV2Facts(COMMIT));
+const lifecyclePass = evaluateGoalGitLifecycleReconciliationV2({ deviceAttestation, classifications: [] });
+
+function historicalV1LifecyclePass() {
+  const { contentDigest: _digest, ...summary } = evaluateGoalGitLifecycleReconciliation({
+    sourceCustodyClosed: true,
+    classifications: [],
+  });
+  const historical = { ...summary, status: "PASS" as const, sourceCustodyClosed: true, reasons: [] };
+  return {
+    ...historical,
+    contentDigest: createHash("sha256").update(canonicalJson(historical), "utf8").digest("hex"),
+  };
+}
 
 function identity(): GoalGitCustodyIdentity {
   return {
-    repositoryBindingId: "binding-1",
-    goalId: "goal-1",
-    goalVersionId: "goal-version-1",
+    repositoryBindingId: "88888888-8888-4888-8888-888888888888",
+    goalId: "66666666-6666-4666-8666-666666666666",
+    goalVersionId: "77777777-7777-4777-8777-777777777777",
     custodyRevision: 3,
     writerLease: {
-      leaseId: "lease-1",
+      leaseId: "writer-lease-custody-1",
       epoch: 3,
       fencingToken: 7,
       leaseDigest: HASH,
     },
     acceptedCandidate: {
-      baselineCommit: COMMIT,
-      escrowDigest: HASH_B,
-      diffSha256: HASH,
-      changedPathsDigest: HASH_B,
+      baselineCommit: "a".repeat(40),
+      escrowDigest: "e".repeat(64),
+      diffSha256: "f".repeat(64),
+      changedPathsDigest: "1".repeat(64),
     },
   };
 }
@@ -68,7 +88,7 @@ function observation(overrides: Partial<GoalGitCustodyObservation> = {}): GoalGi
 function writerAuthority(overrides: Partial<GoalGitCustodyWriterAuthority> = {}): GoalGitCustodyWriterAuthority {
   return {
     status: "ACTIVE",
-    referencedLeaseId: "lease-1",
+    referencedLeaseId: "writer-lease-custody-1",
     referencedLeaseDigest: HASH,
     currentEpoch: 3,
     currentFencingToken: 7,
@@ -119,6 +139,8 @@ function sourceInput(overrides: {
   currentWriterAuthority?: Partial<GoalGitCustodyWriterAuthority>;
   observation?: Partial<GoalGitCustodyObservation>;
   proofs?: Partial<GoalGitCustodyProofs>;
+  deviceAttestation?: Extract<GoalGitCustodyEvaluationInput, { mode: "SOURCE_CHANGE" }>["deviceAttestation"];
+  lifecycleReconciliation?: Extract<GoalGitCustodyEvaluationInput, { mode: "SOURCE_CHANGE" }>["lifecycleReconciliation"];
 } = {}): Extract<GoalGitCustodyEvaluationInput, { mode: "SOURCE_CHANGE" }> {
   const accepted = { ...identity(), ...overrides.acceptedIdentity };
   return {
@@ -134,6 +156,10 @@ function sourceInput(overrides: {
     },
     observation: observation(overrides.observation),
     proofs: proofs(overrides.proofs),
+    deviceAttestation: overrides.deviceAttestation ?? deviceAttestation,
+    ...(overrides.lifecycleReconciliation === undefined
+      ? {}
+      : { lifecycleReconciliation: overrides.lifecycleReconciliation }),
   };
 }
 
@@ -265,8 +291,14 @@ describe("Goal-bound Git custody contract", () => {
     expect(evaluateGoalGitCustody(integrated).state).toBe("INTEGRATION_PROVEN");
     expect(integrated.currentWriterAuthority.status).toBe("ACTIVE");
 
+    const terminalAttestation = createV2Envelope(createCompleteV2Facts(COMMIT_B));
     const released = {
       ...integrated,
+      deviceAttestation: terminalAttestation,
+      lifecycleReconciliation: evaluateGoalGitLifecycleReconciliationV2({
+        deviceAttestation: terminalAttestation,
+        classifications: [],
+      }),
       currentWriterAuthority: writerAuthority({
         status: "RELEASED",
         currentEpoch: accepted.acceptedIdentity.writerLease.epoch + 1,
@@ -318,6 +350,7 @@ describe("Goal-bound Git custody contract", () => {
         remoteContainsMatchingCommit: true,
         integrationContainmentProven: true,
       },
+      lifecycleReconciliation: lifecyclePass,
     });
     const result = evaluateGoalGitCustody(integrated);
     expect(result.state).toBe("SOURCE_CUSTODY_CLOSED");
@@ -345,6 +378,7 @@ describe("Goal-bound Git custody contract", () => {
         integrationContainmentProven: true,
         remoteContainmentProven: true,
       },
+      lifecycleReconciliation: lifecyclePass,
     });
     const closed = evaluateGoalGitCustody(base);
     expect(closed.state).toBe("RETIREMENT_ELIGIBLE");
@@ -354,6 +388,160 @@ describe("Goal-bound Git custody contract", () => {
     expect(retired.state).toBe("RETIRED");
     expect(retired.sourceCustodyClosed).toBe(true);
     expect(retired.successorAdmission).toBe("ALLOWED");
+  });
+
+  it("requires lifecycle reconciliation at source closeout and rejects blocked or missing evidence", () => {
+    const base = sourceInput({
+      observation: { committedSha: COMMIT_B, containment: "PROVEN" },
+      currentWriterAuthority: {
+        status: "FENCED",
+        currentEpoch: 4,
+        currentFencingToken: 8,
+        transitionProof: {
+          valid: true,
+          transition: "FENCE",
+          referencesAcceptedLease: true,
+          occurredAfterIntegration: true,
+        },
+      },
+      proofs: {
+        matchingCommitObserved: true,
+        remoteContainsMatchingCommit: true,
+        integrationContainmentProven: true,
+      },
+    });
+    const lifecycleBlocked = evaluateGoalGitLifecycleReconciliation({
+      sourceCustodyClosed: true,
+      classifications: [{
+        path: "src/unknown.ts",
+        ownership: "UNKNOWN_ORPHANED",
+        overlap: "OVERLAPPING_CURRENT_GOAL",
+        disposition: "UNRESOLVED",
+        evidenceRef: "custody/unknown",
+        evidenceDigest: HASH,
+        provenance: "AUTHORITATIVE_EVIDENCE",
+      }],
+    });
+    const missing = evaluateGoalGitCustody(base);
+    expect(missing.sourceCustodyClosed).toBe(false);
+    expect(missing.reasons).toContain("GOAL_GIT_LIFECYCLE_RECONCILIATION_BLOCKED");
+    expect(missing.lifecycleReconciliation).toBeUndefined();
+
+    const blocked = evaluateGoalGitCustody({ ...base, lifecycleReconciliation: lifecycleBlocked });
+    expect(blocked.sourceCustodyClosed).toBe(false);
+    expect(blocked.reasons).toContain("GOAL_GIT_LIFECYCLE_RECONCILIATION_BLOCKED");
+    expect(blocked.lifecycleReconciliation?.status).toBe("BLOCKED");
+
+    const closed = evaluateGoalGitCustody({ ...base, lifecycleReconciliation: lifecyclePass });
+    expect(closed.sourceCustodyClosed).toBe(true);
+    expect(closed.lifecycleReconciliation?.status).toBe("PASS");
+    expect(parseGoalGitCustodyEvaluationInput({ ...base, lifecycleReconciliation: lifecyclePass }).mode).toBe("SOURCE_CHANGE");
+
+    const legacyPass = historicalV1LifecyclePass();
+    const legacyCloseout = evaluateGoalGitCustody({ ...base, lifecycleReconciliation: legacyPass });
+    expect(legacyCloseout.sourceCustodyClosed).toBe(false);
+    expect(legacyCloseout.reasons).toContain("GOAL_GIT_LIFECYCLE_RECONCILIATION_BLOCKED");
+
+    const withoutAttestation = { ...base };
+    delete withoutAttestation.deviceAttestation;
+    const missingV2Observation = evaluateGoalGitCustody({
+      ...withoutAttestation,
+      lifecycleReconciliation: lifecyclePass,
+    });
+    expect(missingV2Observation.sourceCustodyClosed).toBe(false);
+
+    const differentObservation = createV2Envelope(createCompleteV2Facts(COMMIT));
+    const mismatchedEnvelope = evaluateGoalGitCustody({
+      ...base,
+      deviceAttestation: differentObservation,
+      lifecycleReconciliation: lifecyclePass,
+    });
+    expect(mismatchedEnvelope.sourceCustodyClosed).toBe(false);
+
+    const mismatchedHead = evaluateGoalGitCustody({
+      ...base,
+      observation: { ...base.observation, currentHead: COMMIT_B },
+      lifecycleReconciliation: lifecyclePass,
+    });
+    expect(mismatchedHead.sourceCustodyClosed).toBe(false);
+
+    const mismatchedAuthority = evaluateGoalGitCustody({
+      ...base,
+      acceptedIdentity: { ...base.acceptedIdentity, custodyRevision: 4 },
+      currentAuthorityReadback: { ...base.currentAuthorityReadback, custodyRevision: 4 },
+      lifecycleReconciliation: lifecyclePass,
+    });
+    expect(mismatchedAuthority.sourceCustodyClosed).toBe(false);
+  });
+
+  it("does not let an unbound legacy V1 PASS close custody after integration and release", () => {
+    const legacyPass = historicalV1LifecyclePass();
+    const input = sourceInput({
+      observation: { committedSha: COMMIT_B, containment: "PROVEN" },
+      currentWriterAuthority: {
+        status: "RELEASED",
+        currentEpoch: 4,
+        currentFencingToken: 8,
+        transitionProof: {
+          valid: true,
+          transition: "RELEASE",
+          referencesAcceptedLease: true,
+          occurredAfterIntegration: true,
+        },
+      },
+      proofs: {
+        matchingCommitObserved: true,
+        remoteContainsMatchingCommit: true,
+        integrationContainmentProven: true,
+        durableEscrowOutsideDisposableWorkspace: false,
+      },
+      lifecycleReconciliation: legacyPass,
+    });
+    delete input.deviceAttestation;
+
+    const result = evaluateGoalGitCustody(input);
+    expect(result.lifecycleReconciliation?.status).toBe("PASS");
+    expect(result.sourceCustodyClosed).toBe(false);
+    expect(result.successorAdmission).toBe("BLOCKED");
+    expect(result.reasons).toContain("GOAL_GIT_LIFECYCLE_RECONCILIATION_BLOCKED");
+  });
+
+  it("does not let an unbound legacy V1 PASS authorize retirement with either escrow scope", () => {
+    const legacyPass = historicalV1LifecyclePass();
+    for (const durableEscrowOutsideDisposableWorkspace of [true, false]) {
+      const input = sourceInput({
+        observation: { committedSha: COMMIT_B, containment: "PROVEN" },
+        currentWriterAuthority: {
+          status: "FENCED",
+          currentEpoch: 4,
+          currentFencingToken: 8,
+          transitionProof: {
+            valid: true,
+            transition: "FENCE",
+            referencesAcceptedLease: true,
+            occurredAfterIntegration: true,
+          },
+        },
+        proofs: {
+          matchingCommitObserved: true,
+          remoteContainsMatchingCommit: true,
+          integrationContainmentProven: true,
+          remoteContainmentProven: true,
+          durableEscrowOutsideDisposableWorkspace,
+          retirementObserved: true,
+        },
+        lifecycleReconciliation: legacyPass,
+      });
+      delete input.deviceAttestation;
+
+      const result = evaluateGoalGitCustody(input);
+      expect(result.lifecycleReconciliation?.status).toBe("PASS");
+      expect(result.sourceCustodyClosed).toBe(false);
+      expect(result.retirementEligible).toBe(false);
+      expect(result.successorAdmission).toBe("BLOCKED");
+      expect(result.reasons).toContain("GOAL_GIT_LIFECYCLE_RECONCILIATION_BLOCKED");
+      expect(result.reasons).toContain("RETIRED_WITHOUT_CLOSED_CUSTODY");
+    }
   });
 
   it("does not accept a retirement observation without closed custody", () => {
@@ -385,6 +573,7 @@ describe("Goal-bound Git custody contract", () => {
         remoteContainmentProven: true,
         durableEscrowOutsideDisposableWorkspace: false,
       },
+      lifecycleReconciliation: lifecyclePass,
     });
 
     const result = evaluateGoalGitCustody(base);
@@ -417,6 +606,7 @@ describe("Goal-bound Git custody contract", () => {
         durableEscrowOutsideDisposableWorkspace: false,
         retirementObserved: true,
       },
+      lifecycleReconciliation: lifecyclePass,
     });
 
     const result = evaluateGoalGitCustody(base);

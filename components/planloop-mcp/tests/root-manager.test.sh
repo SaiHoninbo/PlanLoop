@@ -154,4 +154,49 @@ if grep -q '目前 repo 清單：' "$WORKTREES_OUTPUT"; then
   exit 1
 fi
 
+# Runtime projection must recheck the registered identity before exposing a
+# path. All mutations here are confined to the test's temporary directory.
+IDENTITY_ROOT="$TEMP_DIR/identity-repo"
+IDENTITY_CONFIG="$TEMP_DIR/identity-roots.conf"
+IDENTITY_SIDECAR="$TEMP_DIR/identity-targets.json"
+mkdir -p "$IDENTITY_ROOT"
+git -C "$IDENTITY_ROOT" init -q -b main
+git -C "$IDENTITY_ROOT" remote add origin https://example.invalid/identity.git
+git -C "$IDENTITY_ROOT" -c user.name=Fixture -c user.email=fixture@example.invalid commit -q --allow-empty -m fixture
+printf '# isolated fixture\n' > "$IDENTITY_CONFIG"
+MCP_ROOT_ALIAS=planloop node "$ROOT_DIR/scripts/mutate-mcp-roots.mjs" add "$IDENTITY_ROOT" "$IDENTITY_CONFIG" "$IDENTITY_SIDECAR" --root-type=repository --confirm-root >/dev/null
+assert_identity_projection() {
+  node "$ROOT_DIR/scripts/runtime-root-projection.mjs" --config "$IDENTITY_CONFIG" --sidecar "$IDENTITY_SIDECAR" --format json |
+    node -e 'const assert = require("node:assert/strict"); const p = JSON.parse(require("node:fs").readFileSync(0, "utf8")); if (process.argv[1] === "active") assert.equal(p.activated[0]?.alias, "planloop"); else { assert.equal(p.activated.length, 0); assert.equal(p.excluded[0]?.reason, "ROOT_IDENTITY_MISMATCH"); }' "$1"
+}
+assert_identity_projection active
+node "$ROOT_DIR/scripts/list-mcp-roots.mjs" "$IDENTITY_CONFIG" "$IDENTITY_SIDECAR" > "$TEMP_DIR/identity-list.txt"
+awk -F '\t' '$1 == "planloop" && $4 == "ACTIVE" && $7 == "PASS" { found = 1 } END { exit !found }' "$TEMP_DIR/identity-list.txt"
+git -C "$IDENTITY_ROOT" switch -q -c codex/normal-work
+assert_identity_projection active
+git -C "$IDENTITY_ROOT" remote set-url origin https://example.invalid/replaced.git
+assert_identity_projection rejected
+node "$ROOT_DIR/scripts/list-mcp-roots.mjs" "$IDENTITY_CONFIG" "$IDENTITY_SIDECAR" > "$TEMP_DIR/identity-list.txt"
+awk -F '\t' '$1 == "planloop" && $4 == "STALE" && $7 == "FAIL" { found = 1 } END { exit !found }' "$TEMP_DIR/identity-list.txt"
+git -C "$IDENTITY_ROOT" remote set-url origin https://example.invalid/identity.git
+mv "$IDENTITY_ROOT" "$TEMP_DIR/original-identity-repo"
+mkdir -p "$IDENTITY_ROOT"
+git -C "$IDENTITY_ROOT" init -q -b main
+git -C "$IDENTITY_ROOT" remote add origin https://example.invalid/identity.git
+assert_identity_projection rejected
+
+node --input-type=module -e '
+  import assert from "node:assert/strict";
+  import { pathToFileURL } from "node:url";
+  const { findSmbMountIdentity, identitiesMatch } = await import(pathToFileURL(process.argv[1]));
+  const mounts = "//user@SERVER/Share on /Volumes/Home (smbfs, nodev)\n/dev/disk on /Volumes/Home/local (apfs, local)\n";
+  assert.equal(findSmbMountIdentity("/Volumes/Home/Repo", mounts)?.identity, "smb://server/Share");
+  assert.equal(findSmbMountIdentity("/Volumes/Home/local/Repo", mounts), undefined);
+  const saved = { identity: { remote: "repo", filesystem_device: "1", filesystem_inode: "2", filesystem_mount: "smb://server/Share", git_dir_digest: "a", git_common_dir_digest: "b" } };
+  const remounted = { identity: { ...saved.identity, filesystem_device: "3" } };
+  assert.equal(identitiesMatch(saved, remounted), true);
+  assert.equal(identitiesMatch(saved, { identity: { ...remounted.identity, filesystem_mount: "smb://other/Share" } }), false);
+  assert.equal(identitiesMatch(saved, { identity: { ...remounted.identity, filesystem_mount: undefined } }), false);
+' "$ROOT_DIR/scripts/mcp-root-materialization.mjs"
+
 echo "root manager authority model test passed."

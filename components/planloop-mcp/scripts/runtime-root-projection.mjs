@@ -8,7 +8,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { loadSidecar, parseConfig, canonical } from "./mcp-root-materialization.mjs";
+import { loadSidecar, parseConfig, canonical, inspectFilesystemIdentity, matchesRegisteredRootIdentity } from "./mcp-root-materialization.mjs";
 
 const DANGEROUS_EXACT = new Set(["/private", "/etc", "/var", "/system", "/library"]);
 const DANGEROUS_BASENAMES = new Set(["desktop", "downloads"]);
@@ -86,6 +86,17 @@ function project({ configPath, sidecarPath }) {
     }
     if (target.kind !== "repository" && target.kind !== "evidence") {
       excluded.push({ alias: entry.alias, reason: "TARGET_KIND_NOT_RUNTIME" });
+      continue;
+    }
+    let identityMatches;
+    try {
+      identityMatches = matchesRegisteredRootIdentity(target, inspectFilesystemIdentity(real));
+    } catch {
+      excluded.push({ alias: entry.alias, reason: "ROOT_IDENTITY_UNAVAILABLE" });
+      continue;
+    }
+    if (!identityMatches) {
+      excluded.push({ alias: entry.alias, reason: "ROOT_IDENTITY_MISMATCH" });
       continue;
     }
     activated.push({ alias: entry.alias, path: real, kind: target.kind, reason: "ACTIVE_SAFE_TARGET" });

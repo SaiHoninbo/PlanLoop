@@ -12,6 +12,9 @@ final class PlanLoopRuntimeService: ObservableObject {
     private let companionWorkspaceRoot: ManagedCompanionWorkspaceRoot
     private let environmentBuilder = RuntimeEnvironmentBuilder()
     private var healthTask: Task<Void, Never>?
+    /// Process-memory only token for the single managed read-only anchor route.
+    private var desktopObservationBridgeBearer: String?
+    private var managedObservationBridgeRootAlias: String?
 
     init(
         bundle: Bundle = .main,
@@ -135,17 +138,22 @@ final class PlanLoopRuntimeService: ObservableObject {
         }
         snapshot = RuntimeSnapshot(state: .starting, message: "正在啟動 controlled readonly MCP runtime…", controlledMode: true, port: managedRuntime.port)
         logs = ""
+        let observationBridgeBearer = Self.makeObservationBridgeBearer()
+        desktopObservationBridgeBearer = observationBridgeBearer
+        managedObservationBridgeRootAlias = managedRuntime.rootAlias.isEmpty ? root.alias : managedRuntime.rootAlias
         do {
+            var childEnvironment = environmentBuilder.environment(
+                runtimeDirectory: runtimeDirectory,
+                ripgrepURL: ripgrepURL,
+                requireRepositoryProvenance: true,
+                readbackTraceURL: readbackTraceURL,
+                managedRuntime: managedRuntime,
+            )
+            childEnvironment["PLANLOOP_MCP_DESKTOP_ANCHOR_BRIDGE_TOKEN"] = observationBridgeBearer
             try process.start(
                 executableURL: nodeURL,
                 arguments: arguments,
-                environment: environmentBuilder.environment(
-                    runtimeDirectory: runtimeDirectory,
-                    ripgrepURL: ripgrepURL,
-                    requireRepositoryProvenance: true,
-                    readbackTraceURL: readbackTraceURL,
-                    managedRuntime: managedRuntime,
-                ),
+                environment: childEnvironment,
                 currentDirectoryURL: runtimeDirectory,
                 onOutput: { [weak self] output in
                     self?.logs.append(output)
@@ -156,6 +164,8 @@ final class PlanLoopRuntimeService: ObservableObject {
                 onExit: { [weak self] status in
                     guard let self else { return }
                     self.healthTask?.cancel()
+                    self.desktopObservationBridgeBearer = nil
+                    self.managedObservationBridgeRootAlias = nil
                     onExit()
                     if self.snapshot.state == .stopping {
                         self.snapshot = RuntimeSnapshot(state: .stopped, message: "controlled readonly MCP runtime 已停止", controlledMode: true, port: managedRuntime.port)
@@ -166,7 +176,118 @@ final class PlanLoopRuntimeService: ObservableObject {
             )
             beginManagedReadinessChecks(port: managedRuntime.port, onReady: onReady)
         } catch {
+            desktopObservationBridgeBearer = nil
+            managedObservationBridgeRootAlias = nil
             fail("managed runtime 啟動失敗：\(error.localizedDescription)")
+        }
+    }
+
+    /// Reads Git anchors only through the existing managed MCP child process.
+    /// A missing token or a root identity mismatch remains NOT_PROVEN; this
+    /// method never starts/reconfigures an MCP service or accepts a path.
+    func readDesktopObservationAnchors(
+        repositoryAlias: String,
+        expectedIdentity: DesktopExecutionOwnerProtocolV2.WorkspaceIdentity,
+    ) async -> DesktopMCPReadObservationAnchorsV2? {
+        guard process.isRunning,
+              snapshot.state == .running,
+              Self.isFormalManagedPort(snapshot.port),
+              managedObservationBridgeRootAlias?.caseInsensitiveCompare(repositoryAlias) == .orderedSame,
+              let bearer = desktopObservationBridgeBearer,
+              let url = URL(string: "http://127.0.0.1:\(DesktopConfiguration.managedMCPPort)/internal/readonly-observation-anchors") else {
+            return nil
+        }
+        let body: [String: String] = [
+            "repository_alias": repositoryAlias,
+            "expected_path_digest": expectedIdentity.pathDigest,
+            "expected_device": expectedIdentity.device,
+            "expected_inode": expectedIdentity.inode,
+        ]
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: body), bodyData.count <= 4 * 1024 else { return nil }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 2
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        request.httpBody = bodyData
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse,
+                  http.statusCode == 200,
+                  data.count <= 8 * 1024,
+                  let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  Set(object.keys) == Set(["observedAt", "headAnchor", "statusDigest", "observationId", "observationCoherence", "gitProbeStatus", "worktreeIdentity"]),
+                  let identity = object["worktreeIdentity"] as? [String: Any],
+                  Set(identity.keys) == Set(["status", "pathDigest", "device", "inode"]) else { return nil }
+            let anchors = try JSONDecoder().decode(DesktopMCPReadObservationAnchorsV2.self, from: data)
+            guard anchors.isValid else { return nil }
+            if anchors.worktreeIdentity.status == "PROVEN" {
+                guard anchors.worktreeIdentity.pathDigest?.caseInsensitiveCompare(expectedIdentity.pathDigest) == .orderedSame,
+                      anchors.worktreeIdentity.device == expectedIdentity.device,
+                      anchors.worktreeIdentity.inode == expectedIdentity.inode else { return nil }
+            } else if anchors.worktreeIdentity.pathDigest != nil
+                || anchors.worktreeIdentity.device != nil || anchors.worktreeIdentity.inode != nil {
+                return nil
+            }
+            return anchors
+        } catch {
+            return nil
+        }
+    }
+
+    func readDesktopWriterObservationAnchors(
+        repositoryAlias: String,
+        expectedIdentity: DesktopExecutionOwnerProtocolV2.WorkspaceIdentity,
+        expectedHead: String,
+        lease: DesktopWriterLeaseCustodyReadback.Lease,
+    ) async -> DesktopMCPReadObservationAnchorsV2? {
+        guard process.isRunning,
+              snapshot.state == .running,
+              Self.isFormalManagedPort(snapshot.port),
+              managedObservationBridgeRootAlias?.caseInsensitiveCompare(repositoryAlias) == .orderedSame,
+              let bearer = desktopObservationBridgeBearer,
+              let url = URL(string: "http://127.0.0.1:\(DesktopConfiguration.managedMCPPort)/internal/readonly-observation-anchors") else {
+            return nil
+        }
+        guard expectedHead.range(of: "^(?:[a-f0-9]{40}|[a-f0-9]{64})$", options: .regularExpression) != nil,
+              lease.epoch > 0, lease.fencingToken > 0, lease.expiresAtDate > Date() else { return nil }
+        let body: [String: Any] = [
+            "repositoryAlias": repositoryAlias,
+            "writerWorktreeIdentity": ["pathDigest": expectedIdentity.pathDigest, "device": expectedIdentity.device, "inode": expectedIdentity.inode],
+            "expectedHead": expectedHead,
+            "writerLease": ["id": lease.leaseId, "epoch": lease.epoch, "fencingToken": lease.fencingToken] as [String: Any],
+        ]
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: body), bodyData.count <= 4 * 1024 else { return nil }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 20
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        request.httpBody = bodyData
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse,
+                  http.statusCode == 200,
+                  data.count <= 8 * 1024,
+                  let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  Set(object.keys) == Set(["observedAt", "headAnchor", "statusDigest", "observationId", "observationCoherence", "gitProbeStatus", "worktreeIdentity"]),
+                  let identity = object["worktreeIdentity"] as? [String: Any],
+                  Set(identity.keys) == Set(["status", "pathDigest", "device", "inode"]) else { return nil }
+            let anchors = try JSONDecoder().decode(DesktopMCPReadObservationAnchorsV2.self, from: data)
+            guard anchors.isValid else { return nil }
+            if anchors.worktreeIdentity.status == "PROVEN" {
+                guard anchors.worktreeIdentity.pathDigest?.caseInsensitiveCompare(expectedIdentity.pathDigest) == .orderedSame,
+                      anchors.worktreeIdentity.device == expectedIdentity.device,
+                      anchors.worktreeIdentity.inode == expectedIdentity.inode else { return nil }
+            } else if anchors.worktreeIdentity.pathDigest != nil
+                || anchors.worktreeIdentity.device != nil || anchors.worktreeIdentity.inode != nil {
+                return nil
+            }
+            return anchors
+        } catch {
+            return nil
         }
     }
 
@@ -182,6 +303,10 @@ final class PlanLoopRuntimeService: ObservableObject {
 
     nonisolated static func isFormalManagedPort(_ port: Int) -> Bool {
         port == DesktopConfiguration.managedMCPPort
+    }
+
+    nonisolated private static func makeObservationBridgeBearer() -> String {
+        (0..<2).map { _ in UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "") }.joined()
     }
 
     /// A preflight collision check prevents a stale local listener from being
@@ -208,6 +333,8 @@ final class PlanLoopRuntimeService: ObservableObject {
     func stop() {
         healthTask?.cancel()
         healthTask = nil
+        desktopObservationBridgeBearer = nil
+        managedObservationBridgeRootAlias = nil
         companionProcess.stop()
         guard process.isRunning else {
             if snapshot.state != .notInstalled { snapshot.state = .stopped }

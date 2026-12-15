@@ -13,6 +13,7 @@ import {
   type CodexExecutionAdmission,
   type InterruptAdmissionRequest,
   type ReplacementAdmissionRequest,
+  type TerminalReleaseEvidence,
   type TurnAdmissionRequest,
 } from "./admission.js";
 import { CodexAppServerExitError, type CodexAppServerTransport, type JsonRpcMessage } from "./codexAppServerProcess.js";
@@ -60,18 +61,7 @@ export interface TurnTerminalProof {
   /** Exact command receipts only. They cannot qualify TEST evidence. */
   commandObservations?: ExecutionCommandObservationBatchV1;
   /** Present only after the managed lifecycle's post-run WriterLease check. */
-  terminalEvidence?: {
-    canonicalHead: string;
-    changedPaths: readonly string[];
-    workspaceObservation: {
-      branchRef: string | null;
-      worktreeStatusDigest: string | null;
-      worktreeState: "CLEAN" | "DIRTY";
-      indexState: "EMPTY" | "CONTAMINATED" | "UNKNOWN";
-      currentHead: string;
-      workspaceIdentity: { pathDigest: string; device: string; inode: string } | null;
-    };
-  };
+  terminalEvidence?: TerminalReleaseEvidence;
   /** Binds a locally persisted candidate snapshot to the terminal release. */
   candidateContentDigest?: string;
 }
@@ -99,6 +89,8 @@ function recoveryTerminalProof(proof: TurnTerminalProof): ExecutionRunRecoveryPe
           ? { ...evidence.workspaceObservation.workspaceIdentity }
           : null,
       },
+      ...(evidence.companionInventory ? { companionInventory: evidence.companionInventory } : {}),
+      ...(evidence.companionInventoryStatus ? { companionInventoryStatus: evidence.companionInventoryStatus } : {}),
     },
   };
 }

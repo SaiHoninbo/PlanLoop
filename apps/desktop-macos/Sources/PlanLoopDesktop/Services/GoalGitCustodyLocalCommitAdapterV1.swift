@@ -137,6 +137,16 @@ private final class GoalGitCustodyLocalOutputBufferV1: @unchecked Sendable {
 /// post-commit facts producer. The caller must acquire this permit immediately
 /// before invoking the adapter and then sign/submit only the returned facts.
 enum GoalGitCustodyLocalCommitAdapterV1 {
+    /// Companion reports a short branch name. Compare its exact canonical
+    /// heads ref against Git's full symbolic-ref output.
+    private static func canonicalBranchRef(_ value: String?) -> String? {
+        guard let value, !value.hasPrefix("refs/") || value.hasPrefix("refs/heads/") else { return nil }
+        let ref = value.hasPrefix("refs/heads/") ? value : "refs/heads/" + value
+        guard ref.range(of: "^refs/heads/[A-Za-z0-9._/-]{1,240}$", options: .regularExpression) != nil,
+              !ref.contains(".."), !ref.contains("//"), !ref.hasSuffix("/"), !ref.hasSuffix(".lock") else { return nil }
+        return ref
+    }
+
     private static let maximumFiles = 2_048
     private static let maximumBytes = 32 * 1024 * 1024
     private static let maximumPatchBytes = 32 * 1024 * 1024
@@ -155,7 +165,7 @@ enum GoalGitCustodyLocalCommitAdapterV1 {
     ) throws -> String {
         guard terminalContext.isValid,
               let workspaceIdentity = terminalContext.workspaceObservation?.workspaceIdentity,
-              let expectedBranchRef = terminalContext.workspaceObservation?.branchRef,
+              let expectedBranchRef = canonicalBranchRef(terminalContext.workspaceObservation?.branchRef),
               terminalContext.workspaceObservation?.worktreeState == "DIRTY",
               terminalContext.workspaceObservation?.indexState == "EMPTY",
               terminalContext.candidateContentDigest?.caseInsensitiveCompare(acceptedCandidate.candidateContentDigest) == .orderedSame,
@@ -281,7 +291,7 @@ enum GoalGitCustodyLocalCommitAdapterV1 {
     ) throws -> GoalGitCustodyPostCommitReadbackV1 {
         guard terminalContext.isValid,
               let workspaceIdentity = terminalContext.workspaceObservation?.workspaceIdentity,
-              let expectedBranchRef = terminalContext.workspaceObservation?.branchRef,
+              let expectedBranchRef = canonicalBranchRef(terminalContext.workspaceObservation?.branchRef),
               terminalContext.workspaceObservation?.worktreeState == "DIRTY",
               terminalContext.workspaceObservation?.indexState == "EMPTY",
               permit.isFresh(at: now()),
@@ -471,7 +481,7 @@ enum GoalGitCustodyLocalCommitAdapterV1 {
     ) throws -> GoalGitCustodyRemoteObservationV1 {
         guard terminalContext.isValid,
               let identity = terminalContext.workspaceObservation?.workspaceIdentity,
-              let expectedBranchRef = terminalContext.workspaceObservation?.branchRef,
+              let expectedBranchRef = canonicalBranchRef(terminalContext.workspaceObservation?.branchRef),
               readback.currentHead.caseInsensitiveCompare(readback.committedSha) == .orderedSame,
               readback.canonicalHead.caseInsensitiveCompare(readback.committedSha) == .orderedSame,
               readback.expectedParent.caseInsensitiveCompare(terminalContext.expectedHead) == .orderedSame,

@@ -34,6 +34,44 @@ export function canonical(value) {
   return fs.realpathSync.native(path.resolve(value));
 }
 
+// Retain the historical SMB source observation used by explicitly bound roots.
+// Device numbers can change after a remount, so the source and inode are used
+// together with the Git directory digests for those existing bindings.
+function normalizeSmbSource(value) {
+  if (typeof value !== "string" || /[\u0000-\u0020\u007f?#]/u.test(value)) throw new Error("Invalid SMB source.");
+  const match = value.match(/^smb:\/\/([^/@:]+)\/([^/]+)\/?$/iu);
+  if (!match) throw new Error("Invalid SMB source.");
+  return `smb://${match[1].toLowerCase()}/${match[2]}`;
+}
+
+export function findSmbMountIdentity(rootPath, mountOutput) {
+  const resolvedRoot = path.resolve(rootPath);
+  const decode = value => value.replace(/\\([0-7]{3})/gu, (_match, octal) => String.fromCharCode(Number.parseInt(octal, 8)));
+  const mounts = String(mountOutput ?? "").split(/\r?\n/u).flatMap(line => {
+    const separator = line.lastIndexOf(" on ");
+    if (separator <= 0) return [];
+    const source = decode(line.slice(0, separator).trim());
+    const rest = line.slice(separator + 4);
+    const optionStart = rest.lastIndexOf(" (");
+    if (optionStart < 0 || !rest.endsWith(")")) return [];
+    return [{ source, mountPoint: decode(rest.slice(0, optionStart)), options: rest.slice(optionStart + 2, -1).split(",").map(option => option.trim()) }];
+  }).filter(item => resolvedRoot === item.mountPoint || resolvedRoot.startsWith(`${item.mountPoint.replace(/\/$/u, "")}/`))
+    .sort((left, right) => right.mountPoint.length - left.mountPoint.length);
+  const mount = mounts[0];
+  if (!mount || !mount.options.includes("smbfs")) return undefined;
+  const source = mount.source.replace(/^\/\/[^/@]+@/u, "//");
+  const match = source.match(/^\/\/([^/]+)\/([^/]+)$/u);
+  if (!match) throw new Error("Could not identify the mounted SMB source.");
+  return { mount_point: mount.mountPoint, identity: normalizeSmbSource(`smb://${match[1]}/${match[2]}`) };
+}
+
+export function currentSmbMountIdentity(rootPath) {
+  const output = execFileSync("/sbin/mount", [], {
+    encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000, maxBuffer: 1024 * 1024,
+  });
+  return findSmbMountIdentity(rootPath, output);
+}
+
 export function normalizeAlias(value) {
   return String(value ?? "")
     .normalize("NFKC")
@@ -186,16 +224,19 @@ export function loadSidecar(metadataPath) {
       aliases.add(item.alias);
       aliasKeys.add(aliasKey);
     }
-    if (!["repository", "evidence", "excluded"].includes(item.kind) || !["ACTIVE", "PENDING", "REJECTED"].includes(item.status)) return { state: "INVALID", targets: [], parent_confirmations: [] };
+    if (!["repository", "evidence", "directory", "excluded"].includes(item.kind) || !["ACTIVE", "PENDING", "REJECTED"].includes(item.status)) return { state: "INVALID", targets: [], parent_confirmations: [] };
     if (item.kind === "excluded" && item.status === "ACTIVE") return { state: "INVALID", targets: [], parent_confirmations: [] };
     if (item.classification_basis !== undefined) {
       const allowed = item.kind === "repository" ? ["git_top_level", "source_manifest", "explicit_local_root"]
-        : item.kind === "evidence" ? ["evidence_signal", "explicit_local_root"] : ["unknown", "symlink_escape"];
+        : item.kind === "evidence" ? ["evidence_signal", "explicit_local_root"]
+          : item.kind === "directory" ? ["explicit_local_root"] : ["unknown", "symlink_escape"];
       if (!allowed.includes(item.classification_basis)) return { state: "INVALID", targets: [], parent_confirmations: [] };
       if (item.kind === "repository" && item.classification_basis === "explicit_local_root" && !["EXPLICIT_LOCAL_ROOT", "RETAINED_ROOT_MIGRATION", "MOVED_EXISTING_TARGET"].includes(item.reason)) return { state: "INVALID", targets: [], parent_confirmations: [] };
       if (item.kind === "repository" && item.classification_basis === "explicit_local_root" && isEvidenceSignalName(item.display_name)) return { state: "INVALID", targets: [], parent_confirmations: [] };
       if (item.kind === "evidence" && item.classification_basis === "evidence_signal" && !isEvidenceSignalName(item.display_name)) return { state: "INVALID", targets: [], parent_confirmations: [] };
+      if (item.kind === "directory" && item.classification_basis === "explicit_local_root" && item.reason !== "EXPLICIT_DIRECTORY_ROOT") return { state: "INVALID", targets: [], parent_confirmations: [] };
     }
+    if (item.kind === "directory" && (item.classification_basis !== "explicit_local_root" || item.reason !== "EXPLICIT_DIRECTORY_ROOT")) return { state: "INVALID", targets: [], parent_confirmations: [] };
     if (!Number.isInteger(item.scan_depth) || item.scan_depth < 1 || item.scan_depth > 2 || !["SCANNED", "PENDING", "ERROR"].includes(item.scan_status)) return { state: "INVALID", targets: [], parent_confirmations: [] };
     if (item.reason !== undefined && (typeof item.reason !== "string" || item.reason.length > 128 || /[\u0000-\u001f\u007f]/u.test(item.reason))) return { state: "INVALID", targets: [], parent_confirmations: [] };
     if (item.discovered_at !== undefined && (typeof item.discovered_at !== "string" || Number.isNaN(Date.parse(item.discovered_at)))) return { state: "INVALID", targets: [], parent_confirmations: [] };
@@ -211,8 +252,9 @@ export function loadSidecar(metadataPath) {
       if (identity.filesystem_mount !== undefined && (typeof identity.filesystem_mount !== "string" || identity.filesystem_mount.length > 512 || !/^smb:\/\/[^/@\s?#]+\/[^/\s?#]+$/u.test(identity.filesystem_mount) || /[\u0000-\u001f\u007f]/u.test(identity.filesystem_mount))) return { state: "INVALID", targets: [], parent_confirmations: [] };
       for (const key of ["git_dir_digest", "git_common_dir_digest"]) if (identity[key] !== undefined && (typeof identity[key] !== "string" || !/^[a-f0-9]{64}$/iu.test(identity[key]))) return { state: "INVALID", targets: [], parent_confirmations: [] };
       if (identity.filesystem_mount !== undefined && item.kind === "repository" && (!identity.git_dir_digest || !identity.git_common_dir_digest)) return { state: "INVALID", targets: [], parent_confirmations: [] };
-      if (item.kind === "evidence" && (identity.remote !== undefined || identity.default_branch !== undefined || identity.git_dir_digest !== undefined || identity.git_common_dir_digest !== undefined)) return { state: "INVALID", targets: [], parent_confirmations: [] };
+      if ((item.kind === "evidence" || item.kind === "directory") && (identity.remote !== undefined || identity.default_branch !== undefined || identity.git_dir_digest !== undefined || identity.git_common_dir_digest !== undefined)) return { state: "INVALID", targets: [], parent_confirmations: [] };
     }
+    if (item.kind === "directory" && (!item.identity?.filesystem_device || !item.identity?.filesystem_inode)) return { state: "INVALID", targets: [], parent_confirmations: [] };
     const expectedIdentity = item.identity?.remote ? `remote:${digest(item.identity.remote)}` : `path:${digest(item.canonical_path)}`;
     if (String(item.project_identity).toLowerCase() !== expectedIdentity) return { state: "INVALID", targets: [], parent_confirmations: [] };
     if (item.identity?.remote && typeof item.identity.remote !== "string") return { state: "INVALID", targets: [], parent_confirmations: [] };
@@ -266,15 +308,22 @@ export function sourceManifestSignal(directory) {
   return false;
 }
 
-export function classifyFilesystemTarget(targetPath, inspected = inspectFilesystemIdentity(targetPath)) {
+export function classifyFilesystemTarget(targetPath, inspected = inspectFilesystemIdentity(targetPath), requestedKind) {
   if (inspected.isRepository) return { kind: "repository", classification_basis: "git_top_level", reason: "GIT_TOP_LEVEL" };
+  if (requestedKind === "evidence" || requestedKind === "directory") {
+    return {
+      kind: requestedKind,
+      classification_basis: "explicit_local_root",
+      reason: requestedKind === "evidence" ? "EXPLICIT_EVIDENCE_ROOT" : "EXPLICIT_DIRECTORY_ROOT",
+    };
+  }
   if (isEvidenceSignalName(path.basename(inspected.real))) return { kind: "evidence", classification_basis: "evidence_signal", reason: "EVIDENCE_SIGNAL" };
   if (sourceManifestSignal(inspected.real)) return { kind: "repository", classification_basis: "source_manifest", reason: "SOURCE_MANIFEST" };
   return { kind: "excluded", classification_basis: "unknown", reason: "NO_REPOSITORY_OR_EVIDENCE_SIGNAL" };
 }
 
 function requireGit(cwd, args) {
-  return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", timeout: 2000, maxBuffer: 16 * 1024, stdio: ["ignore", "pipe", "ignore"] }).trim();
 }
 
 function sanitizeRemote(raw) {
@@ -321,6 +370,24 @@ export function identitiesMatch(left, right) {
     return Boolean(leftRemote || leftMount);
   }
   return Boolean(leftRemote || (leftDevice && leftInode));
+}
+
+// The list and runtime projection must use the same registered identity check.
+// A bound SMB root requires a live source observation before a remount can match.
+export function matchesRegisteredRootIdentity(target, inspected) {
+  if (!target?.identity || !inspected?.stat.isDirectory() || target.canonical_path !== inspected.real) return false;
+  if ((target.kind === "repository") !== inspected.isRepository) return false;
+  const smbMount = target.identity.filesystem_mount ? currentSmbMountIdentity(inspected.real) : undefined;
+  const observedIdentity = {
+    ...(target.kind === "repository" ? inspected.identity : {
+      filesystem_device: inspected.stat.dev.toString(),
+      filesystem_inode: inspected.stat.ino.toString(),
+    }),
+    ...(smbMount ? { filesystem_mount: smbMount.identity } : {}),
+    ...(target.identity.git_dir_digest && inspected.gitDir ? { git_dir_digest: digest(inspected.gitDir) } : {}),
+    ...(target.identity.git_common_dir_digest && inspected.gitCommonDir ? { git_common_dir_digest: digest(inspected.gitCommonDir) } : {}),
+  };
+  return identitiesMatch(target, { identity: observedIdentity });
 }
 
 export function identityConflict(left, right) {

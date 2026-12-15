@@ -58,6 +58,8 @@ export function localRepositories(context: PolicyContext): RepositorySummary[] {
   const metadataConfigured = context.projectTargetsState === "VALID";
   const candidates: Array<RepositorySummary | undefined> = context.roots.map(root => {
       const target = targetForRoot(context, root.rootRealPath);
+      const rootContext = context.rootByAlias.get(root.alias);
+      if (rootContext?.gitRootStatus !== "REPOSITORY") return undefined;
       if (metadataConfigured && (!target || target.kind !== "repository")) return undefined;
       return {
         repository_alias: root.alias,

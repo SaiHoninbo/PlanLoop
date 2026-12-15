@@ -4,7 +4,12 @@ import {
   type CodexExecutionBinding,
   type RepositoryReadback,
 } from "./executionBinding.js";
-import { evaluateCanonicalAdmission, type CanonicalAdmissionInput, type CanonicalAdmissionResult } from "@planloop/shared-contracts";
+import {
+  evaluateCanonicalAdmission,
+  type CanonicalAdmissionInput,
+  type CanonicalAdmissionResult,
+  type GoalGitCustodyObservationV2CompanionInventory,
+} from "@planloop/shared-contracts";
 
 export interface TurnAdmissionRequest {
   binding: CodexExecutionBinding;
@@ -28,6 +33,10 @@ export interface ReplacementAdmissionRequest {
 export interface TerminalReleaseEvidence {
   readonly canonicalHead: string;
   readonly changedPaths: readonly string[];
+  /** Sanitized, bounded V2 inventory; it contains no absolute filesystem paths. */
+  readonly companionInventory?: GoalGitCustodyObservationV2CompanionInventory;
+  /** Explicitly records when inventory capture/projection was incomplete or omitted. */
+  readonly companionInventoryStatus?: "PASS" | "PARTIAL" | "FAIL_CLOSED";
   readonly workspaceObservation: {
     readonly branchRef: string | null;
     readonly worktreeStatusDigest: string | null;
