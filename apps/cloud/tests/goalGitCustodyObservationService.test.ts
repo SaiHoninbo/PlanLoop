@@ -653,6 +653,10 @@ describe("terminal HEAD and persisted commit-tree authority", () => {
       });
     expect(check(pre, null)).toBe(true);
     expect(check(post)).toBe(true);
+    expect(goalGitCustodyTerminalHeadMatchesObservation({
+      facts: post, terminal: { finalHead: "d".repeat(40) }, expectedTreeAuthority: authority,
+      writerLease, acceptedAuthorityId: "accepted-escrow-1",
+    })).toBe(false);
     expect(check(post, null)).toBe(false);
     expect(check(post, { ...authority, writerFencingToken: 8 })).toBe(false);
     expect(check(post, { ...authority, terminalProofDigest: "f".repeat(64) })).toBe(false);
