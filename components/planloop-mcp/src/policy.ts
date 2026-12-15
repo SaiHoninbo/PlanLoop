@@ -1,10 +1,11 @@
-import type { Dirent, Stats } from "node:fs";
+import { lstatSync, type BigIntStats, type Dirent, type Stats } from "node:fs";
 import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { Minimatch } from "minimatch";
 import type { AuthoritativeGoalRepoBindingReadback, ControlAuthoritySnapshot, ControlAuthoritySnapshotV2, EngineeringIntentBootstrapContext } from "@planloop/shared-contracts";
-import type { AppConfig } from "./config.js";
+import { LEGACY_LOCAL_PORT, type AppConfig } from "./config.js";
 import { loadDeviceRepoMappings } from "./deviceRepoMappings.js";
 import { computeMappingFingerprint, loadLocalRootApprovals } from "./localRootApprovals.js";
 import {
@@ -13,7 +14,8 @@ import {
 } from "./searchEngine.js";
 import type { ErrorEnvelope, WarningEnvelope } from "./types.js";
 import type { WorkspaceRepoDiscoveryExchange } from "./workspaceRepoDiscoveryVerifier.js";
-import { loadProjectTargetsState, type ProjectTargetsFileV1, type ProjectTargetsState } from "./projectDiscovery.js";
+import { loadProjectTargetsState, sanitizeRemoteIdentity, type ProjectTargetsFileV1, type ProjectTargetsState } from "./projectDiscovery.js";
+import { CODEX_CONFIG_DIAGNOSTICS_ALIAS, loadCodexConfigDiagnosticBinding, type CodexConfigDiagnosticBinding, type CodexConfigDiagnosticBindingState } from "./codexConfigDiagnostics.js";
 import { observeReadAnchors, type ReadObservationAnchors } from "./orchestrator/readonlyGitObservation.js";
 
 export const DENY_PATTERNS = [
@@ -60,6 +62,47 @@ const TEXT_DECODER = new TextDecoder("utf-8", { fatal: false });
 const VALIDATING_TEXT_DECODER = new TextDecoder("utf-8", { fatal: true });
 const ORIGINAL_READ_FILE = fs.readFile;
 
+function gitTopLevelStatus(rootRealPath: string): "REPOSITORY" | "NOT_REPOSITORY" | "UNKNOWN" {
+  try {
+    const output = execFileSync("git", ["-C", rootRealPath, "-c", "core.fsmonitor=false", "rev-parse", "--show-toplevel"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 2_000,
+      maxBuffer: 16 * 1024,
+      env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+    }).trim();
+    if (!output || !path.isAbsolute(output) || /[\u0000-\u001f\u007f]/u.test(output)) return "UNKNOWN";
+    return path.resolve(output) === rootRealPath ? "REPOSITORY" : "NOT_REPOSITORY";
+  } catch (error) {
+    const failure = error && typeof error === "object" ? error as { code?: string | number; status?: number; signal?: string } : {};
+    const rawExitCode = typeof failure.status === "number" ? failure.status : failure.code;
+    const exitCode = typeof rawExitCode === "number" ? rawExitCode : typeof rawExitCode === "string" && /^\d+$/u.test(rawExitCode) ? Number(rawExitCode) : undefined;
+    let hasGitMarker = false;
+    try { lstatSync(path.join(rootRealPath, ".git")); hasGitMarker = true; } catch {}
+    if (hasGitMarker || ["ENOENT", "EACCES", "ETIMEDOUT", "EIO"].includes(String(failure.code)) || failure.signal || exitCode !== 128) {
+      return "UNKNOWN";
+    }
+    return "NOT_REPOSITORY";
+  }
+}
+
+function gitRemoteOrigin(rootRealPath: string): { status: "AVAILABLE" | "UNKNOWN"; remote?: string } {
+  try {
+    const raw = execFileSync("git", ["-C", rootRealPath, "-c", "core.fsmonitor=false", "config", "--get", "remote.origin.url"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 2_000,
+      maxBuffer: 16 * 1024,
+      env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+    }).trim();
+    if (!raw) return { status: "UNKNOWN" };
+    const remote = sanitizeRemoteIdentity(raw);
+    return remote ? { status: "AVAILABLE", remote } : { status: "UNKNOWN" };
+  } catch {
+    return { status: "UNKNOWN" };
+  }
+}
+
 export class PolicyError extends Error {
   readonly code: string;
 
@@ -94,6 +137,8 @@ export interface PolicyContext {
   discoveryExchange?: WorkspaceRepoDiscoveryExchange;
   projectTargets?: ProjectTargetsFileV1;
   projectTargetsState: ProjectTargetsState;
+  codexConfigDiagnostics?: CodexConfigDiagnosticBinding;
+  codexConfigDiagnosticsState: CodexConfigDiagnosticBindingState;
 }
 
 export interface RootPolicyContext {
@@ -101,6 +146,10 @@ export interface RootPolicyContext {
   rootLabel: string;
   rootPath: string;
   rootRealPath: string;
+  rootDevice: string;
+  rootInode: string;
+  gitRootStatus: "REPOSITORY" | "NOT_REPOSITORY" | "UNKNOWN";
+  identityStatus: "VALID" | "INVALID" | "UNVERIFIED" | "NOT_ENFORCED";
 }
 
 export interface ToolState {
@@ -160,10 +209,10 @@ export async function createPolicyContext(
   const roots: RootPolicyContext[] = [];
   for (const configuredRoot of config.roots) {
     const rootPath = path.resolve(configuredRoot.path);
-    let rootStat: Stats;
+    let rootStat: BigIntStats;
 
     try {
-      rootStat = await fs.stat(rootPath);
+      rootStat = await fs.stat(rootPath, { bigint: true });
     } catch {
       throw new Error(
         `Configured root does not exist or is not accessible: ${rootPath}`,
@@ -180,6 +229,10 @@ export async function createPolicyContext(
       rootLabel: configuredRoot.rootLabel,
       rootPath,
       rootRealPath,
+      rootDevice: rootStat.dev.toString(),
+      rootInode: rootStat.ino.toString(),
+      gitRootStatus: "UNKNOWN",
+      identityStatus: config.controlledMode ? "NOT_ENFORCED" : "UNVERIFIED",
     });
   }
 
@@ -189,6 +242,47 @@ export async function createPolicyContext(
     config.projectTargetsFile,
     { expectedRootPaths: roots.map(root => root.rootRealPath) },
   );
+  let codexConfigDiagnosticsState: CodexConfigDiagnosticBindingState = "ABSENT";
+  let codexConfigDiagnostics: CodexConfigDiagnosticBinding | undefined;
+  if (config.port === LEGACY_LOCAL_PORT && !config.controlledMode && config.codexConfigDiagnosticsFile) {
+    const diagnosticBinding = await loadCodexConfigDiagnosticBinding(config.codexConfigDiagnosticsFile);
+    codexConfigDiagnosticsState = diagnosticBinding.state;
+    codexConfigDiagnostics = diagnosticBinding.binding;
+    if (roots.some(root => root.alias === CODEX_CONFIG_DIAGNOSTICS_ALIAS)) {
+      codexConfigDiagnosticsState = "INVALID";
+      codexConfigDiagnostics = undefined;
+    }
+  }
+  if (!config.controlledMode) {
+    for (const root of roots) {
+      root.gitRootStatus = gitTopLevelStatus(root.rootRealPath);
+      if (projectTargetsResult.state === "INVALID") {
+        root.identityStatus = "INVALID";
+        continue;
+      }
+      if (projectTargetsResult.state !== "VALID") continue;
+      const rootDigest = createHash("sha256").update(root.rootRealPath, "utf8").digest("hex");
+      const target = projectTargetsResult.targets?.targets.find(candidate =>
+        candidate.canonical_path_digest === rootDigest &&
+        candidate.canonical_path === root.rootRealPath &&
+        candidate.alias === root.alias &&
+        candidate.status === "ACTIVE",
+      );
+      if (!target?.identity?.filesystem_device || !target.identity.filesystem_inode ||
+        target.identity.filesystem_device !== root.rootDevice || target.identity.filesystem_inode !== root.rootInode) {
+        root.identityStatus = "INVALID";
+        continue;
+      }
+      if (target.kind === "repository") {
+        const remote = gitRemoteOrigin(root.rootRealPath);
+        root.identityStatus = root.gitRootStatus === "REPOSITORY" &&
+          remote.status === "AVAILABLE" && remote.remote === target.identity.remote
+          ? "VALID" : "INVALID";
+      } else {
+        root.identityStatus = root.gitRootStatus === "NOT_REPOSITORY" && target.identity.remote === undefined ? "VALID" : "INVALID";
+      }
+    }
+  }
 
   return {
     config,
@@ -206,6 +300,8 @@ export async function createPolicyContext(
     discoveryExchange: undefined,
     projectTargets: projectTargetsResult.targets,
     projectTargetsState: projectTargetsResult.state,
+    codexConfigDiagnostics,
+    codexConfigDiagnosticsState,
     denyMatchers: DENY_PATTERNS.map(
       pattern =>
         new Minimatch(pattern, {
@@ -493,6 +589,7 @@ export async function resolveScopedPath(
 ): Promise<ResolvedPath> {
   const scope = parseScopedPath(context, rawPath);
   if (scope.virtualRoot) {
+    await assertCurrentRootIdentity(context, scope.root);
     const stat = await fs.stat(scope.root.rootRealPath);
     return {
       alias: scope.root.alias,
@@ -512,6 +609,7 @@ async function resolvePathWithinRoot(
   rootContext: RootPolicyContext,
   rawPath: string,
 ): Promise<ResolvedPath> {
+  await assertCurrentRootIdentity(context, rootContext);
   const normalized = normalizeRelativePath(rawPath);
   const absolutePath =
     normalized === "."
@@ -542,6 +640,7 @@ async function resolvePathWithinRoot(
   }
 
   ensureInsideRoot(rootContext.rootRealPath, realPath);
+  await assertCurrentRootIdentity(context, rootContext);
   const realRelativePath = path.relative(rootContext.rootRealPath, realPath).replaceAll(path.sep, "/") || ".";
   if (realRelativePath !== "." && isDenied(realRelativePath, context.denyMatchers)) {
     throw new PolicyError("deny_pattern", `Access denied for path: ${normalized}`);
@@ -557,11 +656,48 @@ async function resolvePathWithinRoot(
   };
 }
 
+async function assertCurrentRootIdentity(context: PolicyContext, root: RootPolicyContext): Promise<void> {
+  if (context.config.controlledMode) return;
+  if (context.projectTargetsState === "INVALID" || root.identityStatus === "INVALID") {
+    throw new PolicyError("root_identity_unavailable", "The configured root identity is invalid or no longer matches its authorization record.");
+  }
+  let currentRealPath: string;
+  let currentStat: BigIntStats;
+  try {
+    currentRealPath = await fs.realpath(root.rootPath);
+    currentStat = await fs.stat(currentRealPath, { bigint: true });
+  } catch {
+    throw new PolicyError("root_identity_unavailable", "The configured root is no longer available.");
+  }
+  if (currentRealPath !== root.rootRealPath || currentStat.dev.toString() !== root.rootDevice || currentStat.ino.toString() !== root.rootInode) {
+    throw new PolicyError("root_identity_changed", "The configured root filesystem identity changed after authorization.");
+  }
+  if (context.projectTargetsState === "VALID") {
+    const target = context.projectTargets?.targets.find(candidate =>
+      candidate.alias === root.alias && candidate.canonical_path === root.rootRealPath && candidate.status === "ACTIVE",
+    );
+    if (!target) throw new PolicyError("root_identity_unavailable", "The configured root no longer has an active identity record.");
+    const currentGitStatus = gitTopLevelStatus(root.rootRealPath);
+    if (currentGitStatus === "UNKNOWN") throw new PolicyError("root_identity_unavailable", "The configured root Git identity could not be revalidated.");
+    if (target.kind === "repository") {
+      if (currentGitStatus !== "REPOSITORY") throw new PolicyError("root_identity_changed", "The repository root classification changed after authorization.");
+      const currentRemote = gitRemoteOrigin(root.rootRealPath);
+      if (currentRemote.status !== "AVAILABLE") throw new PolicyError("root_identity_unavailable", "The repository remote identity could not be revalidated.");
+      if (currentRemote.remote !== target.identity?.remote) throw new PolicyError("root_identity_changed", "The repository remote identity changed after authorization.");
+    } else if (currentGitStatus !== "NOT_REPOSITORY" || target.identity?.remote !== undefined) {
+      throw new PolicyError("root_identity_changed", "The non-Git root classification changed after authorization.");
+    }
+  }
+}
+
 export async function readTextFile(
   context: PolicyContext,
   resolved: ResolvedPath,
   options: ReadTextFileOptions = {},
 ): Promise<ReadTextFileResult> {
+  const rootContext = context.rootByAlias.get(resolved.alias);
+  if (!rootContext) throw new PolicyError("unknown_root_alias", "The configured root alias is unavailable.");
+  await assertCurrentRootIdentity(context, rootContext);
   const sourceByteLimit = options.allowBoundedLargeFile
     ? Math.max(context.config.maxFileBytes, MAX_BOUNDED_READ_SOURCE_BYTES)
     : context.config.maxFileBytes;
@@ -623,7 +759,7 @@ export async function readTextFile(
       }
       buffer = candidate;
       const observationRoot = context.rootByAlias.get(resolved.alias)?.rootRealPath ?? context.rootRealPath;
-      readObservation = await observeReadAnchors(observationRoot);
+      readObservation = await observeReadAnchors(observationRoot, { includeGitStatus: false });
       break;
     } catch (error) {
       lastError = error;

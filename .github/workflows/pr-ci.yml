@@ -105,6 +105,7 @@ jobs:
         working-directory: components/planloop-mcp
         run: |
           npm exec -- tsx --test tests/planloopSemantic.test.ts tests/appsPmInteractiveSurface.test.ts tests/readFiles.test.ts tests/searchEngine.test.ts tests/d11Diagnostics.test.ts tests/capabilityPolicyV2Runtime.test.ts tests/capability-confinement.test.ts tests/hostile-environment-engineering.test.ts
+          npm exec -- tsx --test tests/orchestrator.readonlyGitObservation.test.ts tests/repositoryGitSnapshot.test.ts
           npm exec -- tsx scripts/benchmark-verified-read.ts
 
   cloud:
@@ -246,6 +247,9 @@ jobs:
 
       - name: Run Desktop Swift tests
         run: swift test --package-path apps/desktop-macos --only-use-versions-from-resolved-file
+
+      - name: Check SwiftPM handoff contract
+        run: python3 apps/desktop-macos/script/test_verified_swiftpm_build_handoff.py
 
   repository-integrity:
     name: Repository integrity

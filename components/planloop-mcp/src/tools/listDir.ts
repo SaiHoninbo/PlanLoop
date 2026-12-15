@@ -5,6 +5,7 @@ import * as z from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { PolicyContext } from "../policy.js";
 import {
+  PolicyError,
   createToolState,
   formatScopedPath,
   isDeniedRelativePath,
@@ -21,9 +22,11 @@ import {
   sourceAuthorityFor,
   sourceAuthoritySchema,
   sourceScopeSchema,
+  localMaskedFileDiagnosticAuthority,
   type SourceAuthorityEnvelope,
 } from "../repositorySourceAuthority.js";
 import { canonicalPathDigest } from "../projectDiscovery.js";
+import { CODEX_CONFIG_DIAGNOSTICS_ALIAS, CODEX_CONFIG_DIAGNOSTICS_FILE_NAME, loadCodexConfigDiagnosticBinding } from "../codexConfigDiagnostics.js";
 
 export const listDirInputSchema = z.object({
   repository_alias: z.string().optional(),
@@ -47,7 +50,7 @@ const listDirOutputSchema = z.object({
         size: z.number(),
         modified_at: z.string(),
         project: z.string().optional(),
-        target_kind: z.enum(["repository", "evidence", "excluded"]).optional(),
+        target_kind: z.enum(["repository", "evidence", "directory", "excluded"]).optional(),
         display_name: z.string().optional(),
       }),
     ),
@@ -55,6 +58,13 @@ const listDirOutputSchema = z.object({
 });
 
 const MAX_DIRECTORY_ENTRIES = 500;
+
+function isCodexDiagnosticsListing(repositoryAlias: string | undefined, relativePath: string): boolean {
+  const normalized = relativePath.trim().replaceAll("\\", "/");
+  return repositoryAlias === CODEX_CONFIG_DIAGNOSTICS_ALIAS
+    ? normalized === "" || normalized === "."
+    : repositoryAlias === undefined && normalized === CODEX_CONFIG_DIAGNOSTICS_ALIAS;
+}
 
 function entryType(dirent: Dirent): DirEntryRecord["type"] {
   if (dirent.isDirectory()) {
@@ -70,10 +80,13 @@ function entryType(dirent: Dirent): DirEntryRecord["type"] {
 }
 
 export function registerListDirTool(server: McpServer, context: PolicyContext): void {
+  const description = context.codexConfigDiagnosticsState === "VALID"
+    ? "List files and folders within an allowlisted root. The virtual codex_config_diagnostics alias lists only config.toml metadata when the owner has explicitly approved the exact file."
+    : "List files and folders within the allowlisted root.";
   server.registerTool(
     "list_dir",
     {
-      description: "List files and folders within the allowlisted root.",
+      description,
       inputSchema: listDirInputSchema,
       outputSchema: listDirOutputSchema,
     },
@@ -87,9 +100,36 @@ export function registerListDirTool(server: McpServer, context: PolicyContext): 
         if (sourceAuthority.resolution === "PARTIAL") {
           state.warnings.push({ code: "remote_provider_unavailable", message: "Remote repository observation is unavailable; returning local data only." });
         }
+        if (!context.rootByAlias.has(CODEX_CONFIG_DIAGNOSTICS_ALIAS) && isCodexDiagnosticsListing(repository_alias, relative_path)) {
+          sourceAuthority = localMaskedFileDiagnosticAuthority();
+          if (source_scope !== undefined && source_scope !== "LOCAL_ONLY") {
+            throw new PolicyError("codex_diagnostics_local_scope_required", "Masked Codex config diagnostics are available only from explicit local file authorization.");
+          }
+          if (context.codexConfigDiagnosticsState !== "VALID") {
+            throw new PolicyError("codex_diagnostics_unavailable", "No valid explicit file-level authorization exists for masked Codex config diagnostics.");
+          }
+          const currentBinding = await loadCodexConfigDiagnosticBinding(context.config.codexConfigDiagnosticsFile);
+          if (!currentBinding.binding || currentBinding.state !== "VALID") {
+            throw new PolicyError("codex_diagnostics_unavailable", "The explicit masked diagnostic authorization is no longer valid.");
+          }
+          const output: ToolEnvelope<{ entries: DirEntryRecord[] }> = {
+            tool: "list_dir",
+            root_label: "CODEX_CONFIG_DIAGNOSTICS",
+            path_scope: CODEX_CONFIG_DIAGNOSTICS_ALIAS,
+            truncated: false,
+            warnings: [{ code: "codex_config_values_masked", message: "Only one exact config.toml file is available through the masked diagnostic view; no .codex directory contents are listed." }],
+            errors: [],
+            source_authority: sourceAuthority,
+            data: { entries: [{ name: CODEX_CONFIG_DIAGNOSTICS_FILE_NAME, type: "file", size: 0, modified_at: currentBinding.binding.approvedAt }] },
+          };
+          return { content: [{ type: "text", text: JSON.stringify(output, null, 2) }], structuredContent: output };
+        }
         requireRepositoryAlias(context, repository_alias);
         const scopedInput = scopePathForRepositoryAlias(context, repository_alias, relative_path);
         if (isMultiRoot(context) && repository_alias === undefined && (relative_path.trim() === "" || relative_path.trim() === ".")) {
+          const currentDiagnosticBinding = context.codexConfigDiagnosticsState === "VALID" && !context.rootByAlias.has(CODEX_CONFIG_DIAGNOSTICS_ALIAS)
+            ? await loadCodexConfigDiagnosticBinding(context.config.codexConfigDiagnosticsFile)
+            : { state: "ABSENT" as const };
           const output: ToolEnvelope<{ entries: DirEntryRecord[] }> = {
             tool: "list_dir",
             root_label: context.config.rootLabel,
@@ -99,7 +139,8 @@ export function registerListDirTool(server: McpServer, context: PolicyContext): 
             errors: state.errors,
             source_authority: sourceAuthority,
             data: {
-              entries: context.roots
+              entries: [
+                ...context.roots
                 .map(rootContext => {
                   const target = context.projectTargets?.targets.find(candidate => candidate.canonical_path_digest === canonicalPathDigest(rootContext.rootRealPath) && candidate.status === "ACTIVE");
                   return {
@@ -113,6 +154,10 @@ export function registerListDirTool(server: McpServer, context: PolicyContext): 
                   } satisfies DirEntryRecord;
                 })
                 .sort((left, right) => left.name.localeCompare(right.name)),
+                ...(currentDiagnosticBinding.binding && currentDiagnosticBinding.state === "VALID"
+                  ? [{ name: CODEX_CONFIG_DIAGNOSTICS_ALIAS, type: "directory" as const, size: 0, modified_at: currentDiagnosticBinding.binding.approvedAt, display_name: "Codex config diagnostics (masked)" }]
+                  : []),
+              ],
             },
           };
 
@@ -150,6 +195,20 @@ export function registerListDirTool(server: McpServer, context: PolicyContext): 
           }
           records.push(record);
           recordBytes += nextBytes;
+        }
+
+        if (resolved.relativePath === "." && context.codexConfigDiagnosticsState === "VALID" &&
+          !records.some(record => record.name === CODEX_CONFIG_DIAGNOSTICS_ALIAS)) {
+          const currentBinding = await loadCodexConfigDiagnosticBinding(context.config.codexConfigDiagnosticsFile);
+          if (currentBinding.binding && currentBinding.state === "VALID") {
+            records.push({
+              name: CODEX_CONFIG_DIAGNOSTICS_ALIAS,
+              type: "directory",
+              size: 0,
+              modified_at: currentBinding.binding.approvedAt,
+              display_name: "Codex config diagnostics (masked)",
+            });
+          }
         }
 
         if (hidden) state.warnings.push({ code: "hidden_entries", message: "Some entries were hidden by deny patterns." });

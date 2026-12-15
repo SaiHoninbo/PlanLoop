@@ -48,8 +48,8 @@ show_entry_menu() {
 2. mcp-local localhost 健康檢查 (8787)
 3. 顯示 mcp-local connector URL
 4. 顯示 mcp-local repo 清單
-5. 新增 mcp-local repo（手動輸入）
-6. 新增 mcp-local repo（剪貼簿路徑）
+5. 新增 mcp-local Root（手動輸入；Repository／Evidence／Directory）
+6. 新增 mcp-local Root（剪貼簿路徑；Repository／Evidence／Directory）
 7. 移除 mcp-local repo
 8. 編輯 mcp-roots.conf
 9. 清空 mcp-local repo 清單
@@ -72,6 +72,7 @@ D11. 顯示 Web GPT list／resolve／read E2E 指引
 D12. 一次清空 legacy local repo 清單（不刪資料夾／不動 Cloud）
 D13. 離開（`13` 也可作為相容快捷鍵）
 D14. 選擇父資料夾，一次掃描匯入 local repo／confirmed evidence（unknown 僅預覽）
+D15. 管理單檔 Codex config.toml 遮蔽診斷授權
 EOF
 }
 
@@ -173,7 +174,7 @@ main() {
   while true; do
     print_entry_header
     show_entry_menu
-    if ! read -r -p "請選擇 [1-10 / D1-D13]（另有 D14 掃描匯入）: " choice; then
+    if ! read -r -p "請選擇 [1-10 / D1-D15]（另有 D14 掃描匯入）: " choice; then
       exit 0
     fi
     case "$choice" in
@@ -277,6 +278,10 @@ main() {
         ;;
       D14|d14|14)
         discover_and_import_repos || true
+        pause_entry_screen
+        ;;
+      D15|d15|15)
+        manage_codex_config_diagnostics || true
         pause_entry_screen
         ;;
       *)

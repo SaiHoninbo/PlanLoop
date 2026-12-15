@@ -74,7 +74,7 @@ export interface ReadObservationAnchors {
   readonly statusDigest: string | null;
   readonly observationId: string | null;
   readonly observationCoherence: "COHERENT" | "PARTIAL" | "NOT_PROVEN";
-  readonly gitProbeStatus: "COMPLETE" | "TIMED_OUT" | "FAILED" | "NOT_A_REPOSITORY";
+  readonly gitProbeStatus: "COMPLETE" | "TIMED_OUT" | "FAILED" | "NOT_A_REPOSITORY" | "NOT_REQUESTED";
   readonly worktreeIdentity: {
     readonly status: "PROVEN" | "PARTIAL" | "NOT_PROVEN";
     readonly pathDigest: string | null;
@@ -252,6 +252,24 @@ export function clearCapabilityProbeCacheForTests(): void { probeSuccessCache.cl
 export interface ProcessBudget { timeoutMs: number; stdoutBytes: number; stderrBytes: number; killGraceMs: number; }
 export const SCALAR_BUDGET: ProcessBudget = { timeoutMs: 5_000, stdoutBytes: 8 * 1024, stderrBytes: 64 * 1024, killGraceMs: 500 };
 export const PATH_SET_BUDGET: ProcessBudget = { timeoutMs: 15_000, stdoutBytes: 1024 * 1024, stderrBytes: 64 * 1024, killGraceMs: 500 };
+export const DEFAULT_GIT_STATUS_TIMEOUT_MS = 45_000;
+export const MIN_GIT_STATUS_TIMEOUT_MS = 5_000;
+export const MAX_GIT_STATUS_TIMEOUT_MS = 60_000;
+
+/** Read once at startup; invalid values fall back and valid values are bounded. */
+export function resolveGitStatusTimeoutMs(value: string | undefined): number {
+  const normalized = value?.trim();
+  if (!normalized || !/^[0-9]+$/u.test(normalized)) return DEFAULT_GIT_STATUS_TIMEOUT_MS;
+  const parsed = Number(normalized);
+  if (!Number.isSafeInteger(parsed)) return DEFAULT_GIT_STATUS_TIMEOUT_MS;
+  return Math.min(MAX_GIT_STATUS_TIMEOUT_MS, Math.max(MIN_GIT_STATUS_TIMEOUT_MS, parsed));
+}
+
+/** Used only by explicit full snapshots; ordinary read anchors keep their 1s budget. */
+export const GIT_STATUS_BUDGET: ProcessBudget = {
+  ...PATH_SET_BUDGET,
+  timeoutMs: resolveGitStatusTimeoutMs(process.env.MCP_GIT_STATUS_TIMEOUT_MS),
+};
 // File reads need an honest status signal, but an expensive full status scan
 // must not stall an otherwise-authorized content read for the full snapshot
 // budget. Explicit repo_git_snapshot_get retains PATH_SET_BUDGET and exposes
@@ -353,6 +371,7 @@ export async function readReadonlyGitValue(input: {
 async function observeReadAnchorsAtCanonicalRoot(
   canonicalRoot: string,
   run: typeof runGit,
+  includeGitStatus = true,
 ): Promise<ReadObservationAnchors> {
   const observedAt = new Date().toISOString();
   let worktreeIdentity: ReadObservationAnchors["worktreeIdentity"] = {
@@ -372,6 +391,21 @@ async function observeReadAnchorsAtCanonicalRoot(
     };
   } catch {
     return { observedAt, headAnchor: null, statusDigest: null, observationId: null, observationCoherence: "NOT_PROVEN", gitProbeStatus: "FAILED", worktreeIdentity };
+  }
+
+  // Content reads can request byte/path identity without launching Git.
+  // Keep the omitted HEAD/status anchors explicit and partial; this is never
+  // a clean-state claim or an authority decision.
+  if (!includeGitStatus) {
+    return {
+      observedAt,
+      headAnchor: null,
+      statusDigest: null,
+      observationId: null,
+      observationCoherence: "PARTIAL",
+      gitProbeStatus: "NOT_REQUESTED",
+      worktreeIdentity,
+    };
   }
 
   // Avoid spawning Git for ordinary non-repository roots.  A linked
@@ -434,9 +468,10 @@ const readAnchorFlights = new Map<string, Promise<ReadObservationAnchors>>();
  */
 export async function observeReadAnchors(
   rootPath: string,
-  options: { runGit?: typeof runGit } = {},
+  options: { runGit?: typeof runGit; includeGitStatus?: boolean } = {},
 ): Promise<ReadObservationAnchors> {
   const run = options.runGit ?? runGit;
+  const includeGitStatus = options.includeGitStatus !== false;
   let canonicalRoot: string;
   try {
     canonicalRoot = await fs.realpath(rootPath);
@@ -453,15 +488,16 @@ export async function observeReadAnchors(
   }
 
   // Custom runners are used by deterministic tests; keep their calls isolated.
-  if (options.runGit) return observeReadAnchorsAtCanonicalRoot(canonicalRoot, run);
-  const active = readAnchorFlights.get(canonicalRoot);
+  if (options.runGit) return observeReadAnchorsAtCanonicalRoot(canonicalRoot, run, includeGitStatus);
+  const flightKey = `${canonicalRoot}\0${includeGitStatus ? "git" : "content"}`;
+  const active = readAnchorFlights.get(flightKey);
   if (active) return active;
-  const pending = observeReadAnchorsAtCanonicalRoot(canonicalRoot, run);
-  readAnchorFlights.set(canonicalRoot, pending);
+  const pending = observeReadAnchorsAtCanonicalRoot(canonicalRoot, run, includeGitStatus);
+  readAnchorFlights.set(flightKey, pending);
   try {
     return await pending;
   } finally {
-    if (readAnchorFlights.get(canonicalRoot) === pending) readAnchorFlights.delete(canonicalRoot);
+    if (readAnchorFlights.get(flightKey) === pending) readAnchorFlights.delete(flightKey);
   }
 }
 
@@ -526,7 +562,7 @@ export async function observeReadonlyGit(input: { rootPath: string; comparisonRe
   const refArgs=["rev-parse","--verify","--end-of-options",`${input.comparisonRef}^{commit}`] as const;
   const [branch,headBefore,comparisonBeforeRaw,statusBase,unstagedBase,stagedBase]=await Promise.all([
     runGit(rootPath,["branch","--show-current"],SCALAR_BUDGET),runGit(rootPath,["rev-parse","--verify","--end-of-options","HEAD^{commit}"],SCALAR_BUDGET),runGit(rootPath,refArgs,SCALAR_BUDGET),
-    runGit(rootPath,["status","--porcelain=v1","-z","--untracked-files=all"],PATH_SET_BUDGET),runGit(rootPath,["diff","--no-ext-diff","--no-textconv","--no-color","--name-status","-z"],PATH_SET_BUDGET),runGit(rootPath,["diff","--cached","--no-ext-diff","--no-textconv","--no-color","--name-status","-z"],PATH_SET_BUDGET),
+    runGit(rootPath,["status","--porcelain=v1","-z","--untracked-files=all"],GIT_STATUS_BUDGET),runGit(rootPath,["diff","--no-ext-diff","--no-textconv","--no-color","--name-status","-z"],PATH_SET_BUDGET),runGit(rootPath,["diff","--cached","--no-ext-diff","--no-textconv","--no-color","--name-status","-z"],PATH_SET_BUDGET),
   ]);
   const [headAfter,comparisonAfterRaw,relationship]=await Promise.all([
     runGit(rootPath,["rev-parse","--verify","--end-of-options","HEAD^{commit}"],SCALAR_BUDGET),

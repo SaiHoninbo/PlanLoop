@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { createHash } from "node:crypto";
+import { canonicalJson } from "../src/goalBinding.js";
 import {
   evaluateGoalGitCustody,
   goalGitCustodyIdentityDigest,
@@ -10,9 +12,14 @@ import {
   type GoalGitCustodyProofs,
   type GoalGitCustodyWriterAuthority,
 } from "../src/goalGitCustody.js";
+import { evaluateGoalGitLifecycleReconciliation } from "../src/goalGitLifecycle.js";
 
 const HASH = "a".repeat(64);
 const HASH_B = "b".repeat(64);
+// A valid historical V1 PASS must remain readable without authorizing closeout.
+const { contentDigest: _oldDigest, ...legacySummary } = evaluateGoalGitLifecycleReconciliation({ sourceCustodyClosed: true, classifications: [] });
+const legacyPass = { ...legacySummary, status: "PASS" as const, sourceCustodyClosed: true, reasons: [] };
+const lifecyclePass = { ...legacyPass, contentDigest: createHash("sha256").update(canonicalJson(legacyPass)).digest("hex") };
 const COMMIT = "c".repeat(40);
 const COMMIT_B = "d".repeat(40);
 
@@ -119,6 +126,7 @@ function sourceInput(overrides: {
   currentWriterAuthority?: Partial<GoalGitCustodyWriterAuthority>;
   observation?: Partial<GoalGitCustodyObservation>;
   proofs?: Partial<GoalGitCustodyProofs>;
+  lifecycleReconciliation?: Extract<GoalGitCustodyEvaluationInput, { mode: "SOURCE_CHANGE" }>["lifecycleReconciliation"];
 } = {}): Extract<GoalGitCustodyEvaluationInput, { mode: "SOURCE_CHANGE" }> {
   const accepted = { ...identity(), ...overrides.acceptedIdentity };
   return {
@@ -134,6 +142,9 @@ function sourceInput(overrides: {
     },
     observation: observation(overrides.observation),
     proofs: proofs(overrides.proofs),
+    ...(overrides.lifecycleReconciliation === undefined
+      ? {}
+      : { lifecycleReconciliation: overrides.lifecycleReconciliation }),
   };
 }
 
@@ -267,6 +278,7 @@ describe("Goal-bound Git custody contract", () => {
 
     const released = {
       ...integrated,
+      lifecycleReconciliation: lifecyclePass,
       currentWriterAuthority: writerAuthority({
         status: "RELEASED",
         currentEpoch: accepted.acceptedIdentity.writerLease.epoch + 1,
@@ -280,8 +292,10 @@ describe("Goal-bound Git custody contract", () => {
       }),
     };
     const closed = evaluateGoalGitCustody(released);
-    expect(closed.state).toBe("SOURCE_CUSTODY_CLOSED");
-    expect(closed.sourceCustodyClosed).toBe(true);
+    expect(closed.state).toBe("INTEGRATION_PROVEN");
+    expect(closed.sourceCustodyClosed).toBe(false);
+    expect(closed.successorAdmission).toBe("BLOCKED");
+    expect(closed.reasons).toContain("GOAL_GIT_LIFECYCLE_RECONCILIATION_BLOCKED");
   });
 
   it("requires the accepted/current identity comparison and classifies lineage drift", () => {
@@ -299,7 +313,7 @@ describe("Goal-bound Git custody contract", () => {
     })).state).toBe("WORKING");
   });
 
-  it("closes custody only after integration and a valid terminal writer transition", () => {
+  it("does not close custody from an unbound V1 PASS after integration and a terminal transition", () => {
     const integrated = sourceInput({
       observation: { committedSha: COMMIT_B, containment: "PROVEN" },
       currentWriterAuthority: {
@@ -318,14 +332,16 @@ describe("Goal-bound Git custody contract", () => {
         remoteContainsMatchingCommit: true,
         integrationContainmentProven: true,
       },
+      lifecycleReconciliation: lifecyclePass,
     });
     const result = evaluateGoalGitCustody(integrated);
-    expect(result.state).toBe("SOURCE_CUSTODY_CLOSED");
-    expect(result.sourceCustodyClosed).toBe(true);
-    expect(result.successorAdmission).toBe("ALLOWED");
+    expect(result.state).toBe("INTEGRATION_PROVEN");
+    expect(result.sourceCustodyClosed).toBe(false);
+    expect(result.successorAdmission).toBe("BLOCKED");
+    expect(result.reasons).toContain("GOAL_GIT_LIFECYCLE_RECONCILIATION_BLOCKED");
   });
 
-  it("keeps closure monotonic through retirement eligibility and retirement observation", () => {
+  it("rejects retirement based on an unbound V1 PASS", () => {
     const base = sourceInput({
       observation: { committedSha: COMMIT_B, containment: "PROVEN" },
       currentWriterAuthority: {
@@ -345,15 +361,66 @@ describe("Goal-bound Git custody contract", () => {
         integrationContainmentProven: true,
         remoteContainmentProven: true,
       },
+      lifecycleReconciliation: lifecyclePass,
     });
     const closed = evaluateGoalGitCustody(base);
-    expect(closed.state).toBe("RETIREMENT_ELIGIBLE");
-    expect(closed.sourceCustodyClosed).toBe(true);
-    expect(closed.successorAdmission).toBe("ALLOWED");
+    expect(closed.state).toBe("INTEGRATION_PROVEN");
+    expect(closed.sourceCustodyClosed).toBe(false);
+    expect(closed.successorAdmission).toBe("BLOCKED");
     const retired = evaluateGoalGitCustody({ ...base, proofs: { ...base.proofs, retirementObserved: true } });
-    expect(retired.state).toBe("RETIRED");
-    expect(retired.sourceCustodyClosed).toBe(true);
-    expect(retired.successorAdmission).toBe("ALLOWED");
+    expect(retired.state).toBe("CUSTODY_STALE");
+    expect(retired.sourceCustodyClosed).toBe(false);
+    expect(retired.successorAdmission).toBe("BLOCKED");
+    expect(retired.reasons).toContain("RETIRED_WITHOUT_CLOSED_CUSTODY");
+  });
+
+  it("requires lifecycle reconciliation at source closeout and rejects blocked or missing evidence", () => {
+    const base = sourceInput({
+      observation: { committedSha: COMMIT_B, containment: "PROVEN" },
+      currentWriterAuthority: {
+        status: "FENCED",
+        currentEpoch: 4,
+        currentFencingToken: 8,
+        transitionProof: {
+          valid: true,
+          transition: "FENCE",
+          referencesAcceptedLease: true,
+          occurredAfterIntegration: true,
+        },
+      },
+      proofs: {
+        matchingCommitObserved: true,
+        remoteContainsMatchingCommit: true,
+        integrationContainmentProven: true,
+      },
+    });
+    const lifecycleBlocked = evaluateGoalGitLifecycleReconciliation({
+      sourceCustodyClosed: true,
+      classifications: [{
+        path: "src/unknown.ts",
+        ownership: "UNKNOWN_ORPHANED",
+        overlap: "OVERLAPPING_CURRENT_GOAL",
+        disposition: "UNRESOLVED",
+        evidenceRef: "custody/unknown",
+        evidenceDigest: HASH,
+        provenance: "AUTHORITATIVE_EVIDENCE",
+      }],
+    });
+    const missing = evaluateGoalGitCustody(base);
+    expect(missing.sourceCustodyClosed).toBe(false);
+    expect(missing.reasons).toContain("GOAL_GIT_LIFECYCLE_RECONCILIATION_BLOCKED");
+    expect(missing.lifecycleReconciliation).toBeUndefined();
+
+    const blocked = evaluateGoalGitCustody({ ...base, lifecycleReconciliation: lifecycleBlocked });
+    expect(blocked.sourceCustodyClosed).toBe(false);
+    expect(blocked.reasons).toContain("GOAL_GIT_LIFECYCLE_RECONCILIATION_BLOCKED");
+    expect(blocked.lifecycleReconciliation?.status).toBe("BLOCKED");
+
+    const closed = evaluateGoalGitCustody({ ...base, lifecycleReconciliation: lifecyclePass });
+    expect(closed.sourceCustodyClosed).toBe(false);
+    expect(closed.reasons).toContain("GOAL_GIT_LIFECYCLE_RECONCILIATION_BLOCKED");
+    expect(closed.lifecycleReconciliation?.status).toBe("PASS");
+    expect(parseGoalGitCustodyEvaluationInput({ ...base, lifecycleReconciliation: lifecyclePass }).mode).toBe("SOURCE_CHANGE");
   });
 
   it("does not accept a retirement observation without closed custody", () => {
@@ -364,7 +431,7 @@ describe("Goal-bound Git custody contract", () => {
     expect(result.reasons).toContain("RETIRED_WITHOUT_CLOSED_CUSTODY");
   });
 
-  it("requires escrow outside the disposable workspace before retirement eligibility", () => {
+  it("blocks retirement with unbound V1 evidence even when escrow is verified", () => {
     const base = sourceInput({
       observation: { committedSha: COMMIT_B, containment: "PROVEN" },
       currentWriterAuthority: {
@@ -385,14 +452,15 @@ describe("Goal-bound Git custody contract", () => {
         remoteContainmentProven: true,
         durableEscrowOutsideDisposableWorkspace: false,
       },
+      lifecycleReconciliation: lifecyclePass,
     });
 
     const result = evaluateGoalGitCustody(base);
-    expect(result.state).toBe("SOURCE_CUSTODY_CLOSED");
-    expect(result.sourceCustodyClosed).toBe(true);
+    expect(result.state).toBe("INTEGRATION_PROVEN");
+    expect(result.sourceCustodyClosed).toBe(false);
     expect(result.retirementEligible).toBe(false);
-    expect(result.successorAdmission).toBe("ALLOWED");
-    expect(result.reasons).toContain("DURABLE_ESCROW_NOT_EXTERNAL");
+    expect(result.successorAdmission).toBe("BLOCKED");
+    expect(result.reasons).toContain("GOAL_GIT_LIFECYCLE_RECONCILIATION_BLOCKED");
   });
 
   it("does not accept retirement observation without external durable escrow", () => {
@@ -417,15 +485,16 @@ describe("Goal-bound Git custody contract", () => {
         durableEscrowOutsideDisposableWorkspace: false,
         retirementObserved: true,
       },
+      lifecycleReconciliation: lifecyclePass,
     });
 
     const result = evaluateGoalGitCustody(base);
-    expect(result.state).toBe("SOURCE_CUSTODY_CLOSED");
-    expect(result.sourceCustodyClosed).toBe(true);
+    expect(result.state).toBe("CUSTODY_STALE");
+    expect(result.sourceCustodyClosed).toBe(false);
     expect(result.retirementEligible).toBe(false);
-    expect(result.successorAdmission).toBe("ALLOWED");
-    expect(result.reasons).toContain("RETIREMENT_OBSERVATION_INCOMPLETE");
-    expect(result.reasons).toContain("DURABLE_ESCROW_NOT_EXTERNAL");
+    expect(result.successorAdmission).toBe("BLOCKED");
+    expect(result.reasons).toContain("RETIRED_WITHOUT_CLOSED_CUSTODY");
+    expect(result.reasons).toContain("GOAL_GIT_LIFECYCLE_RECONCILIATION_BLOCKED");
   });
 
   it("blocks contaminated, ambiguous, and incomplete paths without side effects", () => {

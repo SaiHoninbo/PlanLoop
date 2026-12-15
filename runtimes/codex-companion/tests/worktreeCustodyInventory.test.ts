@@ -2,8 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   RepositoryWorktreeCustodyInventory,
+  evaluateWorktreeLifecycleIdentity,
   parseStatusPorcelainV1ZForInventory,
   parseWorktreeListPorcelainZForInventory,
+  worktreePathIdentityDigest,
   type WorktreeCustodyBinding,
   type WorktreeInventoryCommandResult,
   type WorktreeInventoryCommandRunner,
@@ -69,6 +71,36 @@ test("parses NUL-delimited worktree metadata and preserves unknown fields as err
   assert.deepEqual(records[2]?.metadataErrors, ["UNKNOWN_FIELD_unknown"]);
 });
 
+test("accepts detached lifecycle identity without promoting a Goal branch", () => {
+  const detached = evaluateWorktreeLifecycleIdentity({
+    branchRef: null,
+    detached: true,
+    head: headDetached,
+    worktreePathDigest: worktreePathIdentityDigest("/repo-detached"),
+    statusCompleteness: "COMPLETE",
+    cleanliness: "CLEAN",
+  });
+  assert.equal(detached.state, "DETACHED");
+  assert.equal(detached.proven, true);
+  assert.equal(detached.branchRef, null);
+  assert.equal(evaluateWorktreeLifecycleIdentity({
+    branchRef: null,
+    detached: true,
+    head: headDetached,
+    worktreePathDigest: "b".repeat(64),
+    statusCompleteness: "COMPLETE",
+    cleanliness: "CLEAN",
+  }, headMain).reason, "EXPECTED_HEAD_MISMATCH");
+  assert.equal(evaluateWorktreeLifecycleIdentity({
+    branchRef: null,
+    detached: true,
+    head: headDetached,
+    worktreePathDigest: "",
+    statusCompleteness: "COMPLETE",
+    cleanliness: "CLEAN",
+  }).reason, "WORKTREE_PATH_DIGEST_MISSING");
+});
+
 test("parses staged, unstaged, untracked, and rename status without mutating Git", () => {
   const records = parseStatusPorcelainV1ZForInventory("M  staged.ts\u0000 M unstaged.ts\u0000?? new.ts\u0000R  renamed.ts\u0000old.ts\u0000");
   assert.deepEqual(records, [
@@ -120,6 +152,21 @@ test("classifies current, other-active, and unknown dirty worktrees while preser
   assert.ok(inventory.worktrees.every(item => item.statusError === null));
   assert.ok(calls.every(call => call.args[0] === "worktree" || call.args[0] === "status"));
   assert.ok(calls.every(call => !["reset", "clean", "stash", "branch", "remove"].includes(call.args[0] ?? "")));
+});
+
+test("does not treat detached/null branch observations as duplicate branch identity", async () => {
+  const inventory = await new RepositoryWorktreeCustodyInventory(fakeRunner(
+    list(
+      worktree("/repo-detached-a", headDetached, undefined, ["detached"]),
+      worktree("/repo-detached-b", headFeature, undefined, ["detached"]),
+    ),
+    { "/repo-detached-a": "", "/repo-detached-b": "" },
+    [],
+  )).inspect({ repositoryPath: "/repo-detached-a" });
+
+  assert.equal(inventory.status, "PASS");
+  assert.deepEqual(inventory.worktrees.map(item => item.overlap), ["NONE", "NONE"]);
+  assert.ok(inventory.worktrees.every(item => item.branchRef === null && item.detached));
 });
 
 test("marks a clean, closed, released, non-overlapping worktree retirement-eligible without retiring it", async () => {

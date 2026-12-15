@@ -586,7 +586,23 @@ export async function readAuthoritativeEngineeringWorkStatus(
     claimedAt: jobRow.claimedAt ? new Date(jobRow.claimedAt).toISOString() : null,
     startedAt: jobRow.startedAt ? new Date(jobRow.startedAt).toISOString() : null,
     terminalAt: jobRow.terminalAt ? new Date(jobRow.terminalAt).toISOString() : null,
-    terminalResult: jobRow.terminalResult as Record<string, unknown> | null,
+    terminalResult: jobRow.terminalResult ? {
+      jobId: jobRow.terminalResult.jobId,
+      executionRunId: jobRow.terminalResult.executionRunId,
+      deviceId: jobRow.terminalResult.deviceId,
+      repositoryId: jobRow.terminalResult.repositoryId,
+      repositoryBindingId: jobRow.terminalResult.repositoryBindingId,
+      status: jobRow.terminalResult.status,
+      finalHead: jobRow.terminalResult.finalHead,
+      changedPaths: jobRow.terminalResult.changedPaths,
+      changedPathsDigest: jobRow.terminalResult.changedPathsDigest,
+      testSummary: jobRow.terminalResult.testSummary,
+      buildSummary: jobRow.terminalResult.buildSummary,
+      failureReason: jobRow.terminalResult.failureReason,
+      terminalProofDigest: jobRow.terminalResult.terminalProofDigest,
+      evidenceReference: jobRow.terminalResult.evidenceReference,
+      terminalAt: jobRow.terminalResult.terminalAt,
+    } : null,
   } : null;
   let binding: AuthoritativeGoalRepoBindingReadback | null = null;
   const explicitV2 = input.proofVersion === "V2";

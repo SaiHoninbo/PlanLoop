@@ -186,16 +186,19 @@ export function loadSidecar(metadataPath) {
       aliases.add(item.alias);
       aliasKeys.add(aliasKey);
     }
-    if (!["repository", "evidence", "excluded"].includes(item.kind) || !["ACTIVE", "PENDING", "REJECTED"].includes(item.status)) return { state: "INVALID", targets: [], parent_confirmations: [] };
+    if (!["repository", "evidence", "directory", "excluded"].includes(item.kind) || !["ACTIVE", "PENDING", "REJECTED"].includes(item.status)) return { state: "INVALID", targets: [], parent_confirmations: [] };
     if (item.kind === "excluded" && item.status === "ACTIVE") return { state: "INVALID", targets: [], parent_confirmations: [] };
     if (item.classification_basis !== undefined) {
       const allowed = item.kind === "repository" ? ["git_top_level", "source_manifest", "explicit_local_root"]
-        : item.kind === "evidence" ? ["evidence_signal", "explicit_local_root"] : ["unknown", "symlink_escape"];
+        : item.kind === "evidence" ? ["evidence_signal", "explicit_local_root"]
+          : item.kind === "directory" ? ["explicit_local_root"] : ["unknown", "symlink_escape"];
       if (!allowed.includes(item.classification_basis)) return { state: "INVALID", targets: [], parent_confirmations: [] };
       if (item.kind === "repository" && item.classification_basis === "explicit_local_root" && !["EXPLICIT_LOCAL_ROOT", "RETAINED_ROOT_MIGRATION", "MOVED_EXISTING_TARGET"].includes(item.reason)) return { state: "INVALID", targets: [], parent_confirmations: [] };
       if (item.kind === "repository" && item.classification_basis === "explicit_local_root" && isEvidenceSignalName(item.display_name)) return { state: "INVALID", targets: [], parent_confirmations: [] };
       if (item.kind === "evidence" && item.classification_basis === "evidence_signal" && !isEvidenceSignalName(item.display_name)) return { state: "INVALID", targets: [], parent_confirmations: [] };
+      if (item.kind === "directory" && item.classification_basis === "explicit_local_root" && item.reason !== "EXPLICIT_DIRECTORY_ROOT") return { state: "INVALID", targets: [], parent_confirmations: [] };
     }
+    if (item.kind === "directory" && (item.classification_basis !== "explicit_local_root" || item.reason !== "EXPLICIT_DIRECTORY_ROOT")) return { state: "INVALID", targets: [], parent_confirmations: [] };
     if (!Number.isInteger(item.scan_depth) || item.scan_depth < 1 || item.scan_depth > 2 || !["SCANNED", "PENDING", "ERROR"].includes(item.scan_status)) return { state: "INVALID", targets: [], parent_confirmations: [] };
     if (item.reason !== undefined && (typeof item.reason !== "string" || item.reason.length > 128 || /[\u0000-\u001f\u007f]/u.test(item.reason))) return { state: "INVALID", targets: [], parent_confirmations: [] };
     if (item.discovered_at !== undefined && (typeof item.discovered_at !== "string" || Number.isNaN(Date.parse(item.discovered_at)))) return { state: "INVALID", targets: [], parent_confirmations: [] };
@@ -211,8 +214,9 @@ export function loadSidecar(metadataPath) {
       if (identity.filesystem_mount !== undefined && (typeof identity.filesystem_mount !== "string" || identity.filesystem_mount.length > 512 || !/^smb:\/\/[^/@\s?#]+\/[^/\s?#]+$/u.test(identity.filesystem_mount) || /[\u0000-\u001f\u007f]/u.test(identity.filesystem_mount))) return { state: "INVALID", targets: [], parent_confirmations: [] };
       for (const key of ["git_dir_digest", "git_common_dir_digest"]) if (identity[key] !== undefined && (typeof identity[key] !== "string" || !/^[a-f0-9]{64}$/iu.test(identity[key]))) return { state: "INVALID", targets: [], parent_confirmations: [] };
       if (identity.filesystem_mount !== undefined && item.kind === "repository" && (!identity.git_dir_digest || !identity.git_common_dir_digest)) return { state: "INVALID", targets: [], parent_confirmations: [] };
-      if (item.kind === "evidence" && (identity.remote !== undefined || identity.default_branch !== undefined || identity.git_dir_digest !== undefined || identity.git_common_dir_digest !== undefined)) return { state: "INVALID", targets: [], parent_confirmations: [] };
+      if ((item.kind === "evidence" || item.kind === "directory") && (identity.remote !== undefined || identity.default_branch !== undefined || identity.git_dir_digest !== undefined || identity.git_common_dir_digest !== undefined)) return { state: "INVALID", targets: [], parent_confirmations: [] };
     }
+    if (item.kind === "directory" && (!item.identity?.filesystem_device || !item.identity?.filesystem_inode)) return { state: "INVALID", targets: [], parent_confirmations: [] };
     const expectedIdentity = item.identity?.remote ? `remote:${digest(item.identity.remote)}` : `path:${digest(item.canonical_path)}`;
     if (String(item.project_identity).toLowerCase() !== expectedIdentity) return { state: "INVALID", targets: [], parent_confirmations: [] };
     if (item.identity?.remote && typeof item.identity.remote !== "string") return { state: "INVALID", targets: [], parent_confirmations: [] };
@@ -266,8 +270,15 @@ export function sourceManifestSignal(directory) {
   return false;
 }
 
-export function classifyFilesystemTarget(targetPath, inspected = inspectFilesystemIdentity(targetPath)) {
+export function classifyFilesystemTarget(targetPath, inspected = inspectFilesystemIdentity(targetPath), requestedKind) {
   if (inspected.isRepository) return { kind: "repository", classification_basis: "git_top_level", reason: "GIT_TOP_LEVEL" };
+  if (requestedKind === "evidence" || requestedKind === "directory") {
+    return {
+      kind: requestedKind,
+      classification_basis: "explicit_local_root",
+      reason: requestedKind === "evidence" ? "EXPLICIT_EVIDENCE_ROOT" : "EXPLICIT_DIRECTORY_ROOT",
+    };
+  }
   if (isEvidenceSignalName(path.basename(inspected.real))) return { kind: "evidence", classification_basis: "evidence_signal", reason: "EVIDENCE_SIGNAL" };
   if (sourceManifestSignal(inspected.real)) return { kind: "repository", classification_basis: "source_manifest", reason: "SOURCE_MANIFEST" };
   return { kind: "excluded", classification_basis: "unknown", reason: "NO_REPOSITORY_OR_EVIDENCE_SIGNAL" };

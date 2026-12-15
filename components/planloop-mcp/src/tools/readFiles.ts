@@ -17,6 +17,7 @@ import {
   toErrorEnvelope,
 } from "../policy.js";
 import type { ErrorEnvelope, ToolEnvelope, WarningEnvelope } from "../types.js";
+import { CODEX_CONFIG_DIAGNOSTICS_ALIAS, isCodexDiagnosticsReference } from "../codexConfigDiagnostics.js";
 import {
   assertSourceAvailable,
   sourceAuthorityError,
@@ -93,7 +94,7 @@ const readFilesOutputSchema = z.object({
         observed_at: z.string(),
         observation_id: z.string().nullable(),
         observation_coherence: z.enum(["COHERENT", "PARTIAL", "NOT_PROVEN"]),
-        git_probe_status: z.enum(["COMPLETE", "TIMED_OUT", "FAILED", "NOT_A_REPOSITORY", "NOT_ATTEMPTED"]),
+        git_probe_status: z.enum(["COMPLETE", "TIMED_OUT", "FAILED", "NOT_A_REPOSITORY", "NOT_ATTEMPTED", "NOT_REQUESTED"]),
         head_anchor: z.string().nullable(),
         status_digest: z.string().nullable(),
         worktree_identity: z.object({
@@ -146,7 +147,7 @@ type ReadFilesItemResult = {
     observed_at: string;
     observation_id: string | null;
     observation_coherence: "COHERENT" | "PARTIAL" | "NOT_PROVEN";
-    git_probe_status: "COMPLETE" | "TIMED_OUT" | "FAILED" | "NOT_A_REPOSITORY" | "NOT_ATTEMPTED";
+    git_probe_status: "COMPLETE" | "TIMED_OUT" | "FAILED" | "NOT_A_REPOSITORY" | "NOT_ATTEMPTED" | "NOT_REQUESTED";
     head_anchor: string | null;
     status_digest: string | null;
     worktree_identity: {
@@ -269,6 +270,10 @@ export function registerReadFilesTool(server: McpServer, context: PolicyContext)
         if (!Array.isArray(requests) || requests.length < 1 || requests.length > MAX_REQUESTS) {
           throw new PolicyError("invalid_batch_size", `requests must contain between 1 and ${MAX_REQUESTS} items.`);
         }
+        if (!context.rootByAlias.has(CODEX_CONFIG_DIAGNOSTICS_ALIAS) &&
+          (isCodexDiagnosticsReference(repository_alias, "") || requests.some(request => isCodexDiagnosticsReference(undefined, request.relative_path)))) {
+          throw new PolicyError("codex_diagnostics_read_file_only", "Masked Codex config diagnostics are available only through the exact read_file projection.");
+        }
         sourceAuthority = sourceAuthorityFor(context, { requestedScope: source_scope });
         assertSourceAvailable(sourceAuthority);
         if (sourceAuthority.resolution === "PARTIAL") {
@@ -362,6 +367,10 @@ export function registerReadFilesTool(server: McpServer, context: PolicyContext)
             const warnings: WarningEnvelope[] = projection.truncated
               ? [{ code: "bounded_read_truncated", message: `Read projection capped at ${maxBytes} bytes or the requested line range.` }]
               : [];
+            warnings.push({
+              code: "repository_state_not_observed",
+              message: "This content read verifies file bytes and worktree path but does not observe HEAD or repository-wide Git status; null status_digest is unobserved, not CLEAN. Use repo_git_snapshot_get for a complete fresh Git snapshot.",
+            });
             const observation = readResult.readObservation;
             if (observation.gitProbeStatus === "TIMED_OUT") {
               warnings.push({

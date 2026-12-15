@@ -28,7 +28,7 @@ export interface DirEntryRecord {
   modified_at: string;
   /** Safe optional metadata for the virtual multi-root listing. */
   project?: string;
-  target_kind?: "repository" | "evidence" | "excluded";
+  target_kind?: "repository" | "evidence" | "directory" | "excluded";
   display_name?: string;
 }
 
@@ -68,7 +68,7 @@ export interface FileReadRecord {
     observed_at: string;
     observation_id: string | null;
     observation_coherence: "COHERENT" | "PARTIAL" | "NOT_PROVEN";
-    git_probe_status?: "COMPLETE" | "TIMED_OUT" | "FAILED" | "NOT_A_REPOSITORY" | "NOT_ATTEMPTED";
+    git_probe_status?: "COMPLETE" | "TIMED_OUT" | "FAILED" | "NOT_A_REPOSITORY" | "NOT_ATTEMPTED" | "NOT_REQUESTED";
     head_anchor: string | null;
     status_digest: string | null;
     worktree_identity: {

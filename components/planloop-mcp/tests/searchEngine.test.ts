@@ -209,6 +209,7 @@ test("search_text single-file scope binds matches and zero hits to one read snap
               scope_content_identity: string;
               observed_at: string | null;
             };
+            warnings: Array<{ code: string }>;
           };
         }>)
       | undefined;
@@ -222,6 +223,7 @@ test("search_text single-file scope binds matches and zero hits to one read snap
     assert.equal(hit.structuredContent.data.matches[0]?.digest_basis, "COMPLETE_SOURCE_BYTES");
     assert.equal(hit.structuredContent.data.scope_complete, true);
     assert.equal(hit.structuredContent.data.scope_content_identity, "PROVEN");
+    assert.equal(hit.structuredContent.warnings.some(warning => warning.code === "repository_state_not_observed"), true);
     assert.match(hit.structuredContent.data.scope_content_digest ?? "", /^[a-f0-9]{64}$/u);
     assert.ok(hit.structuredContent.data.observed_at);
 
@@ -229,6 +231,7 @@ test("search_text single-file scope binds matches and zero hits to one read snap
     assert.equal(miss.structuredContent.data.matches.length, 0);
     assert.equal(miss.structuredContent.data.scope_complete, true);
     assert.equal(miss.structuredContent.data.scope_content_identity, "PROVEN");
+    assert.equal(miss.structuredContent.warnings.some(warning => warning.code === "repository_state_not_observed"), true);
     assert.match(miss.structuredContent.data.scope_content_digest ?? "", /^[a-f0-9]{64}$/u);
     assert.ok(miss.structuredContent.data.observed_at);
   });

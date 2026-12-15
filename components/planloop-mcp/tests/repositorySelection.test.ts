@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 import { parseConfig } from "../src/config.js";
 import { createPolicyContext } from "../src/policy.js";
 import { registerRepositorySelectionTools } from "../src/tools/repositorySelection.js";
@@ -72,6 +73,7 @@ test("repository selection tools expose safe metadata and resolve an explicit al
 test("explicit source scopes resolve only configured local aliases and fail closed for remote", async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-repository-source-scope-"));
   try {
+    execFileSync("git", ["init", "-q", root]);
     const context = await createPolicyContext(parseConfig(["--root-map", `planloop=${root}`]));
     const handlers = captureHandlers(context);
     const local = await handlers.get("resolve_repository")!({ query: "planloop", source_scope: "LOCAL_ONLY" });
@@ -89,6 +91,21 @@ test("explicit source scopes resolve only configured local aliases and fail clos
     assert.equal(remote.isError, true);
     assert.equal(remote.structuredContent.errors[0]?.code, "REMOTE_PROVIDER_UNAVAILABLE");
     assert.equal(remote.structuredContent.source_authority.resolved_source, "UNRESOLVED");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("local repository selection rejects configured non-Git directories", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-repository-non-git-"));
+  try {
+    const context = await createPolicyContext(parseConfig(["--root-map", `planloop=${root}`]));
+    const handlers = captureHandlers(context);
+    const listed = await handlers.get("list_repositories")!({ source_scope: "LOCAL_ONLY" });
+    assert.deepEqual(listed.structuredContent.repositories, []);
+    const resolved = await handlers.get("resolve_repository")!({ query: "planloop", source_scope: "LOCAL_ONLY" });
+    assert.equal(resolved.isError, true);
+    assert.equal(resolved.structuredContent.errors[0]?.code, "REPOSITORY_ALIAS_NOT_FOUND");
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }

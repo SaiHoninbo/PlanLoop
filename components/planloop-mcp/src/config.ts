@@ -30,6 +30,8 @@ export interface AppConfig {
   deviceRepoMappingsFile?: string;
   localRootApprovalsFile?: string;
   projectTargetsFile?: string;
+  /** Optional owner-confirmed one-file Codex config diagnostics binding. */
+  codexConfigDiagnosticsFile?: string;
   explicitRootMappingsConfigured: boolean;
   port: number;
   host: string;
@@ -395,6 +397,22 @@ export function parseConfig(argv: string[]): AppConfig {
       projectTargetsFile = path.join(path.dirname(rootsFile), "mcp-project-targets.json");
     }
   }
+  const rootsFileForDiagnostics = process.env.MCP_ROOTS_FILE ? expandHome(process.env.MCP_ROOTS_FILE.trim()) : undefined;
+  let codexConfigDiagnosticsFile = parseAbsoluteLocalJsonPath(
+    process.env.MCP_CODEX_CONFIG_DIAGNOSTICS_FILE,
+    "MCP_CODEX_CONFIG_DIAGNOSTICS_FILE",
+  );
+  if (codexConfigDiagnosticsFile) {
+    if (!rootsFileForDiagnostics || !path.isAbsolute(rootsFileForDiagnostics)) {
+      throw new Error("MCP_CODEX_CONFIG_DIAGNOSTICS_FILE requires the local MCP_ROOTS_FILE manager boundary.");
+    }
+    const expectedBindingPath = path.join(path.dirname(rootsFileForDiagnostics), "mcp-codex-config-diagnostics.json");
+    if (path.resolve(codexConfigDiagnosticsFile) !== path.resolve(expectedBindingPath)) {
+      throw new Error("MCP_CODEX_CONFIG_DIAGNOSTICS_FILE must use the owner-managed file beside MCP_ROOTS_FILE.");
+    }
+  } else if (rootsFileForDiagnostics && path.isAbsolute(rootsFileForDiagnostics)) {
+    codexConfigDiagnosticsFile = path.join(path.dirname(rootsFileForDiagnostics), "mcp-codex-config-diagnostics.json");
+  }
   let allowPublicBind = false;
   let controlledMode = process.env.MCP_CONTROLLED_MODE === "true";
   let accessExchangeMode = process.env.MCP_ACCESS_EXCHANGE_MODE === "true";
@@ -463,6 +481,13 @@ export function parseConfig(argv: string[]): AppConfig {
         projectTargetsFile = parseAbsoluteLocalJsonPath(
           argv[index + 1] ?? "",
           "--project-targets-file",
+        );
+        index += 1;
+        break;
+      case "--codex-config-diagnostics-file":
+        codexConfigDiagnosticsFile = parseAbsoluteLocalJsonPath(
+          argv[index + 1] ?? "",
+          "--codex-config-diagnostics-file",
         );
         index += 1;
         break;
@@ -597,6 +622,7 @@ export function parseConfig(argv: string[]): AppConfig {
     deviceRepoMappingsFile,
     localRootApprovalsFile,
     projectTargetsFile,
+    codexConfigDiagnosticsFile,
     explicitRootMappingsConfigured: configuredRoots.length > 0,
     port,
     host,

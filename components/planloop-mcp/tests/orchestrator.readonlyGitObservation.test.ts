@@ -11,12 +11,14 @@ import {
   acceptsNativeGitBinaryHeader,
   clearCapabilityProbeCacheForTests,
   ensureGitCapability,
+  GIT_STATUS_BUDGET,
   observeReadAnchors,
   observeReadonlyGit,
   PATH_SET_BUDGET,
   READ_ANCHOR_STATUS_BUDGET,
   REMOVED_GIT_ENVIRONMENT_NAMES,
   runBoundedProcess,
+  resolveGitStatusTimeoutMs,
   parseNameStatusZ,
   parsePorcelainStatusV1Z,
   sanitizedEnvironment,
@@ -121,6 +123,35 @@ test("bounded runner preserves stdout-first limit and independent stderr fact", 
 test("bounded runner times out and never exposes semantic output", async () => {
   const result=await runBoundedProcess({executable:process.execPath,argv:["-e","setTimeout(()=>{},1000)"],env:process.env,budget:{timeoutMs:20,stdoutBytes:64,stderrBytes:64,killGraceMs:20}});
   assert.equal(result.primaryOutcome,"TIMED_OUT"); assert.equal(result.timeoutTriggered,true); assert.equal(result.semanticOutputUsable,false);
+});
+
+test("full Git status timeout is startup-configurable and bounded", () => {
+  assert.equal(resolveGitStatusTimeoutMs(undefined),45_000);
+  assert.equal(resolveGitStatusTimeoutMs("25000"),25_000);
+  assert.equal(resolveGitStatusTimeoutMs("1000"),5_000);
+  assert.equal(resolveGitStatusTimeoutMs("90000"),60_000);
+  assert.equal(resolveGitStatusTimeoutMs("invalid"),45_000);
+  assert.equal(GIT_STATUS_BUDGET.timeoutMs,resolveGitStatusTimeoutMs(process.env.MCP_GIT_STATUS_TIMEOUT_MS));
+  assert.equal(PATH_SET_BUDGET.timeoutMs,15_000);
+  assert.equal(READ_ANCHOR_STATUS_BUDGET.timeoutMs,1_000);
+});
+
+test("content-only anchors report partial identity without spawning Git", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-content-only-anchor-"));
+  try {
+    let calls = 0;
+    const runner = async (): Promise<any> => { calls += 1; throw new Error("Git must not be started"); };
+    const observation = await observeReadAnchors(root, { includeGitStatus: false, runGit: runner as never });
+    assert.equal(calls, 0);
+    assert.equal(observation.worktreeIdentity.status, "PROVEN");
+    assert.equal(observation.observationCoherence, "PARTIAL");
+    assert.equal(observation.gitProbeStatus, "NOT_REQUESTED");
+    assert.equal(observation.headAnchor, null);
+    assert.equal(observation.statusDigest, null);
+    assert.equal(observation.observationId, null);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
 });
 
 test("read anchor timeout is explicit, partial, and uses a smaller per-read status budget", async () => {

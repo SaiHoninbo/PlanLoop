@@ -30,6 +30,16 @@ export type WorktreeRetirementSafety = "ELIGIBLE" | "BLOCKED_DIRTY" | "BLOCKED_C
 export type WorktreeDisposition = "PRESERVE_CONTINUE" | "PRESERVE_ISOLATE" | "RECOVERY_CANDIDATE" | "RETIREMENT_ELIGIBLE" | "RETIREMENT_BLOCKED";
 export type WorktreeWriterCustody = "ACTIVE" | "RELEASED" | "FENCED" | "SUPERSEDED" | "UNPROVEN";
 export type WorktreeGoalState = "ACTIVE" | "CLOSED" | "UNKNOWN";
+export type WorktreeLifecycleIdentityState = "ATTACHED" | "DETACHED" | "NOT_PROVEN";
+
+export interface WorktreeLifecycleIdentity {
+  readonly state: WorktreeLifecycleIdentityState;
+  readonly proven: boolean;
+  readonly branchRef: string | null;
+  readonly head: string | null;
+  readonly worktreePathDigest: string;
+  readonly reason: "ATTACHED_IDENTITY_PROVEN" | "DETACHED_IDENTITY_PROVEN" | "BRANCH_MISSING" | "DETACHED_FLAG_MISMATCH" | "HEAD_MISSING" | "WORKTREE_PATH_DIGEST_MISSING" | "EXPECTED_HEAD_MISMATCH" | "WORKTREE_OBSERVATION_INCOMPLETE";
+}
 
 export interface WorktreeInventoryCommandResult {
   readonly stdout: string;
@@ -79,6 +89,8 @@ export interface ParsedWorktreeRecord {
 
 export interface WorktreeInventoryItem {
   readonly path: string;
+  /** Digest of the canonical worktree path; this is identity evidence, not authority. */
+  readonly worktreePathDigest: string;
   readonly head: string | null;
   readonly branchRef: string | null;
   readonly detached: boolean;
@@ -215,6 +227,31 @@ function digestStatus(records: readonly WorktreeStatusRecord[]): string {
     .map(record => `${record.indexStatus}${record.worktreeStatus}\u0000${record.path}\u0000${record.sourcePath ?? ""}\u0000`)
     .join("");
   return createHash("sha256").update(canonical, "utf8").digest("hex");
+}
+
+/** Stable path identity used to correlate a worktree without granting custody. */
+export function worktreePathIdentityDigest(path: string): string {
+  const canonicalPath = resolve(text(path, "worktree.path"));
+  return createHash("sha256").update(`WORKTREE_PATH\u0000${canonicalPath}`, "utf8").digest("hex");
+}
+
+/**
+ * Delta 0 lifecycle projection. A null branch is valid only when Git explicitly
+ * reports a detached worktree. Goal canonical branch authority is intentionally
+ * not part of this projection.
+ */
+export function evaluateWorktreeLifecycleIdentity(item: Pick<WorktreeInventoryItem, "branchRef" | "detached" | "head" | "worktreePathDigest" | "statusCompleteness" | "cleanliness">, expectedHead: string | null = null): WorktreeLifecycleIdentity {
+  const base = { branchRef: item.branchRef, head: item.head, worktreePathDigest: item.worktreePathDigest };
+  if (item.statusCompleteness !== "COMPLETE" || item.cleanliness === "UNKNOWN") return { ...base, state: "NOT_PROVEN", proven: false, reason: "WORKTREE_OBSERVATION_INCOMPLETE" };
+  if (!item.head) return { ...base, state: "NOT_PROVEN", proven: false, reason: "HEAD_MISSING" };
+  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/iu.test(item.head)) return { ...base, state: "NOT_PROVEN", proven: false, reason: "HEAD_MISSING" };
+  if (!/^[a-f0-9]{64}$/iu.test(item.worktreePathDigest)) return { ...base, state: "NOT_PROVEN", proven: false, reason: "WORKTREE_PATH_DIGEST_MISSING" };
+  if (expectedHead !== null && expectedHead.toLowerCase() !== item.head.toLowerCase()) return { ...base, state: "NOT_PROVEN", proven: false, reason: "EXPECTED_HEAD_MISMATCH" };
+  if (item.branchRef === null && !item.detached) return { ...base, state: "NOT_PROVEN", proven: false, reason: "BRANCH_MISSING" };
+  if (item.branchRef !== null && item.detached) return { ...base, state: "NOT_PROVEN", proven: false, reason: "DETACHED_FLAG_MISMATCH" };
+  return item.branchRef === null
+    ? { ...base, state: "DETACHED", proven: true, reason: "DETACHED_IDENTITY_PROVEN" }
+    : { ...base, state: "ATTACHED", proven: true, reason: "ATTACHED_IDENTITY_PROVEN" };
 }
 
 function normalizeBindingPath(path: string): string {
@@ -409,7 +446,7 @@ export class RepositoryWorktreeCustodyInventory {
           writerCustody = "UNPROVEN";
         }
       }
-      rawItems.push({ path, head: record.head, branchRef: record.branchRef, detached: record.detached, bare: record.bare, locked: record.locked, prunable: record.prunable, statusCompleteness, cleanliness, stagedPaths, unstagedPaths, untrackedPaths, changedPaths, changedPathDigest, statusError, owner, bindingStatus, goalId, goalState, writerCustody, overlap: "NONE", retirement: "NOT_APPLICABLE", disposition: "RETIREMENT_BLOCKED" });
+      rawItems.push({ path, worktreePathDigest: worktreePathIdentityDigest(path), head: record.head, branchRef: record.branchRef, detached: record.detached, bare: record.bare, locked: record.locked, prunable: record.prunable, statusCompleteness, cleanliness, stagedPaths, unstagedPaths, untrackedPaths, changedPaths, changedPathDigest, statusError, owner, bindingStatus, goalId, goalState, writerCustody, overlap: "NONE", retirement: "NOT_APPLICABLE", disposition: "RETIREMENT_BLOCKED" });
     }
     const worktrees = finalizeItems(rawItems);
     const completeness: WorktreeInventoryCompleteness = worktrees.every(item => item.statusCompleteness === "COMPLETE") ? "COMPLETE" : "PARTIAL";

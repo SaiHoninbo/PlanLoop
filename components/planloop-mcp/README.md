@@ -207,6 +207,15 @@ existing public connector.
   `repository_alias` and `comparison_ref`. It reuses `observeReadonlyGit`, never
   refreshes remotes, accepts no absolute paths or shell input, and returns only
   branch/commit/status metadata and safely rendered changed paths.
+- `read_file`, `read_files`, and search source reads use a content-only Git anchor:
+  the returned file bytes and worktree path/device/inode are still checked, while
+  HEAD/status fields are `null` and `git_probe_status` is `NOT_REQUESTED` with
+  `observation_coherence=PARTIAL`. This never claims a clean repository. Use
+  `repo_git_snapshot_get` when full Git status is needed.
+- Full snapshot status timeout is configurable with `MCP_GIT_STATUS_TIMEOUT_MS`
+  (default 45000 ms, clamped to 5000–60000 ms). File-read anchors that request
+  Git status keep their separate 1000 ms budget; diff path-set commands keep
+  15000 ms. A full status timeout remains an explicit partial observation.
 - absolute paths, traversal, symlink escape, binary reads, oversize output, and
   credential leaves fail closed.
 - search and directory traversal have global work/output budgets.
