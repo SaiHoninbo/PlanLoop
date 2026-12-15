@@ -351,7 +351,12 @@ const materialOperationEventRevokeSchema = z.object({
   reason: z.string().trim().min(1).max(256),
 }).strict();
 const capabilityPathSchema = z.object({ capabilityId: uuid }).strict();
-const controlSessionCreateSchema = z.object({ deviceId: uuid, workspaceId: uuid, projectRef: z.string().trim().min(1).max(256) }).strict();
+const controlSessionCreateSchema = z.object({
+  deviceId: uuid,
+  workspaceId: uuid,
+  projectRef: z.string().trim().min(1).max(256),
+  expectedSessionId: uuid.optional(),
+}).strict();
 const projectRefSchema = z.object({ projectRef: z.string().trim().min(1).max(256) }).strict();
 const repositoryBindSchema = z.object({ repositoryId: uuid }).strict();
 const activeGoalSchema = z.object({ activeGoalRef: z.string().trim().min(1).max(256) }).strict();

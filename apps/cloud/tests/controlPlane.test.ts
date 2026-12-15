@@ -146,6 +146,82 @@ describe("control-session authority", () => {
     expect((await store.findActiveSessionsByDeviceAndWorkspace("device-1", "workspace-1"))).toHaveLength(1);
   });
 
+  it("resumes only the exact expected active session and rejects binding drift", async () => {
+    const devices = new InMemoryDeviceStore();
+    const store = new InMemoryControlPlaneStore();
+    await devices.saveDevice({ id: "device-1", organizationId: "org-1", workspaceId: "workspace-1", membershipId: "membership-1", publicKeyPem: "pem", status: "ACTIVE", lastHeartbeatAt: null });
+    store.addMembership("membership-1");
+
+    const first = await createControlSession(human, {
+      workspaceId: "workspace-1",
+      deviceId: "device-1",
+      membershipId: "membership-1",
+      projectRef: "project_ref-01",
+    }, store, devices, authorityNow);
+    const resumed = await createControlSession(human, {
+      workspaceId: "workspace-1",
+      deviceId: "device-1",
+      membershipId: "membership-1",
+      projectRef: "project_ref-01",
+      expectedSessionId: first.id,
+    }, store, devices, authorityNow + 1);
+
+    expect(resumed.id).toBe(first.id);
+    const resumedCanonicalId = await createControlSession(human, {
+      workspaceId: "workspace-1",
+      deviceId: "device-1",
+      membershipId: "membership-1",
+      projectRef: "project_ref-01",
+      expectedSessionId: first.id.toUpperCase(),
+    }, store, devices, authorityNow + 2);
+    expect(resumedCanonicalId.id).toBe(first.id);
+    await expect(createControlSession(human, {
+      workspaceId: "workspace-1",
+      deviceId: "device-1",
+      membershipId: "membership-1",
+      projectRef: "project_ref-01",
+      expectedSessionId: "00000000-0000-4000-8000-000000000499",
+    }, store, devices, authorityNow + 3)).rejects.toMatchObject({ code: "CONTROL_SESSION_EXPECTED_MISMATCH", httpStatus: 409 });
+    await expect(createControlSession(human, {
+      workspaceId: "workspace-1",
+      deviceId: "device-1",
+      membershipId: "membership-1",
+      projectRef: "project_ref-02",
+      expectedSessionId: first.id,
+    }, store, devices, authorityNow + 4)).rejects.toMatchObject({ code: "CONTROL_SESSION_BINDING_INVALID", httpStatus: 409 });
+    expect((await store.findActiveSessionsByDeviceAndWorkspace("device-1", "workspace-1")).map(session => session.id)).toEqual([first.id]);
+
+    store.addLegacySession({
+      ...first,
+      id: "00000000-0000-4000-8000-000000000498",
+      projectRef: null,
+    });
+    await expect(createControlSession(human, {
+      workspaceId: "workspace-1",
+      deviceId: "device-1",
+      membershipId: "membership-1",
+      projectRef: "project_ref-01",
+      expectedSessionId: first.id,
+    }, store, devices, authorityNow + 5)).rejects.toMatchObject({ code: "CONTROL_SESSION_AMBIGUOUS", httpStatus: 409 });
+    expect(await store.findActiveSessionsByDeviceAndWorkspace("device-1", "workspace-1")).toHaveLength(2);
+  });
+
+  it("does not create a blank session when the expected active session is missing", async () => {
+    const devices = new InMemoryDeviceStore();
+    const store = new InMemoryControlPlaneStore();
+    await devices.saveDevice({ id: "device-1", organizationId: "org-1", workspaceId: "workspace-1", membershipId: "membership-1", publicKeyPem: "pem", status: "ACTIVE", lastHeartbeatAt: null });
+    store.addMembership("membership-1");
+
+    await expect(createControlSession(human, {
+      workspaceId: "workspace-1",
+      deviceId: "device-1",
+      membershipId: "membership-1",
+      projectRef: "project_ref-01",
+      expectedSessionId: "00000000-0000-4000-8000-000000000499",
+    }, store, devices, authorityNow)).rejects.toMatchObject({ code: "CONTROL_SESSION_EXPECTED_MISMATCH", httpStatus: 409 });
+    expect(await store.findActiveSessionsByDeviceAndWorkspace("device-1", "workspace-1")).toHaveLength(0);
+  });
+
   it("fails closed when an active session has a different binding", async () => {
     const devices = new InMemoryDeviceStore();
     const store = new InMemoryControlPlaneStore();
