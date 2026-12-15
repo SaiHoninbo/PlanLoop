@@ -287,7 +287,7 @@ export function inspectFilesystemIdentity(targetPath) {
     const top = canonical(requireGit(real, ["rev-parse", "--show-toplevel"]));
     isRepository = top === real;
   } catch {}
-  return { real, stat, isRepository, gitDir, gitCommonDir, gitRemoteStatus: remote ? "AVAILABLE" : "UNAVAILABLE", identity: { ...(remote ? { remote } : {}), ...(branch ? { default_branch: branch.replace(/^origin\//u, "") } : {}), filesystem_device: stat.dev.toString(), filesystem_inode: stat.ino.toString() } };
+  return { real, stat, isRepository, gitDir, gitCommonDir, identity: { ...(remote ? { remote } : {}), ...(branch ? { default_branch: branch.replace(/^origin\//u, "") } : {}), filesystem_device: stat.dev.toString(), filesystem_inode: stat.ino.toString() } };
 }
 
 function hasRegularFile(directory, fileName) {
@@ -370,6 +370,24 @@ export function identitiesMatch(left, right) {
     return Boolean(leftRemote || leftMount);
   }
   return Boolean(leftRemote || (leftDevice && leftInode));
+}
+
+// The list and runtime projection must use the same registered identity check.
+// A bound SMB root requires a live source observation before a remount can match.
+export function matchesRegisteredRootIdentity(target, inspected) {
+  if (!target?.identity || !inspected?.stat.isDirectory() || target.canonical_path !== inspected.real) return false;
+  if ((target.kind === "repository") !== inspected.isRepository) return false;
+  const smbMount = target.identity.filesystem_mount ? currentSmbMountIdentity(inspected.real) : undefined;
+  const observedIdentity = {
+    ...(target.kind === "repository" ? inspected.identity : {
+      filesystem_device: inspected.stat.dev.toString(),
+      filesystem_inode: inspected.stat.ino.toString(),
+    }),
+    ...(smbMount ? { filesystem_mount: smbMount.identity } : {}),
+    ...(target.identity.git_dir_digest && inspected.gitDir ? { git_dir_digest: digest(inspected.gitDir) } : {}),
+    ...(target.identity.git_common_dir_digest && inspected.gitCommonDir ? { git_common_dir_digest: digest(inspected.gitCommonDir) } : {}),
+  };
+  return identitiesMatch(target, { identity: observedIdentity });
 }
 
 export function identityConflict(left, right) {

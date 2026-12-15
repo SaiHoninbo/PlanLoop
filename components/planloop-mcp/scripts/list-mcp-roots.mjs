@@ -6,6 +6,7 @@ import {
   canonical,
   inspectFilesystemIdentity,
   loadSidecar,
+  matchesRegisteredRootIdentity,
   parseConfig,
   readRootAuditSummary,
 } from "./mcp-root-materialization.mjs";
@@ -35,16 +36,9 @@ const validateIdentity = (target, inspected, metadataState, realPath) => {
   if (metadataState === "VALID" && !target) return "FAIL";
   if (!target) return "UNVERIFIED";
   if (target.canonical_path !== realPath) return "FAIL";
-  const expectedDevice = target.identity?.filesystem_device;
-  const expectedInode = target.identity?.filesystem_inode;
-  if (!expectedDevice || !expectedInode) return "FAIL";
-  if (expectedDevice !== inspected.stat.dev.toString() || expectedInode !== inspected.stat.ino.toString()) return "FAIL";
   if (target.kind === "repository" && !inspected.isRepository) return "FAIL";
-  if (target.kind === "repository" && inspected.gitRemoteStatus !== "AVAILABLE") return "FAIL";
-  if (target.kind === "repository" && target.identity?.remote !== inspected.identity.remote) return "FAIL";
-  if ((target.kind === "directory" || target.kind === "evidence") && inspected.isRepository) return "FAIL";
-  if ((target.kind === "directory" || target.kind === "evidence") && target.identity?.remote !== undefined) return "FAIL";
-  return "PASS";
+  try { return matchesRegisteredRootIdentity(target, inspected) ? "PASS" : "FAIL"; }
+  catch { return "FAIL"; }
 };
 
 const now = new Date().toISOString();
