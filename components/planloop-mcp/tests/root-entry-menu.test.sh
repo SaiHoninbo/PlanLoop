@@ -15,8 +15,8 @@ fi
 grep -Fq '1. 啟動 mcp-local temporary local readonly (8787)' "$MENU"
 grep -Fq '啟動前會檢查已刪除 repo，逐筆詢問是否移除 local mapping' "$MENU"
 grep -Fq '4. 顯示 mcp-local repo 清單' "$MENU"
-grep -Fq '5. 新增 mcp-local repo（手動輸入）' "$MENU"
-grep -Fq '6. 新增 mcp-local repo（剪貼簿路徑）' "$MENU"
+grep -Fq '5. 新增 mcp-local Root（手動輸入；Repository／Evidence／Directory）' "$MENU"
+grep -Fq '6. 新增 mcp-local Root（剪貼簿路徑；Repository／Evidence／Directory）' "$MENU"
 grep -Fq '7. 移除 mcp-local repo' "$MENU"
 grep -Fq '8. 編輯 mcp-roots.conf' "$MENU"
 grep -Fq '9. 清空 mcp-local repo 清單' "$MENU"
@@ -40,7 +40,7 @@ grep -Fq 'Desktop managed：127.0.0.1:8888' <<<"$MENU_OUTPUT"
 grep -Fq '1. 啟動 mcp-local temporary local readonly (8787)' <<<"$MENU_OUTPUT"
 grep -Fq 'D1. 啟動 Desktop managed MCP server（server-only / local 8888）' <<<"$MENU_OUTPUT"
 grep -Fq 'D13. 離開' <<<"$MENU_OUTPUT"
-grep -Fq '請選擇 [1-10 / D1-D13]' "$MENU"
+grep -Fq '請選擇 [1-10 / D1-D15]' "$MENU"
 
 OVERRIDE_OUTPUT="$(printf '2\n\n13\n' | LEGACY_LOCAL_PORT=9999 bash "$MENU" 2>&1 || true)"
 if grep -Fq '127.0.0.1:9999' <<<"$OVERRIDE_OUTPUT"; then
@@ -66,12 +66,44 @@ fi
 
 LOCAL_TEST_ROOT="$(mktemp -d)"
 trap 'rm -rf "$LOCAL_TEST_ROOT"' EXIT
+
+# Exercise the Finder entrypoint with a disposable managed installation.
+# The fixture never starts a service or touches the user's LaunchAgents.
+SUPPORT_ROOT="$LOCAL_TEST_ROOT/support"
+LAUNCH_PLIST="$LOCAL_TEST_ROOT/launch-agent.plist"
+python3 - "$SUPPORT_ROOT" "$LAUNCH_PLIST" <<'PY'
+import hashlib, json, pathlib, plistlib, sys
+root, plist = map(pathlib.Path, sys.argv[1:])
+bundle_id = 'a' * 64
+install = root / 'installations' / '8787' / bundle_id
+manager = install / 'MCP Root Manager.command'
+install.mkdir(parents=True)
+manager.write_text('#!/bin/bash\nprintf "MANAGED_FIXTURE|%s|%s|%s\\n" "$MCP_ROOTS_FILE" "$MCP_PROJECT_TARGETS_FILE" "$1"\n')
+manager.chmod(0o700)
+manifest = {'bundle_id': bundle_id, 'files': [{'path': manager.name,
+    'staged_sha256': hashlib.sha256(manager.read_bytes()).hexdigest(), 'staged_mode': 0o700}]}
+(install / 'source-install-manifest.json').write_text(json.dumps(manifest))
+supervisor = install / 'scripts/autostart-8787/supervise-8787.mjs'
+plist.write_bytes(plistlib.dumps({'Label': 'tech.foodiebro.planloop.mcp-8787.autostart',
+                                 'ProgramArguments': ['/usr/bin/node', str(supervisor)]}))
+PY
+MANAGED_OUTPUT="$(PLANLOOP_MCP_SUPPORT_ROOT="$SUPPORT_ROOT" PLANLOOP_8787_LAUNCH_AGENT_PLIST="$LAUNCH_PLIST" bash "$ENTRY" fixture-arg)"
+grep -Fq "MANAGED_FIXTURE|$SUPPORT_ROOT/PlanLoop/components/planloop-mcp/mcp-roots.conf|$SUPPORT_ROOT/PlanLoop/components/planloop-mcp/mcp-project-targets.json|fixture-arg" <<<"$MANAGED_OUTPUT"
+printf '\n# changed after manifest\n' >> "$SUPPORT_ROOT/installations/8787/$(printf '%064d' 0 | tr 0 a)/MCP Root Manager.command"
+if PLANLOOP_MCP_SUPPORT_ROOT="$SUPPORT_ROOT" PLANLOOP_8787_LAUNCH_AGENT_PLIST="$LAUNCH_PLIST" bash "$ENTRY" >"$LOCAL_TEST_ROOT/tampered-output" 2>&1; then
+  echo "a changed managed Root Manager must not run." >&2
+  exit 1
+fi
+grep -Fq 'Root Manager 與安裝清單不一致' "$LOCAL_TEST_ROOT/tampered-output"
+DEVELOPMENT_OUTPUT="$(printf '13\n' | PLANLOOP_ROOT_MANAGER_MODE=development MCP_ROOTS_FILE="$LOCAL_TEST_ROOT/dev-roots.conf" bash "$ENTRY")"
+grep -Fq 'Root Manager development mode' <<<"$DEVELOPMENT_OUTPUT"
+
 LOCAL_REPO="$LOCAL_TEST_ROOT/repo"
 LOCAL_CONFIG="$LOCAL_TEST_ROOT/mcp-roots.conf"
 LOCAL_OUTPUT="$LOCAL_TEST_ROOT/menu-output.txt"
 mkdir -p "$LOCAL_REPO/src"
 printf '%s\n' '{"name":"legacy-fixture"}' >"$LOCAL_REPO/package.json"
-printf '5\n%s\nlegacy\n\n10\n1\nrenamed\n\n4\n\n7\nrenamed\n1\n\n13\n' "$LOCAL_REPO" |
+printf '5\n%s\nlegacy\nd\ny\n\n10\n1\nrenamed\n\n4\n\n7\nrenamed\n1\n\n13\n' "$LOCAL_REPO" |
   MCP_ROOTS_FILE="$LOCAL_CONFIG" bash "$MENU" >"$LOCAL_OUTPUT" 2>&1
 grep -Fq "已加入：legacy -> $LOCAL_REPO" "$LOCAL_OUTPUT"
 grep -Fq '已修改 alias：legacy -> renamed' "$LOCAL_OUTPUT"
@@ -90,7 +122,7 @@ UNICODE_CONFIG="$LOCAL_TEST_ROOT/unicode-roots.conf"
 UNICODE_OUTPUT="$LOCAL_TEST_ROOT/unicode-output.txt"
 mkdir -p "$UNICODE_ROOT"
 printf '%s\n' '{"name":"unicode-fixture"}' >"$UNICODE_ROOT/package.json"
-printf '5\n%s\n點了沒主程式平板測試報告\n\n13\n' "$UNICODE_ROOT" |
+printf '5\n%s\n點了沒主程式平板測試報告\nd\ny\n\n13\n' "$UNICODE_ROOT" |
   MCP_ROOTS_FILE="$UNICODE_CONFIG" bash "$MENU" >"$UNICODE_OUTPUT" 2>&1
 grep -Eq '輸入 alias 含有不支援字元，已自動產生 ASCII alias：repo_[0-9a-f]{10}' "$UNICODE_OUTPUT"
 grep -Eq '^repo_[0-9a-f]{10}=' "$UNICODE_CONFIG"
@@ -100,7 +132,7 @@ UNICODE_BASENAME_OUTPUT="$LOCAL_TEST_ROOT/unicode-basename-output.txt"
 UNICODE_BASENAME_ROOT="$LOCAL_TEST_ROOT/另一個測試報告"
 mkdir -p "$UNICODE_BASENAME_ROOT/src"
 printf '%s\n' '{"name":"unicode-basename-fixture"}' >"$UNICODE_BASENAME_ROOT/package.json"
-printf '5\n%s\n\n\n13\n' "$UNICODE_BASENAME_ROOT" |
+printf '5\n%s\n\nd\ny\n\n13\n' "$UNICODE_BASENAME_ROOT" |
   MCP_ROOTS_FILE="$UNICODE_BASENAME_CONFIG" bash "$MENU" >"$UNICODE_BASENAME_OUTPUT" 2>&1
 grep -Eq '資料夾名稱含有不支援字元，已自動產生 ASCII alias：repo_[0-9a-f]{10}' "$UNICODE_BASENAME_OUTPUT"
 grep -Eq '^repo_[0-9a-f]{10}=' "$UNICODE_BASENAME_CONFIG"
