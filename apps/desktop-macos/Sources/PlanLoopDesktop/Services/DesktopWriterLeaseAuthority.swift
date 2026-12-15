@@ -252,7 +252,7 @@ struct DesktopVerifiedTerminalExecutionContext: Codable, Equatable, Sendable {
 
     var hasV2CompanionEvidence: Bool {
         companionInventoryStatus != nil || companionInventory != nil
-            || workspaceObservation != nil || readObservationAnchors != nil
+            || readObservationAnchors != nil
     }
 
     /// Returns the first fail-closed reason for the V2 lane. This deliberately

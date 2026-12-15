@@ -2026,7 +2026,9 @@ final class DesktopStore: ObservableObject {
             repositoryObservation: admission.repositoryObservation,
             workspaceObservation: terminalProof.workspaceObservation,
             companionInventory: terminalProof.companionInventory,
-            companionInventoryStatus: terminalProof.companionInventoryStatus,
+            // New terminal callbacks require the V2 observation lane. Preserve
+            // an incomplete result when an older Companion omitted inventory.
+            companionInventoryStatus: terminalProof.companionInventoryStatus ?? .partial,
             readObservationAnchors: readObservationAnchors,
             retainedAt: formatter.string(from: now),
         )

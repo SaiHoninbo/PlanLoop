@@ -807,6 +807,18 @@ struct DesktopIdentityLifecycleServiceTests {
     }
 
     @Test
+    func legacyWorkspaceObservationRemainsReadableButIncompleteV2CannotFallBack() {
+        var context = makeTerminalContext()
+        #expect(context.workspaceObservation != nil)
+        #expect(!context.hasV2CompanionEvidence)
+        #expect(context.v2ObservationBlocker() == nil)
+
+        context.companionInventoryStatus = .partial
+        #expect(context.hasV2CompanionEvidence)
+        #expect(context.v2ObservationBlocker() == "COMPANION_INVENTORY_NOT_COMPLETE")
+    }
+
+    @Test
     func wrongAuthorityRevisionSkipsPmReadbackAndUnavailablePmReadbackRetriesSameContext() async throws {
         let cloud = MockLifecycleCloudWithExecutionJobs()
         let (service, rootURL) = try await startGenesisAuthorizedLifecycle(cloud: cloud)
