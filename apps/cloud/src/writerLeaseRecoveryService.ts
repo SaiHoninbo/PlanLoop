@@ -323,7 +323,8 @@ function parseNoChangeClosure(value: unknown): WriterLeaseNoChangeClosure {
 }
 
 function parseLedgerEventForWrite(event: WriterLeaseLedgerEvent): WriterLeaseLedgerEvent {
-  return parseLedgerEvent({ schemaVersion: eventSchemaVersion(event), ...event });
+  const { auditEventId: _auditEventId, ...persisted } = event;
+  return parseLedgerEvent({ schemaVersion: eventSchemaVersion(event), ...persisted });
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

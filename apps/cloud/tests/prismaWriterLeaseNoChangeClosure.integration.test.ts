@@ -26,7 +26,6 @@ import {
   PrismaWriterLeaseCustodyStore,
   readWriterLeaseCustody,
   recordWriterLeaseTerminal,
-  recordWriterLeaseWithinLockedTransaction,
   type WriterLeaseLedgerStore,
 } from "../src/writerLeaseRecoveryService.js";
 import { publicKeyHashFromPem } from "../src/deviceService.js";
@@ -42,6 +41,32 @@ let prismaB: PrismaClient | null = null;
 let prismaProbe: PrismaClient | null = null;
 const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
 const EMPTY_CHANGED_PATHS_DIGEST = computePayloadDigest({ changedPaths: [] });
+
+async function appendAdmittedFixtureLease(store: WriterLeaseLedgerStore, input: {
+  organizationId: string; workspaceId: string; sessionId: string; lease: WriterLease;
+}): Promise<void> {
+  const { lease } = input;
+  await store.appendEvent({
+    action: "WRITER_LEASE_ISSUED",
+    organizationId: input.organizationId,
+    workspaceId: input.workspaceId,
+    repositoryBindingId: lease.repositoryBindingId,
+    lease,
+    occurredAt: lease.issuedAt,
+    actorUserId: null,
+    currentEpoch: lease.epoch,
+    currentFencingToken: lease.fencingToken,
+    recovery: null,
+    terminal: null,
+    admission: {
+      requestId: `fixture-admission-${lease.leaseId}`,
+      requestDigest: sha256(`fixture-admission:${lease.leaseId}`),
+      scopeApprovalId: randomUUID(),
+      scopeDigest: lease.scopeDigest,
+      sessionId: input.sessionId,
+    },
+  });
+}
 
 function sourceStatus() {
   return {
@@ -332,12 +357,9 @@ describe.skipIf(!databaseUrl)("PostgreSQL WriterLease no-change closure concurre
     } });
 
     const scope = { organizationId: fixture.organizationId, workspaceId: fixture.workspaceId, repositoryBindingId: ids.repositoryBindingId };
-    await storeA.withScopeLock!(scope, locked => recordWriterLeaseWithinLockedTransaction(locked, {
-      organizationId: fixture.organizationId,
-      workspaceId: fixture.workspaceId,
-      lease,
-      occurredAt: lease.issuedAt,
-    }));
+    await appendAdmittedFixtureLease(storeA, {
+      organizationId: fixture.organizationId, workspaceId: fixture.workspaceId, sessionId: ids.sessionId, lease,
+    });
     await recordWriterLeaseTerminal(storeA, {
       organizationId: fixture.organizationId,
       workspaceId: fixture.workspaceId,
@@ -649,12 +671,9 @@ describe.skipIf(!databaseUrl)("PostgreSQL WriterLease no-change closure concurre
         terminalAt: nextTerminalAt,
       },
     } });
-    await storeA.withScopeLock!(scope, locked => recordWriterLeaseWithinLockedTransaction(locked, {
-      organizationId: fixture.organizationId,
-      workspaceId: fixture.workspaceId,
-      lease: nextLease,
-      occurredAt: nextLease.issuedAt,
-    }));
+    await appendAdmittedFixtureLease(storeA, {
+      organizationId: fixture.organizationId, workspaceId: fixture.workspaceId, sessionId: ids.sessionId, lease: nextLease,
+    });
     await recordWriterLeaseTerminal(storeA, {
       organizationId: fixture.organizationId,
       workspaceId: fixture.workspaceId,
@@ -778,12 +797,9 @@ describe.skipIf(!databaseUrl)("PostgreSQL WriterLease no-change closure concurre
       epoch: nextLease.epoch + 2,
       fencingToken: nextLease.fencingToken + 2,
     };
-    await storeA.withScopeLock!(scope, locked => recordWriterLeaseWithinLockedTransaction(locked, {
-      organizationId: fixture.organizationId,
-      workspaceId: fixture.workspaceId,
-      lease: expiryLease,
-      occurredAt: expiryLease.issuedAt,
-    }));
+    await appendAdmittedFixtureLease(storeA, {
+      organizationId: fixture.organizationId, workspaceId: fixture.workspaceId, sessionId: ids.sessionId, lease: expiryLease,
+    });
     const expiryEnvelope = signObservation(factsFor({
       requestId: "no-change-expired-lease",
       nonce: "nonce_expired_lease_123456",

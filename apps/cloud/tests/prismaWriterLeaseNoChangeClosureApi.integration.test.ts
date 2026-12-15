@@ -22,7 +22,7 @@ import { publicKeyHashFromPem } from "../src/deviceService.js";
 import {
   PrismaWriterLeaseCustodyStore,
   recordWriterLeaseTerminal,
-  recordWriterLeaseWithinLockedTransaction,
+  type WriterLeaseLedgerStore,
 } from "../src/writerLeaseRecoveryService.js";
 import { createPrismaFixture } from "./helpers/prismaFixtures.js";
 
@@ -90,6 +90,32 @@ function sourceStatus() {
     submoduleState: "CLEAN" as const,
     submoduleStatusDigest: sha256("git submodule status"),
   };
+}
+
+async function appendAdmittedFixtureLease(store: WriterLeaseLedgerStore, input: {
+  organizationId: string; workspaceId: string; sessionId: string; lease: WriterLease;
+}): Promise<void> {
+  const { lease } = input;
+  await store.appendEvent({
+    action: "WRITER_LEASE_ISSUED",
+    organizationId: input.organizationId,
+    workspaceId: input.workspaceId,
+    repositoryBindingId: lease.repositoryBindingId,
+    lease,
+    occurredAt: lease.issuedAt,
+    actorUserId: null,
+    currentEpoch: lease.epoch,
+    currentFencingToken: lease.fencingToken,
+    recovery: null,
+    terminal: null,
+    admission: {
+      requestId: `fixture-admission-${lease.leaseId}`,
+      requestDigest: sha256(`fixture-admission:${lease.leaseId}`),
+      scopeApprovalId: randomUUID(),
+      scopeDigest: lease.scopeDigest,
+      sessionId: input.sessionId,
+    },
+  });
 }
 
 describe.skipIf(!databaseUrl)("HTTP WriterLease no-change closure route", () => {
@@ -323,12 +349,12 @@ describe.skipIf(!databaseUrl)("HTTP WriterLease no-change closure route", () => 
         },
       } });
       const scope = { organizationId: fixture.organizationId, workspaceId: fixture.workspaceId, repositoryBindingId: binding.bindingId };
-      await store.withScopeLock!(scope, locked => recordWriterLeaseWithinLockedTransaction(locked, {
+      await appendAdmittedFixtureLease(store, {
         organizationId: fixture.organizationId,
         workspaceId: fixture.workspaceId,
+        sessionId: ids.sessionId,
         lease,
-        occurredAt: issuedAt,
-      }));
+      });
       if (!EXTERNAL_DESKTOP_E2E) {
         await recordWriterLeaseTerminal(store, {
           ...scope,
