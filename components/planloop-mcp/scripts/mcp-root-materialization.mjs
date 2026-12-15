@@ -249,7 +249,7 @@ export function inspectFilesystemIdentity(targetPath) {
     const top = canonical(requireGit(real, ["rev-parse", "--show-toplevel"]));
     isRepository = top === real;
   } catch {}
-  return { real, stat, isRepository, gitDir, gitCommonDir, identity: { ...(remote ? { remote } : {}), ...(branch ? { default_branch: branch.replace(/^origin\//u, "") } : {}), filesystem_device: stat.dev.toString(), filesystem_inode: stat.ino.toString() } };
+  return { real, stat, isRepository, gitDir, gitCommonDir, gitRemoteStatus: remote ? "AVAILABLE" : "UNAVAILABLE", identity: { ...(remote ? { remote } : {}), ...(branch ? { default_branch: branch.replace(/^origin\//u, "") } : {}), filesystem_device: stat.dev.toString(), filesystem_inode: stat.ino.toString() } };
 }
 
 function hasRegularFile(directory, fileName) {
@@ -285,7 +285,7 @@ export function classifyFilesystemTarget(targetPath, inspected = inspectFilesyst
 }
 
 function requireGit(cwd, args) {
-  return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", timeout: 2000, maxBuffer: 16 * 1024, stdio: ["ignore", "pipe", "ignore"] }).trim();
 }
 
 function sanitizeRemote(raw) {

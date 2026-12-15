@@ -8,7 +8,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { loadSidecar, parseConfig, canonical } from "./mcp-root-materialization.mjs";
+import { loadSidecar, parseConfig, canonical, digest, identitiesMatch, inspectFilesystemIdentity } from "./mcp-root-materialization.mjs";
 
 const DANGEROUS_EXACT = new Set(["/private", "/etc", "/var", "/system", "/library"]);
 const DANGEROUS_BASENAMES = new Set(["desktop", "downloads"]);
@@ -86,6 +86,26 @@ function project({ configPath, sidecarPath }) {
     }
     if (target.kind !== "repository" && target.kind !== "evidence") {
       excluded.push({ alias: entry.alias, reason: "TARGET_KIND_NOT_RUNTIME" });
+      continue;
+    }
+    let inspected;
+    try {
+      inspected = inspectFilesystemIdentity(real);
+    } catch {
+      excluded.push({ alias: entry.alias, reason: "ROOT_IDENTITY_UNAVAILABLE" });
+      continue;
+    }
+    const observedIdentity = {
+      ...(target.kind === "repository" ? inspected.identity : {
+        filesystem_device: inspected.stat.dev.toString(),
+        filesystem_inode: inspected.stat.ino.toString(),
+      }),
+      ...(target.identity?.git_dir_digest && inspected.gitDir ? { git_dir_digest: digest(inspected.gitDir) } : {}),
+      ...(target.identity?.git_common_dir_digest && inspected.gitCommonDir ? { git_common_dir_digest: digest(inspected.gitCommonDir) } : {}),
+    };
+    if (!inspected.stat.isDirectory() || (target.kind === "repository") !== inspected.isRepository ||
+        !identitiesMatch(target, { identity: observedIdentity })) {
+      excluded.push({ alias: entry.alias, reason: "ROOT_IDENTITY_MISMATCH" });
       continue;
     }
     activated.push({ alias: entry.alias, path: real, kind: target.kind, reason: "ACTIVE_SAFE_TARGET" });
