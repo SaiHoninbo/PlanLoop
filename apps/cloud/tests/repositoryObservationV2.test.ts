@@ -4,12 +4,15 @@ import { describe, expect, it } from "vitest";
 import {
   canonicalEngineeringWorkStatusObservationV2Bytes,
   canonicalGoalGitCustodyObservationV1Bytes,
+  canonicalGoalGitCustodyObservationV2Bytes,
   parseGoalGitCustodyObservationV1,
+  parseGoalGitCustodyObservationV2,
 } from "@planloop/shared-contracts";
 import {
   ENGINEERING_WORK_STATUS_OBSERVATION_PURPOSE,
   ENGINEERING_WORK_STATUS_OBSERVATION_V2_PROFILE,
   GOAL_GIT_CUSTODY_OBSERVATION_V1_PROFILE,
+  GOAL_GIT_CUSTODY_OBSERVATION_V2_PROFILE,
   verifySignedRepositoryObservationV2,
   type RepositoryObservationV2Facts,
 } from "../src/repositoryObservationV2.js";
@@ -168,5 +171,113 @@ describe("purpose-bound repository observation V2 verifier", () => {
       nonce: parsed.facts.nonce,
       purpose: "GOAL_GIT_CUSTODY_OBSERVATION",
     })]);
+  });
+
+  it("verifies V2 custody under its separate canonical purpose", async () => {
+    const fixture = JSON.parse(readFileSync(new URL("../../../packages/shared-contracts/fixtures/goalGitCustodyObservationV1.json", import.meta.url), "utf8")) as { payload: unknown };
+    const v1 = parseGoalGitCustodyObservationV1({
+      requestVersion: 1,
+      purpose: "GOAL_GIT_CUSTODY_OBSERVATION",
+      facts: fixture.payload,
+      signature: "A".repeat(86),
+    }).facts;
+    const writerWorktreeIdentity = { pathDigest: "a".repeat(64), device: "42", inode: "9001" };
+    const binding = {
+      repositoryBindingId: v1.repositoryBindingId,
+      goalId: v1.goalId,
+      goalVersionId: v1.goalVersionId,
+      custodyRevision: v1.custodyRevision,
+      writerLeaseId: v1.writerLeaseId,
+      writerEpoch: 3,
+      writerFencingToken: 7,
+      authorityDigest: "d".repeat(64),
+    };
+    const worktree = {
+      head: v1.head,
+      branchRef: v1.branch,
+      detached: false,
+      bare: false,
+      locked: false,
+      prunable: false,
+      statusCompleteness: "COMPLETE",
+      cleanliness: "CLEAN",
+      stagedPaths: [],
+      unstagedPaths: [],
+      untrackedPaths: [],
+      changedPaths: [],
+      changedPathDigest: "c".repeat(64),
+      owner: "CURRENT_GOAL",
+      bindingStatus: "MATCHED",
+      goalId: v1.goalId,
+      goalState: "ACTIVE",
+      writerCustody: "ACTIVE",
+      overlap: "NONE",
+      retirement: "NOT_APPLICABLE",
+      canonicalPathDigest: writerWorktreeIdentity.pathDigest,
+      device: writerWorktreeIdentity.device,
+      inode: writerWorktreeIdentity.inode,
+      rawStatusDigest: v1.statusDigest,
+      identityStatus: "PROVEN",
+      binding,
+    };
+    const parsed = parseGoalGitCustodyObservationV2({
+      requestVersion: 2,
+      purpose: "GOAL_GIT_CUSTODY_OBSERVATION_V2",
+      facts: {
+        ...v1,
+        writerWorktreeIdentity,
+        readObservationAnchors: {
+          observedAt: v1.issuedAt,
+          headAnchor: v1.head,
+          statusDigest: v1.statusDigest,
+          observationId: v1.requestId,
+          observationCoherence: "COHERENT",
+          gitProbeStatus: "COMPLETE",
+          worktreeIdentity: { status: "PROVEN", ...writerWorktreeIdentity },
+        },
+        companionInventory: {
+          contractVersion: 2,
+          repositoryPathDigest: v1.worktreeIdentity.pathDigest,
+          observedAt: v1.issuedAt,
+          status: "PASS",
+          completeness: "COMPLETE",
+          worktrees: [worktree],
+        },
+      },
+      signature: "A".repeat(86),
+    });
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const signature = signBytes(null, Buffer.from(canonicalGoalGitCustodyObservationV2Bytes(parsed.facts)), privateKey).toString("base64url");
+    const deps = dependencies(publicKey.export({ type: "spki", format: "pem" }).toString());
+
+    const verified = await verifySignedRepositoryObservationV2({
+      profile: GOAL_GIT_CUSTODY_OBSERVATION_V2_PROFILE,
+      envelope: { ...parsed, signature },
+      session: { id: ids.sessionId, organizationId: ids.organizationId, workspaceId: ids.workspaceId, deviceId: ids.deviceId },
+      deviceStore: deps.deviceStore,
+      nonceStore: deps.nonceStore,
+      now: Date.parse(parsed.facts.issuedAt),
+    });
+
+    expect(verified).toMatchObject({ purpose: "GOAL_GIT_CUSTODY_OBSERVATION_V2", facts: parsed.facts });
+    expect(deps.consumed).toEqual([expect.objectContaining({
+      deviceId: ids.deviceId,
+      sessionId: ids.sessionId,
+      requestId: parsed.facts.requestId,
+      nonce: parsed.facts.nonce,
+      purpose: "GOAL_GIT_CUSTODY_OBSERVATION_V2",
+    })]);
+
+    const v1PathSignature = signBytes(null, Buffer.from(canonicalGoalGitCustodyObservationV1Bytes(v1)), privateKey).toString("base64url");
+    const crossPathDeps = dependencies(publicKey.export({ type: "spki", format: "pem" }).toString());
+    await expect(verifySignedRepositoryObservationV2({
+      profile: GOAL_GIT_CUSTODY_OBSERVATION_V2_PROFILE,
+      envelope: { ...parsed, signature: v1PathSignature },
+      session: { id: ids.sessionId, organizationId: ids.organizationId, workspaceId: ids.workspaceId, deviceId: ids.deviceId },
+      deviceStore: crossPathDeps.deviceStore,
+      nonceStore: crossPathDeps.nonceStore,
+      now: Date.parse(parsed.facts.issuedAt),
+    })).rejects.toMatchObject({ code: "INVALID_DEVICE_PROOF" });
+    expect(crossPathDeps.consumed).toHaveLength(0);
   });
 });

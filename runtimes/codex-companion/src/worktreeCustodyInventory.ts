@@ -1,5 +1,6 @@
 import { execFile as nodeExecFile } from "node:child_process";
 import { createHash } from "node:crypto";
+import { realpath, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import { promisify } from "node:util";
 
@@ -16,6 +17,7 @@ const execFile = promisify(nodeExecFile);
  */
 
 export const WORKTREE_CUSTODY_INVENTORY_CONTRACT_VERSION = 1 as const;
+export const WORKTREE_CUSTODY_INVENTORY_V2_CONTRACT_VERSION = 2 as const;
 export const WORKTREE_INVENTORY_MAX_OUTPUT_BYTES = 512 * 1024;
 export const WORKTREE_INVENTORY_MAX_WORKTREES = 256;
 export const WORKTREE_INVENTORY_MAX_CHANGED_PATHS = 20_000;
@@ -31,6 +33,7 @@ export type WorktreeDisposition = "PRESERVE_CONTINUE" | "PRESERVE_ISOLATE" | "RE
 export type WorktreeWriterCustody = "ACTIVE" | "RELEASED" | "FENCED" | "SUPERSEDED" | "UNPROVEN";
 export type WorktreeGoalState = "ACTIVE" | "CLOSED" | "UNKNOWN";
 export type WorktreeLifecycleIdentityState = "ATTACHED" | "DETACHED" | "NOT_PROVEN";
+export type WorktreeInventoryIdentityStatus = "PROVEN" | "PARTIAL" | "NOT_PROVEN";
 
 export interface WorktreeLifecycleIdentity {
   readonly state: WorktreeLifecycleIdentityState;
@@ -43,6 +46,8 @@ export interface WorktreeLifecycleIdentity {
 
 export interface WorktreeInventoryCommandResult {
   readonly stdout: string;
+  /** Exact stdout bytes when the runner can preserve them. V1 callers may omit this. */
+  readonly stdoutBytes?: Uint8Array;
   readonly stderr: string;
   readonly exitCode: number | null;
   readonly truncated: boolean;
@@ -61,6 +66,14 @@ export interface WorktreeCustodyBinding {
   readonly writerCustody: WorktreeWriterCustody;
   readonly expectedBranchRef?: string | null;
   readonly expectedHead?: string | null;
+  /** Optional authority bindings copied into V2 only when explicitly supplied. */
+  readonly repositoryBindingId?: string | null;
+  readonly goalVersionId?: string | null;
+  readonly custodyRevision?: number | null;
+  readonly writerLeaseId?: string | null;
+  readonly writerEpoch?: number | null;
+  readonly writerFencingToken?: number | null;
+  readonly authorityDigest?: string | null;
 }
 
 export interface WorktreeInventoryRequest {
@@ -126,7 +139,52 @@ export interface WorktreeCustodyInventory {
   readonly destructiveActionAttempted: false;
 }
 
+export interface WorktreeCustodyInventoryV2Binding {
+  readonly repositoryBindingId: string;
+  readonly goalId: string;
+  readonly goalVersionId: string;
+  readonly custodyRevision: number;
+  readonly writerLeaseId: string;
+  readonly writerEpoch: number;
+  readonly writerFencingToken: number;
+  readonly authorityDigest: string;
+}
+
+/** Serializable evidence view. The copied V1 owner/binding labels remain observations, not authority. */
+export interface WorktreeCustodyInventoryV2Item extends WorktreeInventoryItem {
+  /** SHA-256 of fs.realpath(worktree.path), with no extra prefix. */
+  readonly canonicalPathDigest: string | null;
+  readonly device: string | null;
+  readonly inode: string | null;
+  readonly identityStatus: WorktreeInventoryIdentityStatus;
+  /** SHA-256 of the exact, complete `git status --porcelain=v1 -z --untracked-files=all` stdout bytes. */
+  readonly rawStatusDigest: string | null;
+  /** Present only for values explicitly supplied by a custody binding. */
+  readonly binding?: WorktreeCustodyInventoryV2Binding;
+}
+
+export interface WorktreeCustodyInventoryV2 {
+  readonly contractVersion: typeof WORKTREE_CUSTODY_INVENTORY_V2_CONTRACT_VERSION;
+  readonly repositoryPath: string;
+  /** SHA-256 of fs.realpath(repositoryPath), with no extra prefix. */
+  readonly repositoryPathDigest: string | null;
+  readonly observedAt: string;
+  readonly status: WorktreeInventoryStatus;
+  readonly completeness: WorktreeInventoryCompleteness;
+  readonly worktrees: readonly WorktreeCustodyInventoryV2Item[];
+}
+
 const COMMIT = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/iu;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
+const SHA256 = /^[a-f0-9]{64}$/iu;
+const V2_WRITER_LEASE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u;
+const V2_FIXED_GIT_READONLY_PREFIX = [
+  "--no-pager",
+  "--no-optional-locks",
+  "--no-lazy-fetch",
+  "-c", "core.fsmonitor=false",
+  "-c", "diff.autoRefreshIndex=false",
+] as const;
 const STATUS_PAIR = /^[ MADRCUTX?]{2}$/u;
 const IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$/u;
 
@@ -137,15 +195,28 @@ function fail(message: string): never {
 function defaultRunner(): WorktreeInventoryCommandRunner {
   return async (args, cwd, maxOutputBytes = WORKTREE_INVENTORY_MAX_OUTPUT_BYTES) => {
     try {
-      const result = await execFile("git", [...args], { cwd, maxBuffer: maxOutputBytes, encoding: "utf8" });
-      return { stdout: String(result.stdout), stderr: String(result.stderr), exitCode: 0, truncated: false };
+      const result = await execFile("git", [...args], { cwd, maxBuffer: maxOutputBytes, encoding: "buffer" });
+      const stdoutBytes = Buffer.from(result.stdout);
+      return {
+        stdout: stdoutBytes.toString("utf8"),
+        stdoutBytes,
+        stderr: Buffer.from(result.stderr).toString("utf8"),
+        exitCode: 0,
+        truncated: false,
+      };
     } catch (error) {
       const value = error as NodeJS.ErrnoException & { stdout?: string | Buffer; stderr?: string | Buffer; code?: string | number };
-      const stdout = value.stdout === undefined ? "" : String(value.stdout);
-      const stderr = value.stderr === undefined ? "" : String(value.stderr);
+      const stdoutBytes = value.stdout === undefined
+        ? undefined
+        : Buffer.isBuffer(value.stdout) ? Buffer.from(value.stdout) : Buffer.from(value.stdout, "utf8");
+      const stdout = stdoutBytes?.toString("utf8") ?? "";
+      const stderr = value.stderr === undefined
+        ? ""
+        : Buffer.isBuffer(value.stderr) ? value.stderr.toString("utf8") : String(value.stderr);
       const diagnostic = stderr || (typeof value.message === "string" ? value.message : "");
       return {
         stdout,
+        ...(stdoutBytes === undefined ? {} : { stdoutBytes }),
         stderr: diagnostic,
         exitCode: typeof value.code === "number" ? value.code : null,
         truncated: value.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" || Buffer.byteLength(stdout, "utf8") >= maxOutputBytes,
@@ -227,6 +298,87 @@ function digestStatus(records: readonly WorktreeStatusRecord[]): string {
     .map(record => `${record.indexStatus}${record.worktreeStatus}\u0000${record.path}\u0000${record.sourcePath ?? ""}\u0000`)
     .join("");
   return createHash("sha256").update(canonical, "utf8").digest("hex");
+}
+
+interface CanonicalPathIdentityV2 {
+  readonly canonicalPathDigest: string;
+  readonly device: string;
+  readonly inode: string;
+}
+
+async function canonicalPathIdentityV2(path: string): Promise<CanonicalPathIdentityV2 | null> {
+  try {
+    const canonicalPath = await realpath(path);
+    const metadata = await stat(canonicalPath, { bigint: true });
+    if (!metadata.isDirectory()) return null;
+    return {
+      canonicalPathDigest: createHash("sha256").update(canonicalPath, "utf8").digest("hex"),
+      device: String(metadata.dev),
+      inode: String(metadata.ino),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function sameCanonicalPathIdentityV2(
+  left: CanonicalPathIdentityV2 | null,
+  right: CanonicalPathIdentityV2 | null,
+): CanonicalPathIdentityV2 | null {
+  if (left === null || right === null
+    || left.canonicalPathDigest !== right.canonicalPathDigest
+    || left.device !== right.device
+    || left.inode !== right.inode) return null;
+  return left;
+}
+
+function suppliedAuthorityBindingV2(binding: WorktreeCustodyBinding | null): WorktreeCustodyInventoryV2Binding | undefined {
+  if (!binding) return undefined;
+  const {
+    repositoryBindingId,
+    goalId,
+    goalVersionId,
+    custodyRevision,
+    writerLeaseId,
+    writerEpoch,
+    writerFencingToken,
+    authorityDigest,
+  } = binding;
+  if (!Object.prototype.hasOwnProperty.call(binding, "repositoryBindingId")
+    || !Object.prototype.hasOwnProperty.call(binding, "goalId")
+    || !Object.prototype.hasOwnProperty.call(binding, "goalVersionId")
+    || !Object.prototype.hasOwnProperty.call(binding, "custodyRevision")
+    || !Object.prototype.hasOwnProperty.call(binding, "writerLeaseId")
+    || !Object.prototype.hasOwnProperty.call(binding, "writerEpoch")
+    || !Object.prototype.hasOwnProperty.call(binding, "writerFencingToken")
+    || !Object.prototype.hasOwnProperty.call(binding, "authorityDigest")) return undefined;
+  if (typeof repositoryBindingId !== "string" || !UUID.test(repositoryBindingId)
+    || typeof goalId !== "string" || !UUID.test(goalId)
+    || typeof goalVersionId !== "string" || !UUID.test(goalVersionId)
+    || typeof custodyRevision !== "number" || !Number.isSafeInteger(custodyRevision) || custodyRevision < 1
+    || typeof writerLeaseId !== "string" || !V2_WRITER_LEASE_ID.test(writerLeaseId)
+    || typeof writerEpoch !== "number" || !Number.isSafeInteger(writerEpoch) || writerEpoch < 0
+    || typeof writerFencingToken !== "number" || !Number.isSafeInteger(writerFencingToken) || writerFencingToken < 0
+    || typeof authorityDigest !== "string" || !SHA256.test(authorityDigest)) return undefined;
+  return {
+    repositoryBindingId: repositoryBindingId.toLowerCase(),
+    goalId: goalId.toLowerCase(),
+    goalVersionId: goalVersionId.toLowerCase(),
+    custodyRevision,
+    writerLeaseId,
+    writerEpoch,
+    writerFencingToken,
+    authorityDigest: authorityDigest.toLowerCase(),
+  };
+}
+
+function utf8RoundTripsV2(bytes: Uint8Array): boolean {
+  const raw = Buffer.from(bytes);
+  return Buffer.from(raw.toString("utf8"), "utf8").equals(raw);
+}
+
+function rawPorcelainStatusDigestV2(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
 }
 
 /** Stable path identity used to correlate a worktree without granting custody. */
@@ -451,6 +603,112 @@ export class RepositoryWorktreeCustodyInventory {
     const worktrees = finalizeItems(rawItems);
     const completeness: WorktreeInventoryCompleteness = worktrees.every(item => item.statusCompleteness === "COMPLETE") ? "COMPLETE" : "PARTIAL";
     return { contractVersion: 1, repositoryPath, observedAt, status: completeness === "COMPLETE" ? "PASS" : "PARTIAL", completeness, worktrees, errors, destructiveActionAttempted: false };
+  }
+
+  /**
+   * V2 adds canonical path identity and the exact raw porcelain digest while
+   * preserving the V1 view. A single wrapped runner pass captures V1 paths and
+   * V2 bytes/identity from the same status command; no second Git observation
+   * is used to manufacture a match.
+   */
+  async inspectV2(input: WorktreeInventoryRequest): Promise<WorktreeCustodyInventoryV2> {
+    interface StatusSnapshot {
+      readonly identityBefore: CanonicalPathIdentityV2 | null;
+      readonly identityAfter: CanonicalPathIdentityV2 | null;
+      readonly result: WorktreeInventoryCommandResult;
+    }
+
+    const statusSnapshots = new Map<string, StatusSnapshot>();
+    let repositoryIdentityBefore: CanonicalPathIdentityV2 | null = null;
+    let repositoryIdentityAfter: CanonicalPathIdentityV2 | null = null;
+    const runner: WorktreeInventoryCommandRunner = async (args, cwd, maxOutputBytes) => {
+      if (args[0] === "worktree" && args[1] === "list") {
+        repositoryIdentityBefore = await canonicalPathIdentityV2(cwd);
+        const result = await this.run(args, cwd, maxOutputBytes);
+        repositoryIdentityAfter = await canonicalPathIdentityV2(cwd);
+        return result;
+      }
+      if (args[0] === "status") {
+        const identityBefore = await canonicalPathIdentityV2(cwd);
+        const result = await this.run([...V2_FIXED_GIT_READONLY_PREFIX, ...args], cwd, maxOutputBytes);
+        const identityAfter = await canonicalPathIdentityV2(cwd);
+        statusSnapshots.set(resolve(cwd), { identityBefore, identityAfter, result });
+        return result;
+      }
+      return this.run(args, cwd, maxOutputBytes);
+    };
+
+    const v1 = await new RepositoryWorktreeCustodyInventory(runner).inspect(input);
+    const repositoryIdentity = sameCanonicalPathIdentityV2(repositoryIdentityBefore, repositoryIdentityAfter);
+
+    const worktrees: WorktreeCustodyInventoryV2Item[] = v1.worktrees.map(item => {
+      const path = resolve(item.path);
+      const snapshot = statusSnapshots.get(path);
+      const identityBefore = snapshot?.identityBefore ?? null;
+      const identityAfter = snapshot?.identityAfter ?? null;
+      const identity = sameCanonicalPathIdentityV2(identityBefore, identityAfter);
+      const identityStatus: WorktreeInventoryIdentityStatus = identity
+        ? "PROVEN"
+        : identityBefore !== null || identityAfter !== null ? "PARTIAL" : "NOT_PROVEN";
+      let statusCompleteness = item.statusCompleteness;
+      let statusError = item.statusError;
+      let rawStatusDigest: string | null = null;
+
+      if (!snapshot) {
+        statusCompleteness = "PARTIAL";
+        statusError ??= "STATUS_OBSERVATION_NOT_CAPTURED";
+      } else if (snapshot.result.truncated) {
+        statusCompleteness = "PARTIAL";
+        statusError ??= "STATUS_OUTPUT_TRUNCATED";
+      } else if (snapshot.result.exitCode !== 0) {
+        statusCompleteness = "PARTIAL";
+        statusError ??= `STATUS_FAILED:${snapshot.result.stderr.slice(0, 512)}`;
+      } else if (!snapshot.result.stdoutBytes) {
+        statusCompleteness = "PARTIAL";
+        statusError ??= "RAW_STATUS_BYTES_UNAVAILABLE";
+      } else {
+        rawStatusDigest = rawPorcelainStatusDigestV2(snapshot.result.stdoutBytes);
+        if (!utf8RoundTripsV2(snapshot.result.stdoutBytes)) {
+          statusCompleteness = "PARTIAL";
+          statusError ??= "STATUS_OUTPUT_UTF8_LOSSY";
+        }
+      }
+
+      const lookup = bindingFor(path, input.bindings ?? []);
+      const binding = suppliedAuthorityBindingV2(lookup.binding);
+      return {
+        ...item,
+        statusCompleteness,
+        statusError,
+        canonicalPathDigest: identity?.canonicalPathDigest ?? null,
+        device: identity?.device ?? null,
+        inode: identity?.inode ?? null,
+        identityStatus,
+        rawStatusDigest,
+        ...(binding ? { binding } : {}),
+      };
+    });
+
+    const completeness: WorktreeInventoryCompleteness = v1.status === "PASS"
+      && v1.completeness === "COMPLETE"
+      && repositoryIdentity !== null
+      && worktrees.every(item => item.statusCompleteness === "COMPLETE"
+        && item.identityStatus === "PROVEN"
+        && item.rawStatusDigest !== null)
+      ? "COMPLETE"
+      : "PARTIAL";
+    const status: WorktreeInventoryStatus = v1.status === "FAIL_CLOSED"
+      ? "FAIL_CLOSED"
+      : completeness === "COMPLETE" ? "PASS" : "PARTIAL";
+    return {
+      contractVersion: WORKTREE_CUSTODY_INVENTORY_V2_CONTRACT_VERSION,
+      repositoryPath: v1.repositoryPath,
+      repositoryPathDigest: repositoryIdentity?.canonicalPathDigest ?? null,
+      observedAt: v1.observedAt,
+      status,
+      completeness,
+      worktrees,
+    };
   }
 }
 

@@ -6,14 +6,18 @@ import {
   computeWriterLeaseDigest,
   evaluateGoalGitCustody,
   goalGitCustodyIdentityDigest,
+  goalGitLifecycleReconciliationV2MatchesObservation,
   parseWriterLease,
   parseGoalContractPayloadByVersion,
   parseGoalVersionPredecessorAnchor,
   parseGoalGitCustodyEvaluationInput,
   parseGoalGitCustodyObservationV1,
+  parseGoalGitCustodyObservationV2,
   type GoalVersionPredecessorAnchor,
   type GoalGitCustodyDecision,
   type GoalGitCustodyEvaluationInput,
+  type GoalGitCustodyObservationV2Envelope,
+  type GoalGitCustodyWriterAuthority,
 } from "@planloop/shared-contracts";
 import { CloudDomainError } from "./errors.js";
 import {
@@ -59,7 +63,7 @@ export interface GoalGitCustodyReadback {
   revisionId: string;
   revision: number;
   evaluation: GoalGitCustodyEvaluationInput;
-  signedObservationBinding: GoalGitCustodyObservationBindingV1 | null;
+  signedObservationBinding: GoalGitCustodyObservationBindingV1 | GoalGitCustodyObservationBindingV2 | null;
   decision: GoalGitCustodyDecision;
   auditEventId: string;
   writerLeaseAuditEventId: string | null;
@@ -72,6 +76,22 @@ export interface GoalGitCustodyObservationBindingV1 {
   schemaVersion: 1;
   purpose: "GOAL_GIT_CUSTODY_OBSERVATION_BINDING";
   signedObservation: NonNullable<Extract<GoalGitCustodyEvaluationInput, { mode: "SOURCE_CHANGE" }>["deviceAttestation"]>;
+  writerLease: { leaseId: string; epoch: number; fencingToken: number };
+  custody: { custodyId: string; revisionId: string; revision: number };
+  integrity: {
+    requestDigest: string;
+    evaluationDigest: string;
+    decisionDigest: string;
+    auditEventId: string;
+    writerLeaseAuditEventId: string | null;
+  };
+  bindingDigest: string;
+}
+
+export interface GoalGitCustodyObservationBindingV2 {
+  schemaVersion: 2;
+  purpose: "GOAL_GIT_CUSTODY_OBSERVATION_BINDING_V2";
+  signedObservation: GoalGitCustodyObservationV2Envelope;
   writerLease: { leaseId: string; epoch: number; fencingToken: number };
   custody: { custodyId: string; revisionId: string; revision: number };
   integrity: {
@@ -282,9 +302,31 @@ function sameValue(left: unknown, right: unknown): boolean {
   return stableSerialize(left) === stableSerialize(right);
 }
 
-async function readback(tx: Tx, aggregate: any, revision: any): Promise<GoalGitCustodyReadback> {
+function assertV1CannotAuthorizeLifecycleCloseout(
+  evaluation: GoalGitCustodyEvaluationInput,
+  record?: Record<string, unknown>,
+): void {
+  if (evaluation.mode !== "SOURCE_CHANGE" || evaluation.deviceAttestation?.requestVersion !== 1) return;
+  const decision = isRecord(record?.decision) ? record.decision : record;
+  const closed = record?.sourceCustodyClosed === true
+    || record?.retirementEligible === true
+    || decision?.sourceCustodyClosed === true
+    || decision?.retirementEligible === true
+    || ["SOURCE_CUSTODY_CLOSED", "RETIREMENT_ELIGIBLE", "RETIRED"].includes(String(record?.state ?? decision?.state));
+  if (evaluation.lifecycleReconciliation?.status === "PASS" || closed) {
+    fail("GOAL_GIT_CUSTODY_V1_CANNOT_AUTHORIZE_LIFECYCLE_CLOSEOUT", "V1 custody observations remain readable but cannot authorize lifecycle closeout");
+  }
+}
+
+async function readback(tx: Tx, aggregate: any, revision: any, allowHistoricalRevision = false): Promise<GoalGitCustodyReadback> {
   if (!aggregate || !revision) fail("GOAL_GIT_CUSTODY_NOT_PROVEN", "the Goal has no authoritative durable custody revision");
-  if (aggregate.currentRevision !== revision.revision || aggregate.currentDecisionDigest !== revision.decisionDigest || aggregate.identityDigest !== revision.identityDigest || aggregate.currentState !== revision.state) {
+  const historical = allowHistoricalRevision && Number.isSafeInteger(revision.revision)
+    && revision.revision > 0 && revision.revision < aggregate.currentRevision;
+  if (aggregate.identityDigest !== revision.identityDigest
+    || (!historical && (aggregate.currentRevision !== revision.revision || aggregate.currentDecisionDigest !== revision.decisionDigest || aggregate.currentState !== revision.state))
+    || (allowHistoricalRevision && (revision.custodyId !== aggregate.id
+      || revision.organizationId !== aggregate.organizationId || revision.workspaceId !== aggregate.workspaceId
+      || revision.goalId !== aggregate.goalId))) {
     fail("GOAL_GIT_CUSTODY_LEDGER_INTEGRITY_FAILURE", "the durable custody aggregate and revision ledger disagree", 500);
   }
   if (digest(revision.evaluation) !== revision.evaluationDigest || digest(revision.decision) !== revision.decisionDigest) {
@@ -295,6 +337,23 @@ async function readback(tx: Tx, aggregate: any, revision: any): Promise<GoalGitC
     evaluation = parseGoalGitCustodyEvaluationInput(revision.evaluation);
   } catch {
     fail("GOAL_GIT_CUSTODY_LEDGER_INTEGRITY_FAILURE", "the durable custody evaluation payload is invalid", 500);
+  }
+  if (allowHistoricalRevision) {
+    try {
+      assertIdentityMatchesAggregate(aggregate, evaluation, evaluationIdentityDigest(evaluation), scopeOf(evaluation));
+    } catch {
+      fail("GOAL_GIT_CUSTODY_LEDGER_INTEGRITY_FAILURE", "the durable custody identity does not match its revision", 500);
+    }
+  }
+  assertV1CannotAuthorizeLifecycleCloseout(evaluation, revision);
+  if (evaluation.mode === "SOURCE_CHANGE" && evaluation.deviceAttestation?.requestVersion === 2
+    && (!evaluation.lifecycleReconciliation
+      || evaluation.lifecycleReconciliation.contractVersion !== "GOAL_GIT_LIFECYCLE_V2"
+      || !isRecord(revision.decision)
+      || (revision.decision.lifecycleReconciliation !== undefined
+        && !sameValue(revision.decision.lifecycleReconciliation, evaluation.lifecycleReconciliation))
+      || (revision.decision.sourceCustodyClosed === true && evaluation.lifecycleReconciliation.status !== "PASS"))) {
+    fail("GOAL_GIT_CUSTODY_LEDGER_INTEGRITY_FAILURE", "the V2 lifecycle result is missing or does not match its signed-attestation evaluation", 500);
   }
   if (evaluation.mode !== revision.mode) fail("GOAL_GIT_CUSTODY_LEDGER_INTEGRITY_FAILURE", "the durable custody mode is invalid", 500);
   const expectedRequestDigest = digest({ evaluation: revision.evaluation, writerLeaseAuditEventId: revision.writerLeaseAuditEventId ?? null });
@@ -323,8 +382,10 @@ async function readback(tx: Tx, aggregate: any, revision: any): Promise<GoalGitC
     || !isRecord(auditMetadata) || !sameValue(auditMetadata, expectedAuditMetadata)) {
     fail("GOAL_GIT_CUSTODY_LEDGER_INTEGRITY_FAILURE", "the durable custody audit metadata does not match its revision", 500);
   }
+  const releaseTransition = typeof revision.idempotencyKey === "string" && revision.idempotencyKey.startsWith("writer-release:");
+  if (releaseTransition) await verifyGoalGitCustodyReleaseTransition(tx, aggregate, revision, evaluation);
   const decision = revision.decision as GoalGitCustodyDecision;
-  const signedObservationBinding = makeSignedObservationBinding(aggregate, revision, evaluation);
+  const signedObservationBinding = makeSignedObservationBinding(aggregate, revision, evaluation, releaseTransition);
   return {
     custodyId: aggregate.id,
     organizationId: aggregate.organizationId,
@@ -352,12 +413,190 @@ async function readback(tx: Tx, aggregate: any, revision: any): Promise<GoalGitC
   };
 }
 
+/** Verify an immutable historical receipt using the same audit and digest checks as current readback. */
+export async function verifyGoalGitCustodyRevisionReceipt(prisma: PrismaClient, aggregate: unknown, revision: unknown): Promise<void> {
+  await readback(prisma as Tx, aggregate, revision, true);
+}
+
+/** Read and validate an immutable revision while retaining its aggregate scope. */
+export async function readGoalGitCustodyHistoricalRevision(tx: Tx, aggregate: unknown, revision: unknown): Promise<GoalGitCustodyReadback> {
+  return readback(tx, aggregate, revision, true);
+}
+
+/** Resolve the actual release audit and its original signed integration.
+ * The original request, signature and observation timestamps are unchanged. */
+async function loadGoalGitCustodyReleaseSource(tx: Tx, aggregate: any, releaseAuditId: string): Promise<{
+  source: GoalGitCustodyReadback;
+  authority: GoalGitCustodyWriterAuthority;
+}> {
+  const invalid = (): never => fail("GOAL_GIT_CUSTODY_LEDGER_INTEGRITY_FAILURE", "the custody release transition is not bound to its immutable integration and WriterLease release", 500);
+  const audit = await tx.auditEvent?.findUnique({ where: { id: releaseAuditId } });
+  const meta = audit?.metadata;
+  const proof = meta?.integrationProof;
+  if (!audit || audit.id !== releaseAuditId || audit.organizationId !== aggregate.organizationId
+    || audit.resourceType !== "WRITER_LEASE" || audit.resourceId !== aggregate.repositoryBindingId
+    || audit.action !== "WRITER_LEASE_RELEASED" || !isRecord(meta) || meta.schemaVersion !== 7
+    || meta.action !== audit.action || meta.organizationId !== aggregate.organizationId
+    || meta.workspaceId !== aggregate.workspaceId || meta.repositoryBindingId !== aggregate.repositoryBindingId
+    || !isRecord(proof) || proof.custodyId !== aggregate.id || proof.goalId !== aggregate.goalId
+    || proof.organizationId !== aggregate.organizationId || proof.workspaceId !== aggregate.workspaceId
+    || proof.repositoryBindingId !== aggregate.repositoryBindingId || !Number.isSafeInteger(proof.revision)) return invalid();
+  const sourceRow = await tx.goalGitCustodyRevision.findUnique({
+    where: { custodyId_revision: { custodyId: aggregate.id, revision: proof.revision } },
+  });
+  if (!sourceRow || sourceRow.state !== "INTEGRATION_PROVEN" || sourceRow.decisionDigest !== proof.decisionDigest
+    || String(sourceRow.idempotencyKey).startsWith("writer-release:")) return invalid();
+  const source = await readback(tx, aggregate, sourceRow, true);
+  const evaluation = source.evaluation;
+  if (evaluation.mode !== "SOURCE_CHANGE" || evaluation.deviceAttestation?.requestVersion !== 2
+    || evaluation.currentWriterAuthority.status !== "ACTIVE"
+    || !evaluation.lifecycleReconciliation || evaluation.lifecycleReconciliation.contractVersion !== "GOAL_GIT_LIFECYCLE_V2"
+    || evaluation.lifecycleReconciliation.status !== "PASS" || !evaluation.proofs.explicitPushAuthority
+    || !evaluation.proofs.integrationContainmentProven || !evaluation.proofs.remoteContainmentProven
+    || !evaluation.proofs.freshRemoteReadback || !evaluation.proofs.commitTreeMatchesAcceptedRevision
+    || !evaluation.proofs.expectedParentMatches || evaluation.proofs.overlappingWriter || evaluation.proofs.outOfScopeBytes) return invalid();
+  const facts = evaluation.deviceAttestation.facts;
+  const lease = evaluation.acceptedIdentity.writerLease;
+  let releasedLease: ReturnType<typeof parseWriterLease>;
+  try { releasedLease = parseWriterLease(meta.lease); } catch { return invalid(); }
+  const remoteAt = Date.parse(facts.observation.remoteObservedAt ?? "");
+  const sourceAt = Date.parse(source.observedAt);
+  const releasedAt = Date.parse(String(meta.occurredAt));
+  if (proof.goalId !== facts.goalId || proof.jobId !== facts.engineeringExecutionJobId
+    || proof.executionRunId !== facts.executionRunId || proof.writerLeaseId !== lease.leaseId
+    || proof.writerEpoch !== lease.epoch || proof.writerFencingToken !== lease.fencingToken
+    || proof.terminalProofDigest !== facts.terminalProofDigest
+    || proof.candidateContentDigest !== facts.observation.currentCandidateBytesDigest
+    || proof.observedAt !== source.observedAt || releasedLease.leaseId !== lease.leaseId
+    || releasedLease.executionRunId !== facts.executionRunId || releasedLease.repositoryBindingId !== facts.repositoryBindingId
+    || computeWriterLeaseDigest(releasedLease) !== lease.leaseDigest
+    || !isRecord(meta.terminal) || meta.terminal.terminalProofDigest !== facts.terminalProofDigest
+    || meta.terminal.candidateContentDigest !== facts.observation.currentCandidateBytesDigest
+    || typeof meta.currentEpoch !== "number" || !Number.isSafeInteger(meta.currentEpoch) || meta.currentEpoch <= lease.epoch
+    || typeof meta.currentFencingToken !== "number" || !Number.isSafeInteger(meta.currentFencingToken) || meta.currentFencingToken <= lease.fencingToken
+    || !Number.isFinite(remoteAt) || !Number.isFinite(sourceAt) || !Number.isFinite(releasedAt)
+    || remoteAt > sourceAt || releasedAt < sourceAt || releasedAt <= remoteAt) return invalid();
+  return {
+    source,
+    authority: {
+      status: "RELEASED", referencedLeaseId: lease.leaseId, referencedLeaseDigest: lease.leaseDigest,
+      currentEpoch: meta.currentEpoch as number, currentFencingToken: meta.currentFencingToken as number,
+      transitionProof: { valid: true, transition: "RELEASE", referencesAcceptedLease: true, occurredAfterIntegration: true },
+      supersedingWriterActive: false,
+    },
+  };
+}
+
+async function verifyGoalGitCustodyReleaseTransition(tx: Tx, aggregate: any, revision: any, evaluation: GoalGitCustodyEvaluationInput): Promise<void> {
+  const auditId = revision.writerLeaseAuditEventId;
+  if (typeof auditId !== "string" || revision.idempotencyKey !== `writer-release:${auditId}`) {
+    fail("GOAL_GIT_CUSTODY_LEDGER_INTEGRITY_FAILURE", "the internal release transition key is invalid", 500);
+  }
+  const { source, authority } = await loadGoalGitCustodyReleaseSource(tx, aggregate, auditId);
+  if (source.revision + 1 !== revision.revision || source.evaluation.mode !== "SOURCE_CHANGE"
+    || evaluation.mode !== "SOURCE_CHANGE"
+    || !sameValue({ ...source.evaluation, currentWriterAuthority: authority }, evaluation)
+    || revision.state !== "SOURCE_CUSTODY_CLOSED" || revision.sourceCustodyClosed !== true) {
+    fail("GOAL_GIT_CUSTODY_LEDGER_INTEGRITY_FAILURE", "the release revision differs from its signed integration evidence", 500);
+  }
+}
+
+/** Called only inside the WriterLease release transaction after its audit append. */
+export async function finalizeGoalGitCustodyAfterWriterRelease(tx: Tx, releaseAuditId: string, custodyId: string, integrationRevision: number): Promise<void> {
+  const aggregate = await tx.goalGitCustody.findUnique({ where: { id: custodyId } });
+  if (!aggregate) fail("GOAL_GIT_CUSTODY_LEDGER_INTEGRITY_FAILURE", "the released custody aggregate is missing", 500);
+  const { source, authority } = await loadGoalGitCustodyReleaseSource(tx, aggregate, releaseAuditId);
+  if (source.revision !== integrationRevision || source.evaluation.mode !== "SOURCE_CHANGE"
+    || source.evaluation.deviceAttestation?.requestVersion !== 2 || !source.evaluation.lifecycleReconciliation
+    || source.evaluation.lifecycleReconciliation.contractVersion !== "GOAL_GIT_LIFECYCLE_V2"
+    || !goalGitLifecycleReconciliationV2MatchesObservation(source.evaluation.lifecycleReconciliation, source.evaluation.deviceAttestation)) {
+    fail("SOURCE_CUSTODY_NOT_CLOSED", "the signed V2 integration evidence is incomplete or expired");
+  }
+  const key = `writer-release:${releaseAuditId}`;
+  if (aggregate.currentRevision === integrationRevision + 1) {
+    const existing = await findRevision(tx, custodyId, { revision: aggregate.currentRevision });
+    if (!existing || existing.idempotencyKey !== key) fail("GOAL_GIT_CUSTODY_REVISION_STALE", "the custody advanced after integration");
+    await readback(tx, aggregate, existing);
+    return;
+  }
+  if (aggregate.currentRevision !== integrationRevision || aggregate.currentState !== "INTEGRATION_PROVEN") {
+    fail("GOAL_GIT_CUSTODY_REVISION_STALE", "the exact integration revision is no longer current");
+  }
+  const result = await recordWithinTransaction(tx, {
+    organizationId: aggregate.organizationId, workspaceId: aggregate.workspaceId,
+    idempotencyKey: key, expectedCurrentRevision: integrationRevision,
+    writerLeaseAuditEventId: releaseAuditId,
+    evaluation: { ...source.evaluation, currentWriterAuthority: authority },
+  });
+  if (!result.decision.sourceCustodyClosed || result.decision.state !== "SOURCE_CUSTODY_CLOSED") {
+    fail("SOURCE_CUSTODY_NOT_CLOSED", "the verified release did not close source custody");
+  }
+}
+
 function makeSignedObservationBinding(
   aggregate: any,
   revision: any,
   evaluation: GoalGitCustodyEvaluationInput,
-): GoalGitCustodyObservationBindingV1 | null {
+  verifiedReleaseTransition = false,
+): GoalGitCustodyObservationBindingV1 | GoalGitCustodyObservationBindingV2 | null {
   if (evaluation.mode !== "SOURCE_CHANGE" || !evaluation.deviceAttestation) return null;
+  const rawAttestation: unknown = evaluation.deviceAttestation;
+  if (isRecord(rawAttestation) && rawAttestation.requestVersion === 2) {
+    let signedObservation: GoalGitCustodyObservationV2Envelope;
+    try {
+      signedObservation = parseGoalGitCustodyObservationV2(rawAttestation);
+    } catch {
+      fail("GOAL_GIT_CUSTODY_LEDGER_INTEGRITY_FAILURE", "the persisted signed V2 custody observation is invalid", 500);
+    }
+    const facts = signedObservation.facts;
+    const acceptedIdentity = evaluation.acceptedIdentity;
+    if (facts.organizationId !== aggregate.organizationId || facts.workspaceId !== aggregate.workspaceId
+      || facts.goalId !== aggregate.goalId || facts.repositoryId !== aggregate.repositoryId
+      || facts.repositoryBindingId !== aggregate.repositoryBindingId || facts.goalVersionId !== aggregate.goalVersionId
+      || facts.custodyRevision !== aggregate.custodyRevision || (facts.requestId !== revision.idempotencyKey && !verifiedReleaseTransition)
+      || facts.goalId !== acceptedIdentity.goalId || facts.repositoryBindingId !== acceptedIdentity.repositoryBindingId
+      || facts.goalVersionId !== acceptedIdentity.goalVersionId || facts.custodyRevision !== acceptedIdentity.custodyRevision
+      || facts.writerLeaseId !== acceptedIdentity.writerLease.leaseId
+      || facts.baselineCommit !== acceptedIdentity.acceptedCandidate.baselineCommit.toLowerCase()
+      || facts.escrowDigest !== acceptedIdentity.acceptedCandidate.escrowDigest.toLowerCase()
+      || facts.diffSha256 !== acceptedIdentity.acceptedCandidate.diffSha256.toLowerCase()
+      || facts.changedPathsDigest !== acceptedIdentity.acceptedCandidate.changedPathsDigest.toLowerCase()
+      || !Number.isSafeInteger(acceptedIdentity.writerLease.epoch) || acceptedIdentity.writerLease.epoch < 0
+      || !Number.isSafeInteger(acceptedIdentity.writerLease.fencingToken) || acceptedIdentity.writerLease.fencingToken < 0) {
+      fail("GOAL_GIT_CUSTODY_LEDGER_INTEGRITY_FAILURE", "the persisted signed V2 observation does not match its accepted custody identity", 500);
+    }
+    const writerLease = {
+      leaseId: acceptedIdentity.writerLease.leaseId,
+      epoch: acceptedIdentity.writerLease.epoch,
+      fencingToken: acceptedIdentity.writerLease.fencingToken,
+    };
+    const custody = { custodyId: aggregate.id, revisionId: revision.id, revision: revision.revision };
+    const integrity = {
+      requestDigest: revision.requestDigest,
+      evaluationDigest: revision.evaluationDigest,
+      decisionDigest: revision.decisionDigest,
+      auditEventId: revision.auditEventId,
+      writerLeaseAuditEventId: revision.writerLeaseAuditEventId ?? null,
+    };
+    const digestInput = {
+      domain: "PLANLOOP_GOAL_GIT_CUSTODY_OBSERVATION_BINDING_V2",
+      schemaVersion: 2 as const,
+      purpose: "GOAL_GIT_CUSTODY_OBSERVATION_BINDING_V2" as const,
+      signedObservation,
+      writerLease,
+      custody,
+      integrity,
+    };
+    return {
+      schemaVersion: digestInput.schemaVersion,
+      purpose: digestInput.purpose,
+      signedObservation: digestInput.signedObservation,
+      writerLease: digestInput.writerLease,
+      custody: digestInput.custody,
+      integrity: digestInput.integrity,
+      bindingDigest: digest(digestInput),
+    };
+  }
   let signedObservation: NonNullable<Extract<GoalGitCustodyEvaluationInput, { mode: "SOURCE_CHANGE" }>["deviceAttestation"]>;
   try {
     signedObservation = parseGoalGitCustodyObservationV1(evaluation.deviceAttestation);
@@ -422,6 +661,11 @@ async function readbackForCustody(tx: Tx, aggregate: any): Promise<GoalGitCustod
 async function recordWithinTransaction(tx: Tx, input: RecordGoalGitCustodyRevisionInput): Promise<GoalGitCustodyReadback> {
   if (!hasModel(tx)) fail("RUNTIME_NOT_READY", "Goal Git custody persistence is not configured", 503);
   const evaluation = parseGoalGitCustodyEvaluationInput(input.evaluation);
+  assertV1CannotAuthorizeLifecycleCloseout(evaluation);
+  if (evaluation.mode === "SOURCE_CHANGE" && evaluation.deviceAttestation?.requestVersion === 2
+    && (!evaluation.lifecycleReconciliation || evaluation.lifecycleReconciliation.contractVersion !== "GOAL_GIT_LIFECYCLE_V2")) {
+    fail("GOAL_GIT_CUSTODY_V2_LIFECYCLE_REQUIRED", "V2 custody observations require a lifecycle reconciliation result");
+  }
   const scope = scopeOf(evaluation);
   const identityDigest = evaluationIdentityDigest(evaluation);
   const requestDigest = digest({ evaluation, writerLeaseAuditEventId: input.writerLeaseAuditEventId ?? null });
@@ -796,6 +1040,13 @@ export async function assertAuthoritativeCloseoutCustody(tx: Tx, goalId: string,
   if (!hasModel(tx)) fail("RUNTIME_NOT_READY", "Goal Git custody persistence is not configured", 503);
   if (!assertion) fail("GOAL_GIT_CUSTODY_REQUIRED", "authoritative source custody is required for lifecycle closeout");
   const read = await assertionForGoal(tx, goalId, assertion);
+  if (read.evaluation.mode === "SOURCE_CHANGE" && read.evaluation.deviceAttestation?.requestVersion === 2) {
+    const lifecycle = read.evaluation.lifecycleReconciliation;
+    if (!lifecycle || lifecycle.contractVersion !== "GOAL_GIT_LIFECYCLE_V2"
+      || !goalGitLifecycleReconciliationV2MatchesObservation(lifecycle, read.evaluation.deviceAttestation)) {
+      fail("SOURCE_CUSTODY_NOT_CLOSED", "lifecycle closeout requires a current, fresh V2 observation bound to this custody record");
+    }
+  }
   if (!read.decision.sourceCustodyClosed || !["SOURCE_CUSTODY_CLOSED", "RETIREMENT_ELIGIBLE", "RETIRED"].includes(read.decision.state)) {
     fail("SOURCE_CUSTODY_NOT_CLOSED", "lifecycle closeout requires SOURCE_CUSTODY_CLOSED authority");
   }

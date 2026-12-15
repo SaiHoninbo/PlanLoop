@@ -60,7 +60,7 @@ test("parses porcelain v1 NUL records without decoding pathname bytes", () => {
 });
 
 test("sanitizes inherited Git overrides without mutating the parent environment", () => {
-  const parent = { PATH: `/usr/bin${process.platform === "win32" ? ";" : ":"}.:relative`, HOME: "/home/test", XDG_CONFIG_HOME: "/config", GIT_DIR: "/wrong", GIT_TRACE: "1", GIT_TERMINAL_PROMPT: "1" };
+  const parent = { PATH: `/usr/bin${process.platform === "win32" ? ";" : ":"}.:relative`, HOME: "/home/test", XDG_CONFIG_HOME: "/config", GIT_DIR: "/wrong", GIT_TRACE: "1", GIT_TERMINAL_PROMPT: "1", PLANLOOP_MCP_DESKTOP_ANCHOR_BRIDGE_TOKEN: "fixture-secret" };
   const sanitized = sanitizedEnvironment(parent);
   assert.equal(sanitized.GIT_DIR, undefined);
   assert.equal(sanitized.GIT_TRACE, undefined);
@@ -68,6 +68,8 @@ test("sanitizes inherited Git overrides without mutating the parent environment"
   assert.equal(sanitized.XDG_CONFIG_HOME, "/config");
   assert.equal(sanitized.GIT_TERMINAL_PROMPT, "0");
   assert.equal(parent.GIT_DIR, "/wrong");
+  assert.equal(sanitized.PLANLOOP_MCP_DESKTOP_ANCHOR_BRIDGE_TOKEN, undefined);
+  assert.equal(parent.PLANLOOP_MCP_DESKTOP_ANCHOR_BRIDGE_TOKEN, "fixture-secret");
 });
 
 test("rejects an impossible porcelain XY pair", () => {
@@ -289,4 +291,80 @@ test("root preflight accepts exact top-level and symlink but rejects nested root
     await assert.rejects(()=>observeReadonlyGit({rootPath:path.join(repo,"nested"),comparisonRef:"origin/main"}),/REQUESTED_ROOT_NOT_GIT_TOP_LEVEL/);
     const link=path.join(temp,"link"); await fs.symlink(repo,link); const linked=await observeReadonlyGit({rootPath:link,comparisonRef:"origin/main"}); assert.equal(linked.rootPath,await fs.realpath(repo));
   } finally { await fs.rm(temp,{recursive:true,force:true}); }
+});
+
+test("read anchors bracket the status probe with sequential HEAD checks", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-head-bracket-"));
+  let releaseHead!: () => void;
+  let releaseStatus!: () => void;
+  let headStarted!: () => void;
+  let statusStarted!: () => void;
+  const headGate = new Promise<void>(resolve => { releaseHead = resolve; });
+  const statusGate = new Promise<void>(resolve => { releaseStatus = resolve; });
+  const headStart = new Promise<void>(resolve => { headStarted = resolve; });
+  const statusStart = new Promise<void>(resolve => { statusStarted = resolve; });
+  const calls: string[] = [];
+  try {
+    await fs.mkdir(path.join(root, ".git"));
+    const fakeRun = async (_root: string, args: readonly string[]) => {
+      calls.push(args[0]!);
+      if (calls.length === 1) { headStarted(); await headGate; }
+      if (args[0] === "status") { statusStarted(); await statusGate; }
+      return {
+        primaryOutcome: "SUCCESS", semanticOutcome: "RESOLVED",
+        stdout: Buffer.from(args[0] === "status" ? "?? file\0" : "a".repeat(40) + "\n"),
+        stderr: Buffer.alloc(0), exitCode: 0, terminationSignal: null,
+        stdoutLimitExceeded: false, stderrLimitExceeded: false, timeoutTriggered: false, semanticOutputUsable: true,
+      };
+    };
+    const pending = observeReadAnchors(root, { runGit: fakeRun as never });
+    await headStart;
+    assert.deepEqual(calls, ["rev-parse"]);
+    releaseHead();
+    await statusStart;
+    assert.deepEqual(calls, ["rev-parse", "status"]);
+    releaseStatus();
+    const observed = await pending;
+    assert.deepEqual(calls, ["rev-parse", "status", "rev-parse"]);
+    assert.equal(observed.observationCoherence, "COHERENT");
+  } finally {
+    releaseHead();
+    releaseStatus();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("bounded runner settles when a child never closes its output pipes", async () => {
+  const child = new EventEmitter();
+  const signals: Array<NodeJS.Signals | number | undefined> = [];
+  let destroyed = 0;
+  let unreferenced = false;
+  const stdout = Object.assign(new EventEmitter(), { destroy() { destroyed += 1; } });
+  const stderr = Object.assign(new EventEmitter(), { destroy() { destroyed += 1; } });
+  Object.assign(child, {
+    stdout, stderr, killed: false,
+    kill(signal?: NodeJS.Signals | number) { signals.push(signal); return true; },
+    unref() { unreferenced = true; },
+  });
+  let watchdog: NodeJS.Timeout | undefined;
+  try {
+    const deadline = new Promise<never>((_, reject) => {
+      watchdog = setTimeout(() => reject(new Error("bounded runner did not settle")), 1_000);
+    });
+    const result = await Promise.race([
+      runBoundedProcess({
+        executable: "/fixture/git", argv: [], env: {},
+        budget: { timeoutMs: 20, stdoutBytes: 64, stderrBytes: 64, killGraceMs: 20 },
+        spawnProcess: () => child as unknown as ChildProcess,
+      }),
+      deadline,
+    ]);
+    assert.equal(result.primaryOutcome, "TIMED_OUT");
+    assert.equal(result.semanticOutputUsable, false);
+    assert.deepEqual(signals, ["SIGTERM", "SIGKILL"]);
+    assert.equal(destroyed, 2);
+    assert.equal(unreferenced, true);
+  } finally {
+    if (watchdog) clearTimeout(watchdog);
+  }
 });

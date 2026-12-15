@@ -243,9 +243,83 @@ struct DesktopVerifiedTerminalExecutionContext: Codable, Equatable, Sendable {
     var candidateContentDigest: String? = nil
     var repositoryObservation: DesktopExecutionAdmissionRepositoryObservation? = nil
     var workspaceObservation: DesktopExecutionOwnerProtocolV2.WorkspaceObservation? = nil
+    var companionInventory: DesktopGoalGitCustodyObservationV2CompanionInventory? = nil
+    var companionInventoryStatus: DesktopCompanionInventoryStatusV2? = nil
+    var readObservationAnchors: DesktopMCPReadObservationAnchorsV2? = nil
     let retainedAt: String
 
     var key: String { "\(engineeringExecutionJobId.lowercased()):\(executionRunId.lowercased())" }
+
+    var hasV2CompanionEvidence: Bool {
+        companionInventoryStatus != nil || companionInventory != nil
+            || workspaceObservation != nil || readObservationAnchors != nil
+    }
+
+    /// Returns the first fail-closed reason for the V2 lane. This deliberately
+    /// does not compare the legacy status digest; only the same raw porcelain
+    /// digest from MCP and Companion is comparable.
+    func v2ObservationBlocker(now: Date = Date()) -> String? {
+        guard hasV2CompanionEvidence else { return nil }
+        guard companionInventoryStatus == .pass,
+              let inventory = companionInventory,
+              inventory.status == "PASS",
+              inventory.completeness == "COMPLETE" else { return "COMPANION_INVENTORY_NOT_COMPLETE" }
+        guard let repository = repositoryObservation,
+              let workspace = workspaceObservation,
+              let writerIdentity = workspace.workspaceIdentity else { return "TERMINAL_WORKTREE_IDENTITY_NOT_PROVEN" }
+        guard writerIdentity.pathDigest.caseInsensitiveCompare(repository.worktreeIdentity.pathDigest) != .orderedSame else {
+            return "WRITER_IDENTITY_NOT_DISTINCT_FROM_REPOSITORY"
+        }
+        guard inventory.repositoryPathDigest.caseInsensitiveCompare(repository.worktreeIdentity.pathDigest) == .orderedSame else {
+            return "COMPANION_REPOSITORY_IDENTITY_MISMATCH"
+        }
+        guard let anchors = readObservationAnchors, anchors.isValid else { return "MCP_READ_OBSERVATION_NOT_PROVEN" }
+        guard anchors.worktreeIdentity.status == "PROVEN" else { return "MCP_WRITER_IDENTITY_NOT_PROVEN" }
+        guard anchors.gitProbeStatus == "COMPLETE",
+              anchors.observationCoherence == "COHERENT",
+              anchors.observationId != nil else { return "MCP_READ_OBSERVATION_NOT_COMPLETE" }
+        guard anchors.worktreeIdentity.pathDigest?.caseInsensitiveCompare(writerIdentity.pathDigest) == .orderedSame,
+              anchors.worktreeIdentity.device == writerIdentity.device,
+              anchors.worktreeIdentity.inode == writerIdentity.inode else { return "MCP_WRITER_IDENTITY_NOT_PROVEN" }
+        let writerMatches = inventory.worktrees.filter {
+            $0.canonicalPathDigest.caseInsensitiveCompare(writerIdentity.pathDigest) == .orderedSame
+                && $0.device == writerIdentity.device
+                && $0.inode == writerIdentity.inode
+        }
+        guard writerMatches.count == 1, let writer = writerMatches.first else { return "COMPANION_WRITER_IDENTITY_NOT_UNIQUE" }
+        guard writer.identityStatus == "PROVEN", writer.statusCompleteness == "COMPLETE",
+              writer.rawStatusDigest != nil, writer.changedPathDigest != nil,
+              writer.head?.caseInsensitiveCompare(workspace.currentHead) == .orderedSame,
+              writer.head?.caseInsensitiveCompare(canonicalHead) == .orderedSame,
+              anchors.headAnchor?.caseInsensitiveCompare(writer.head ?? "") == .orderedSame else {
+            return "COMPANION_WRITER_TERMINAL_HEAD_OR_STATUS_NOT_PROVEN"
+        }
+        guard anchors.statusDigest == writer.rawStatusDigest else { return "MCP_COMPANION_RAW_STATUS_MISMATCH" }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        func isFresh(_ value: String) -> Bool {
+            guard let date = formatter.date(from: value), date <= now else { return false }
+            return now.timeIntervalSince(date) <= 5 * 60
+        }
+        guard isFresh(inventory.observedAt), isFresh(anchors.observedAt) else { return "V2_OBSERVATION_STALE_OR_FUTURE" }
+        guard writer.bindingStatus == "MATCHED", writer.owner == "CURRENT_GOAL",
+              writer.goalId == goalId, writer.goalState == "ACTIVE", writer.writerCustody == "ACTIVE" else {
+            return "COMPANION_WRITER_AUTHORITY_NOT_BOUND"
+        }
+        // The terminal inventory predates PM acceptance. If it contains an
+        // authority binding, it must agree; otherwise the producer joins the
+        // independently verified Cloud authorities before signing.
+        if let binding = writer.binding {
+            guard binding.repositoryBindingId == repositoryBindingId, binding.goalId == goalId,
+                  binding.goalVersionId == goalVersionId, binding.writerLeaseId == writerLeaseId,
+                  binding.writerEpoch == writerEpoch, binding.writerFencingToken == writerFencingToken,
+                  binding.custodyRevision > 0,
+                  binding.authorityDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil else {
+                return "COMPANION_WRITER_AUTHORITY_NOT_BOUND"
+            }
+        }
+        return nil
+    }
 
     var isValid: Bool {
         let uuids = [organizationId, workspaceId, sessionId, membershipId, deviceId, repositoryId, goalId,
@@ -296,6 +370,24 @@ struct DesktopPendingGoalGitCustodyReadback: Codable, Equatable, Sendable {
     let terminalContext: DesktopVerifiedTerminalExecutionContext
     var preparedCustodyObservationRequest: PreparedGoalGitCustodyObservationRequest? = nil
     var custodyObservationReceipt: GoalGitCustodyObservationCloudReadback? = nil
+    /// V2 retains its own exact request and receipt. A separately verified
+    /// Cloud V2 permit can authorize the shared local commit adapter.
+    var custodyObservationV2Facts: GoalGitCustodyObservationV2Facts? = nil
+    var preparedCustodyObservationV2Request: PreparedGoalGitCustodyObservationV2Request? = nil
+    var custodyObservationV2Receipt: GoalGitCustodyObservationCloudReadback? = nil
+
+    /// Selects one original receipt without changing its signed contract.
+    /// Conflicting or incomplete initial records cannot authorize an action.
+    var initialCustodyObservationReceipt: GoalGitCustodyObservationCloudReadback? {
+        if let receipt = custodyObservationV2Receipt {
+            guard custodyObservationReceipt == nil,
+                  custodyObservationV2Facts != nil,
+                  preparedCustodyObservationV2Request != nil else { return nil }
+            return receipt
+        }
+        guard custodyObservationV2Facts == nil, preparedCustodyObservationV2Request == nil else { return nil }
+        return custodyObservationReceipt
+    }
     /// Exact Git readback persisted immediately after the one local commit.
     /// This is a local execution result only; it carries no push authority.
     var postCommitReadback: GoalGitCustodyPostCommitReadbackV1? = nil
@@ -308,6 +400,10 @@ struct DesktopPendingGoalGitCustodyReadback: Codable, Equatable, Sendable {
     var postPushCustodyFacts: GoalGitCustodyObservationV1Facts? = nil
     var postPushPreparedCustodyObservationRequest: PreparedGoalGitCustodyObservationRequest? = nil
     var postPushCustodyObservationReceipt: GoalGitCustodyObservationCloudReadback? = nil
+    /// V2 integration evidence is a distinct signed request and receipt.
+    var postPushCustodyV2Facts: GoalGitCustodyObservationV2Facts? = nil
+    var postPushPreparedCustodyV2Request: PreparedGoalGitCustodyObservationV2Request? = nil
+    var postPushCustodyV2Receipt: GoalGitCustodyObservationCloudReadback? = nil
 }
 
 protocol DesktopEngineeringExecutionJobCloudAPI: Sendable {
