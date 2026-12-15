@@ -8,6 +8,12 @@ struct DesktopExecutionOwnerProtocolV2Tests {
     private let digest = String(repeating: "b", count: 64)
     private let pathDigest = String(repeating: "c", count: 64)
 
+    private func requestTime() throws -> Date {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return try #require(formatter.date(from: "2026-12-15T00:00:05.000Z"))
+    }
+
     private func request() -> [String: Any] {
         let identity: [String: Any] = [
             "bindingId": "owner-binding-v2",
@@ -101,7 +107,7 @@ struct DesktopExecutionOwnerProtocolV2Tests {
     func terminalReceiverAcceptsSanitizedV2InventoryAndPreservesItTyped() throws {
         let value = request()
         let data = try JSONSerialization.data(withJSONObject: value)
-        let now = ISO8601DateFormatter().date(from: "2026-12-15T00:00:05.000Z")!
+        let now = try requestTime()
         let decoded = try DesktopExecutionOwnerProtocolV2.decodeRequest(data, now: now)
         #expect(decoded.terminalProof?.companionInventoryStatus == .pass)
         #expect(decoded.terminalProof?.companionInventory?.worktrees.first?.canonicalPathDigest == pathDigest)
@@ -118,7 +124,7 @@ struct DesktopExecutionOwnerProtocolV2Tests {
         inventory["worktrees"] = worktrees
         proof["companionInventory"] = inventory
         leaked["terminalProof"] = proof
-        let now = ISO8601DateFormatter().date(from: "2026-12-15T00:00:05.000Z")!
+        let now = try requestTime()
         #expect(throws: DesktopExecutionOwnerProtocolV2.ParseError.self) {
             try DesktopExecutionOwnerProtocolV2.decodeRequest(JSONSerialization.data(withJSONObject: leaked), now: now)
         }
