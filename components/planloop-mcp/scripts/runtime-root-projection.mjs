@@ -8,7 +8,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { loadSidecar, parseConfig, canonical, digest, identitiesMatch, inspectFilesystemIdentity } from "./mcp-root-materialization.mjs";
+import { loadSidecar, parseConfig, canonical, currentSmbMountIdentity, digest, identitiesMatch, inspectFilesystemIdentity } from "./mcp-root-materialization.mjs";
 
 const DANGEROUS_EXACT = new Set(["/private", "/etc", "/var", "/system", "/library"]);
 const DANGEROUS_BASENAMES = new Set(["desktop", "downloads"]);
@@ -89,8 +89,10 @@ function project({ configPath, sidecarPath }) {
       continue;
     }
     let inspected;
+    let smbMount;
     try {
       inspected = inspectFilesystemIdentity(real);
+      if (target.identity?.filesystem_mount) smbMount = currentSmbMountIdentity(real);
     } catch {
       excluded.push({ alias: entry.alias, reason: "ROOT_IDENTITY_UNAVAILABLE" });
       continue;
@@ -100,6 +102,7 @@ function project({ configPath, sidecarPath }) {
         filesystem_device: inspected.stat.dev.toString(),
         filesystem_inode: inspected.stat.ino.toString(),
       }),
+      ...(smbMount ? { filesystem_mount: smbMount.identity } : {}),
       ...(target.identity?.git_dir_digest && inspected.gitDir ? { git_dir_digest: digest(inspected.gitDir) } : {}),
       ...(target.identity?.git_common_dir_digest && inspected.gitCommonDir ? { git_common_dir_digest: digest(inspected.gitCommonDir) } : {}),
     };

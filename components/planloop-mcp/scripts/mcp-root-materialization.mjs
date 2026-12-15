@@ -34,6 +34,44 @@ export function canonical(value) {
   return fs.realpathSync.native(path.resolve(value));
 }
 
+// Retain the historical SMB source observation used by explicitly bound roots.
+// Device numbers can change after a remount, so the source and inode are used
+// together with the Git directory digests for those existing bindings.
+function normalizeSmbSource(value) {
+  if (typeof value !== "string" || /[\u0000-\u0020\u007f?#]/u.test(value)) throw new Error("Invalid SMB source.");
+  const match = value.match(/^smb:\/\/([^/@:]+)\/([^/]+)\/?$/iu);
+  if (!match) throw new Error("Invalid SMB source.");
+  return `smb://${match[1].toLowerCase()}/${match[2]}`;
+}
+
+export function findSmbMountIdentity(rootPath, mountOutput) {
+  const resolvedRoot = path.resolve(rootPath);
+  const decode = value => value.replace(/\\([0-7]{3})/gu, (_match, octal) => String.fromCharCode(Number.parseInt(octal, 8)));
+  const mounts = String(mountOutput ?? "").split(/\r?\n/u).flatMap(line => {
+    const separator = line.lastIndexOf(" on ");
+    if (separator <= 0) return [];
+    const source = decode(line.slice(0, separator).trim());
+    const rest = line.slice(separator + 4);
+    const optionStart = rest.lastIndexOf(" (");
+    if (optionStart < 0 || !rest.endsWith(")")) return [];
+    return [{ source, mountPoint: decode(rest.slice(0, optionStart)), options: rest.slice(optionStart + 2, -1).split(",").map(option => option.trim()) }];
+  }).filter(item => resolvedRoot === item.mountPoint || resolvedRoot.startsWith(`${item.mountPoint.replace(/\/$/u, "")}/`))
+    .sort((left, right) => right.mountPoint.length - left.mountPoint.length);
+  const mount = mounts[0];
+  if (!mount || !mount.options.includes("smbfs")) return undefined;
+  const source = mount.source.replace(/^\/\/[^/@]+@/u, "//");
+  const match = source.match(/^\/\/([^/]+)\/([^/]+)$/u);
+  if (!match) throw new Error("Could not identify the mounted SMB source.");
+  return { mount_point: mount.mountPoint, identity: normalizeSmbSource(`smb://${match[1]}/${match[2]}`) };
+}
+
+export function currentSmbMountIdentity(rootPath) {
+  const output = execFileSync("/sbin/mount", [], {
+    encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000, maxBuffer: 1024 * 1024,
+  });
+  return findSmbMountIdentity(rootPath, output);
+}
+
 export function normalizeAlias(value) {
   return String(value ?? "")
     .normalize("NFKC")

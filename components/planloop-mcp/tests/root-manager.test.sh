@@ -185,4 +185,18 @@ git -C "$IDENTITY_ROOT" init -q -b main
 git -C "$IDENTITY_ROOT" remote add origin https://example.invalid/identity.git
 assert_identity_projection rejected
 
+node --input-type=module -e '
+  import assert from "node:assert/strict";
+  import { pathToFileURL } from "node:url";
+  const { findSmbMountIdentity, identitiesMatch } = await import(pathToFileURL(process.argv[1]));
+  const mounts = "//user@SERVER/Share on /Volumes/Home (smbfs, nodev)\n/dev/disk on /Volumes/Home/local (apfs, local)\n";
+  assert.equal(findSmbMountIdentity("/Volumes/Home/Repo", mounts)?.identity, "smb://server/Share");
+  assert.equal(findSmbMountIdentity("/Volumes/Home/local/Repo", mounts), undefined);
+  const saved = { identity: { remote: "repo", filesystem_device: "1", filesystem_inode: "2", filesystem_mount: "smb://server/Share", git_dir_digest: "a", git_common_dir_digest: "b" } };
+  const remounted = { identity: { ...saved.identity, filesystem_device: "3" } };
+  assert.equal(identitiesMatch(saved, remounted), true);
+  assert.equal(identitiesMatch(saved, { identity: { ...remounted.identity, filesystem_mount: "smb://other/Share" } }), false);
+  assert.equal(identitiesMatch(saved, { identity: { ...remounted.identity, filesystem_mount: undefined } }), false);
+' "$ROOT_DIR/scripts/mcp-root-materialization.mjs"
+
 echo "root manager authority model test passed."
