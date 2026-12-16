@@ -16,7 +16,7 @@ import {
 } from "./candidateVerifierEvidenceReuseProjectionV1.js";
 import { projectPostWriteGoalDagReevaluationV1, unprovenPostWriteGoalDagReevaluationV1 } from "./goalContinuationDagReevaluationV1.js";
 import { recordCandidateIntegrityEvidence } from "./candidateIntegrityEvidenceService.js";
-import { parseCandidateIntegrityEvidenceEnvelopeV1, parseEngineeringIntentByVersion, type CandidateIntegrityApprovedRuntimeV1 } from "@planloop/shared-contracts";
+import { computePayloadDigest, parseCandidateIntegrityEvidenceEnvelopeV1, parseEngineeringIntentByVersion, type CandidateIntegrityApprovedRuntimeV1 } from "@planloop/shared-contracts";
 import { createGoalSuccessor, getGoalLifecycle, readGoalLifecycleByProviderIdentity, terminalizeBlockedGoal } from "./goalService.js";
 import { createGoalLifecycleCloseout } from "./goalLifecycleCloseoutService.js";
 import { readGoalGitCustody, recordGoalGitCustodyRevision, recordGoalGitCustodyRevisionInTransaction, withSerializableGoalGitCustodyTransaction } from "./goalGitCustodyService.js";
@@ -75,7 +75,7 @@ import {
   issueUnstartedWriterRecoveryAuthorization, projectUnstartedWriterRecoveryCapability, reviewUnstartedWriterRecoveryAuthorization,
   UNSTARTED_WRITER_RECOVERY_AUTHORIZATION_PREFIX,
 } from "./unstartedWriterRecoveryAuthorization.js";
-import { claimPendingEngineeringExecutionJob, persistEngineeringExecutionTerminalResult, verifyGoalContinuationOrphanSuccessorJobLineageV2, verifyGoalContinuationSuccessorJobLineageV1 } from "./engineeringExecutionJobService.js";
+import { claimPendingEngineeringExecutionJob, persistEngineeringExecutionTerminalResult, verifiedCompanionCapabilityEventForTerminalResult, verifyGoalContinuationOrphanSuccessorJobLineageV2, verifyGoalContinuationSuccessorJobLineageV1 } from "./engineeringExecutionJobService.js";
 import { createGoalContinuationSuccessorForCurrentSession, type GoalContinuationSuccessorDispatchResultV1 } from "./goalContinuationSuccessorDispatchService.js";
 import { createGoalContinuationOrphanSuccessorForCurrentSession, type GoalContinuationOrphanSuccessorDispatchResultV2 } from "./goalContinuationOrphanSuccessorDispatchService.js";
 import { buildExecutionRunRecoveryReadback, type ExecutionRunRecoverySnapshot } from "./executionRunRecoveryService.js";
@@ -122,7 +122,7 @@ import type { FirstUserEligibilityReader } from "./firstUserEligibilityService.j
 import { parseRuntimeBuildIdentityArtifact } from "./runtimeBuildIdentity.js";
 import { PlatformCapabilityLifecycleService, type PlatformCapabilityDraftV1 } from "./platformCapabilityLifecycleService.js";
 import { RailwayDeploymentIdentityResolutionError } from "./railwayDeploymentIdentityResolver.js";
-import { PlatformCapabilityUsageAnalyticsService } from "./platformCapabilityUsageAnalyticsService.js";
+import { PlatformCapabilityUsageAnalyticsService, type RecordVerifiedCompanionCapabilityEventInput } from "./platformCapabilityUsageAnalyticsService.js";
 import type { DeploymentCustodyProducerFactory } from "./githubActionsDeploymentCustodyProducer.js";
 import type { CurrentDeploymentIdentityLookup } from "./railwayDeploymentIdentityResolver.js";
 import type { ApprovedDeploymentIdentityStore } from "./approvedDeploymentIdentityService.js";
@@ -4151,6 +4151,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
 
   app.post("/v1/execution-admissions", async (request, reply) => {
     reply.header("cache-control", "no-store");
+    let companionDemandEvent: RecordVerifiedCompanionCapabilityEventInput | null = null;
     try {
       if (!dependencies.goalBindingPrisma || !dependencies.writerLeaseCustody) {
         throw new CloudDomainError("RUNTIME_NOT_READY", "execution admission persistence is not configured", 503);
@@ -4163,6 +4164,18 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       if (!membership.membershipActive || !membership.userId) {
         throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active workspace membership is required", 403);
       }
+      companionDemandEvent = {
+        organizationId: identity.organizationId,
+        workspaceId: signedRequest.facts.workspaceId,
+        actorUserId: membership.userId,
+        sessionId: signedRequest.facts.sessionId,
+        repositoryId: signedRequest.facts.repositoryId,
+        goalRef: signedRequest.facts.goalId,
+        requestId: signedRequest.facts.requestId,
+        receiptDigest: computePayloadDigest(signedRequest.facts),
+        eventType: "UNMET_DEMAND",
+        result: "DENIED",
+      };
       const result = await admitExecutionAndIssueWriterLease({
         prisma: dependencies.goalBindingPrisma,
         writerLeaseCustody: dependencies.writerLeaseCustody,
@@ -4185,6 +4198,13 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       });
     } catch (error) {
       const domain = asCloudError(error, "EXECUTION_ADMISSION_REJECTED", 400);
+      if (domain.code === "EXECUTION_SOURCE_WRITE_NOT_ALLOWED" && companionDemandEvent && dependencies.platformCapabilityUsageAnalytics) {
+        try {
+          await dependencies.platformCapabilityUsageAnalytics.recordVerifiedCompanionCapabilityEvent(companionDemandEvent);
+        } catch {
+          console.error("event=capabilityUsage.companionDemandWriteFailed");
+        }
+      }
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });
@@ -4588,11 +4608,35 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         throw new CloudDomainError("EXECUTION_JOB_DEVICE_BINDING_MISMATCH", "the result device is not active for this membership and workspace", 403);
       }
       await requireActiveDesktopLease(dependencies, { organizationId: identity.organizationId, workspaceId: body.workspaceId, membershipId: membership.membershipId, deviceId: body.deviceId });
+      const terminalResult = {
+        ...body,
+        testSummary: body.testSummary ?? null,
+        buildSummary: body.buildSummary ?? null,
+        failureReason: body.failureReason ?? null,
+        jobId: params.jobId,
+        organizationId: identity.organizationId,
+      };
       const persisted = await persistEngineeringExecutionTerminalResult({
         prisma: dependencies.engineeringIntentPrisma,
         writerLeaseCustody: dependencies.writerLeaseCustody,
-        result: { ...body, testSummary: body.testSummary ?? null, buildSummary: body.buildSummary ?? null, failureReason: body.failureReason ?? null, jobId: params.jobId, organizationId: identity.organizationId },
+        result: terminalResult,
       });
+      if (dependencies.platformCapabilityUsageAnalytics) {
+        const companionEvent = await verifiedCompanionCapabilityEventForTerminalResult({
+          prisma: dependencies.engineeringIntentPrisma,
+          writerLeaseCustody: dependencies.writerLeaseCustody,
+          result: terminalResult,
+          persistedJob: persisted,
+          actorUserId: membership.userId ?? null,
+        });
+        if (companionEvent) {
+          try {
+            await dependencies.platformCapabilityUsageAnalytics.recordVerifiedCompanionCapabilityEvent(companionEvent);
+          } catch {
+            throw new CloudDomainError("CAPABILITY_USAGE_EVENT_WRITE_FAILED", "the Cloud-verified Companion usage event could not be persisted", 503);
+          }
+        }
+      }
       return reply.send({ jobId: persisted.id, executionRunId: persisted.executionRunId, status: persisted.status, terminalAt: persisted.terminalAt });
     } catch (error) {
       const domain = asCloudError(error, "ENGINEERING_EXECUTION_JOB_RESULT_REJECTED", 400);

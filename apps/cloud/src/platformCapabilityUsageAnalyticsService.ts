@@ -100,6 +100,21 @@ export interface RecordPlatformCapabilityCloudRuntimeEventInput {
   now?: number;
 }
 
+/** Cloud-only Companion events derived from an admitted terminal receipt or a verified policy denial. */
+export interface RecordVerifiedCompanionCapabilityEventInput {
+  organizationId: string;
+  workspaceId: string;
+  actorUserId: string | null;
+  sessionId: string | null;
+  repositoryId: string | null;
+  goalRef: string | null;
+  requestId: string;
+  receiptDigest: string;
+  eventType: "USED" | "UNMET_DEMAND";
+  result: "SUCCEEDED" | "FAILED" | "DENIED";
+  now?: number;
+}
+
 export interface WorkspaceCapabilityAnalyticsV1 {
   contractVersion: 1;
   source: "CLOUD_OBSERVED_USAGE_ANALYTICS_V1";
@@ -283,6 +298,78 @@ export class PlatformCapabilityUsageAnalyticsService {
       sessionId: null,
       repositoryId: null,
       goalRef: null,
+      requestId: input.requestId,
+      sourceEventKey,
+      occurredAt,
+      expiresAt: capabilityUsageEventExpiry(input.eventType, occurredAt, this.retentionPolicy),
+    });
+  }
+
+  /**
+   * Records Companion usage only after a Cloud route has verified the matching
+   * execution-job terminal receipt or rejected a signed admission for the
+   * LOCAL_SOURCE_WRITE policy. This keeps the owner bearer in Desktop and the
+   * Companion IPC free of Cloud credentials.
+   */
+  async recordVerifiedCompanionCapabilityEvent(input: RecordVerifiedCompanionCapabilityEventInput): Promise<{
+    eventId: string;
+    eventDigest: string;
+    occurredAt: string;
+    idempotent: boolean;
+  }> {
+    assertScope(input.organizationId, input.workspaceId);
+    if ((input.actorUserId !== null && !UUID.test(input.actorUserId))
+      || (input.sessionId !== null && !UUID.test(input.sessionId))
+      || (input.repositoryId !== null && !UUID.test(input.repositoryId))
+      || (input.goalRef !== null && !UUID.test(input.goalRef))
+      || typeof input.requestId !== "string" || input.requestId.length === 0 || input.requestId.length > 256
+      || !DIGEST.test(input.receiptDigest)) {
+      throw new CloudDomainError("CAPABILITY_USAGE_EVENT_INVALID", "verified Companion event receipt is invalid", 400);
+    }
+    const capabilityId = "LOCAL_SOURCE_WRITE";
+    const operationId = "runtime.source_mutation";
+    const required = requiredCapabilitiesForOperation(operationId);
+    const runtimes: readonly string[] = CAPABILITY_OPERATION_RUNTIME_IDS[operationId];
+    if (!required?.includes(capabilityId as never) || !runtimes.includes("codex-companion")) {
+      throw new CloudDomainError("CAPABILITY_RUNTIME_OPERATION_UNMAPPED", "Companion does not implement the verified source-mutation operation", 409);
+    }
+    if ((input.eventType === "USED" && input.result !== "SUCCEEDED" && input.result !== "FAILED")
+      || (input.eventType === "UNMET_DEMAND" && input.result !== "DENIED")) {
+      throw new CloudDomainError("CAPABILITY_USAGE_RESULT_INVALID", "verified Companion event type and result do not match", 400);
+    }
+    const now = input.now ?? Date.now();
+    if (!Number.isFinite(now)) throw new CloudDomainError("CAPABILITY_ANALYTICS_TIME_INVALID", "capability event time is invalid", 400);
+    const occurredAt = new Date(now);
+    const source = "PLANLOOP_CLOUD_RUNTIME";
+    const sourceEventKey = digest({
+      source,
+      runtimeId: "codex-companion",
+      organizationId: input.organizationId,
+      workspaceId: input.workspaceId,
+      actorUserId: input.actorUserId,
+      sessionId: input.sessionId,
+      repositoryId: input.repositoryId,
+      goalRef: input.goalRef,
+      requestId: input.requestId,
+      receiptDigest: input.receiptDigest,
+      capabilityId,
+      operationId,
+      eventType: input.eventType,
+      result: input.result,
+    });
+    return this.writeEvent({
+      organizationId: input.organizationId,
+      workspaceId: input.workspaceId,
+      capabilityId,
+      runtimeId: "codex-companion",
+      operationId,
+      eventType: input.eventType,
+      result: input.result,
+      source,
+      actorUserId: input.actorUserId,
+      sessionId: input.sessionId,
+      repositoryId: input.repositoryId,
+      goalRef: input.goalRef,
       requestId: input.requestId,
       sourceEventKey,
       occurredAt,

@@ -428,4 +428,51 @@ describe("PlatformCapabilityUsageAnalyticsService", () => {
     }]);
     expect(events).toEqual([]);
   });
+
+  it("records Cloud-verified Companion use and demand receipts with idempotent retention", async () => {
+    const { prisma, events } = createFakePrisma();
+    const service = new PlatformCapabilityUsageAnalyticsService(prisma);
+    const usedInput = {
+      organizationId: ORGANIZATION_ID,
+      workspaceId: WORKSPACE_ID,
+      actorUserId: ACTOR_ID,
+      sessionId: SESSION_ID,
+      repositoryId: REPOSITORY_ID,
+      goalRef: "77777777-7777-4777-8777-777777777777",
+      requestId: "88888888-8888-4888-8888-888888888888",
+      receiptDigest: "a".repeat(64),
+      eventType: "USED" as const,
+      result: "SUCCEEDED" as const,
+      now: NOW,
+    };
+    const first = await service.recordVerifiedCompanionCapabilityEvent(usedInput);
+    const retry = await service.recordVerifiedCompanionCapabilityEvent(usedInput);
+    const unmet = await service.recordVerifiedCompanionCapabilityEvent({
+      ...usedInput,
+      requestId: "99999999-9999-4999-8999-999999999999",
+      receiptDigest: "b".repeat(64),
+      eventType: "UNMET_DEMAND",
+      result: "DENIED",
+    });
+
+    expect(first.idempotent).toBe(false);
+    expect(retry).toMatchObject({ eventId: first.eventId, idempotent: true });
+    expect(unmet.idempotent).toBe(false);
+    expect(events).toHaveLength(2);
+    expect(events[0]).toMatchObject({
+      source: "PLANLOOP_CLOUD_RUNTIME",
+      runtimeId: "codex-companion",
+      capabilityId: "LOCAL_SOURCE_WRITE",
+      operationId: "runtime.source_mutation",
+      eventType: "USED",
+      result: "SUCCEEDED",
+      sessionId: SESSION_ID,
+      repositoryId: REPOSITORY_ID,
+      goalRef: "77777777-7777-4777-8777-777777777777",
+    });
+    expect(events[0]!.expiresAt.getTime()).toBe(NOW + 90 * 24 * 60 * 60 * 1_000);
+    expect(events[1]).toMatchObject({ eventType: "UNMET_DEMAND", result: "DENIED", runtimeId: "codex-companion" });
+    expect(events[1]!.expiresAt.getTime()).toBe(NOW + 180 * 24 * 60 * 60 * 1_000);
+    expect(events.some(event => (event as any).receiptDigest)).toBe(false);
+  });
 });

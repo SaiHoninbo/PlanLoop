@@ -8,7 +8,10 @@ import {
   claimPendingEngineeringExecutionJob,
   createEngineeringExecutionJobForLinkedIntent,
   persistEngineeringExecutionTerminalResult,
+  verifiedCompanionCapabilityEventForTerminalResult,
 } from "../src/engineeringExecutionJobService.js";
+import { canonicalizeExecutionPlanPayload, executionPlanDigest, executionScopeDigest } from "../src/executionScopeApprovalService.js";
+import { EXECUTION_PLAN_V2_SCHEMA, EXECUTION_PLAN_V2_VERSION } from "../src/executionPlanV2.js";
 
 const organizationId = "11111111-1111-4111-8111-111111111111";
 const workspaceId = "22222222-2222-4222-8222-222222222222";
@@ -840,5 +843,146 @@ describe("EngineeringExecutionJob persistence", () => {
       terminalResult: persisted?.terminalResult,
     });
     expect(updateCount).toBe(1);
+  });
+
+  it("derives Companion usage only from the matching Cloud admission, source-mutation scope, and terminal receipt", async () => {
+    const jobId = "99999999-9999-4999-8999-999999999999";
+    const scopeApprovalId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const admissionRequestId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const companionSessionId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    const allowedRelativePaths = ["src/Feature.swift"];
+    const planPayload = {
+      schema: EXECUTION_PLAN_V2_SCHEMA,
+      version: EXECUTION_PLAN_V2_VERSION,
+      action: "Modify the approved source file.",
+      operationClass: "SOURCE_MUTATION",
+    };
+    const canonicalPlan = canonicalizeExecutionPlanPayload(planPayload);
+    const planVersionId = "plan-v2-1";
+    const planDigest = executionPlanDigest(canonicalPlan.bytes);
+    const scopeVersion = 1;
+    const scopeDigest = executionScopeDigest({
+      organizationId,
+      workspaceId,
+      goalId,
+      goalVersionId,
+      repositoryBindingId,
+      planVersionId,
+      planDigest,
+      scopeVersion,
+      allowedRelativePaths,
+    });
+    const lease: Record<string, any> = {
+      leaseId: writerLeaseId,
+      ownerId: deviceId,
+      repositoryBindingId,
+      executionRunId,
+      scopeDigest,
+      expectedHead: head,
+      allowedRelativePaths,
+    };
+    const issued: WriterLeaseLedgerEvent = {
+      action: "WRITER_LEASE_ISSUED",
+      organizationId,
+      workspaceId,
+      repositoryBindingId,
+      lease: lease as any,
+      occurredAt: "2026-09-30T00:00:00.000Z",
+      actorUserId: actorMembershipId,
+      currentEpoch: 1,
+      currentFencingToken: 1,
+      recovery: null,
+      terminal: null,
+      admission: { requestId: admissionRequestId, requestDigest: "a".repeat(64), scopeApprovalId, scopeDigest, sessionId: companionSessionId },
+    };
+    const terminal: WriterLeaseLedgerEvent = {
+      action: "WRITER_LEASE_TERMINAL_RECORDED",
+      organizationId,
+      workspaceId,
+      repositoryBindingId,
+      lease: lease as any,
+      occurredAt: "2026-09-30T00:01:00.000Z",
+      actorUserId: actorMembershipId,
+      currentEpoch: 1,
+      currentFencingToken: 1,
+      recovery: null,
+      terminal: { terminalProofDigest, canonicalHead: head, changedPathsDigest, terminalAt: "2026-09-30T00:01:00.000Z", executionStatus: "completed" },
+    };
+    const scopeApproval = {
+      id: scopeApprovalId,
+      organizationId,
+      workspaceId,
+      goalId,
+      goalVersionId,
+      repositoryBindingId,
+      planVersionId,
+      planDigest,
+      scopeVersion,
+      scopeDigest,
+      status: "ACTIVE",
+      allowedRelativePaths,
+      planPayload,
+    };
+    const job = {
+      id: jobId,
+      organizationId,
+      workspaceId,
+      goalId,
+      goalVersionId,
+      repositoryId,
+      repositoryBindingId,
+      targetDeviceId: deviceId,
+      executionRunId,
+      writerLeaseId,
+      status: "COMPLETED",
+      terminalResult: { terminalProofDigest, status: "COMPLETED", finalHead: head },
+    };
+    const result = {
+      jobId,
+      organizationId,
+      workspaceId,
+      deviceId,
+      repositoryBindingId,
+      executionRunId,
+      writerLeaseId,
+      status: "COMPLETED" as const,
+      finalHead: head,
+      changedPathsDigest,
+      terminalProofDigest,
+      testSummary: null,
+      buildSummary: null,
+      failureReason: null,
+    };
+    const writerLeaseCustody = { listEvents: async () => [issued, terminal] } as any;
+    const prisma = { executionScopeApprovalVersion: { findUnique: async () => scopeApproval } } as unknown as PrismaClient;
+
+    const event = await verifiedCompanionCapabilityEventForTerminalResult({
+      prisma,
+      writerLeaseCustody: writerLeaseCustody as any,
+      result,
+      persistedJob: job,
+      actorUserId: actorMembershipId,
+    });
+    expect(event).toMatchObject({
+      organizationId,
+      workspaceId,
+      actorUserId: actorMembershipId,
+      sessionId: companionSessionId,
+      repositoryId,
+      goalRef: goalId,
+      requestId: admissionRequestId,
+      eventType: "USED",
+      result: "SUCCEEDED",
+    });
+    expect(event?.receiptDigest).toMatch(/^[a-f0-9]{64}$/u);
+
+    const mismatchedScopePrisma = { executionScopeApprovalVersion: { findUnique: async () => ({ ...scopeApproval, planPayload: { ...planPayload, operationClass: "CHECK" } }) } } as unknown as PrismaClient;
+    await expect(verifiedCompanionCapabilityEventForTerminalResult({
+      prisma: mismatchedScopePrisma,
+      writerLeaseCustody: writerLeaseCustody as any,
+      result,
+      persistedJob: job,
+      actorUserId: actorMembershipId,
+    })).resolves.toBeNull();
   });
 });
