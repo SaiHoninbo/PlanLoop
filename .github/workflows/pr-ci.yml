@@ -114,7 +114,7 @@ jobs:
     timeout-minutes: 15
     services:
       postgres:
-        image: postgres:16-alpine
+        image: postgres:18.7-alpine
         env:
           POSTGRES_USER: planloop_test
           POSTGRES_PASSWORD: planloop_test
