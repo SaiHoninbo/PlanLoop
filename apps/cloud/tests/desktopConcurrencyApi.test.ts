@@ -59,6 +59,36 @@ describe("desktop concurrency HTTP boundary", () => {
     await app.close();
   });
 
+  it("accepts an exact expected session and never substitutes another session", async () => {
+    const { app, controlPlane } = await memberApp(deviceA, true);
+    const headers = { authorization: `Bearer ${await token()}` };
+    const payload = { deviceId: deviceA, workspaceId, projectRef: "project_ref-01" };
+    const created = await app.inject({ method: "POST", url: "/v1/control-sessions", headers, payload });
+    expect(created.statusCode).toBe(201);
+    const expectedSessionId = created.json().sessionId as string;
+
+    const resumed = await app.inject({
+      method: "POST",
+      url: "/v1/control-sessions",
+      headers,
+      payload: { ...payload, expectedSessionId },
+    });
+    expect(resumed.statusCode).toBe(201);
+    expect(resumed.json().sessionId).toBe(expectedSessionId);
+
+    const mismatched = await app.inject({
+      method: "POST",
+      url: "/v1/control-sessions",
+      headers,
+      payload: { ...payload, expectedSessionId: "00000000-0000-4000-8000-000000000199" },
+    });
+    expect(mismatched.statusCode).toBe(409);
+    expect(mismatched.json()).toEqual({ error: "CONTROL_SESSION_EXPECTED_MISMATCH" });
+    const sessions = await controlPlane.findActiveSessionsByDeviceAndWorkspace(deviceA, workspaceId);
+    expect(sessions.map(session => session.id)).toEqual([expectedSessionId]);
+    await app.close();
+  });
+
   it("rejects control-session creation when the member has no active lease", async () => {
     const { app } = await memberApp(deviceA, false);
     const response = await app.inject({ method: "POST", url: "/v1/control-sessions", headers: { authorization: `Bearer ${await token()}` }, payload: { deviceId: deviceA, workspaceId, projectRef: "project_ref-01" } });
