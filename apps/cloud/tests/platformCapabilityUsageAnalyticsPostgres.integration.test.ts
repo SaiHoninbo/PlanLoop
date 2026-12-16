@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { PrismaClient } from "@prisma/client";
 import { PlatformCapabilityUsageAnalyticsService } from "../src/platformCapabilityUsageAnalyticsService.js";
@@ -6,6 +6,7 @@ import { freshPrismaTestDatabase } from "./helpers/freshPrismaTestDatabase.js";
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
 const DAY_MS = 24 * 60 * 60 * 1_000;
+const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
 let prisma: PrismaClient | null = null;
 let service: PlatformCapabilityUsageAnalyticsService;
 let organizationId: string;
@@ -135,5 +136,185 @@ describe.skipIf(!databaseUrl)("PostgreSQL Companion capability analytics retenti
     const projection = await service.readWorkspaceAnalytics({ organizationId, workspaceId, windowDays: 365 });
     expect(projection.totals.unmetDemand).toBe(1);
     expect(projection.capabilities).toContainEqual(expect.objectContaining({ capabilityId: "LOCAL_SOURCE_WRITE", unmetDemand: 1 }));
+  });
+
+  it("enforces lifecycle, event, audit, aggregate, and approved deployment identity constraints in PostgreSQL", async () => {
+    const capabilityId = `PG_TEST_${randomUUID().replaceAll("-", "").slice(0, 16)}`;
+    const now = new Date();
+    const capability = await prisma!.platformCapability.create({
+      data: {
+        id: randomUUID(),
+        capabilityId,
+        categoryId: "repository",
+        displayName: "PostgreSQL integration capability",
+        summary: "Disposable integration fixture for database constraints.",
+        updatedAt: now,
+      },
+    });
+    await expect(prisma!.platformCapability.update({
+      where: { id: capability.id },
+      data: { status: "PUBLISHED", revision: 2 },
+    })).rejects.toThrow();
+
+    const evidenceId = randomUUID();
+    await prisma!.platformCapabilityRuntimeEvidence.create({
+      data: {
+        id: evidenceId,
+        capabilityId,
+        runtimeId: "codex-cloud",
+        recordDigest: sha256(randomUUID()),
+        readAt: now,
+        validUntil: new Date(now.getTime() + DAY_MS),
+        readback: {
+          source: "CLOUD_AUTHORITATIVE",
+          executionAuthority: "false",
+          capabilityId,
+          runtimeId: "codex-cloud",
+        },
+      },
+    });
+    await expect(prisma!.platformCapabilityRuntimeEvidence.update({
+      where: { id: evidenceId },
+      data: { validUntil: new Date(now.getTime() + 2 * DAY_MS) },
+    })).rejects.toThrow();
+
+    const userId = randomUUID();
+    const auditEventId = randomUUID();
+    await prisma!.user.create({ data: { id: userId, subjectHash: sha256(randomUUID()) } });
+    await prisma!.platformCapabilityAuditEvent.create({
+      data: {
+        id: randomUUID(),
+        actorUserId: userId,
+        capabilityId,
+        action: "CAPABILITY_CANDIDATE_CREATED",
+        revision: 1,
+        eventDigest: sha256(randomUUID()),
+        metadata: { source: "postgres-integration" },
+      },
+    });
+    const capabilityAudit = await prisma!.platformCapabilityAuditEvent.findFirstOrThrow({ where: { capabilityId } });
+    await expect(prisma!.platformCapabilityAuditEvent.delete({ where: { id: capabilityAudit.id } })).rejects.toThrow();
+
+    const rawEventId = randomUUID();
+    const usedNow = new Date();
+    await expect(prisma!.platformCapabilityUsageEvent.create({
+      data: {
+        id: randomUUID(),
+        organizationId,
+        workspaceId,
+        capabilityId: "LOCAL_SOURCE_WRITE",
+        runtimeId: "codex-companion",
+        operationId: "runtime.source_mutation",
+        eventType: "USED",
+        result: "SUCCEEDED",
+        source: "PLANLOOP_CLOUD_VERIFIED_COMPANION",
+        actorUserId: null,
+        sessionId,
+        repositoryId,
+        goalRef,
+        requestId: `missing-actor-${randomUUID()}`,
+        sourceEventKey: sha256(randomUUID()),
+        eventDigest: sha256(randomUUID()),
+        occurredAt: usedNow,
+        expiresAt: new Date(usedNow.getTime() + 90 * DAY_MS),
+      },
+    })).rejects.toThrow();
+    await prisma!.platformCapabilityUsageEvent.create({
+      data: {
+        id: rawEventId,
+        organizationId,
+        workspaceId,
+        capabilityId: "LOCAL_SOURCE_WRITE",
+        runtimeId: "codex-companion",
+        operationId: "runtime.source_mutation",
+        eventType: "USED",
+        result: "SUCCEEDED",
+        source: "PLANLOOP_CLOUD_VERIFIED_COMPANION",
+        actorUserId,
+        sessionId,
+        repositoryId,
+        goalRef,
+        requestId: `constraint-${randomUUID()}`,
+        sourceEventKey: sha256(randomUUID()),
+        eventDigest: sha256(randomUUID()),
+        occurredAt: usedNow,
+        expiresAt: new Date(usedNow.getTime() + 90 * DAY_MS),
+      },
+    });
+    await expect(prisma!.platformCapabilityUsageEvent.update({
+      where: { id: rawEventId },
+      data: { requestId: `changed-${randomUUID()}` },
+    })).rejects.toThrow();
+    await expect(prisma!.platformCapabilityUsageEvent.delete({ where: { id: rawEventId } })).rejects.toThrow();
+
+    const bucketStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+    const aggregateId = randomUUID();
+    await prisma!.platformCapabilityUsageAggregate.create({
+      data: {
+        id: aggregateId,
+        organizationId,
+        workspaceId,
+        capabilityId,
+        bucketStart,
+        source: "CLOUD_CAPABILITY_RECOMMENDATION",
+        eventType: "RECOMMENDED",
+        result: "SHOWN",
+        eventCount: 1,
+        expiresAt: new Date(bucketStart.getTime() + 365 * DAY_MS),
+        updatedAt: now,
+      },
+    });
+    await expect(prisma!.platformCapabilityUsageAggregate.update({
+      where: { id: aggregateId },
+      data: { eventCount: { increment: 1 }, updatedAt: new Date() },
+    })).resolves.toMatchObject({ eventCount: 2 });
+    await expect(prisma!.platformCapabilityUsageAggregate.update({
+      where: { id: aggregateId },
+      data: { capabilityId: `OTHER_${randomUUID().replaceAll("-", "").slice(0, 12)}` },
+    })).rejects.toThrow();
+    await expect(prisma!.platformCapabilityUsageAggregate.delete({ where: { id: aggregateId } })).rejects.toThrow();
+
+    const approvedIdentityId = randomUUID();
+    await prisma!.auditEvent.create({
+      data: {
+        id: auditEventId,
+        organizationId,
+        actorUserId: userId,
+        action: "DEPLOYMENT_CUSTODY_RECORDED",
+        resourceType: "DEPLOYMENT_CUSTODY",
+        resourceId: `deployment-${randomUUID()}`,
+        metadata: { source: "postgres-integration" },
+      },
+    });
+    await prisma!.approvedDeploymentIdentity.create({
+      data: {
+        id: approvedIdentityId,
+        organizationId,
+        workspaceId,
+        approvedByUserId: userId,
+        target: "CLOUD",
+        providerId: "RAILWAY",
+        projectId: randomUUID(),
+        projectName: "PlanLoop Production",
+        environmentId: randomUUID(),
+        environmentName: "production",
+        serviceId: randomUUID(),
+        serviceName: "planloop-cloud",
+        repository: "saihoninbo/planloop",
+        branch: "main",
+        deploymentId: randomUUID(),
+        commitSha: "a".repeat(40),
+        sourceTree: "b".repeat(40),
+        identityDigest: sha256(randomUUID()),
+        sourceCustodyRecordDigest: sha256(randomUUID()),
+        recordDigest: sha256(randomUUID()),
+        auditEventId,
+        approvedAt: new Date(),
+      },
+    });
+    await expect(prisma!.approvedDeploymentIdentity.update({
+      where: { id: approvedIdentityId },
+      data: { serviceName: "other-service" },
+    })).rejects.toThrow();
   });
 });
