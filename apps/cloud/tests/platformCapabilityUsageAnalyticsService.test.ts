@@ -465,7 +465,7 @@ describe("PlatformCapabilityUsageAnalyticsService", () => {
     expect(unmet.idempotent).toBe(false);
     expect(events).toHaveLength(2);
     expect(events[0]).toMatchObject({
-      source: "PLANLOOP_CLOUD_RUNTIME",
+      source: "PLANLOOP_CLOUD_VERIFIED_COMPANION",
       runtimeId: "codex-companion",
       capabilityId: "LOCAL_SOURCE_WRITE",
       operationId: "runtime.source_mutation",
@@ -498,5 +498,33 @@ describe("PlatformCapabilityUsageAnalyticsService", () => {
       now: NOW,
     })).rejects.toMatchObject({ code: "CAPABILITY_USAGE_WORKSPACE_DAILY_QUOTA_EXCEEDED", httpStatus: 429 });
     expect(events).toEqual([]);
+  });
+
+  it("retains the per-session bound for Cloud-verified Companion receipts", async () => {
+    const { prisma, events } = createFakePrisma();
+    for (let index = 0; index < MAX_RUNTIME_REPORTED_EVENTS_PER_SESSION; index += 1) {
+      events.push({
+        organizationId: ORGANIZATION_ID,
+        workspaceId: WORKSPACE_ID,
+        sessionId: SESSION_ID,
+        source: "PLANLOOP_CLOUD_VERIFIED_COMPANION",
+        occurredAt: new Date(NOW - 10_000),
+      });
+    }
+    const service = new PlatformCapabilityUsageAnalyticsService(prisma);
+    await expect(service.recordVerifiedCompanionCapabilityEvent({
+      organizationId: ORGANIZATION_ID,
+      workspaceId: WORKSPACE_ID,
+      actorUserId: ACTOR_ID,
+      sessionId: SESSION_ID,
+      repositoryId: REPOSITORY_ID,
+      goalRef: "77777777-7777-4777-8777-777777777777",
+      requestId: "88888888-8888-4888-8888-888888888888",
+      receiptDigest: "d".repeat(64),
+      eventType: "USED",
+      result: "SUCCEEDED",
+      now: NOW,
+    })).rejects.toMatchObject({ code: "CAPABILITY_USAGE_SESSION_QUOTA_EXCEEDED", httpStatus: 429 });
+    expect(events).toHaveLength(MAX_RUNTIME_REPORTED_EVENTS_PER_SESSION);
   });
 });
