@@ -164,7 +164,7 @@ describe("capability lifecycle V1 publication evidence", () => {
       verification: { ...original.verification, verifiedAt: "2026-10-21T00:10:00.000Z" },
     });
     const changedVerification = readback({
-      verification: { ...original.verification, reportDigest: "9".repeat(64) },
+      verification: { ...original.verification, reportDigest: "8".repeat(64) },
     });
 
     expect(isCapabilitySelectableV1({ capability: published, runtimeReadbacks: [original], now: NOW })).toBe(true);

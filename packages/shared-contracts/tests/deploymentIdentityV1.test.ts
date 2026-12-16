@@ -61,8 +61,8 @@ describe("deployment identity v1", () => {
 
   it("requires both explicit target bindings and distinct Railway services", () => {
     expect(createDeploymentTargetBindingsV1({ CLOUD: cloudBinding, NATIVE_MCP: nativeBinding })).toEqual({
-      CLOUD: cloudBinding,
-      NATIVE_MCP: nativeBinding,
+      CLOUD: { ...cloudBinding, repository: cloudBinding.repository.toLowerCase() },
+      NATIVE_MCP: { ...nativeBinding, repository: nativeBinding.repository.toLowerCase() },
     });
     expect(() => createDeploymentTargetBindingsV1({ CLOUD: cloudBinding })).toThrow("bindings.keys");
     expect(() => createDeploymentTargetBindingsV1({
@@ -77,7 +77,17 @@ describe("deployment identity v1", () => {
 
   it("round trips the runtime identity and matches its explicit target binding", () => {
     const runtime = createRuntimeDeploymentIdentityV1("CLOUD", identity(cloudBinding), cloudBinding);
-    expect(runtime).toMatchObject({ target: "CLOUD", status: "PROVEN", identity: cloudBinding });
+    expect(runtime).toMatchObject({
+      target: "CLOUD",
+      status: "PROVEN",
+      identity: {
+        ...cloudBinding,
+        repository: cloudBinding.repository.toLowerCase(),
+        deploymentId,
+        commitSha,
+        sourceTree,
+      },
+    });
     expect(parseRuntimeDeploymentIdentityV1(runtime, cloudBinding)).toEqual(runtime);
     expect(() => parseRuntimeDeploymentIdentityV1(runtime, nativeBinding)).toThrow("TARGET_MISMATCH");
   });
