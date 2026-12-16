@@ -1,0 +1,67 @@
+name: Record verified production deployment custody
+
+on:
+  deployment_status:
+
+permissions:
+  contents: read
+  deployments: read
+
+jobs:
+  record-target-custody:
+    if: github.event.deployment.environment == 'production' && github.event.deployment_status.state == 'success'
+    runs-on: ubuntu-latest
+    environment: planloop-deployment-custody-production
+    permissions:
+      contents: read
+      deployments: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [CLOUD, NATIVE_MCP]
+    steps:
+      - name: Verify and record the deployed target
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PLANLOOP_CLOUD_URL: https://planloop-cloud.up.railway.app
+          PLANLOOP_RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_PROJECT_READ_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          script: |
+            const deployment = context.payload.deployment;
+            const status = context.payload.deployment_status;
+            if (!deployment || !status || status.state !== "success" || deployment.environment !== "production") {
+              core.setFailed("Expected a successful Railway production deployment status.");
+              return;
+            }
+            const target = "${{ matrix.target }}";
+            const audience = `planloop.deployment-custody.${target.toLowerCase()}`;
+            const oidcToken = await core.getIDToken(audience);
+            const response = await fetch(`${process.env.PLANLOOP_CLOUD_URL}/v1/runtime/deployment-custody/produce`, {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                "x-github-oidc-token": oidcToken,
+                "x-github-api-token": process.env.GITHUB_TOKEN,
+                "x-railway-api-token": process.env.PLANLOOP_RAILWAY_API_TOKEN,
+              },
+              body: JSON.stringify({
+                target,
+                deploymentId: String(deployment.id),
+                deploymentStatusId: String(status.id),
+              }),
+              signal: AbortSignal.timeout(10_000),
+            });
+            if (response.status === 204) {
+              core.info(`No current ${target} Railway deployment matches this GitHub commit; no custody row was written.`);
+              return;
+            }
+            if (!response.ok) {
+              let code = `HTTP_${response.status}`;
+              try { code = (await response.json()).error || code; } catch {}
+              core.setFailed(`Deployment custody was not recorded: ${code}`);
+              return;
+            }
+            const record = await response.json();
+            core.info(`Recorded ${target} custody status=${record.classification} deployment=${record.deploymentId} commit=${record.sourceCommit}`);

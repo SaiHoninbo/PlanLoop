@@ -1,4 +1,5 @@
 import { buildCloudApp, type DeviceRevokedTransportInput, type MembershipResolutionDiagnostic } from "./app.js";
+import { CloudDomainError } from "./errors.js";
 import type { CandidateIntegrityApprovedRuntimeV1 } from "@planloop/shared-contracts";
 import { JwksResolver } from "./jwksResolver.js";
 import { createPrismaClient, assertDatabaseReady } from "./prismaClient.js";
@@ -37,6 +38,14 @@ import { PrismaPasswordCredentialStore } from "./stores/prismaPasswordCredential
 import { CloudflareEmailVerificationDelivery } from "./cloudflareEmailVerificationDelivery.js";
 import { createFreshSessionDiscoveryResolvers } from "./freshSessionWorkContextDiscoveryService.js";
 import { PrismaDeploymentCustodyStore } from "./deploymentCustodyService.js";
+import { GitHubActionsDeploymentCustodyProducer, githubActionsDeploymentCustodyTrustFromEnvironment } from "./githubActionsDeploymentCustodyProducer.js";
+import { GitHubApiCommitTreeResolver } from "./githubCommitTreeResolver.js";
+import { GitHubApiDeploymentStatusResolver } from "./githubDeploymentStatusResolver.js";
+import { RailwayApiDeploymentIdentityResolver } from "./railwayDeploymentIdentityResolver.js";
+import { PrismaApprovedDeploymentIdentityStore } from "./approvedDeploymentIdentityService.js";
+import { PlatformCapabilityLifecycleService } from "./platformCapabilityLifecycleService.js";
+import { PlatformCapabilityUsageAnalyticsService, capabilityAnalyticsRetentionPolicyFromEnvironment } from "./platformCapabilityUsageAnalyticsService.js";
+import { deploymentTargetBindingsFromEnvironment, readCloudRuntimeDeploymentIdentity } from "./runtimeDeploymentIdentity.js";
 import { PrismaNativeIdentityStateReader, type NativeIdentityStateReader } from "./nativeIdentityStateService.js";
 import { createFirstUserEligibilityReader, type FirstUserEligibilityReader } from "./firstUserEligibilityService.js";
 import { readRuntimeBuildIdentityArtifact } from "./runtimeBuildIdentity.js";
@@ -206,6 +215,72 @@ export async function createProductionServer(
   // append-only AuditEvent adapter; the HTTP app receives it only for redacted
   // readback and never exposes a custody write route.
   const deploymentCustody = new PrismaDeploymentCustodyStore(prisma);
+  const deploymentTargetBindings = deploymentTargetBindingsFromEnvironment(env);
+  const deploymentCustodyOrganizationId = env.PLANLOOP_DEPLOYMENT_CUSTODY_ORGANIZATION_ID?.trim()
+    || env.PLANLOOP_NATIVE_HUMAN_AUTH_ORGANIZATION_ID?.trim();
+  const railwayProjectReadToken = env.PLANLOOP_RAILWAY_PROJECT_READ_TOKEN?.trim();
+  const railwayDeploymentIdentityResolver = new RailwayApiDeploymentIdentityResolver();
+  const resolveCurrentDeploymentIdentity = railwayProjectReadToken
+    ? async (input: { binding: import("@planloop/shared-contracts").DeploymentTargetBindingV1; commitSha: string; branch: string; sourceTree: string }) => {
+      const result = await railwayDeploymentIdentityResolver.resolve({ ...input, railwayApiToken: railwayProjectReadToken });
+      return result?.identity ?? null;
+    }
+    : undefined;
+  const runtimeBuildIdentity = await readRuntimeBuildIdentityArtifact(new URL("./runtime-build-identity.json", import.meta.url));
+  const runtimeDeploymentIdentity = readCloudRuntimeDeploymentIdentity(env, runtimeBuildIdentity);
+  const approvedDeploymentIdentity = new PrismaApprovedDeploymentIdentityStore(prisma);
+  const platformCapabilityLifecycle = new PlatformCapabilityLifecycleService(prisma, {
+    runtimeDeploymentIdentity,
+    deploymentTargetBindings: deploymentTargetBindings ?? undefined,
+    deploymentCustodyOrganizationId,
+    resolveCurrentDeploymentIdentity,
+    approvedDeploymentIdentity,
+    deploymentCustody,
+  });
+  const platformCapabilityUsageAnalytics = new PlatformCapabilityUsageAnalyticsService(
+    prisma,
+    (capabilityId, now) => platformCapabilityLifecycle.isSelectable(capabilityId, now),
+    capabilityAnalyticsRetentionPolicyFromEnvironment(env),
+  );
+  const deploymentCustodyProducerFactory = ({ target, githubApiToken, railwayApiToken }: {
+    target: "CLOUD" | "NATIVE_MCP";
+    githubApiToken: string;
+    railwayApiToken: string;
+  }) => {
+    const trust = githubActionsDeploymentCustodyTrustFromEnvironment(env, target);
+    if (!trust) throw new CloudDomainError("DEPLOYMENT_CUSTODY_TRUST_NOT_CONFIGURED", "target-specific deployment custody trust is not configured", 503);
+    return new GitHubActionsDeploymentCustodyProducer({
+      trust,
+      keyResolver: jwks,
+      sourceTreeResolver: new GitHubApiCommitTreeResolver(githubApiToken),
+      deploymentStatusResolver: new GitHubApiDeploymentStatusResolver(githubApiToken, trust.deploymentCreatorId),
+      railwayDeploymentResolver: new RailwayApiDeploymentIdentityResolver(),
+      railwayApiToken,
+      custodyStore: deploymentCustody,
+    });
+  };
+  let capabilityRetentionTimer: NodeJS.Timeout | undefined;
+  let capabilityRetentionStopping = false;
+  if (env.PLANLOOP_CAPABILITY_ANALYTICS_RETENTION_PURGE_ENABLED === "true") {
+    const runRetentionPurge = async (): Promise<void> => {
+      let nextDelayMs = 5 * 60 * 1_000;
+      try {
+        const result = await platformCapabilityUsageAnalytics.purgeExpiredAnalytics();
+        console.info(["event=capabilityAnalytics.retentionPurge", ...Object.entries(result).map(([key, value]) => `${key}=${value}`)].join(" "));
+        nextDelayMs = result.hasMoreExpired ? 5 * 1_000 : 60 * 60 * 1_000;
+      } catch (error) {
+        console.error("event=capabilityAnalytics.retentionPurgeFailed", error instanceof Error ? error.message : "unknown");
+        nextDelayMs = 5 * 60 * 1_000;
+      } finally {
+        if (!capabilityRetentionStopping) {
+          capabilityRetentionTimer = setTimeout(() => { void runRetentionPurge(); }, nextDelayMs);
+          capabilityRetentionTimer.unref();
+        }
+      }
+    };
+    capabilityRetentionTimer = setTimeout(() => { void runRetentionPurge(); }, 0);
+    capabilityRetentionTimer.unref();
+  }
   const jwks = new JwksResolver({
     cacheTtlMs: config.jwksCacheTtlSeconds * 1_000,
     timeoutMs: config.jwksTimeoutMs,
@@ -336,7 +411,14 @@ export async function createProductionServer(
     projectsPrisma: prisma,
     cloudAdministrationPrisma: prisma,
     deploymentCustody,
-    runtimeBuildIdentity: await readRuntimeBuildIdentityArtifact(new URL("./runtime-build-identity.json", import.meta.url)),
+    deploymentCustodyProducerFactory,
+    platformCapabilityLifecycle,
+    platformCapabilityUsageAnalytics,
+    approvedDeploymentIdentity,
+    runtimeDeploymentIdentity,
+    deploymentTargetBindings: deploymentTargetBindings ?? undefined,
+    resolveCurrentDeploymentIdentity,
+    runtimeBuildIdentity,
     nativeIdentityState,
     firstUserEligibility,
     repoLocalAuthorityPrisma: prisma,
@@ -362,6 +444,8 @@ export async function createProductionServer(
     readiness: () => assertDatabaseReady(prisma),
   });
   app.addHook("onClose", async () => {
+    capabilityRetentionStopping = true;
+    if (capabilityRetentionTimer) clearTimeout(capabilityRetentionTimer);
     await prisma.$disconnect();
   });
   return {
@@ -374,6 +458,10 @@ export async function createProductionServer(
     providerBindingReconciliation,
     providerBindingReconciliationOperator,
     deploymentCustody,
+    platformCapabilityLifecycle,
+    platformCapabilityUsageAnalytics,
+    runtimeDeploymentIdentity,
+    approvedDeploymentIdentity,
   };
 }
 

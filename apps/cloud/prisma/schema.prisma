@@ -60,6 +60,14 @@ enum ExecutionScopeApprovalStatus {
   SUPERSEDED
 }
 
+enum PlatformCapabilityLifecycleStatus {
+  CANDIDATE
+  INTEGRATION_IN_PROGRESS
+  PUBLISHED
+  WITHDRAWN
+  RETIRED
+}
+
 enum EngineeringExecutionJobStatus {
   PENDING
   CLAIMED
@@ -114,6 +122,8 @@ model User {
   nativeHumanAuthChallenges HumanAuthChallenge[] @relation("NativeHumanAuthChallengeUsers")
   passwordCredential PasswordCredential?
   engineeringExecutionPmAcceptances EngineeringExecutionPmAcceptance[] @relation("EngineeringExecutionPmAcceptanceActors")
+  platformCapabilityAuditEvents PlatformCapabilityAuditEvent[] @relation("PlatformCapabilityAuditActors")
+  approvedDeploymentIdentityApprovals ApprovedDeploymentIdentity[] @relation("ApprovedDeploymentIdentityApprover")
 }
 
 /// Versioned, one-to-one PlanLoop password factor. Raw passwords are never
@@ -179,6 +189,9 @@ model Organization {
   humanAuthChallenges HumanAuthChallenge[]
   capabilityPolicies WorkspaceCapabilityPolicy[]
   capabilityPolicyOverrides WorkspaceCapabilityPolicyOverride[]
+  capabilityUsageEvents PlatformCapabilityUsageEvent[]
+  capabilityUsageAggregates PlatformCapabilityUsageAggregate[]
+  approvedDeploymentIdentities ApprovedDeploymentIdentity[]
   humanIdentityBindings HumanIdentityBinding[]
   claims Claim[]
   evidenceItems EvidenceItem[]
@@ -311,6 +324,9 @@ model Workspace {
   acceptedCandidateEscrowAuthorities AcceptedCandidateEscrowAuthority[]
   capabilityPolicy WorkspaceCapabilityPolicy?
   capabilityPolicyOverrides WorkspaceCapabilityPolicyOverride[]
+  capabilityUsageEvents PlatformCapabilityUsageEvent[]
+  capabilityUsageAggregates PlatformCapabilityUsageAggregate[]
+  approvedDeploymentIdentities ApprovedDeploymentIdentity[]
   claims Claim[]
   evidenceItems EvidenceItem[]
   verifications Verification[]
@@ -359,6 +375,112 @@ model WorkspaceCapabilityPolicyOverride {
   @@unique([policyId, capabilityId], map: "WorkspaceCapabilityPolicyOverride_policy_capability_key")
   @@unique([id, organizationId, workspaceId], map: "WorkspaceCapabilityPolicyOverride_id_scope_key")
   @@index([organizationId, workspaceId, capabilityId], map: "WorkspaceCapabilityPolicyOverride_scope_capability_idx")
+}
+
+model PlatformCapability {
+  id                  String                            @id @default(uuid()) @db.Uuid
+  capabilityId        String                            @unique(map: "PlatformCapability_capability_id_key")
+  parentCapabilityId  String?
+  categoryId           String
+  displayName          String
+  summary              String
+  status               PlatformCapabilityLifecycleStatus @default(CANDIDATE)
+  revision             Int                               @default(1)
+  publicationRevision  Int                               @default(0)
+  supportedRuntimeIds  Json                              @default("[]")
+  integrations         Json                              @default("[]")
+  publication          Json?
+  createdAt            DateTime                          @default(now())
+  updatedAt            DateTime                          @updatedAt
+  parent               PlatformCapability?              @relation("PlatformCapabilityTree", fields: [parentCapabilityId], references: [capabilityId], onDelete: Restrict, onUpdate: Restrict, map: "PlatformCapability_parent_fk")
+  children             PlatformCapability[]             @relation("PlatformCapabilityTree")
+  runtimeEvidence      PlatformCapabilityRuntimeEvidence[]
+  auditEvents          PlatformCapabilityAuditEvent[]
+
+  @@index([status, categoryId, displayName], map: "PlatformCapability_catalog_idx")
+  @@index([parentCapabilityId], map: "PlatformCapability_parent_idx")
+}
+
+model PlatformCapabilityRuntimeEvidence {
+  id           String              @id @default(uuid()) @db.Uuid
+  capabilityId String
+  runtimeId    String
+  recordDigest String
+  readAt       DateTime
+  validUntil   DateTime
+  readback     Json
+  createdAt    DateTime            @default(now())
+  capability   PlatformCapability  @relation(fields: [capabilityId], references: [capabilityId], onDelete: Restrict, onUpdate: Restrict, map: "PlatformCapabilityRuntimeEvidence_capability_fk")
+
+  @@unique([capabilityId, runtimeId, recordDigest], map: "PlatformCapabilityRuntimeEvidence_record_key")
+  @@index([capabilityId, runtimeId, validUntil, readAt], map: "PlatformCapabilityRuntimeEvidence_lookup_idx")
+}
+
+model PlatformCapabilityAuditEvent {
+  id           String              @id @default(uuid()) @db.Uuid
+  actorUserId  String              @db.Uuid
+  capabilityId String
+  action       String
+  revision     Int
+  eventDigest  String
+  metadata     Json
+  createdAt    DateTime            @default(now())
+  actor        User                @relation("PlatformCapabilityAuditActors", fields: [actorUserId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "PlatformCapabilityAuditEvent_actor_fk")
+  capability   PlatformCapability  @relation(fields: [capabilityId], references: [capabilityId], onDelete: Restrict, onUpdate: Restrict, map: "PlatformCapabilityAuditEvent_capability_fk")
+
+  @@unique([eventDigest], map: "PlatformCapabilityAuditEvent_digest_key")
+  @@index([capabilityId, createdAt], map: "PlatformCapabilityAuditEvent_capability_time_idx")
+  @@index([actorUserId, createdAt], map: "PlatformCapabilityAuditEvent_actor_time_idx")
+}
+
+model PlatformCapabilityUsageEvent {
+  id             String   @id @default(uuid()) @db.Uuid
+  organizationId String   @db.Uuid
+  workspaceId    String   @db.Uuid
+  capabilityId   String
+  runtimeId      String
+  operationId    String
+  eventType      String
+  result         String
+  source         String
+  actorUserId    String?  @db.Uuid
+  sessionId      String?  @db.Uuid
+  repositoryId   String?  @db.Uuid
+  goalRef        String?
+  requestId      String?
+  sourceEventKey String   @unique(map: "PlatformCapabilityUsageEvent_source_key")
+  eventDigest    String   @unique(map: "PlatformCapabilityUsageEvent_digest_key")
+  occurredAt     DateTime
+  expiresAt      DateTime
+  createdAt      DateTime @default(now())
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "PlatformCapabilityUsageEvent_organization_fk")
+  workspace      Workspace @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict, onUpdate: Restrict, map: "PlatformCapabilityUsageEvent_workspace_scope_fk")
+
+  @@index([organizationId, workspaceId, occurredAt], map: "PlatformCapabilityUsageEvent_workspace_time_idx")
+  @@index([organizationId, workspaceId, capabilityId, eventType, occurredAt], map: "PlatformCapabilityUsageEvent_capability_type_time_idx")
+  @@index([expiresAt, id], map: "PlatformCapabilityUsageEvent_expiry_idx")
+  @@index([organizationId, workspaceId, sessionId, occurredAt], map: "PlatformCapabilityUsageEvent_session_quota_idx")
+}
+
+model PlatformCapabilityUsageAggregate {
+  id             String   @id @default(uuid()) @db.Uuid
+  organizationId String   @db.Uuid
+  workspaceId    String   @db.Uuid
+  capabilityId   String
+  bucketStart    DateTime
+  source         String
+  eventType      String
+  result         String
+  eventCount     Int
+  expiresAt      DateTime
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "PlatformCapabilityUsageAggregate_organization_fk")
+  workspace      Workspace @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict, onUpdate: Restrict, map: "PlatformCapabilityUsageAggregate_workspace_scope_fk")
+
+  @@unique([organizationId, workspaceId, capabilityId, bucketStart, source, eventType, result], map: "PlatformCapabilityUsageAggregate_scope_key")
+  @@index([organizationId, workspaceId, bucketStart, expiresAt], map: "PlatformCapabilityUsageAggregate_workspace_time_idx")
+  @@index([expiresAt, id], map: "PlatformCapabilityUsageAggregate_expiry_idx")
 }
 
 model Membership {
@@ -1722,12 +1844,50 @@ model AuditEvent {
   acceptedCandidateEscrowAuthority AcceptedCandidateEscrowAuthority? @relation("AcceptedCandidateEscrowAuthorityAudit")
   externalDurableEscrowAdmission ExternalDurableEscrowAdmission? @relation("ExternalDurableEscrowAdmissionAudit")
   expectedCommitTreeAuthority ExpectedCommitTreeAuthority? @relation("ExpectedCommitTreeAuthorityAudit")
+  approvedDeploymentIdentity ApprovedDeploymentIdentity? @relation("ApprovedDeploymentIdentityAudit")
   @@index([organizationId, createdAt])
 }
 
 /// Platform-level one-time guard. It intentionally has no foreign keys to the
 /// entities it creates so it can be inserted first in a serializable
 /// transaction against an empty database.
+
+
+model ApprovedDeploymentIdentity {
+  id                        String       @id @default(uuid()) @db.Uuid
+  schemaVersion             Int          @default(1)
+  organizationId            String       @db.Uuid
+  workspaceId               String       @db.Uuid
+  approvedByUserId          String       @db.Uuid
+  target                    String
+  providerId                String
+  projectId                 String       @db.Uuid
+  projectName               String
+  environmentId             String       @db.Uuid
+  environmentName           String
+  serviceId                 String       @db.Uuid
+  serviceName               String
+  repository                String
+  branch                    String
+  deploymentId              String       @db.Uuid
+  commitSha                 String
+  sourceTree                String
+  identityDigest            String
+  sourceCustodyRecordDigest String
+  recordDigest              String
+  auditEventId              String       @unique(map: "ApprovedDeploymentIdentity_audit_event_key") @db.Uuid
+  approvedAt                DateTime
+  createdAt                 DateTime     @default(now())
+  organization              Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "ApprovedDeploymentIdentity_organization_fk")
+  workspace                 Workspace    @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict, onUpdate: Restrict, map: "ApprovedDeploymentIdentity_workspace_fk")
+  approvedByUser            User         @relation("ApprovedDeploymentIdentityApprover", fields: [approvedByUserId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "ApprovedDeploymentIdentity_approver_fk")
+  auditEvent                AuditEvent   @relation("ApprovedDeploymentIdentityAudit", fields: [auditEventId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "ApprovedDeploymentIdentity_audit_event_fk")
+
+  @@unique([organizationId, workspaceId, target, identityDigest, sourceCustodyRecordDigest], map: "ApprovedDeploymentIdentity_idempotency_key")
+  @@index([organizationId, workspaceId, target, approvedAt], map: "ApprovedDeploymentIdentity_scope_time_idx")
+  @@index([target, projectId, environmentId, serviceId, approvedAt], map: "ApprovedDeploymentIdentity_service_time_idx")
+}
+
 model PlatformBootstrapGuard {
   id            String   @id @default(uuid()) @db.Uuid
   platformKey   String   @unique

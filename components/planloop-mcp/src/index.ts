@@ -320,6 +320,7 @@ export function enforceFormalCapabilityPolicy(
   body: unknown,
   context: RequestPolicyContext,
   toolName: string | undefined,
+  onDeniedCapabilities?: (capabilityIds: readonly string[]) => void,
 ): void {
   if (
     context.config.port !== MANAGED_RUNTIME_PORT ||
@@ -362,14 +363,37 @@ export function enforceFormalCapabilityPolicy(
     authorityRevision: authority.authorityRevision,
   };
   const denied = requiredCapabilities
-    .map(capabilityId => evaluateCapabilityPolicyV2(policy, { capabilityId, ...requestIdentity }))
-    .find(decision => !decision.allowed);
-  if (denied) {
+    .map(capabilityId => ({ capabilityId, decision: evaluateCapabilityPolicyV2(policy, { capabilityId, ...requestIdentity }) }))
+    .filter(item => !item.decision.allowed);
+  if (denied.length > 0) {
+    onDeniedCapabilities?.(denied.map(item => item.capabilityId));
     throw new PolicyError(
       "CAPABILITY_POLICY_DENIED",
-      `Formal managed MCP request denied by authoritative capability policy (${denied.reason}).`,
+      `Formal managed MCP request denied by authoritative capability policy (${denied[0].decision.reason}).`,
     );
   }
+}
+
+export function buildPlatformCapabilityUsageEventsV1(input: {
+  operationId: string;
+  unmetCapabilityIds: readonly string[];
+  observedResultKind?: "success" | "error";
+  responseStatus: number;
+}): Array<{ capabilityId: string; eventType: "USED" | "UNMET_DEMAND"; result: "SUCCEEDED" | "FAILED" | "DENIED" }> {
+  const required = requiredCapabilitiesForOperation(input.operationId);
+  if (!required) return [];
+  if (input.unmetCapabilityIds.length > 0) {
+    const unmet = new Set(input.unmetCapabilityIds);
+    return required.filter(capabilityId => unmet.has(capabilityId))
+      .map(capabilityId => ({ capabilityId, eventType: "UNMET_DEMAND" as const, result: "DENIED" as const }));
+  }
+  const resultKind = input.observedResultKind ?? (input.responseStatus >= 400 ? "error" : undefined);
+  if (!resultKind) return [];
+  return required.map(capabilityId => ({
+    capabilityId,
+    eventType: "USED" as const,
+    result: resultKind === "error" ? "FAILED" as const : "SUCCEEDED" as const,
+  }));
 }
 
 function requestCapabilityAllows(context: RequestPolicyContext, operation: string): boolean {
@@ -1219,6 +1243,7 @@ export function createReadonlyApp(
     };
     const traceContext = { requestId, channel: traceContextChannel, ...toolCallTrace };
     let observedToolResultKind: "success" | "error" | undefined;
+    const unmetCapabilityIds: string[] = [];
     const observeToolResultChunk = (chunk: unknown): void => {
       if (!toolCallTrace.callId || chunk === undefined || chunk === null) return;
       let text: string | undefined;
@@ -1280,6 +1305,28 @@ export function createReadonlyApp(
           result_kind: observedToolResultKind ?? (res.statusCode >= 400 ? "error" : "success"),
           response_status: res.statusCode,
         });
+      }
+      const usageClient = controlPlaneClient?.recordCapabilityUsageEvent;
+      const capabilityToken = requestPolicyContext.capabilityToken;
+      const operationId = toolCallTrace.toolName === PLUGIN_PM_DRAFT_CREATE_TOOL_NAME
+        ? PLUGIN_PM_DRAFT_CREATE_OPERATION
+        : toolCallTrace.toolName ? `mcp.${toolCallTrace.toolName}` : undefined;
+      if (config.port === MANAGED_RUNTIME_PORT && config.pluginMcpOAuth
+        && toolCallTrace.callId && operationId && capabilityToken && usageClient) {
+        const events = buildPlatformCapabilityUsageEventsV1({
+          operationId,
+          unmetCapabilityIds,
+          observedResultKind: observedToolResultKind,
+          responseStatus: res.statusCode,
+        });
+        for (const event of events) {
+          void usageClient.call(controlPlaneClient, capabilityToken, {
+            requestId,
+            runtimeId: "planloop-mcp",
+            operationId,
+            ...event,
+          }, traceContext).catch(() => undefined);
+        }
       }
     });
 
@@ -1362,7 +1409,7 @@ export function createReadonlyApp(
             // Authorize the existing readonly MCP operation before asking Cloud
             // for PM data. Cloud independently checks that this capability is
             // live, workspace-scoped, and carries readonly_filesystem scope.
-            enforceFormalCapabilityPolicy(req.body, requestPolicyContext, toolCallTrace.toolName);
+            enforceFormalCapabilityPolicy(req.body, requestPolicyContext, toolCallTrace.toolName, ids => { unmetCapabilityIds.push(...ids); });
             const bootstrap = await getPmBootstrap!.call(
               controlPlaneClient,
               exchange.capabilityToken,
@@ -1587,7 +1634,7 @@ export function createReadonlyApp(
           return;
         }
 
-        enforceFormalCapabilityPolicy(req.body, requestPolicyContext, toolCallTrace.toolName);
+        enforceFormalCapabilityPolicy(req.body, requestPolicyContext, toolCallTrace.toolName, ids => { unmetCapabilityIds.push(...ids); });
 
         const modernHandler = createModernProtocolHandler(
           requestPolicyContext,
@@ -1597,7 +1644,7 @@ export function createReadonlyApp(
         return;
       }
 
-      enforceFormalCapabilityPolicy(req.body, requestPolicyContext, toolCallTrace.toolName);
+      enforceFormalCapabilityPolicy(req.body, requestPolicyContext, toolCallTrace.toolName, ids => { unmetCapabilityIds.push(...ids); });
       const server = buildMcpServer(requestPolicyContext, controlPlaneClient, traceContext, localPm, requestPmDraftCreateContext);
       const protocolAdapter = createLegacyProtocolAdapter();
       const protocolHeader = req.headers["mcp-protocol-version"];
