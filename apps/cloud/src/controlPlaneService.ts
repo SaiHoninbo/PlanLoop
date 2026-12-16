@@ -115,6 +115,8 @@ export interface CreateControlSessionInput {
   deviceId: string;
   projectRef: string;
   membershipId: string;
+  /** When supplied, resume this exact active Session; never create a replacement. */
+  expectedSessionId?: string;
 }
 
 export interface IssueReadonlyCapabilityInput {
@@ -226,6 +228,10 @@ export async function createControlSession(
   const activeSessions = await store.findActiveSessionsByDeviceAndWorkspace(input.deviceId, input.workspaceId);
   if (activeSessions.length > 1) {
     throw new CloudDomainError("CONTROL_SESSION_AMBIGUOUS", "multiple active control sessions are bound to the device", 409);
+  }
+  const expectedSessionId = input.expectedSessionId?.toLowerCase();
+  if (expectedSessionId !== undefined && !activeSessions.some(session => session.id.toLowerCase() === expectedSessionId)) {
+    throw new CloudDomainError("CONTROL_SESSION_EXPECTED_MISMATCH", "the expected active control session is unavailable", 409);
   }
   if (activeSessions.length === 1) {
     const existing = activeSessions[0];
