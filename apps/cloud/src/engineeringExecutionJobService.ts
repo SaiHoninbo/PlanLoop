@@ -1044,7 +1044,7 @@ export async function verifiedCompanionCapabilityEventForTerminalResult(input: {
   const operationId = "runtime.source_mutation";
   const required = requiredCapabilitiesForOperation(operationId) as readonly string[] | null;
   const runtimes: readonly string[] = CAPABILITY_OPERATION_RUNTIME_IDS[operationId];
-  if (!required?.includes("LOCAL_SOURCE_WRITE") || !runtimes.includes("codex-companion")) return null;
+  if (!input.actorUserId || !required?.includes("LOCAL_SOURCE_WRITE") || !runtimes.includes("codex-companion")) return null;
   const eventRequest: RecordVerifiedCompanionCapabilityEventInput = {
     organizationId: result.organizationId,
     workspaceId: result.workspaceId,

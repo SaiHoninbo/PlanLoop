@@ -30,4 +30,10 @@ describe("0039 capability usage retention", () => {
     expect(migrationSql).toContain("platform capability usage event retention has not expired");
     expect(migrationSql).toContain("capability usage aggregate retention has not expired");
   });
+
+  it("allows Cloud-verified Companion receipts only with the exact runtime and tenant identifiers", () => {
+    expect(migrationSql).toContain("\"source\" = 'PLANLOOP_CLOUD_VERIFIED_COMPANION' AND \"runtimeId\" = 'codex-companion' AND \"operationId\" = 'runtime.source_mutation' AND \"eventType\" = 'USED'");
+    expect(migrationSql).toContain("\"source\" = 'PLANLOOP_CLOUD_VERIFIED_COMPANION' AND \"runtimeId\" = 'codex-companion' AND \"operationId\" = 'runtime.source_mutation' AND \"eventType\" = 'UNMET_DEMAND'");
+    expect(migrationSql).toContain("\"actorUserId\" IS NOT NULL AND \"sessionId\" IS NOT NULL AND \"repositoryId\" IS NOT NULL AND \"goalRef\" IS NOT NULL AND \"requestId\" IS NOT NULL");
+  });
 });

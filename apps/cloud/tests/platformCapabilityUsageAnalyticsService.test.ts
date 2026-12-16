@@ -77,10 +77,15 @@ function createFakePrisma(groupResults: unknown[] = [], workspaceEventCountOffse
 }
 
 function whereSourceFilter(where: Record<string, any>, groups: unknown[]): unknown[] {
-  if (typeof where.source !== "string") return groups;
+  const sourceFilter = typeof where.source === "string"
+    ? (source: string) => source === where.source
+    : Array.isArray(where.source?.in)
+      ? (source: string) => where.source.in.includes(source)
+      : null;
+  if (!sourceFilter) return groups;
   return groups.filter(group => {
     const source = (group as Record<string, unknown>).source;
-    return typeof source !== "string" || source === where.source;
+    return typeof source !== "string" || sourceFilter(source);
   });
 }
 
@@ -347,7 +352,7 @@ describe("PlatformCapabilityUsageAnalyticsService", () => {
       unmetDemandCount: 2,
       lastUnmetAt: new Date(NOW - 60_000).toISOString(),
     }]);
-    expect(groupByQueries.some(query => query.where.source === "PLANLOOP_CLOUD_RUNTIME")).toBe(true);
+    expect(groupByQueries.some(query => query.where.source?.in?.includes("PLANLOOP_CLOUD_VERIFIED_COMPANION"))).toBe(true);
     const retry = await service.recommendWorkspaceCapabilities({
       organizationId: ORGANIZATION_ID,
       workspaceId: WORKSPACE_ID,
@@ -405,7 +410,7 @@ describe("PlatformCapabilityUsageAnalyticsService", () => {
 
   it("returns recommendations when the workspace daily analytics ledger is full", async () => {
     const { prisma, events } = createFakePrisma([{
-      source: "PLANLOOP_CLOUD_RUNTIME",
+      source: "PLANLOOP_CLOUD_VERIFIED_COMPANION",
       capabilityId: "LOCAL_REPO_READONLY",
       _count: { _all: 2 },
       _max: { occurredAt: new Date(NOW - 60_000) },
@@ -474,5 +479,24 @@ describe("PlatformCapabilityUsageAnalyticsService", () => {
     expect(events[1]).toMatchObject({ eventType: "UNMET_DEMAND", result: "DENIED", runtimeId: "codex-companion" });
     expect(events[1]!.expiresAt.getTime()).toBe(NOW + 180 * 24 * 60 * 60 * 1_000);
     expect(events.some(event => (event as any).receiptDigest)).toBe(false);
+  });
+
+  it("applies the Cloud workspace/day cap to session-bound Companion receipts as well", async () => {
+    const { prisma, events } = createFakePrisma([], MAX_CLOUD_OBSERVED_EVENTS_PER_WORKSPACE_UTC_DAY);
+    const service = new PlatformCapabilityUsageAnalyticsService(prisma);
+    await expect(service.recordVerifiedCompanionCapabilityEvent({
+      organizationId: ORGANIZATION_ID,
+      workspaceId: WORKSPACE_ID,
+      actorUserId: ACTOR_ID,
+      sessionId: SESSION_ID,
+      repositoryId: REPOSITORY_ID,
+      goalRef: "77777777-7777-4777-8777-777777777777",
+      requestId: "88888888-8888-4888-8888-888888888888",
+      receiptDigest: "c".repeat(64),
+      eventType: "USED",
+      result: "SUCCEEDED",
+      now: NOW,
+    })).rejects.toMatchObject({ code: "CAPABILITY_USAGE_WORKSPACE_DAILY_QUOTA_EXCEEDED", httpStatus: 429 });
+    expect(events).toEqual([]);
   });
 });

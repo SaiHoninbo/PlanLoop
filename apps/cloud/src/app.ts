@@ -4632,8 +4632,8 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         if (companionEvent) {
           try {
             await dependencies.platformCapabilityUsageAnalytics.recordVerifiedCompanionCapabilityEvent(companionEvent);
-          } catch {
-            throw new CloudDomainError("CAPABILITY_USAGE_EVENT_WRITE_FAILED", "the Cloud-verified Companion usage event could not be persisted", 503);
+          } catch (error) {
+            console.error(`event=capabilityUsage.companionUsedWriteFailed code=${error instanceof CloudDomainError ? error.code : "CAPABILITY_USAGE_EVENT_WRITE_FAILED"}`);
           }
         }
       }

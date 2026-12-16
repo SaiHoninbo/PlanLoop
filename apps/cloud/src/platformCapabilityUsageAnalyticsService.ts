@@ -67,6 +67,7 @@ export function capabilityUsageEventExpiry(
 
 const CLOUD_OBSERVED_EVENT_SOURCES = [
   "PLANLOOP_CLOUD_RUNTIME",
+  "PLANLOOP_CLOUD_VERIFIED_COMPANION",
   "CLOUD_CAPABILITY_RECOMMENDATION",
 ] as const;
 
@@ -104,10 +105,10 @@ export interface RecordPlatformCapabilityCloudRuntimeEventInput {
 export interface RecordVerifiedCompanionCapabilityEventInput {
   organizationId: string;
   workspaceId: string;
-  actorUserId: string | null;
-  sessionId: string | null;
-  repositoryId: string | null;
-  goalRef: string | null;
+  actorUserId: string;
+  sessionId: string;
+  repositoryId: string;
+  goalRef: string;
   requestId: string;
   receiptDigest: string;
   eventType: "USED" | "UNMET_DEMAND";
@@ -318,10 +319,10 @@ export class PlatformCapabilityUsageAnalyticsService {
     idempotent: boolean;
   }> {
     assertScope(input.organizationId, input.workspaceId);
-    if ((input.actorUserId !== null && !UUID.test(input.actorUserId))
-      || (input.sessionId !== null && !UUID.test(input.sessionId))
-      || (input.repositoryId !== null && !UUID.test(input.repositoryId))
-      || (input.goalRef !== null && !UUID.test(input.goalRef))
+    if (!UUID.test(input.actorUserId)
+      || !UUID.test(input.sessionId)
+      || !UUID.test(input.repositoryId)
+      || !UUID.test(input.goalRef)
       || typeof input.requestId !== "string" || input.requestId.length === 0 || input.requestId.length > 256
       || !DIGEST.test(input.receiptDigest)) {
       throw new CloudDomainError("CAPABILITY_USAGE_EVENT_INVALID", "verified Companion event receipt is invalid", 400);
@@ -340,7 +341,7 @@ export class PlatformCapabilityUsageAnalyticsService {
     const now = input.now ?? Date.now();
     if (!Number.isFinite(now)) throw new CloudDomainError("CAPABILITY_ANALYTICS_TIME_INVALID", "capability event time is invalid", 400);
     const occurredAt = new Date(now);
-    const source = "PLANLOOP_CLOUD_RUNTIME";
+    const source = "PLANLOOP_CLOUD_VERIFIED_COMPANION";
     const sourceEventKey = digest({
       source,
       runtimeId: "codex-companion",
@@ -435,6 +436,7 @@ export class PlatformCapabilityUsageAnalyticsService {
       const count = Number(group._count?._all);
       if (!Number.isSafeInteger(count) || count < 0 || !CAPABILITY_ID.test(group.capabilityId)) continue;
       const authoritative = group.source === "PLANLOOP_CLOUD_RUNTIME"
+        || group.source === "PLANLOOP_CLOUD_VERIFIED_COMPANION"
         || group.source === "CLOUD_CAPABILITY_RECOMMENDATION";
       const runtimeReported = group.source === "PLANLOOP_MCP_RUNTIME"
         || group.source === "PLANLOOP_DESKTOP_COMPANION_BRIDGE";
@@ -535,7 +537,7 @@ export class PlatformCapabilityUsageAnalyticsService {
       where: {
         organizationId: input.organizationId,
         workspaceId: input.workspaceId,
-        source: "PLANLOOP_CLOUD_RUNTIME",
+        source: { in: ["PLANLOOP_CLOUD_RUNTIME", "PLANLOOP_CLOUD_VERIFIED_COMPANION"] },
         eventType: "UNMET_DEMAND",
         result: "DENIED",
         occurredAt: { gte: from, lte: new Date(now) },
@@ -761,7 +763,7 @@ export class PlatformCapabilityUsageAnalyticsService {
     operationId: string;
     eventType: PlatformCapabilityUsageEventTypeV1;
     result: PlatformCapabilityUsageResultV1;
-    source: "PLANLOOP_MCP_RUNTIME" | "PLANLOOP_DESKTOP_COMPANION_BRIDGE" | "PLANLOOP_CLOUD_RUNTIME" | "CLOUD_CAPABILITY_RECOMMENDATION";
+    source: "PLANLOOP_MCP_RUNTIME" | "PLANLOOP_DESKTOP_COMPANION_BRIDGE" | "PLANLOOP_CLOUD_RUNTIME" | "PLANLOOP_CLOUD_VERIFIED_COMPANION" | "CLOUD_CAPABILITY_RECOMMENDATION";
     actorUserId: string | null;
     sessionId: string | null;
     repositoryId: string | null;
@@ -843,11 +845,24 @@ export class PlatformCapabilityUsageAnalyticsService {
     });
 
     if (input.sessionId !== null) {
+      const cloudObserved = CLOUD_OBSERVED_EVENT_SOURCES.includes(input.source as typeof CLOUD_OBSERVED_EVENT_SOURCES[number]);
+      const dayStart = new Date(Date.UTC(
+        input.occurredAt.getUTCFullYear(),
+        input.occurredAt.getUTCMonth(),
+        input.occurredAt.getUTCDate(),
+      ));
+      const dayEnd = new Date(dayStart.getTime() + 24 * 60 * 60 * 1_000);
+      const cloudQuotaLockKey = `platform-capability-usage-cloud:${input.organizationId}:${input.workspaceId}:${dayStart.toISOString()}`;
       try {
         return await db.$transaction(async (tx: any) => {
           // Serialize per-session writers across Cloud instances so concurrent
           // requests cannot all observe a count below the bound and overrun it.
           await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`platform-capability-usage:${input.organizationId}:${input.workspaceId}:${input.sessionId}`}, 0))`;
+          if (cloudObserved) {
+            // Cloud-observed Companion receipts have a second workspace/day
+            // bound. Session is locked first; no writer takes these locks in reverse order.
+            await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${cloudQuotaLockKey}, 0))`;
+          }
           const existing = await tx.platformCapabilityUsageEvent.findUnique({
             where: { sourceEventKey: input.sourceEventKey },
             select: existingSelect,
@@ -874,6 +889,19 @@ export class PlatformCapabilityUsageAnalyticsService {
           });
           if (sessionEventCount >= MAX_RUNTIME_REPORTED_EVENTS_PER_SESSION) {
             throw new CloudDomainError("CAPABILITY_USAGE_SESSION_QUOTA_EXCEEDED", "runtime event limit for this session has been reached", 429);
+          }
+          if (cloudObserved) {
+            const workspaceEventCount = await tx.platformCapabilityUsageEvent.count({
+              where: {
+                organizationId: input.organizationId,
+                workspaceId: input.workspaceId,
+                source: { in: CLOUD_OBSERVED_EVENT_SOURCES },
+                occurredAt: { gte: dayStart, lt: dayEnd },
+              },
+            });
+            if (workspaceEventCount >= MAX_CLOUD_OBSERVED_EVENTS_PER_WORKSPACE_UTC_DAY) {
+              throw new CloudDomainError("CAPABILITY_USAGE_WORKSPACE_DAILY_QUOTA_EXCEEDED", "Cloud analytics event limit for this workspace has been reached", 429);
+            }
           }
 
           const created = await tx.platformCapabilityUsageEvent.create({ data: eventData, select: rowSelect });
