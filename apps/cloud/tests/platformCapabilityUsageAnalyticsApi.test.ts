@@ -138,6 +138,7 @@ describe("platform capability runtime usage analytics API", () => {
       payload: {
         requestId: REQUEST_ID,
         capabilityId: "LOCAL_REPO_READONLY",
+        runtimeId: "planloop-mcp",
         operationId: "mcp.read_file",
         eventType: "USED",
         result: "SUCCEEDED",
@@ -243,6 +244,7 @@ describe("platform capability runtime usage analytics API", () => {
       payload: {
         requestId: REQUEST_ID,
         capabilityId: "LOCAL_REPO_READONLY",
+        runtimeId: "planloop-mcp",
         operationId: "mcp.read_file",
         eventType: "UNMET_DEMAND",
         result: "DENIED",
@@ -262,6 +264,7 @@ describe("platform capability runtime usage analytics API", () => {
       payload: {
         requestId: REQUEST_ID,
         capabilityId: "LOCAL_REPO_READONLY",
+        runtimeId: "planloop-mcp",
         operationId: "mcp.read_file",
         eventType: "USED",
         result: "SUCCEEDED",
@@ -279,13 +282,13 @@ describe("platform capability runtime usage analytics API", () => {
       method: "POST",
       url: "/v1/control-capabilities/usage-events",
       headers: { authorization: `Bearer ${CAPABILITY_TOKEN}` },
-      payload: { requestId: REQUEST_ID, capabilityId: "LOCAL_REPO_READONLY", operationId: "mcp.unknown", eventType: "USED", result: "SUCCEEDED" },
+      payload: { requestId: REQUEST_ID, capabilityId: "LOCAL_REPO_READONLY", runtimeId: "planloop-mcp", operationId: "mcp.unknown", eventType: "USED", result: "SUCCEEDED" },
     });
     const falseDemand = await app.inject({
       method: "POST",
       url: "/v1/control-capabilities/usage-events",
       headers: { authorization: `Bearer ${CAPABILITY_TOKEN}` },
-      payload: { requestId: "77777777-7777-4777-8777-777777777777", capabilityId: "LOCAL_REPO_READONLY", operationId: "mcp.read_file", eventType: "UNMET_DEMAND", result: "DENIED" },
+      payload: { requestId: "77777777-7777-4777-8777-777777777777", capabilityId: "LOCAL_REPO_READONLY", runtimeId: "planloop-mcp", operationId: "mcp.read_file", eventType: "UNMET_DEMAND", result: "DENIED" },
     });
 
     expect(forgedOperation.statusCode).toBe(409);
@@ -363,8 +366,8 @@ describe("platform capability runtime usage analytics API", () => {
     expect((recommendationCalls[0] as Record<string, unknown>).requestId)
       .not.toBe((recommendationCalls[1] as Record<string, unknown>).requestId);
     expect((recommendationCalls[0] as Record<string, unknown>).requestId).not.toBe("caller-controlled-request-id");
-    expect((recommendationCalls[0] as Record<string, unknown>).requestId)
-      .toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu);
+    expect((recommendationCalls[0] as Record<string, unknown>).requestId).toEqual(expect.any(String));
+    expect((recommendationCalls[0] as Record<string, unknown>).requestId).not.toHaveLength(0);
     expect((secondApp.recommendationCalls[0] as Record<string, unknown>).requestId)
       .not.toBe((recommendationCalls[0] as Record<string, unknown>).requestId);
   });

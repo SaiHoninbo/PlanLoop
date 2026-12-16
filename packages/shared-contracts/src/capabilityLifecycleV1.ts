@@ -119,6 +119,7 @@ type UnknownRecord = Record<string, unknown>;
 
 const ID = /^[A-Za-z][A-Za-z0-9._:-]{1,127}$/u;
 const ACTOR_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{1,127}$/u;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
 const DIGEST = /^[a-f0-9]{64}$/u;
 const COMMIT = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
 const STATUSES = ["CANDIDATE", "INTEGRATION_IN_PROGRESS", "PUBLISHED", "WITHDRAWN", "RETIRED"] as const;
@@ -149,6 +150,12 @@ function text(value: unknown, name: string, maxBytes = 512): string {
 function identifier(value: unknown, name: string): string {
   const result = text(value, name, 128);
   if (!ID.test(result)) throw new Error(`${name} is invalid`);
+  return result;
+}
+
+function deploymentIdentifier(value: unknown, name: string): string {
+  const result = text(value, name, 128);
+  if (!ID.test(result) && !UUID.test(result)) throw new Error(`${name} is invalid`);
   return result;
 }
 
@@ -348,7 +355,7 @@ export function parseCapabilityRuntimeEvidenceReadbackV1(value: unknown): Capabi
     deployment: Object.freeze({
       status: deploymentRaw.status,
       target: deploymentRaw.target,
-      deploymentId: identifier(deploymentRaw.deploymentId, "deployment.deploymentId"),
+      deploymentId: deploymentIdentifier(deploymentRaw.deploymentId, "deployment.deploymentId"),
       sourceCommit: commit(deploymentRaw.sourceCommit, "deployment.sourceCommit"),
       sourceTree: commit(deploymentRaw.sourceTree, "deployment.sourceTree"),
       identityDigest: digest(deploymentRaw.identityDigest, "deployment.identityDigest"),

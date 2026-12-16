@@ -4,6 +4,7 @@ import {
   evaluateCapabilityPublicationReadinessV1,
   hasMappedCapabilityRuntimeV1,
   isCapabilitySelectableV1,
+  parseCapabilityRuntimeEvidenceReadbackV1,
   parseCapabilityLifecycleGraphV1,
   parseCapabilityLifecycleRecordV1,
   type CapabilityLifecycleRecordV1,
@@ -115,6 +116,12 @@ describe("capability lifecycle V1 publication evidence", () => {
     expect(missingEvidence.blockers).toContain("RUNTIME_READBACK_MISSING");
     expect(unmappedReadiness.canPublish).toBe(false);
     expect(unmappedReadiness.blockers).toContain("RUNTIME_OPERATION_NOT_MAPPED");
+  });
+
+  it("accepts a UUID Railway deployment identifier in runtime evidence", () => {
+    const deploymentId = "55555555-5555-4555-8555-555555555555";
+    const value = readback({ deployment: { ...readback().deployment, deploymentId } });
+    expect(parseCapabilityRuntimeEvidenceReadbackV1(value).deployment.deploymentId).toBe(deploymentId);
   });
 
   it("requires the declared runtime to implement an operation mapped to the capability", () => {

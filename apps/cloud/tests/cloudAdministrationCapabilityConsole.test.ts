@@ -88,10 +88,10 @@ describe("Cloud administration capability console", () => {
     expect(page.html).toContain("/approve");
     expect(page.html).toContain('["CLOUD", "NATIVE_MCP"]');
     expect(page.html).toContain("Approve displayed latest deployment");
-    expect(page.html).toContain("Service: " + " + targetIdentity.serviceName");
-    expect(page.html).toContain("Environment: " + " + targetIdentity.environmentName");
-    expect(page.html).toContain("Commit: " + " + targetIdentity.commitSha");
-    expect(page.html).toContain("Deployment: " + " + latest.deploymentId");
+    expect(page.html).toContain('"Service: " + targetIdentity.serviceName');
+    expect(page.html).toContain('"Environment: " + targetIdentity.environmentName');
+    expect(page.html).toContain('"Commit: " + targetIdentity.commitSha');
+    expect(page.html).toContain('"Deployment: " + latest.deploymentId');
     expect(page.html).toContain("JSON.stringify({ workspaceId, deploymentId: latest.deploymentId })");
     expect(page.html).toContain("approval.sourceCustodyRecordDigest === custody.recordDigest");
     expect(page.html).toContain("approval.identityDigest === latestIdentityDigest");

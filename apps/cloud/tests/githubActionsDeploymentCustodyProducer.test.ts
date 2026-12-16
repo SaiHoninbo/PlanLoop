@@ -100,7 +100,9 @@ function producer(target: DeploymentTargetV1, jwk: JWK, custodyStore: InMemoryDe
     keyResolver: { resolve: async (uri, kid) => { expect(uri).toBe(GITHUB_ACTIONS_OIDC_JWKS_URI); return kid === jwk.kid ? [jwk] : []; } },
     sourceTreeResolver: overrides.treeResolver ?? { resolve: async (sha: string) => ({ commitSha: sha, treeSha: sourceTree }) },
     deploymentStatusResolver: overrides.statusResolver ?? { verify: async input => {
-      expect(input.sourceCommit).toBe(commitSha);
+      if (input.sourceCommit !== commitSha) {
+        throw Object.assign(new Error("mismatch"), { kind: "MISMATCH" });
+      }
       expect(input.environment).toBe("production");
       expect(input.environmentId).toBe(selectedTrust.binding.environmentId);
     } },
@@ -169,7 +171,7 @@ describe("target-bound GitHub Actions deployment custody producer", () => {
     });
   });
 
-  it("rejects wrong immutable repository IDs, workflow, ref, event, and commit", async () => {
+  it("rejects wrong immutable repository IDs, workflow, ref, and event", async () => {
     const selectedTrust = trust("CLOUD");
     for (const overrides of [
       { repository_id: "999999999" },
@@ -177,13 +179,21 @@ describe("target-bound GitHub Actions deployment custody producer", () => {
       { workflow_ref: "SaiHoninbo/PlanLoop/.github/workflows/other.yml@refs/heads/main" },
       { ref: "refs/heads/release" },
       { event_name: "push" },
-      { sha: "f".repeat(40) },
     ]) {
       const { token, jwk } = await signedToken(selectedTrust, overrides);
       const store = new InMemoryDeploymentCustodyStore();
       await expect(producer("CLOUD", jwk, store).recordFromOidcToken(token, { deploymentId: "3001", deploymentStatusId: "4001" }))
         .rejects.toMatchObject({ code: "DEPLOYMENT_CUSTODY_OIDC_REJECTED" });
     }
+  });
+
+  it("rejects a valid token commit that does not match GitHub deployment status", async () => {
+    const selectedTrust = trust("CLOUD");
+    const { token, jwk } = await signedToken(selectedTrust, { sha: "f".repeat(40) });
+    const store = new InMemoryDeploymentCustodyStore();
+    await expect(producer("CLOUD", jwk, store).recordFromOidcToken(token, { deploymentId: "3001", deploymentStatusId: "4001" }))
+      .rejects.toMatchObject({ code: "DEPLOYMENT_CUSTODY_GITHUB_STATUS_MISMATCH" });
+    await expect(store.read({ organizationId, deploymentId })).resolves.toBeNull();
   });
 
   it("does not write when GitHub deployment evidence fails", async () => {
