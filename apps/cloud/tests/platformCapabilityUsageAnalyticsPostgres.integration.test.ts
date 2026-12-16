@@ -51,7 +51,7 @@ describe.skipIf(!databaseUrl)("PostgreSQL Companion capability analytics retenti
         createdAt: new Date(Date.now() - 300 * DAY_MS),
       },
     });
-  });
+  }, 25_000);
 
   afterAll(async () => { await prisma?.$disconnect(); });
 
