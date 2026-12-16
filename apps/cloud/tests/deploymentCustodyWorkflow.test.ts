@@ -24,6 +24,16 @@ describe("production deployment custody workflow", () => {
     expect(workflow).not.toContain("target: [CLOUD, NATIVE_MCP]");
   });
 
+  it("logs bounded non-secret deployment event identifiers for live payload readback", () => {
+    expect(workflow).toContain("deploymentId=${deploymentId}");
+    expect(workflow).toContain("deploymentStatusId=${deploymentStatusId}");
+    expect(workflow).toContain("deploymentCreatorId=${deploymentCreatorId}");
+    expect(workflow).toContain("statusCreatorId=${statusCreatorId}");
+    expect(workflow).toContain("commit=${commitSha}");
+    expect(workflow).toContain("payload.environmentId");
+    expect(workflow.indexOf('if (environmentId === "missing")')).toBeLessThan(workflow.indexOf("core.getIDToken(audience)"));
+  });
+
   it("uses read-only credentials and does not write credential values to logs", () => {
     expect(workflow).toContain("RAILWAY_PROJECT_READ_TOKEN");
     expect(workflow).toContain("x-github-api-token");

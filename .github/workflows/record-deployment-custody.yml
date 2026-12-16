@@ -54,8 +54,26 @@ jobs:
               core.setFailed("The workflow run or GitHub deployment event IDs are invalid.");
               return;
             }
-            const environmentId = typeof payload.environmentId === "string" ? payload.environmentId : "";
-            core.info(`Resolved Railway event target=${target} serviceId=${serviceId} environmentId=${environmentId || "missing"} commit=${deployment.sha || "missing"}`);
+            const rawEnvironmentId = typeof payload.environmentId === "string" ? payload.environmentId : "";
+            const environmentId = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(rawEnvironmentId)
+              ? rawEnvironmentId.toLowerCase()
+              : "missing";
+            if (environmentId === "missing") {
+              core.setFailed("The production deployment payload does not contain a valid Railway environment ID.");
+              return;
+            }
+            const githubId = value => {
+              const text = typeof value === "number" && Number.isSafeInteger(value) ? String(value) : typeof value === "string" ? value : "";
+              return /^[1-9][0-9]{0,15}$/.test(text) ? text : "missing";
+            };
+            const deploymentCreatorId = githubId(deployment.creator?.id);
+            const statusCreatorId = githubId(status.creator?.id);
+            const commitSha = typeof deployment.sha === "string" && /^[a-f0-9]{40}$/i.test(deployment.sha)
+              ? deployment.sha.toLowerCase()
+              : "missing";
+            // Log only bounded, non-secret event identity fields needed for
+            // live payload readback; never log the full payload or credentials.
+            core.info(`Observed Railway event target=${target} runId=${runId} runAttempt=${runAttempt} deploymentId=${deploymentId} deploymentStatusId=${deploymentStatusId} deploymentCreatorId=${deploymentCreatorId} statusCreatorId=${statusCreatorId} serviceId=${serviceId} environmentId=${environmentId || "missing"} commit=${commitSha}`);
             const audience = `planloop.deployment-custody.${target.toLowerCase()}:run:${runId}:attempt:${runAttempt}:deployment:${deploymentId}:status:${deploymentStatusId}`;
             const oidcToken = await core.getIDToken(audience);
             const response = await fetch(`${process.env.PLANLOOP_CLOUD_URL}/v1/runtime/deployment-custody/produce`, {
