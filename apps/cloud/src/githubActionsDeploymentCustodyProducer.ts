@@ -246,11 +246,14 @@ export class GitHubActionsDeploymentCustodyProducer implements DeploymentCustody
       throw reject("DEPLOYMENT_CUSTODY_OIDC_REJECTED", "the deployment token signature or standard claims are invalid");
     }
 
-    const expectedSubject = `repo:SaiHoninbo@${TRUSTED_GITHUB_OWNER_ID}/PlanLoop@${TRUSTED_GITHUB_REPOSITORY_ID}:environment:${this.options.trust.githubEnvironment}`;
+    const expectedSubjects = [
+      `repo:${TRUSTED_GITHUB_REPOSITORY}:environment:${this.options.trust.githubEnvironment}`,
+      `repo:SaiHoninbo@${TRUSTED_GITHUB_OWNER_ID}/PlanLoop@${TRUSTED_GITHUB_REPOSITORY_ID}:environment:${this.options.trust.githubEnvironment}`,
+    ];
     const runId = positiveRunNumber(payload.run_id);
     const runAttempt = positiveRunNumber(payload.run_attempt);
     const sourceCommit = boundedClaimText(payload.sha, 64)?.toLowerCase() ?? null;
-    if (boundedClaimText(payload.sub, 512) !== expectedSubject
+    if (!expectedSubjects.includes(boundedClaimText(payload.sub, 512) ?? "")
       || boundedClaimText(payload.repository, 200)?.toLowerCase() !== this.options.trust.repository.toLowerCase()
       || boundedClaimText(payload.repository_id, 32) !== TRUSTED_GITHUB_REPOSITORY_ID
       || boundedClaimText(payload.repository_owner_id, 32) !== TRUSTED_GITHUB_OWNER_ID
@@ -271,10 +274,11 @@ export class GitHubActionsDeploymentCustodyProducer implements DeploymentCustody
         ref: this.options.trust.ref,
         environment: this.options.trust.binding.environmentName as "production",
         environmentId: this.options.trust.binding.environmentId,
+        serviceId: this.options.trust.binding.serviceId,
       });
     } catch (error) {
       if (error && typeof error === "object" && (error as { kind?: unknown }).kind === "TARGET_MISMATCH") {
-        throw reject("DEPLOYMENT_CUSTODY_GITHUB_TARGET_MISMATCH", "the GitHub deployment event does not match the configured Railway environment", 409);
+        throw reject("DEPLOYMENT_CUSTODY_GITHUB_TARGET_MISMATCH", "the GitHub deployment event does not match the configured Railway service and environment", 409);
       }
       if (error && typeof error === "object" && (error as { kind?: unknown }).kind === "MISMATCH") {
         throw reject("DEPLOYMENT_CUSTODY_GITHUB_STATUS_MISMATCH", "the GitHub deployment status does not match the signed workflow", 409);

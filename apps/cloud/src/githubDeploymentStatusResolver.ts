@@ -38,6 +38,7 @@ export interface GitHubDeploymentStatusResolver {
     ref: string;
     environment: "production" | "staging";
     environmentId: string;
+    serviceId: string;
   }): Promise<void>;
 }
 
@@ -114,6 +115,7 @@ export class GitHubApiDeploymentStatusResolver implements GitHubDeploymentStatus
     ref: string;
     environment: "production" | "staging";
     environmentId: string;
+    serviceId: string;
   }): Promise<void> {
     if (
       !isCanonicalGitHubId(input.deploymentId)
@@ -165,8 +167,8 @@ export class GitHubApiDeploymentStatusResolver implements GitHubDeploymentStatus
     ) {
       throw new GitHubDeploymentStatusResolutionError("MISMATCH", "GitHub deployment status does not match the trusted successful deployment");
     }
-    if (deploymentPayload.environmentId !== input.environmentId) {
-      throw new GitHubDeploymentStatusResolutionError("TARGET_MISMATCH", "GitHub deployment payload is not bound to the selected Railway environment");
+    if (deploymentPayload.environmentId !== input.environmentId || deploymentPayload.serviceId !== input.serviceId) {
+      throw new GitHubDeploymentStatusResolutionError("TARGET_MISMATCH", "GitHub deployment payload is not bound to the selected Railway service and environment");
     }
   }
 

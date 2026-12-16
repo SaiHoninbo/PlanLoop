@@ -78,7 +78,9 @@ async function signedToken(value: GitHubActionsDeploymentCustodyTrust, overrides
     .setProtectedHeader({ alg: "RS256", kid: "test-key" })
     .setIssuer(GITHUB_ACTIONS_OIDC_ISSUER)
     .setAudience(value.audience)
-    .setSubject(`repo:SaiHoninbo@${TRUSTED_GITHUB_OWNER_ID}/PlanLoop@${TRUSTED_GITHUB_REPOSITORY_ID}:environment:${value.githubEnvironment}`)
+    .setSubject(typeof overrides.sub === "string"
+      ? overrides.sub
+      : `repo:SaiHoninbo@${TRUSTED_GITHUB_OWNER_ID}/PlanLoop@${TRUSTED_GITHUB_REPOSITORY_ID}:environment:${value.githubEnvironment}`)
     .setIssuedAt(now)
     .setExpirationTime(now + 300)
     .setJti("test-token-1")
@@ -108,6 +110,7 @@ function producer(target: DeploymentTargetV1, jwk: JWK, custodyStore: InMemoryDe
       }
       expect(input.environment).toBe("production");
       expect(input.environmentId).toBe(selectedTrust.binding.environmentId);
+      expect(input.serviceId).toBe(selectedTrust.binding.serviceId);
     } },
     railwayDeploymentResolver: overrides.railwayResolver ?? { resolve: async input => ({ identity, imageDigest: null }) },
     railwayApiToken: "railway-project-read-token",
@@ -152,6 +155,20 @@ describe("target-bound GitHub Actions deployment custody producer", () => {
     });
   });
 
+  it("accepts both exact GitHub environment subject formats while binding immutable IDs separately", async () => {
+    const selectedTrust = trust("CLOUD");
+    const subjects = [
+      `repo:${TRUSTED_GITHUB_REPOSITORY}:environment:${selectedTrust.githubEnvironment}`,
+      `repo:SaiHoninbo@${TRUSTED_GITHUB_OWNER_ID}/PlanLoop@${TRUSTED_GITHUB_REPOSITORY_ID}:environment:${selectedTrust.githubEnvironment}`,
+    ];
+    for (const sub of subjects) {
+      const { token, jwk } = await signedToken(selectedTrust, { sub });
+      const store = new InMemoryDeploymentCustodyStore();
+      await expect(producer("CLOUD", jwk, store).recordFromOidcToken(token, { deploymentId: "3001", deploymentStatusId: "4001" }))
+        .resolves.toMatchObject({ targetIdentity: { target: "CLOUD", serviceId: bindings.CLOUD.serviceId } });
+    }
+  });
+
   it("keeps target identities separate when both services share one GitHub status trigger", async () => {
     const store = new InMemoryDeploymentCustodyStore();
     const cloud = trust("CLOUD");
@@ -182,6 +199,7 @@ describe("target-bound GitHub Actions deployment custody producer", () => {
     for (const overrides of [
       { repository_id: "999999999" },
       { repository_owner_id: "999999999" },
+      { sub: "repo:other-owner/PlanLoop:environment:planloop-deployment-custody-production" },
       { workflow_ref: "SaiHoninbo/PlanLoop/.github/workflows/other.yml@refs/heads/main" },
       { ref: "refs/heads/release" },
       { event_name: "push" },

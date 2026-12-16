@@ -16,9 +16,15 @@ describe("production deployment custody workflow", () => {
     expect(workflow).toContain("actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0");
   });
 
-  it("creates separate audiences for Cloud and Native MCP without writing credential values", () => {
-    expect(workflow).toContain("target: [CLOUD, NATIVE_MCP]");
+  it("selects exactly one target from the Railway service identity before requesting OIDC", () => {
+    expect(workflow).toContain("PLANLOOP_CLOUD_RAILWAY_SERVICE_ID");
+    expect(workflow).toContain("PLANLOOP_NATIVE_MCP_RAILWAY_SERVICE_ID");
+    expect(workflow).toContain("deployment.payload.serviceId");
     expect(workflow).toContain("planloop.deployment-custody.${target.toLowerCase()}");
+    expect(workflow).not.toContain("target: [CLOUD, NATIVE_MCP]");
+  });
+
+  it("uses read-only credentials and does not write credential values to logs", () => {
     expect(workflow).toContain("RAILWAY_PROJECT_READ_TOKEN");
     expect(workflow).toContain("x-github-api-token");
     expect(workflow).not.toMatch(/echo .*TOKEN|core\.info\(.*TOKEN/u);
