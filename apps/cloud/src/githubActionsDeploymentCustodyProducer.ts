@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { decodeProtectedHeader, importJWK, jwtVerify, type JWK } from "jose";
+import { decodeJwt, decodeProtectedHeader, importJWK, jwtVerify, type JWK } from "jose";
 import {
   createDeploymentTargetBindingsV1,
   type DeploymentCustodyRecord,
@@ -119,6 +119,21 @@ function positiveRunNumber(value: unknown): string | null {
   return text;
 }
 
+function positiveGitHubDeploymentId(value: unknown): string | null {
+  const text = typeof value === "number" && Number.isSafeInteger(value) ? String(value) : value;
+  return typeof text === "string" && /^[1-9][0-9]{0,15}$/u.test(text) ? text : null;
+}
+
+export function githubActionsDeploymentCustodyEventAudience(input: {
+  target: DeploymentTargetV1;
+  runId: string;
+  runAttempt: string;
+  deploymentId: string;
+  deploymentStatusId: string;
+}): string {
+  return `${TRUSTED_GITHUB_OIDC_AUDIENCE[input.target]}:run:${input.runId}:attempt:${input.runAttempt}:deployment:${input.deploymentId}:status:${input.deploymentStatusId}`;
+}
+
 function boundedClaimText(value: unknown, maxLength: number): string | null {
   return typeof value === "string" && value.length > 0 && value.length <= maxLength ? value : null;
 }
@@ -223,6 +238,27 @@ export class GitHubActionsDeploymentCustodyProducer implements DeploymentCustody
     if (header.alg !== "RS256" || typeof header.kid !== "string" || header.kid.length === 0 || header.kid.length > 256) {
       throw reject("DEPLOYMENT_CUSTODY_OIDC_REJECTED", "the deployment identity token uses an unsupported signing key");
     }
+    // Use the unverified run claims only to construct the event-specific audience;
+    // jwtVerify below authenticates those claims and the exact audience together.
+    let unverifiedPayload: ReturnType<typeof decodeJwt>;
+    try { unverifiedPayload = decodeJwt(token); } catch {
+      throw reject("DEPLOYMENT_CUSTODY_OIDC_REJECTED", "the deployment identity token payload is invalid");
+    }
+    const eventRunId = positiveRunNumber(unverifiedPayload.run_id);
+    const eventRunAttempt = positiveRunNumber(unverifiedPayload.run_attempt);
+    const deploymentId = positiveGitHubDeploymentId(evidence.deploymentId);
+    const deploymentStatusId = positiveGitHubDeploymentId(evidence.deploymentStatusId);
+    if (!eventRunId || !eventRunAttempt || !deploymentId || !deploymentStatusId) {
+      throw reject("DEPLOYMENT_CUSTODY_OIDC_REJECTED", "the deployment event identity is invalid");
+    }
+    const eventEvidence: GitHubDeploymentStatusEvidence = { deploymentId, deploymentStatusId };
+    const eventAudience = githubActionsDeploymentCustodyEventAudience({
+      target: this.options.trust.target,
+      runId: eventRunId,
+      runAttempt: eventRunAttempt,
+      deploymentId,
+      deploymentStatusId,
+    });
     let keys: readonly JWK[];
     try { keys = await this.options.keyResolver.resolve(GITHUB_ACTIONS_OIDC_JWKS_URI, header.kid); } catch {
       throw reject("DEPLOYMENT_CUSTODY_VERIFIER_UNAVAILABLE", "the GitHub Actions signing keys are unavailable", 503);
@@ -238,7 +274,7 @@ export class GitHubActionsDeploymentCustodyProducer implements DeploymentCustody
       payload = (await jwtVerify(token, key, {
         algorithms: ["RS256"],
         issuer: GITHUB_ACTIONS_OIDC_ISSUER,
-        audience: this.options.trust.audience,
+        audience: eventAudience,
         maxTokenAge: 300,
         currentDate: new Date((this.options.now ?? Date.now)()),
       })).payload;
@@ -262,6 +298,7 @@ export class GitHubActionsDeploymentCustodyProducer implements DeploymentCustody
       || boundedClaimText(payload.environment, 128) !== this.options.trust.githubEnvironment
       || boundedClaimText(payload.event_name, 128) !== "deployment_status"
       || !sourceCommit || !/^[a-f0-9]{40}$/u.test(sourceCommit) || !runId || !runAttempt
+      || runId !== eventRunId || runAttempt !== eventRunAttempt
       || !boundedClaimText(payload.jti, 512) || typeof payload.iat !== "number" || typeof payload.exp !== "number") {
       throw reject("DEPLOYMENT_CUSTODY_OIDC_REJECTED", "the verified token does not match the target-specific production workflow");
     }
@@ -269,7 +306,7 @@ export class GitHubActionsDeploymentCustodyProducer implements DeploymentCustody
 
     try {
       await this.options.deploymentStatusResolver.verify({
-        ...evidence,
+        ...eventEvidence,
         sourceCommit,
         ref: this.options.trust.ref,
         environment: this.options.trust.binding.environmentName as "production",
@@ -323,7 +360,7 @@ export class GitHubActionsDeploymentCustodyProducer implements DeploymentCustody
         runId,
         runAttempt,
         deploymentId: identity.deploymentId,
-        githubDeploymentEvidence: evidence,
+        githubDeploymentEvidence: eventEvidence,
         sourceCommit,
         sourceTree,
       }),
@@ -345,14 +382,14 @@ export class GitHubActionsDeploymentCustodyProducer implements DeploymentCustody
         ref: this.options.trust.ref,
         workflowRef: this.options.trust.workflowRef.toLowerCase(),
         environment: this.options.trust.githubEnvironment,
-        audience: this.options.trust.audience,
+        audience: eventAudience,
         runId,
         runAttempt,
         statusScope: "REPOSITORY_ENVIRONMENT_COMMIT",
         targetServiceId: identity.serviceId,
         targetEnvironmentId: identity.environmentId,
-        githubDeploymentId: evidence.deploymentId,
-        githubDeploymentStatusId: evidence.deploymentStatusId,
+        githubDeploymentId: eventEvidence.deploymentId,
+        githubDeploymentStatusId: eventEvidence.deploymentStatusId,
       } satisfies DeploymentCustodyTrustEvidenceV1,
     };
     return this.options.custodyStore.record(input);

@@ -5,6 +5,7 @@ import {
   GITHUB_ACTIONS_OIDC_ISSUER,
   GITHUB_ACTIONS_OIDC_JWKS_URI,
   GitHubActionsDeploymentCustodyProducer,
+  githubActionsDeploymentCustodyEventAudience,
   githubActionsDeploymentCustodyTrustFromEnvironment,
   TRUSTED_GITHUB_ENVIRONMENT,
   TRUSTED_GITHUB_OIDC_AUDIENCE,
@@ -16,7 +17,7 @@ import {
   type GitHubCommitTreeResolver,
   type RailwayDeploymentIdentityResolver,
 } from "../src/githubActionsDeploymentCustodyProducer.js";
-import type { GitHubDeploymentStatusResolver } from "../src/githubDeploymentStatusResolver.js";
+import type { GitHubDeploymentStatusEvidence, GitHubDeploymentStatusResolver } from "../src/githubDeploymentStatusResolver.js";
 import { createDeploymentTargetBindingsV1, type DeploymentTargetBindingV1, type DeploymentTargetV1 } from "@planloop/shared-contracts";
 
 const organizationId = "77777777-7777-4777-8777-777777777777";
@@ -25,6 +26,7 @@ const environmentId = "22222222-2222-4222-8222-222222222222";
 const commitSha = "a".repeat(40);
 const sourceTree = "b".repeat(40);
 const deploymentId = "55555555-5555-4555-8555-555555555555";
+const defaultEvidence: GitHubDeploymentStatusEvidence = { deploymentId: "3001", deploymentStatusId: "4001" };
 const fixedNow = Date.parse("2026-12-16T00:00:00.000Z");
 
 const bindings = createDeploymentTargetBindingsV1({
@@ -54,7 +56,11 @@ function trust(target: DeploymentTargetV1): GitHubActionsDeploymentCustodyTrust 
   };
 }
 
-async function signedToken(value: GitHubActionsDeploymentCustodyTrust, overrides: Record<string, unknown> = {}): Promise<{ token: string; jwk: JWK }> {
+async function signedToken(
+  value: GitHubActionsDeploymentCustodyTrust,
+  overrides: Record<string, unknown> = {},
+  evidence: GitHubDeploymentStatusEvidence = defaultEvidence,
+): Promise<{ token: string; jwk: JWK }> {
   const { publicKey, privateKey } = await generateKeyPair("RS256");
   const jwk = await exportJWK(publicKey);
   jwk.kid = "test-key";
@@ -77,7 +83,13 @@ async function signedToken(value: GitHubActionsDeploymentCustodyTrust, overrides
   const token = await new SignJWT(payload)
     .setProtectedHeader({ alg: "RS256", kid: "test-key" })
     .setIssuer(GITHUB_ACTIONS_OIDC_ISSUER)
-    .setAudience(value.audience)
+    .setAudience(githubActionsDeploymentCustodyEventAudience({
+      target: value.target,
+      runId: String(payload.run_id),
+      runAttempt: String(payload.run_attempt),
+      deploymentId: evidence.deploymentId,
+      deploymentStatusId: evidence.deploymentStatusId,
+    }))
     .setSubject(typeof overrides.sub === "string"
       ? overrides.sub
       : `repo:SaiHoninbo@${TRUSTED_GITHUB_OWNER_ID}/PlanLoop@${TRUSTED_GITHUB_REPOSITORY_ID}:environment:${value.githubEnvironment}`)
@@ -153,6 +165,23 @@ describe("target-bound GitHub Actions deployment custody producer", () => {
       classification: "PARTIAL",
       targetIdentity: { target: "CLOUD", serviceId: bindings.CLOUD.serviceId, commitSha, sourceTree },
     });
+    expect(record?.trustEvidence?.audience).toBe(githubActionsDeploymentCustodyEventAudience({
+      target: "CLOUD", runId: "101", runAttempt: "1", ...defaultEvidence,
+    }));
+  });
+
+  it("rejects a valid workflow token replayed against different deployment event IDs", async () => {
+    const selectedTrust = trust("CLOUD");
+    const { token, jwk } = await signedToken(selectedTrust);
+    for (const mismatchedEvidence of [
+      { ...defaultEvidence, deploymentId: "3002" },
+      { ...defaultEvidence, deploymentStatusId: "4002" },
+    ]) {
+      const store = new InMemoryDeploymentCustodyStore();
+      await expect(producer("CLOUD", jwk, store).recordFromOidcToken(token, mismatchedEvidence))
+        .rejects.toMatchObject({ code: "DEPLOYMENT_CUSTODY_OIDC_REJECTED" });
+      await expect(store.read({ organizationId, deploymentId })).resolves.toBeNull();
+    }
   });
 
   it("accepts both exact GitHub environment subject formats while binding immutable IDs separately", async () => {
