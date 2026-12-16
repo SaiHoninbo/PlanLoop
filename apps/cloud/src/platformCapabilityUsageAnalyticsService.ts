@@ -12,6 +12,7 @@ export const MAX_CLOUD_OBSERVED_EVENTS_PER_WORKSPACE_UTC_DAY = 10_000;
 export interface CapabilityAnalyticsRetentionPolicy {
   rawUsageEventDays: number;
   unmetDemandDays: number;
+  /** Workspace-scoped rollups remove actor/session/repository/goal/request identifiers. */
   anonymousAggregateDays: number;
 }
 
@@ -304,8 +305,8 @@ export class PlatformCapabilityUsageAnalyticsService {
     if (!Number.isFinite(now)) throw new CloudDomainError("CAPABILITY_ANALYTICS_TIME_INVALID", "analytics time is invalid", 400);
     const fromMs = now - windowDays * 24 * 60 * 60 * 1_000;
     const db = this.prisma as any;
-    const [eventGroups, aggregateGroups] = await Promise.all([
-      db.platformCapabilityUsageEvent.groupBy({
+    const [eventGroups, aggregateGroups] = await db.$transaction(async (tx: any) => Promise.all([
+      tx.platformCapabilityUsageEvent.groupBy({
         by: ["source", "capabilityId", "eventType", "result"],
         where: {
           organizationId: input.organizationId,
@@ -315,7 +316,7 @@ export class PlatformCapabilityUsageAnalyticsService {
         },
         _count: { _all: true },
       }),
-      db.platformCapabilityUsageAggregate.groupBy({
+      tx.platformCapabilityUsageAggregate.groupBy({
         by: ["source", "capabilityId", "eventType", "result"],
         where: {
           organizationId: input.organizationId,
@@ -325,7 +326,7 @@ export class PlatformCapabilityUsageAnalyticsService {
         },
         _sum: { eventCount: true },
       }),
-    ]) as [
+    ]), { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead }) as [
       Array<{ source: string; capabilityId: string; eventType: string; result: string; _count: { _all: number } }>,
       Array<{ source: string; capabilityId: string; eventType: string; result: string; _sum: { eventCount: number | null } }>,
     ];

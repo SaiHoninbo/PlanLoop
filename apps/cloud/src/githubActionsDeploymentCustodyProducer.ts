@@ -19,6 +19,12 @@ export const TRUSTED_GITHUB_REPOSITORY = "SaiHoninbo/PlanLoop" as const;
 export const TRUSTED_GITHUB_OWNER_ID = "240328136" as const;
 export const TRUSTED_GITHUB_REPOSITORY_ID = "1302331945" as const;
 export const TRUSTED_GITHUB_REF = "refs/heads/main" as const;
+export const TRUSTED_GITHUB_WORKFLOW_REF = `${TRUSTED_GITHUB_REPOSITORY}/.github/workflows/record-deployment-custody.yml@${TRUSTED_GITHUB_REF}` as const;
+export const TRUSTED_GITHUB_ENVIRONMENT = "planloop-deployment-custody-production" as const;
+export const TRUSTED_GITHUB_OIDC_AUDIENCE: Readonly<Record<DeploymentTargetV1, string>> = Object.freeze({
+  CLOUD: "planloop.deployment-custody.cloud",
+  NATIVE_MCP: "planloop.deployment-custody.native_mcp",
+});
 
 export interface GitHubActionsDeploymentCustodyTrust {
   target: DeploymentTargetV1;
@@ -152,11 +158,11 @@ export function githubActionsDeploymentCustodyTrustFromEnvironment(
   if (explicitOrganizationId && nativeAuthOrganizationId && explicitOrganizationId !== nativeAuthOrganizationId) return null;
   const organizationId = explicitOrganizationId || nativeAuthOrganizationId;
   const deploymentCreatorId = env[TRUST_ENV.deploymentCreatorId[target]]?.trim() ?? "";
-  if (!audience || audience.length > 256 || !workflowRef || !githubEnvironment || githubEnvironment.length > 128
+  if (audience !== TRUSTED_GITHUB_OIDC_AUDIENCE[target]
+    || workflowRef !== TRUSTED_GITHUB_WORKFLOW_REF
+    || githubEnvironment !== TRUSTED_GITHUB_ENVIRONMENT
     || !uuid(organizationId) || !/^[1-9][0-9]{0,15}$/u.test(deploymentCreatorId)) return null;
-  if (!workflowRef.startsWith(`${TRUSTED_GITHUB_REPOSITORY}/.github/workflows/`)
-    || !workflowRef.endsWith(`@${TRUSTED_GITHUB_REF}`) || workflowRef.length > 512
-    || binding.environmentName !== "production" || binding.branch !== "main"
+  if (binding.environmentName !== "production" || binding.branch !== "main"
     || binding.repository.toLowerCase() !== TRUSTED_GITHUB_REPOSITORY.toLowerCase()) return null;
   return {
     target,

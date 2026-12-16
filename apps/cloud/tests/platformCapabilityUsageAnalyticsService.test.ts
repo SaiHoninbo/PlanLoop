@@ -21,9 +21,11 @@ function knownRequestError(code: string): Error {
 function createFakePrisma(groupResults: unknown[] = [], workspaceEventCountOffset = 0) {
   const events: Array<Record<string, any>> = [];
   const groupByQueries: Array<Record<string, any>> = [];
+  const transactionOptions: Array<Record<string, unknown>> = [];
   const advisoryLockTails = new Map<string, Promise<void>>();
   const prisma: any = {
-    $transaction: async (operation: (tx: any) => Promise<unknown>) => {
+    $transaction: async (operation: (tx: any) => Promise<unknown>, options?: Record<string, unknown>) => {
+      if (options) transactionOptions.push(options);
       const lockReleases: Array<() => void> = [];
       const tx = {
         ...prisma,
@@ -71,7 +73,7 @@ function createFakePrisma(groupResults: unknown[] = [], workspaceEventCountOffse
       },
     },
   };
-  return { prisma: prisma as PrismaClient, events, groupByQueries };
+  return { prisma: prisma as PrismaClient, events, groupByQueries, transactionOptions };
 }
 
 function whereSourceFilter(where: Record<string, any>, groups: unknown[]): unknown[] {
@@ -296,7 +298,7 @@ describe("PlatformCapabilityUsageAnalyticsService", () => {
   });
 
   it("reports counts from persisted events and only recommends selectable capabilities with unmet demand", async () => {
-    const { prisma, events, groupByQueries } = createFakePrisma([
+    const { prisma, events, groupByQueries, transactionOptions } = createFakePrisma([
       { source: "PLANLOOP_CLOUD_RUNTIME", capabilityId: "LOCAL_REPO_READONLY", eventType: "USED", result: "SUCCEEDED", _count: { _all: 4 } },
       { source: "PLANLOOP_CLOUD_RUNTIME", capabilityId: "LOCAL_REPO_READONLY", eventType: "UNMET_DEMAND", result: "DENIED", _count: { _all: 2 } },
       { source: "CLOUD_CAPABILITY_RECOMMENDATION", capabilityId: "LOCAL_REPO_READONLY", eventType: "RECOMMENDED", result: "SHOWN", _count: { _all: 1 } },
@@ -321,6 +323,7 @@ describe("PlatformCapabilityUsageAnalyticsService", () => {
     const service = new PlatformCapabilityUsageAnalyticsService(prisma, async id => id === "LOCAL_REPO_READONLY");
 
     const analytics = await service.readWorkspaceAnalytics({ organizationId: ORGANIZATION_ID, workspaceId: WORKSPACE_ID, windowDays: 7, now: NOW });
+    expect(transactionOptions).toContainEqual({ isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
     expect(analytics.totalsTrust).toBe("CLOUD_OBSERVED");
     expect(analytics.totals).toEqual({ used: 4, succeeded: 4, failed: 0, unmetDemand: 2, recommended: 1 });
     expect(analytics.runtimeReportedUnverified).toEqual({

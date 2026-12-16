@@ -6,9 +6,12 @@ import {
   GITHUB_ACTIONS_OIDC_JWKS_URI,
   GitHubActionsDeploymentCustodyProducer,
   githubActionsDeploymentCustodyTrustFromEnvironment,
+  TRUSTED_GITHUB_ENVIRONMENT,
+  TRUSTED_GITHUB_OIDC_AUDIENCE,
   TRUSTED_GITHUB_OWNER_ID,
   TRUSTED_GITHUB_REPOSITORY,
   TRUSTED_GITHUB_REPOSITORY_ID,
+  TRUSTED_GITHUB_WORKFLOW_REF,
   type GitHubActionsDeploymentCustodyTrust,
   type GitHubCommitTreeResolver,
   type RailwayDeploymentIdentityResolver,
@@ -40,11 +43,11 @@ const bindings = createDeploymentTargetBindingsV1({
 function trust(target: DeploymentTargetV1): GitHubActionsDeploymentCustodyTrust {
   return {
     target,
-    audience: target === "CLOUD" ? "planloop.deployment-custody.cloud" : "planloop.deployment-custody.native-mcp",
+    audience: TRUSTED_GITHUB_OIDC_AUDIENCE[target],
     repository: TRUSTED_GITHUB_REPOSITORY,
     ref: "refs/heads/main",
-    workflowRef: `${TRUSTED_GITHUB_REPOSITORY}/.github/workflows/record-deployment-custody.yml@refs/heads/main`,
-    githubEnvironment: "planloop-deployment-custody-production",
+    workflowRef: TRUSTED_GITHUB_WORKFLOW_REF,
+    githubEnvironment: TRUSTED_GITHUB_ENVIRONMENT,
     organizationId,
     deploymentCreatorId: "123456789",
     binding: bindings[target],
@@ -118,11 +121,11 @@ describe("target-bound GitHub Actions deployment custody producer", () => {
     const env = {
       PLANLOOP_DEPLOYMENT_TARGET_BINDINGS_JSON: JSON.stringify(bindings),
       PLANLOOP_NATIVE_HUMAN_AUTH_ORGANIZATION_ID: organizationId,
-      PLANLOOP_DEPLOYMENT_CUSTODY_GITHUB_WORKFLOW_REF: `${TRUSTED_GITHUB_REPOSITORY}/.github/workflows/record-deployment-custody.yml@refs/heads/main`,
-      PLANLOOP_DEPLOYMENT_CUSTODY_GITHUB_ENVIRONMENT_CLOUD: "planloop-deployment-custody-production",
-      PLANLOOP_DEPLOYMENT_CUSTODY_GITHUB_ENVIRONMENT_NATIVE_MCP: "planloop-deployment-custody-production",
-      PLANLOOP_DEPLOYMENT_CUSTODY_OIDC_AUDIENCE_CLOUD: "planloop.deployment-custody.cloud",
-      PLANLOOP_DEPLOYMENT_CUSTODY_OIDC_AUDIENCE_NATIVE_MCP: "planloop.deployment-custody.native_mcp",
+      PLANLOOP_DEPLOYMENT_CUSTODY_GITHUB_WORKFLOW_REF: TRUSTED_GITHUB_WORKFLOW_REF,
+      PLANLOOP_DEPLOYMENT_CUSTODY_GITHUB_ENVIRONMENT_CLOUD: TRUSTED_GITHUB_ENVIRONMENT,
+      PLANLOOP_DEPLOYMENT_CUSTODY_GITHUB_ENVIRONMENT_NATIVE_MCP: TRUSTED_GITHUB_ENVIRONMENT,
+      PLANLOOP_DEPLOYMENT_CUSTODY_OIDC_AUDIENCE_CLOUD: TRUSTED_GITHUB_OIDC_AUDIENCE.CLOUD,
+      PLANLOOP_DEPLOYMENT_CUSTODY_OIDC_AUDIENCE_NATIVE_MCP: TRUSTED_GITHUB_OIDC_AUDIENCE.NATIVE_MCP,
       PLANLOOP_DEPLOYMENT_CUSTODY_GITHUB_DEPLOYMENT_CREATOR_ID_CLOUD: "123456789",
       PLANLOOP_DEPLOYMENT_CUSTODY_GITHUB_DEPLOYMENT_CREATOR_ID_NATIVE_MCP: "123456789",
     };
@@ -131,6 +134,9 @@ describe("target-bound GitHub Actions deployment custody producer", () => {
     expect(cloud?.binding.serviceId).toBe(bindings.CLOUD.serviceId);
     expect(native?.binding.serviceId).toBe(bindings.NATIVE_MCP.serviceId);
     expect(cloud?.audience).not.toBe(native?.audience);
+    expect(githubActionsDeploymentCustodyTrustFromEnvironment({ ...env, PLANLOOP_DEPLOYMENT_CUSTODY_OIDC_AUDIENCE_CLOUD: TRUSTED_GITHUB_OIDC_AUDIENCE.NATIVE_MCP }, "CLOUD")).toBeNull();
+    expect(githubActionsDeploymentCustodyTrustFromEnvironment({ ...env, PLANLOOP_DEPLOYMENT_CUSTODY_OIDC_AUDIENCE_NATIVE_MCP: TRUSTED_GITHUB_OIDC_AUDIENCE.CLOUD }, "NATIVE_MCP")).toBeNull();
+    expect(githubActionsDeploymentCustodyTrustFromEnvironment({ ...env, PLANLOOP_DEPLOYMENT_CUSTODY_GITHUB_WORKFLOW_REF: `${TRUSTED_GITHUB_REPOSITORY}/.github/workflows/other.yml@refs/heads/main` }, "CLOUD")).toBeNull();
     expect(githubActionsDeploymentCustodyTrustFromEnvironment({ ...env, PLANLOOP_DEPLOYMENT_CUSTODY_GITHUB_WORKFLOW_REF: "other/repo/.github/workflows/evil.yml@refs/heads/main" }, "CLOUD")).toBeNull();
   });
 
