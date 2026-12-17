@@ -3715,6 +3715,14 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       if (!dependencies.engineeringIntentPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "Engineering Intent persistence is not configured", 503);
       const body = engineeringIntentCreateSchema.parse(request.body);
       const identity = await validatePmHumanIdentity(request, dependencies);
+      const usesOriginalMcpAccess = typeof request.headers["cf-access-jwt-assertion"] === "string"
+        && request.headers.authorization === undefined;
+      if (usesOriginalMcpAccess) {
+        const payload = parseEngineeringIntentByVersion(body.payload);
+        if (payload.state !== "INTENT_DRAFT" || payload.revisionIdentity.revisionNumber !== 1) {
+          throw new CloudDomainError("PM_DRAFT_REQUIRED", "the original MCP Access lane may create only an initial INTENT_DRAFT", 403);
+        }
+      }
       if (identity.organizationId !== body.organizationId) throw new CloudDomainError("ORGANIZATION_MISMATCH", "human identity is not in the requested organization", 403);
       const membership = await dependencies.resolveMembership(identity, body.workspaceId);
       if (!membership.membershipActive || !membership.userId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active workspace membership is required", 403);
