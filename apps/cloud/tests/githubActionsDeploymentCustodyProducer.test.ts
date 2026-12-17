@@ -198,16 +198,18 @@ describe("target-bound GitHub Actions deployment custody producer", () => {
     }
   });
 
-  it("keeps target identities separate when both services share one GitHub status trigger", async () => {
+  it("keeps target identities separate across deployment events emitted by one GitHub status trigger", async () => {
     const store = new InMemoryDeploymentCustodyStore();
     const cloud = trust("CLOUD");
     const native = trust("NATIVE_MCP");
     const cloudToken = await signedToken(cloud);
-    const nativeToken = await signedToken(native);
+    const nativeEvidence = { deploymentId: "3002", deploymentStatusId: "4002" };
+    const nativeToken = await signedToken(native, {}, nativeEvidence);
+    const nativeDeploymentId = "77777777-7777-4777-8777-777777777777";
     const cloudRecord = await producer("CLOUD", cloudToken.jwk, store).recordFromOidcToken(cloudToken.token, { deploymentId: "3001", deploymentStatusId: "4001" });
     const nativeRecord = await producer("NATIVE_MCP", nativeToken.jwk, store, {
-      railwayResolver: { resolve: async () => ({ identity: { ...native.binding, deploymentId, commitSha, sourceTree }, imageDigest: null }) },
-    }).recordFromOidcToken(nativeToken.token, { deploymentId: "3001", deploymentStatusId: "4001" });
+      railwayResolver: { resolve: async () => ({ identity: { ...native.binding, deploymentId: nativeDeploymentId, commitSha, sourceTree }, imageDigest: null }) },
+    }).recordFromOidcToken(nativeToken.token, nativeEvidence);
     expect(cloudRecord?.targetIdentity?.serviceId).toBe(bindings.CLOUD.serviceId);
     expect(nativeRecord?.targetIdentity?.serviceId).toBe(bindings.NATIVE_MCP.serviceId);
     expect(cloudRecord?.recordDigest).not.toBe(nativeRecord?.recordDigest);

@@ -57,7 +57,11 @@ function createFakePrisma(groupResults: unknown[] = [], workspaceEventCountOffse
         events.push(data);
         return data;
       },
-      findUnique: async ({ where }: any) => events.find(event => event.sourceEventKey === where.sourceEventKey) ?? null,
+      findUnique: async ({ where, select }: any) => {
+        const event = events.find(candidate => candidate.sourceEventKey === where.sourceEventKey);
+        if (!event || !select) return event ?? null;
+        return Object.fromEntries(Object.keys(select).filter(key => select[key]).map(key => [key, event[key]]));
+      },
       count: async ({ where }: any) => {
         const matchingEvents = events.filter(event => event.organizationId === where.organizationId
           && event.workspaceId === where.workspaceId
@@ -71,6 +75,9 @@ function createFakePrisma(groupResults: unknown[] = [], workspaceEventCountOffse
         groupByQueries.push(query);
         return whereSourceFilter(query.where, groupResults);
       },
+    },
+    platformCapabilityUsageAggregate: {
+      groupBy: async () => [],
     },
   };
   return { prisma: prisma as PrismaClient, events, groupByQueries, transactionOptions };

@@ -25,6 +25,7 @@ export interface DeploymentCustodyTrustEvidenceV1 {
   ref: string;
   workflowRef: string;
   environment: string;
+  /** Exact audience binding this evidence to the workflow run and deployment-status event. */
   audience: string;
   runId: string;
   runAttempt: string;
@@ -118,6 +119,7 @@ function trustEvidence(value: unknown, targetIdentity: DeploymentIdentityV1): De
   const targetEnvironmentId = text(raw.targetEnvironmentId, "trustEvidence.targetEnvironmentId", 64).toLowerCase();
   const githubDeploymentId = text(raw.githubDeploymentId, "trustEvidence.githubDeploymentId", 20);
   const githubDeploymentStatusId = text(raw.githubDeploymentStatusId, "trustEvidence.githubDeploymentStatusId", 20);
+  const eventAudience = `planloop.deployment-custody.${targetIdentity.target.toLowerCase()}:run:${runId}:attempt:${runAttempt}:deployment:${githubDeploymentId}:status:${githubDeploymentStatusId}`;
   if (issuer !== "https://token.actions.githubusercontent.com"
     || repository !== targetIdentity.repository
     || !/^[1-9][0-9]{0,15}$/u.test(repositoryId)
@@ -127,7 +129,7 @@ function trustEvidence(value: unknown, targetIdentity: DeploymentIdentityV1): De
     || !workflowRef.startsWith(`${repository}/.github/workflows/`)
     || !workflowRef.endsWith(`@${ref}`)
     || !environment
-    || audience !== `planloop.deployment-custody.${targetIdentity.target.toLowerCase()}`
+    || audience !== eventAudience
     || !/^[1-9][0-9]{0,19}$/u.test(runId)
     || !/^[1-9][0-9]{0,19}$/u.test(runAttempt)
     || statusScope !== "REPOSITORY_ENVIRONMENT_COMMIT"

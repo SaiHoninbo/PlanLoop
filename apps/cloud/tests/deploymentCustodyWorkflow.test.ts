@@ -19,7 +19,8 @@ describe("production deployment custody workflow", () => {
   it("selects exactly one target from the Railway service identity before requesting OIDC", () => {
     expect(workflow).toContain("PLANLOOP_CLOUD_RAILWAY_SERVICE_ID");
     expect(workflow).toContain("PLANLOOP_NATIVE_MCP_RAILWAY_SERVICE_ID");
-    expect(workflow).toContain("deployment.payload.serviceId");
+    expect(workflow).toContain("const payload = deployment.payload");
+    expect(workflow).toContain('typeof payload.serviceId === "string"');
     expect(workflow).toContain("planloop.deployment-custody.${target.toLowerCase()}");
     expect(workflow).not.toContain("target: [CLOUD, NATIVE_MCP]");
   });

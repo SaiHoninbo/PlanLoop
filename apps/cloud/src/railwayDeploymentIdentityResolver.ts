@@ -174,6 +174,7 @@ export class RailwayApiDeploymentIdentityResolver {
       const branch = typeof meta?.branch === "string" ? meta.branch : "";
       if (serviceId !== input.binding.serviceId.toLowerCase() || environmentId !== input.binding.environmentId.toLowerCase()
         || deploymentId !== activeId) throw new RailwayDeploymentIdentityResolutionError("MISMATCH");
+      if (!SHA1.test(commitSha) || !branch) throw new RailwayDeploymentIdentityResolutionError("MISMATCH");
       if (status !== "SUCCESS" || commitSha !== input.commitSha || branch !== input.branch) return null;
       const identity = createDeploymentIdentityV1({
         ...input.binding,

@@ -51,7 +51,7 @@ function custody(target: "CLOUD" | "NATIVE_MCP") {
       ref: "refs/heads/main",
       workflowRef: "saihoninbo/planloop/.github/workflows/record-deployment-custody.yml@refs/heads/main",
       environment: "planloop-deployment-custody-production",
-      audience: `planloop.deployment-custody.${target.toLowerCase()}`,
+      audience: `planloop.deployment-custody.${target.toLowerCase()}:run:101:attempt:1:deployment:3001:status:4001`,
       runId: "101",
       runAttempt: "1",
       statusScope: "REPOSITORY_ENVIRONMENT_COMMIT",

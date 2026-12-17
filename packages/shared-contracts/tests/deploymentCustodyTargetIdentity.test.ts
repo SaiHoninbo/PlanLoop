@@ -33,6 +33,7 @@ const bindings = createDeploymentTargetBindingsV1({
     branch: "main",
   },
 });
+const cloudEventAudience = "planloop.deployment-custody.cloud:run:101:attempt:1:deployment:3001:status:4001";
 
 function identity(binding: DeploymentTargetBindingV1) {
   return createDeploymentIdentityV1({
@@ -79,7 +80,7 @@ describe("deployment custody target identity extension", () => {
         ref: "refs/heads/main",
         workflowRef: "saihoninbo/planloop/.github/workflows/record-deployment-custody.yml@refs/heads/main",
         environment: "planloop-deployment-custody-production",
-        audience: "planloop.deployment-custody.cloud",
+        audience: cloudEventAudience,
         runId: "101",
         runAttempt: "1",
         statusScope: "REPOSITORY_ENVIRONMENT_COMMIT",
@@ -118,7 +119,7 @@ describe("deployment custody target identity extension", () => {
         ref: "refs/heads/main",
         workflowRef: "saihoninbo/planloop/.github/workflows/record-deployment-custody.yml@refs/heads/main",
         environment: "planloop-deployment-custody-production",
-        audience: "planloop.deployment-custody.cloud",
+        audience: cloudEventAudience,
         runId: "101",
         runAttempt: "1",
         statusScope: "REPOSITORY_ENVIRONMENT_COMMIT",
@@ -128,5 +129,27 @@ describe("deployment custody target identity extension", () => {
         githubDeploymentStatusId: "4001",
       },
     })).toThrow("MUST_MATCH_CUSTODY_IDENTITY");
+
+    expect(() => createDeploymentCustodyRecord("77777777-7777-4777-8777-777777777777", {
+      ...base,
+      targetIdentity: cloud,
+      trustEvidence: {
+        issuer: "https://token.actions.githubusercontent.com",
+        repository: "saihoninbo/planloop",
+        repositoryId: "1302331945",
+        repositoryOwnerId: "240328136",
+        ref: "refs/heads/main",
+        workflowRef: "saihoninbo/planloop/.github/workflows/record-deployment-custody.yml@refs/heads/main",
+        environment: "planloop-deployment-custody-production",
+        audience: cloudEventAudience.replace("status:4001", "status:4002"),
+        runId: "101",
+        runAttempt: "1",
+        statusScope: "REPOSITORY_ENVIRONMENT_COMMIT",
+        targetServiceId: cloud.serviceId,
+        targetEnvironmentId: cloud.environmentId,
+        githubDeploymentId: "3001",
+        githubDeploymentStatusId: "4001",
+      },
+    })).toThrow("DEPLOYMENT_CUSTODY_INVALID:trustEvidence:CLAIM_BINDING_MISMATCH");
   });
 });

@@ -801,6 +801,7 @@ export class PlatformCapabilityUsageAnalyticsService {
     const rowSelect = { id: true, eventDigest: true, occurredAt: true };
     const existingSelect = {
       ...rowSelect,
+      expiresAt: true,
       organizationId: true,
       workspaceId: true,
       capabilityId: true,
@@ -815,7 +816,7 @@ export class PlatformCapabilityUsageAnalyticsService {
       goalRef: true,
       requestId: true,
     };
-    const sameEvent = (existing: any) => existing
+    const sameEventIdentity = (existing: any) => existing
       && existing.organizationId === input.organizationId
       && existing.workspaceId === input.workspaceId
       && existing.capabilityId === input.capabilityId
@@ -828,9 +829,12 @@ export class PlatformCapabilityUsageAnalyticsService {
       && existing.sessionId === input.sessionId
       && existing.repositoryId === input.repositoryId
       && existing.goalRef === input.goalRef
-      && existing.requestId === input.requestId
+      && existing.requestId === input.requestId;
+    const sameEvent = (existing: any) => sameEventIdentity(existing)
       && existing.occurredAt?.getTime() === input.occurredAt.getTime()
       && existing.expiresAt?.getTime() === input.expiresAt.getTime();
+    const idempotentEvent = (existing: any) => sameEvent(existing)
+      || (input.source === "CLOUD_CAPABILITY_RECOMMENDATION" && sameEventIdentity(existing));
     const idempotentResult = (existing: any) => ({
       eventId: existing.id,
       eventDigest: existing.eventDigest,
@@ -868,7 +872,7 @@ export class PlatformCapabilityUsageAnalyticsService {
             select: existingSelect,
           });
           if (existing) {
-            if (sameEvent(existing)) return idempotentResult(existing);
+            if (idempotentEvent(existing)) return idempotentResult(existing);
             throw new CloudDomainError("CAPABILITY_USAGE_EVENT_IDEMPOTENCY_CONFLICT", "runtime event identity was reused with different content", 409);
           }
 
@@ -913,7 +917,7 @@ export class PlatformCapabilityUsageAnalyticsService {
             where: { sourceEventKey: input.sourceEventKey },
             select: existingSelect,
           });
-          if (sameEvent(existing)) return idempotentResult(existing);
+          if (idempotentEvent(existing)) return idempotentResult(existing);
         }
         throw error;
       }
@@ -937,7 +941,7 @@ export class PlatformCapabilityUsageAnalyticsService {
             select: existingSelect,
           });
           if (existing) {
-            if (sameEvent(existing)) return idempotentResult(existing);
+            if (idempotentEvent(existing)) return idempotentResult(existing);
             throw new CloudDomainError("CAPABILITY_USAGE_EVENT_IDEMPOTENCY_CONFLICT", "Cloud event identity was reused with different content", 409);
           }
 
@@ -962,7 +966,7 @@ export class PlatformCapabilityUsageAnalyticsService {
             where: { sourceEventKey: input.sourceEventKey },
             select: existingSelect,
           });
-          if (sameEvent(existing)) return idempotentResult(existing);
+          if (idempotentEvent(existing)) return idempotentResult(existing);
         }
         throw error;
       }
@@ -980,7 +984,7 @@ export class PlatformCapabilityUsageAnalyticsService {
           where: { sourceEventKey: input.sourceEventKey },
           select: existingSelect,
         });
-        if (sameEvent(existing)) return idempotentResult(existing);
+        if (idempotentEvent(existing)) return idempotentResult(existing);
       }
       throw error;
     }

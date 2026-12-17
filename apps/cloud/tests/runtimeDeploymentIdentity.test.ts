@@ -59,7 +59,11 @@ describe("Cloud runtime deployment identity", () => {
       RAILWAY_GIT_REPO_NAME: "PlanLoop",
       RAILWAY_GIT_TREE_SHA: "b".repeat(40),
     } as NodeJS.ProcessEnv;
-    expect(readCloudRuntimeDeploymentIdentity(env, cloudBuildIdentity)).toMatchObject({ target: "CLOUD", status: "PROVEN", identity: cloudBinding });
+    expect(readCloudRuntimeDeploymentIdentity(env, cloudBuildIdentity)).toMatchObject({
+      target: "CLOUD",
+      status: "PROVEN",
+      identity: { ...cloudBinding, repository: cloudBinding.repository.toLowerCase() },
+    });
   });
 
   it("does not accept the Native MCP service identity for Cloud", () => {
