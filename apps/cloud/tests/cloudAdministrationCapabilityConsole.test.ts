@@ -42,6 +42,11 @@ class FakeElement {
     }
   }
 
+  querySelector(selector: string): FakeElement | null {
+    const value = /^\[value="([^"]+)"\]$/u.exec(selector)?.[1];
+    return value === undefined ? null : this.children.find(item => item.value === value) ?? null;
+  }
+
   replaceChildren(...nodes: FakeElement[]): void {
     this.children.splice(0, this.children.length);
     this.append(...nodes);
@@ -118,6 +123,10 @@ describe("Cloud administration capability console", () => {
     ]) {
       elements.set(id, new FakeElement(id.endsWith("-select") || id.endsWith("-window") ? "select" : "form", id));
     }
+    const panels = new FakeElement("section", "panels"); panels.hidden = true; elements.set("panels", panels);
+    const invitationRole = new FakeElement("select", "invitation-role");
+    const workspaceOwnerOption = new FakeElement("option"); workspaceOwnerOption.value = "workspace_owner";
+    invitationRole.append(workspaceOwnerOption); elements.set("invitation-role", invitationRole);
     const document = {
       getElementById: (id: string) => {
         let element = elements.get(id);
@@ -203,6 +212,7 @@ describe("Cloud administration capability console", () => {
           members: [], repositories: [], devices: [], sessions: [], truncated: {},
         });
       }
+      if (parsed.pathname === "/v1/admin/workspaces/workspace-admin/invitations") return jsonResponse({ invitations: [] });
       if (parsed.pathname === "/v1/workspaces/workspace-admin/capabilities") return jsonResponse({ capabilities: [] });
       if (parsed.pathname === "/v1/workspaces/workspace-admin/capabilities/analytics") {
         return jsonResponse({
@@ -213,6 +223,7 @@ describe("Cloud administration capability console", () => {
           runtimeReportedUnverified: { totals: { used: 0, succeeded: 0, failed: 0, unmetDemand: 0 }, capabilities: [] },
         });
       }
+      if (parsed.pathname === "/v1/workspaces/workspace-admin/capabilities/recommendations") return jsonResponse({ recommendations: [] });
       if (parsed.pathname === "/v1/platform/capabilities") return jsonResponse({ capabilities: [] });
       if (parsed.pathname === "/v1/platform/deployment-identities/CLOUD" || parsed.pathname === "/v1/platform/deployment-identities/NATIVE_MCP") {
         const target = parsed.pathname.endsWith("/CLOUD") ? "CLOUD" : "NATIVE_MCP";
@@ -236,6 +247,7 @@ describe("Cloud administration capability console", () => {
 
     runInNewContext(script!, {
       URLSearchParams,
+      Node: FakeElement,
       document,
       fetch,
       location: { search: "", origin: "https://planloop.example" },

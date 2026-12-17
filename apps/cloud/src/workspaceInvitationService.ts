@@ -240,7 +240,7 @@ export async function revokeWorkspaceInvitation(
   const db = prisma as Db;
   const now = input.now ?? new Date();
   try {
-    return await db.$transaction(async (tx: any) => {
+    return await db.$transaction(async (tx: any): Promise<{ invitationId: string; status: "REVOKED" | "ACCEPTED" | "EXPIRED" }> => {
     const [workspace, actor, invitation] = await Promise.all([
       tx.workspace.findFirst({ where: { id: input.workspaceId, organizationId: input.actor.organizationId, active: true, organization: { active: true } }, select: { id: true } }),
       tx.membership.findFirst({ where: { id: input.actor.membershipId, userId: input.actor.userId, workspaceId: input.workspaceId, status: "ACTIVE", user: { active: true } }, select: { id: true, role: true } }),

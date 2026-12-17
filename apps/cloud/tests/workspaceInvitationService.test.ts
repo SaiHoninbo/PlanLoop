@@ -44,7 +44,7 @@ function database(options: { existingUser?: any; activeNativeMemberships?: numbe
     },
     auditEvent: { create: vi.fn(async ({ data }: any) => { auditEvents.push(data); return data; }) },
   };
-  const prisma = { $transaction: vi.fn(async (callback: (client: any) => unknown) => callback(tx)) };
+  const prisma = { $transaction: vi.fn(async (callback: (client: any) => unknown, _options?: { isolationLevel: string }) => callback(tx)) };
   return { prisma, tx, invitations, users, memberships, auditEvents };
 }
 

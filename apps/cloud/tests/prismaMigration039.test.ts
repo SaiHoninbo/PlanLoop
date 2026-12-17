@@ -22,7 +22,8 @@ describe("0039 capability usage retention", () => {
   it("expires raw identifiers while retaining only scoped daily counts", () => {
     expect(migrationSql).toContain('"expiresAt" TIMESTAMP(3) NOT NULL');
     expect(migrationSql).toContain('"expiresAt" > "occurredAt"');
-    expect(migrationSql).toContain("INTERVAL '366 days'");
+    expect(migrationSql.match(/INTERVAL '365 days'/gu)).toHaveLength(2);
+    expect(migrationSql).not.toContain("INTERVAL '366 days'");
     expect(migrationSql).toContain('"PlatformCapabilityUsageAggregate"');
     expect(migrationSql).toContain('"eventCount" INTEGER NOT NULL');
     const aggregateTable = migrationSql.slice(migrationSql.indexOf('CREATE TABLE "PlatformCapabilityUsageAggregate"'), migrationSql.indexOf('CREATE INDEX "PlatformCapabilityUsageAggregate_workspace_time_idx"'));
