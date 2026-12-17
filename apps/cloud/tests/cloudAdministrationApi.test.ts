@@ -60,6 +60,8 @@ describe("Cloud administration API", () => {
       expect(page.headers["content-security-policy"]).toContain("script-src 'nonce-");
       expect(page.headers["x-frame-options"]).toBe("DENY");
       expect(page.body).toContain("Identity &amp; access");
+      expect(page.body).toContain("Invitations");
+      expect(page.body).toContain("Inviting someone does not create a membership");
       expect(page.body).toContain("Read Goal / Repo");
       expect(page.body).toContain("goal-authority-readback");
       expect(page.body).toContain("STORED_CURRENT_BINDING_PROJECTION");
@@ -67,6 +69,13 @@ describe("Cloud administration API", () => {
       expect(page.body).toContain("/versions/");
       expect(page.body).toContain("Saved GoalVersion contract · execution authority NOT_PROVEN");
       expect(page.body).toContain("Stored GoalRepoBinding projection · NOT_PROVEN");
+
+      const invitationPage = await app.inject({ method: "GET", url: "/invitation" });
+      expect(invitationPage.statusCode).toBe(200);
+      expect(invitationPage.headers["cache-control"]).toBe("no-store");
+      expect(invitationPage.headers["referrer-policy"]).toBe("no-referrer");
+      expect(invitationPage.headers["content-security-policy"]).toContain("connect-src 'self'");
+      expect(invitationPage.body).toContain("Your membership is created only after you accept.");
 
       const denied = await app.inject({ method: "GET", url: "/v1/admin/workspaces" });
       expect(denied.statusCode).toBeGreaterThanOrEqual(400);

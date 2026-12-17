@@ -69,6 +69,8 @@ import { readFreshSessionWorkContext } from "./freshSessionWorkContextService.js
 import { readCloudAdministrationOverview, setCloudRepositoryMembershipAuthority, updateCloudWorkspaceMembership } from "./cloudAdministrationService.js";
 import { createCloudAdministrationPage } from "./cloudAdministrationConsole.js";
 import { createCloudAccountPage } from "./cloudAccountConsole.js";
+import { createCloudInvitationPage } from "./cloudInvitationConsole.js";
+import { acceptWorkspaceInvitation, createWorkspaceInvitation, listWorkspaceInvitations, revokeWorkspaceInvitation } from "./workspaceInvitationService.js";
 import { canonicalizeApprovedRelativePaths, canonicalizeExecutionPlanPayload, executionPlanDigest, executionScopeDigest, freezeExecutionScope } from "./executionScopeApprovalService.js";
 import { admitExecutionAndIssueWriterLease, readUnstartedWriterRecoveryCandidate } from "./executionAdmissionService.js";
 import {
@@ -1366,6 +1368,18 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     return reply.send(page.html);
   });
 
+  app.get("/invitation", async (_request, reply) => {
+    const page = createCloudInvitationPage();
+    reply
+      .header("cache-control", "no-store")
+      .header("content-security-policy", `default-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; connect-src 'self'; style-src 'nonce-${page.nonce}'; script-src 'nonce-${page.nonce}'`)
+      .header("referrer-policy", "no-referrer")
+      .header("x-content-type-options", "nosniff")
+      .header("x-frame-options", "DENY")
+      .type("text/html; charset=utf-8");
+    return reply.send(page.html);
+  });
+
   app.get("/v1/account", async (request, reply) => {
     reply.header("cache-control", "no-store");
     try {
@@ -1375,6 +1389,33 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.send({ account: { userId: principal.userId, membershipId: principal.membershipId, organizationId: principal.organizationId, email: principal.emailNormalized } });
     } catch (error) {
       const domain = asCloudError(error, "ACCOUNT_READ_REJECTED", 401);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post<{ Params: { invitationId: string } }>("/v1/invitations/:invitationId/accept", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.cloudAdministrationPrisma || !dependencies.nativeHumanAuth) {
+        throw new CloudDomainError("RUNTIME_NOT_READY", "workspace invitation acceptance is not configured", 503);
+      }
+      const params = z.object({ invitationId: uuid }).strict().parse(request.params);
+      const body = z.object({ email: z.string().min(1).max(320), token: z.string().min(43).max(43) }).strict().parse(request.body);
+      const origin = request.headers.origin;
+      if (typeof origin === "string" && origin !== new URL(dependencies.nativeHumanAuth.config.issuer).origin) {
+        throw new CloudDomainError("INVITATION_ORIGIN_REJECTED", "invitation origin is not authorized", 403);
+      }
+      const accepted = await acceptWorkspaceInvitation(dependencies.cloudAdministrationPrisma, {
+        invitationId: params.invitationId,
+        email: body.email,
+        token: body.token,
+        issuer: dependencies.nativeHumanAuth.config.issuer,
+        nativeOrganizationId: dependencies.nativeHumanAuth.config.organizationId,
+        subjectHashSecret: dependencies.nativeHumanAuth.config.subjectHashSecret,
+      });
+      return reply.send({ accepted: accepted.accepted, workspaceName: accepted.workspaceName });
+    } catch (error) {
+      const domain = asCloudError(error, "INVITATION_ACCEPTANCE_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });
@@ -1427,6 +1468,79 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       }));
     } catch (error) {
       const domain = asCloudError(error, "CLOUD_ADMIN_WORKSPACE_READ_REJECTED", 500);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.get<{ Params: { workspaceId: string } }>("/v1/admin/workspaces/:workspaceId/invitations", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.cloudAdministrationPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "Cloud administration persistence is not configured", 503);
+      const params = z.object({ workspaceId: uuid }).strict().parse(request.params);
+      const identity = await validateHumanBearer(request, dependencies);
+      const actor = await dependencies.resolveMembership(identity, params.workspaceId);
+      if (!actor.membershipActive || !actor.membershipId || !actor.userId || !["workspace_owner", "workspace_admin"].includes(actor.role)) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      }
+      return reply.send(await listWorkspaceInvitations(dependencies.cloudAdministrationPrisma, {
+        actor: { organizationId: identity.organizationId, userId: actor.userId, membershipId: actor.membershipId, role: actor.role },
+        workspaceId: params.workspaceId,
+      }));
+    } catch (error) {
+      const domain = asCloudError(error, "CLOUD_ADMIN_INVITATION_READ_REJECTED", 500);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post<{ Params: { workspaceId: string } }>("/v1/admin/workspaces/:workspaceId/invitations", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.cloudAdministrationPrisma || !dependencies.nativeHumanAuth?.delivery) {
+        throw new CloudDomainError("RUNTIME_NOT_READY", "workspace invitation delivery is not configured", 503);
+      }
+      assertCloudAdministrationMutationOrigin(request);
+      const params = z.object({ workspaceId: uuid }).strict().parse(request.params);
+      const body = z.object({ email: z.string().min(1).max(320), role: z.enum(["workspace_owner", "workspace_admin", "workspace_member"]) }).strict().parse(request.body);
+      const identity = await validateHumanBearer(request, dependencies);
+      const actor = await dependencies.resolveMembership(identity, params.workspaceId);
+      if (!actor.membershipActive || !actor.membershipId || !actor.userId || !["workspace_owner", "workspace_admin"].includes(actor.role)) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      }
+      return reply.code(201).send(await createWorkspaceInvitation(dependencies.cloudAdministrationPrisma, {
+        actor: { organizationId: identity.organizationId, userId: actor.userId, membershipId: actor.membershipId, role: actor.role },
+        workspaceId: params.workspaceId,
+        email: body.email,
+        role: body.role,
+        issuer: dependencies.nativeHumanAuth.config.issuer,
+        nativeOrganizationId: dependencies.nativeHumanAuth.config.organizationId,
+        subjectHashSecret: dependencies.nativeHumanAuth.config.subjectHashSecret,
+        delivery: dependencies.nativeHumanAuth.delivery,
+      }));
+    } catch (error) {
+      const domain = asCloudError(error, "CLOUD_ADMIN_INVITATION_CREATE_REJECTED", 500);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post<{ Params: { workspaceId: string; invitationId: string } }>("/v1/admin/workspaces/:workspaceId/invitations/:invitationId", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.cloudAdministrationPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "Cloud administration persistence is not configured", 503);
+      assertCloudAdministrationMutationOrigin(request);
+      const params = z.object({ workspaceId: uuid, invitationId: uuid }).strict().parse(request.params);
+      z.object({}).strict().parse(request.body ?? {});
+      const identity = await validateHumanBearer(request, dependencies);
+      const actor = await dependencies.resolveMembership(identity, params.workspaceId);
+      if (!actor.membershipActive || !actor.membershipId || !actor.userId || !["workspace_owner", "workspace_admin"].includes(actor.role)) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active workspace administration is required", 403);
+      }
+      return reply.send(await revokeWorkspaceInvitation(dependencies.cloudAdministrationPrisma, {
+        actor: { organizationId: identity.organizationId, userId: actor.userId, membershipId: actor.membershipId, role: actor.role },
+        workspaceId: params.workspaceId,
+        invitationId: params.invitationId,
+      }));
+    } catch (error) {
+      const domain = asCloudError(error, "CLOUD_ADMIN_INVITATION_REVOKE_REJECTED", 500);
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });

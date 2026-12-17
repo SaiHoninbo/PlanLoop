@@ -86,6 +86,29 @@ const SCRIPT = String.raw`
       addCell(row, save); return row;
     }));
   }
+  async function loadInvitations() {
+    if (!state.current) return;
+    const result = await request("/v1/admin/workspaces/" + encodeURIComponent(state.current) + "/invitations");
+    renderTable("invitations", ["Invitee", "Role", "Status", "Expires", "Action"], result.invitations.map((invitation) => {
+      const row = document.createElement("tr");
+      addCell(row, invitation.emailHint);
+      addCell(row, invitation.role.replaceAll("_", " "));
+      addCell(row, invitation.status);
+      addCell(row, invitation.expiresAt ? new Date(invitation.expiresAt).toLocaleString() : "—");
+      const revoke = button(invitation.status === "PENDING" ? "Revoke" : invitation.status, async () => {
+        if (!window.confirm("Revoke this pending invitation?")) return;
+        revoke.disabled = true;
+        try {
+          await request("/v1/admin/workspaces/" + encodeURIComponent(state.current) + "/invitations/" + encodeURIComponent(invitation.invitationId), { method: "POST", body: "{}" });
+          setNotice("Invitation revoked.", "success");
+          await loadInvitations();
+        } catch (error) { setNotice(error.message, "error"); revoke.disabled = false; }
+      }, invitation.status === "PENDING");
+      revoke.disabled = invitation.status !== "PENDING";
+      addCell(row, revoke);
+      return row;
+    }));
+  }
   function renderRepositories() {
     const overview = state.overview;
     renderTable("repositories", ["Repository", "Remote", "Branch", "Member authority"], overview.repositories.map((repo) => {
@@ -704,6 +727,9 @@ const SCRIPT = String.raw`
     byId("role-badge").textContent = overview.actor.role.replaceAll("_", " ");
     byId("workspace-id").textContent = overview.workspace.id;
     renderMembers(); renderRepositories(); renderDevices(); renderSessions();
+    const ownerRole = byId("invitation-role").querySelector('[value="workspace_owner"]');
+    ownerRole.disabled = overview.actor.role !== "workspace_owner";
+    await loadInvitations();
     await loadCapabilityWorkspaceData();
     if (!state.platformCapabilitiesLoaded) await loadPlatformCapabilities(false);
     await loadDeploymentIdentityTargets();
@@ -744,6 +770,22 @@ const SCRIPT = String.raw`
       byId("password-change").reset(); setNotice("Password changed.", "success");
     } catch (error) { setNotice(error.message, "error"); }
     finally { button.disabled = false; }
+  });
+  byId("invitation-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const submit = byId("invitation-submit");
+    submit.disabled = true;
+    try {
+      const result = await request("/v1/admin/workspaces/" + encodeURIComponent(state.current) + "/invitations", {
+        method: "POST",
+        body: JSON.stringify({ email: byId("invitation-email").value, role: byId("invitation-role").value }),
+      });
+      form.reset();
+      setNotice("Invitation sent to " + result.emailHint + ". It expires " + new Date(result.expiresAt).toLocaleString() + ".", "success");
+      await loadInvitations();
+    } catch (error) { setNotice(error.message, "error"); }
+    finally { submit.disabled = false; }
   });
   byId("refresh").addEventListener("click", async () => { try { await loadOverview(); setNotice("Readback refreshed.", "success"); } catch (error) { setNotice(error.message, "error"); } });
   byId("capability-analytics-refresh").addEventListener("click", loadCapabilityWorkspaceData);
@@ -807,6 +849,6 @@ const CAPABILITY_STYLE = [
 
 export function createCloudAdministrationPage(): { html: string; nonce: string } {
   const nonce = randomBytes(18).toString("base64url");
-  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="no-referrer"><title>PlanLoop · Administration</title><style nonce="${nonce}">${STYLE}${CAPABILITY_STYLE}</style></head><body><header><div><div class="brand"><span>●</span>PlanLoop</div><p>Cloud identity and authority</p></div><div class="account-actions"><span id="auth-state">Checking your workspace authority…</span><button id="signout" class="button" hidden>Sign out</button></div></header><main class="wrap"><div class="topline"><div><div class="eyebrow">Workspace administration</div><h1>Identity &amp; access</h1></div><div class="select-wrap"><label for="workspace-select">Workspace</label><select id="workspace-select" aria-label="Workspace"></select></div></div><div id="notice" role="status" aria-live="polite"></div><section id="login-panel" class="login" hidden><h2>Sign in to PlanLoop</h2><p>Use your PlanLoop email and password. Email verification is available if you need to set or recover a password.</p><button id="login-button" class="button" type="button">Continue to sign in</button><p><a href="/account">Set or recover password</a></p></section><section id="panels" hidden><div class="cards"><article class="card"><span class="label">Signed in as</span><strong id="account-email">—</strong><small id="account-state">—</small></article><article class="card"><span class="label">Workspace</span><strong id="workspace-name">—</strong><small id="workspace-id">—</small></article><article class="card"><span class="label">Your role</span><strong><span id="role-badge" class="badge">—</span></strong><small>Role is checked again on every management request.</small></article></div><div id="workspace-admin-content"><section class="panel"><div class="panel-head"><div><h2>Account security</h2><small>PlanLoop stores a one-way password hash and never returns password material.</small></div><a href="/account">Set or recover password</a></div><div class="panel-body"><form id="password-change" class="password-form"><label>Current password<input id="current-password" type="password" required maxlength="512" autocomplete="current-password"></label><label>New password<input id="new-password" type="password" required minlength="12" maxlength="512" autocomplete="new-password"></label><label>Confirm new password<input id="confirm-password" type="password" required minlength="12" maxlength="512" autocomplete="new-password"></label><button id="password-change-button" class="button" type="submit">Change password</button></form></div></section><section class="panel"><div class="panel-head"><div><h2>Members &amp; roles</h2><small>Manage existing workspace memberships.</small></div><button id="refresh" class="button">Refresh</button></div><div id="members" class="panel-body"></div></section><section class="panel"><div class="panel-head"><div><h2>Repository authority</h2><small>Assign active repositories to active members.</small></div></div><div id="repositories" class="panel-body"></div></section><section class="panel"><div class="panel-head"><div><h2>Devices</h2><small>Read active state and revoke a device when needed.</small></div></div><div id="devices" class="panel-body"></div></section><section class="panel"><div class="panel-head"><div><h2>Sessions</h2><small>Closing a session also revokes its scoped capabilities.</small></div></div><div id="sessions" class="panel-body"></div></section>${CAPABILITY_PANELS}<p class="footnote"><strong>Account security.</strong> Email verification, initial password setup, password change, and recovery use PlanLoop native human authentication. Device and session details shown here exclude keys, bearer tokens, and capability secrets.</p></section></main><script nonce="${nonce}">${SCRIPT}</script></body></html>`;
+  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="no-referrer"><title>PlanLoop · Administration</title><style nonce="${nonce}">${STYLE}${CAPABILITY_STYLE}</style></head><body><header><div><div class="brand"><span>●</span>PlanLoop</div><p>Cloud identity and authority</p></div><div class="account-actions"><span id="auth-state">Checking your workspace authority…</span><button id="signout" class="button" hidden>Sign out</button></div></header><main class="wrap"><div class="topline"><div><div class="eyebrow">Workspace administration</div><h1>Identity &amp; access</h1></div><div class="select-wrap"><label for="workspace-select">Workspace</label><select id="workspace-select" aria-label="Workspace"></select></div></div><div id="notice" role="status" aria-live="polite"></div><section id="login-panel" class="login" hidden><h2>Sign in to PlanLoop</h2><p>Use your PlanLoop email and password. Email verification is available if you need to set or recover a password.</p><button id="login-button" class="button" type="button">Continue to sign in</button><p><a href="/account">Set or recover password</a></p></section><section id="panels" hidden><div class="cards"><article class="card"><span class="label">Signed in as</span><strong id="account-email">—</strong><small id="account-state">—</small></article><article class="card"><span class="label">Workspace</span><strong id="workspace-name">—</strong><small id="workspace-id">—</small></article><article class="card"><span class="label">Your role</span><strong><span id="role-badge" class="badge">—</span></strong><small>Role is checked again on every management request.</small></article></div><div id="workspace-admin-content"><section class="panel"><div class="panel-head"><div><h2>Account security</h2><small>PlanLoop stores a one-way password hash and never returns password material.</small></div><a href="/account">Set or recover password</a></div><div class="panel-body"><form id="password-change" class="password-form"><label>Current password<input id="current-password" type="password" required maxlength="512" autocomplete="current-password"></label><label>New password<input id="new-password" type="password" required minlength="12" maxlength="512" autocomplete="new-password"></label><label>Confirm new password<input id="confirm-password" type="password" required minlength="12" maxlength="512" autocomplete="new-password"></label><button id="password-change-button" class="button" type="submit">Change password</button></form></div></section><section class="panel"><div class="panel-head"><div><h2>Members &amp; roles</h2><small>Manage existing workspace memberships.</small></div><button id="refresh" class="button">Refresh</button></div><div id="members" class="panel-body"></div></section><section class="panel"><div class="panel-head"><div><h2>Invitations</h2><small>Inviting someone does not create a membership. The role takes effect only after they accept.</small></div></div><div class="panel-body"><form id="invitation-form" class="password-form"><label>Email address<input id="invitation-email" type="email" required maxlength="320" autocomplete="email"></label><label>Workspace role<select id="invitation-role"><option value="workspace_member">Member</option><option value="workspace_admin">Administrator</option><option value="workspace_owner">Owner</option></select></label><button id="invitation-submit" class="button" type="submit">Send invitation</button></form><div id="invitations"></div></div></section><section class="panel"><div class="panel-head"><div><h2>Repository authority</h2><small>Assign active repositories to active members.</small></div></div><div id="repositories" class="panel-body"></div></section><section class="panel"><div class="panel-head"><div><h2>Devices</h2><small>Read active state and revoke a device when needed.</small></div></div><div id="devices" class="panel-body"></div></section><section class="panel"><div class="panel-head"><div><h2>Sessions</h2><small>Closing a session also revokes its scoped capabilities.</small></div></div><div id="sessions" class="panel-body"></div></section>${CAPABILITY_PANELS}<p class="footnote"><strong>Account security.</strong> Email verification, initial password setup, password change, and recovery use PlanLoop native human authentication. Device and session details shown here exclude keys, bearer tokens, and capability secrets.</p></section></main><script nonce="${nonce}">${SCRIPT}</script></body></html>`;
   return { html, nonce };
 }

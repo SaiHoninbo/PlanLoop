@@ -182,6 +182,13 @@ export interface NativeHumanAuthIdentityStore {
 
 export interface NativeHumanAuthVerificationDelivery {
   sendVerificationCode(input: { recipientEmail: string; code: string; expiresAt: string }): Promise<void>;
+  sendWorkspaceInvitation?(input: {
+    recipientEmail: string;
+    workspaceName: string;
+    role: string;
+    invitationUrl: string;
+    expiresAt: string;
+  }): Promise<void>;
 }
 
 export interface NativeHumanAuthConfig {

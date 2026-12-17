@@ -41,6 +41,31 @@ describe("Cloudflare Email Service verification transport", () => {
     await expect(rejected.sendVerificationCode({ recipientEmail: "operator@example.test", code: "not-a-code", expiresAt: "2026-09-17T00:00:00.000Z" })).rejects.toThrow();
   });
 
+  it("sends invitation links as one-time fragment tokens and escapes workspace text", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      expect(body.to).toBe("invitee@example.test");
+      expect(body.subject).toContain("PlanLoop workspace invitation");
+      expect(body.text).toContain("#invitationId=");
+      expect(body.html).toContain("&lt;Main &amp; Team&gt;");
+      expect(body.html).not.toContain("<Main & Team>");
+      return new Response(JSON.stringify({ success: true }), { status: 200 });
+    });
+    const invitationUrl = "https://cloud.example.test/invitation#invitationId=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa&token=" + "A".repeat(43);
+    await delivery(fetchImpl).sendWorkspaceInvitation({
+      recipientEmail: "invitee@example.test",
+      workspaceName: "<Main & Team>",
+      role: "workspace_member",
+      invitationUrl,
+      expiresAt: "2026-09-17T00:00:00.000Z",
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    await expect(delivery(vi.fn<typeof fetch>(async () => new Response("", { status: 302 }))).sendWorkspaceInvitation({
+      recipientEmail: "invitee@example.test", workspaceName: "Main", role: "workspace_member",
+      invitationUrl, expiresAt: "2026-09-17T00:00:00.000Z",
+    })).rejects.toMatchObject({ code: "INVITATION_DELIVERY_FAILED", httpStatus: 503 });
+  });
+
   it("rejects unsafe transport configuration", () => {
     expect(() => new CloudflareEmailVerificationDelivery({ accountId: "account", fromAddress: "no-reply@example.test", apiToken: "x", apiBaseUrl: "http://api.example.test" })).toThrowError(/HTTPS/);
     expect(() => new CloudflareEmailVerificationDelivery({ accountId: "account", fromAddress: "no-reply@example.test", apiToken: "x", timeoutMs: 11_000 })).toThrowError(/timeout/);

@@ -13,6 +13,13 @@ enum MembershipStatus {
   REVOKED
 }
 
+enum InvitationStatus {
+  PENDING
+  ACCEPTED
+  REVOKED
+  EXPIRED
+}
+
 enum DeviceStatus {
   PENDING
   ACTIVE
@@ -94,7 +101,8 @@ model User {
   createdAt   DateTime     @default(now())
   updatedAt   DateTime     @updatedAt
   memberships Membership[]
-  invitations Invitation[]
+  invitations Invitation[] @relation("InvitationInvitees")
+  createdInvitations Invitation[] @relation("InvitationCreators")
   auditEvents  AuditEvent[]
   createdChallenges EnrollmentChallenge[] @relation("EnrollmentChallengeCreators")
   revokedDevices Device[] @relation("DeviceRevocations")
@@ -550,16 +558,23 @@ model Invitation {
   organizationId String        @db.Uuid
   workspaceId String           @db.Uuid
   inviteeEmailHash String
+  inviteeEmailHint String
   invitedUserId String?        @db.Uuid
-  status      MembershipStatus @default(INVITED)
+  invitedByUserId String?      @db.Uuid
+  role        String           @default("workspace_member")
+  acceptanceTokenHash String?  @unique
+  status      InvitationStatus @default(PENDING)
   expiresAt   DateTime
   acceptedAt  DateTime?
   revokedAt   DateTime?
   createdAt   DateTime         @default(now())
+  updatedAt   DateTime         @updatedAt
   organization Organization    @relation(fields: [organizationId], references: [id])
   workspace   Workspace        @relation(fields: [workspaceId], references: [id])
-  invitedUser User?            @relation(fields: [invitedUserId], references: [id])
+  invitedUser User?            @relation("InvitationInvitees", fields: [invitedUserId], references: [id])
+  invitedByUser User?          @relation("InvitationCreators", fields: [invitedByUserId], references: [id], onDelete: Restrict)
   @@index([workspaceId, status, expiresAt])
+  @@index([workspaceId, inviteeEmailHash, status], map: "Invitation_workspace_email_status_idx")
 }
 
 model OrganizationIdentityProvider {
