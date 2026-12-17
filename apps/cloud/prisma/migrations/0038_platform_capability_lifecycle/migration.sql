@@ -44,15 +44,18 @@ CREATE TABLE "PlatformCapability" (
     AND (("status" = 'PUBLISHED') = ("publication" IS NOT NULL))
     AND (
       "publication" IS NULL
-      OR (
-        jsonb_typeof("publication") = 'object'
-        AND ("publication"->>'publicationRevision') ~ '^[1-9][0-9]*$'
-        AND ("publication"->>'sourceRevision') ~ '^[1-9][0-9]*$'
-        AND ("publication"->>'sourceRevision')::integer = "revision" - 1
-        AND ("publication"->>'publishedAt') IS NOT NULL
-        AND ("publication"->>'publishedByPlatformOwnerId') IS NOT NULL
-        AND ("publication"->>'evidenceDigest') ~ '^[a-f0-9]{64}$'
-        AND "publicationRevision" = ("publication"->>'publicationRevision')::integer
+      OR COALESCE(
+        (
+          jsonb_typeof("publication") = 'object'
+          AND ("publication"->>'publicationRevision') ~ '^[1-9][0-9]*$'
+          AND ("publication"->>'sourceRevision') ~ '^[1-9][0-9]*$'
+          AND ("publication"->>'sourceRevision')::integer = "revision" - 1
+          AND ("publication"->>'publishedAt') IS NOT NULL
+          AND ("publication"->>'publishedByPlatformOwnerId') IS NOT NULL
+          AND ("publication"->>'evidenceDigest') ~ '^[a-f0-9]{64}$'
+          AND "publicationRevision" = ("publication"->>'publicationRevision')::integer
+        ),
+        FALSE
       )
     )
   ),
@@ -80,11 +83,14 @@ CREATE TABLE "PlatformCapabilityRuntimeEvidence" (
     "runtimeId" ~ '^[A-Za-z][A-Za-z0-9._:-]{1,127}$'
     AND "recordDigest" ~ '^[a-f0-9]{64}$'
     AND "validUntil" > "readAt"
-    AND jsonb_typeof("readback") = 'object'
-    AND "readback"->>'source' = 'CLOUD_AUTHORITATIVE'
-    AND "readback"->>'executionAuthority' = 'false'
-    AND "readback"->>'capabilityId' = "capabilityId"
-    AND "readback"->>'runtimeId' = "runtimeId"
+    AND COALESCE(
+      jsonb_typeof("readback") = 'object'
+      AND "readback"->>'source' = 'CLOUD_AUTHORITATIVE'
+      AND "readback"->>'executionAuthority' = 'false'
+      AND "readback"->>'capabilityId' = "capabilityId"
+      AND "readback"->>'runtimeId' = "runtimeId",
+      FALSE
+    )
   ),
   CONSTRAINT "PlatformCapabilityRuntimeEvidence_capability_fk"
     FOREIGN KEY ("capabilityId") REFERENCES "PlatformCapability"("capabilityId") ON DELETE RESTRICT ON UPDATE RESTRICT

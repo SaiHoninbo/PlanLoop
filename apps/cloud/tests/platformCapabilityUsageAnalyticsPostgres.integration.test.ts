@@ -155,8 +155,42 @@ describe.skipIf(!databaseUrl)("PostgreSQL Companion capability analytics retenti
       where: { id: capability.id },
       data: { status: "PUBLISHED", revision: 2 },
     })).rejects.toThrow();
+    await expect(prisma!.platformCapability.create({
+      data: {
+        id: randomUUID(),
+        capabilityId: `PG_MISSING_PUBLICATION_REVISION_${randomUUID().replaceAll("-", "").slice(0, 8)}`,
+        categoryId: "repository",
+        displayName: "Malformed publication fixture",
+        summary: "Must fail closed when a publication JSON key is omitted.",
+        status: "PUBLISHED",
+        revision: 2,
+        publicationRevision: 1,
+        publication: {
+          sourceRevision: 1,
+          publishedAt: now.toISOString(),
+          publishedByPlatformOwnerId: randomUUID(),
+          evidenceDigest: sha256(randomUUID()),
+        },
+        updatedAt: now,
+      },
+    })).rejects.toThrow();
 
     const evidenceId = randomUUID();
+    await expect(prisma!.platformCapabilityRuntimeEvidence.create({
+      data: {
+        id: randomUUID(),
+        capabilityId,
+        runtimeId: "codex-cloud",
+        recordDigest: sha256(randomUUID()),
+        readAt: now,
+        validUntil: new Date(now.getTime() + DAY_MS),
+        readback: {
+          source: "CLOUD_AUTHORITATIVE",
+          capabilityId,
+          runtimeId: "codex-cloud",
+        },
+      },
+    })).rejects.toThrow();
     await prisma!.platformCapabilityRuntimeEvidence.create({
       data: {
         id: evidenceId,
@@ -247,8 +281,61 @@ describe.skipIf(!databaseUrl)("PostgreSQL Companion capability analytics retenti
     })).rejects.toThrow();
     await expect(prisma!.platformCapabilityUsageEvent.delete({ where: { id: rawEventId } })).rejects.toThrow();
 
+    await expect(prisma!.platformCapabilityUsageEvent.create({
+      data: {
+        id: randomUUID(),
+        organizationId,
+        workspaceId,
+        capabilityId: "LOCAL_SOURCE_WRITE",
+        runtimeId: "codex-companion",
+        operationId: "runtime.source_mutation",
+        eventType: "USED",
+        result: "SUCCEEDED",
+        source: "PLANLOOP_CLOUD_VERIFIED_COMPANION",
+        actorUserId,
+        sessionId,
+        repositoryId,
+        goalRef,
+        requestId: `overlong-retention-${randomUUID()}`,
+        sourceEventKey: sha256(randomUUID()),
+        eventDigest: sha256(randomUUID()),
+        occurredAt: usedNow,
+        expiresAt: new Date(usedNow.getTime() + 366 * DAY_MS),
+      },
+    })).rejects.toThrow();
+
     const bucketStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
     const aggregateId = randomUUID();
+    await expect(prisma!.platformCapabilityUsageAggregate.create({
+      data: {
+        id: randomUUID(),
+        organizationId,
+        workspaceId,
+        capabilityId: "LOCAL_SOURCE_WRITE",
+        bucketStart,
+        source: "CLOUD_CAPABILITY_RECOMMENDATION",
+        eventType: "USED",
+        result: "SUCCEEDED",
+        eventCount: 1,
+        expiresAt: new Date(bucketStart.getTime() + 365 * DAY_MS),
+        updatedAt: now,
+      },
+    })).rejects.toThrow();
+    await expect(prisma!.platformCapabilityUsageAggregate.create({
+      data: {
+        id: randomUUID(),
+        organizationId,
+        workspaceId,
+        capabilityId: "LOCAL_SOURCE_WRITE",
+        bucketStart,
+        source: "PLANLOOP_CLOUD_VERIFIED_COMPANION",
+        eventType: "USED",
+        result: "SUCCEEDED",
+        eventCount: 1,
+        expiresAt: new Date(bucketStart.getTime() + 366 * DAY_MS),
+        updatedAt: now,
+      },
+    })).rejects.toThrow();
     await prisma!.platformCapabilityUsageAggregate.create({
       data: {
         id: aggregateId,

@@ -30,7 +30,7 @@ CREATE TABLE "PlatformCapabilityUsageEvent" (
     AND "sourceEventKey" ~ '^[a-f0-9]{64}$'
     AND "eventDigest" ~ '^[a-f0-9]{64}$'
     AND "expiresAt" > "occurredAt"
-    AND "expiresAt" <= "occurredAt" + INTERVAL '366 days'
+    AND "expiresAt" <= "occurredAt" + INTERVAL '365 days'
     AND (
       ("source" = 'PLANLOOP_MCP_RUNTIME' AND "eventType" = 'USED' AND "result" IN ('SUCCEEDED', 'FAILED') AND "sessionId" IS NOT NULL AND "requestId" IS NOT NULL)
       OR ("source" = 'PLANLOOP_MCP_RUNTIME' AND "eventType" = 'UNMET_DEMAND' AND "result" = 'DENIED' AND "sessionId" IS NOT NULL AND "requestId" IS NOT NULL)
@@ -79,11 +79,11 @@ CREATE TABLE "PlatformCapabilityUsageAggregate" (
     AND date_trunc('day', "bucketStart") = "bucketStart"
     AND "eventCount" > 0
     AND "expiresAt" > "bucketStart"
-    AND "expiresAt" <= "bucketStart" + INTERVAL '366 days'
+    AND "expiresAt" <= "bucketStart" + INTERVAL '365 days'
     AND (
       ("source" IN ('PLANLOOP_MCP_RUNTIME', 'PLANLOOP_DESKTOP_COMPANION_BRIDGE', 'PLANLOOP_CLOUD_VERIFIED_COMPANION') AND "eventType" = 'USED' AND "result" IN ('SUCCEEDED', 'FAILED'))
       OR ("source" IN ('PLANLOOP_MCP_RUNTIME', 'PLANLOOP_DESKTOP_COMPANION_BRIDGE', 'PLANLOOP_CLOUD_RUNTIME', 'PLANLOOP_CLOUD_VERIFIED_COMPANION') AND "eventType" = 'UNMET_DEMAND' AND "result" = 'DENIED')
-      OR ("source" IN ('PLANLOOP_CLOUD_RUNTIME', 'CLOUD_CAPABILITY_RECOMMENDATION') AND "eventType" = 'USED' AND "result" IN ('SUCCEEDED', 'FAILED'))
+      OR ("source" = 'PLANLOOP_CLOUD_RUNTIME' AND "eventType" = 'USED' AND "result" IN ('SUCCEEDED', 'FAILED'))
       OR ("source" = 'CLOUD_CAPABILITY_RECOMMENDATION' AND "eventType" = 'RECOMMENDED' AND "result" = 'SHOWN')
     )
   ),
