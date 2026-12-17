@@ -321,11 +321,17 @@ describe("platform capability runtime usage analytics API", () => {
 
   it("serves analytics and records recommendations only through workspace administration", async () => {
     const { app, humanToken, recommendationCalls } = await createApp();
-    const analytics = await app.inject({ method: "GET", url: "/v1/workspaces/" + WORKSPACE_ID + "/capabilities/analytics?windowDays=7", headers: { authorization: `Bearer ${humanToken}` } });
+    const secondApp = await createApp();
     const recommendations = await app.inject({
       method: "POST",
       url: "/v1/workspaces/" + WORKSPACE_ID + "/capabilities/recommendations",
       headers: { authorization: `Bearer ${humanToken}`, "request-id": "caller-controlled-request-id" },
+      payload: {},
+    });
+    const independentInstanceRecommendation = await secondApp.app.inject({
+      method: "POST",
+      url: "/v1/workspaces/" + WORKSPACE_ID + "/capabilities/recommendations",
+      headers: { authorization: `Bearer ${secondApp.humanToken}`, "request-id": "caller-controlled-request-id" },
       payload: {},
     });
     const repeatedRecommendations = await app.inject({
@@ -334,13 +340,7 @@ describe("platform capability runtime usage analytics API", () => {
       headers: { authorization: `Bearer ${humanToken}`, "request-id": "caller-controlled-request-id" },
       payload: {},
     });
-    const secondApp = await createApp();
-    const independentInstanceRecommendation = await secondApp.app.inject({
-      method: "POST",
-      url: "/v1/workspaces/" + WORKSPACE_ID + "/capabilities/recommendations",
-      headers: { authorization: `Bearer ${secondApp.humanToken}`, "request-id": "caller-controlled-request-id" },
-      payload: {},
-    });
+    const analytics = await app.inject({ method: "GET", url: "/v1/workspaces/" + WORKSPACE_ID + "/capabilities/analytics?windowDays=7", headers: { authorization: `Bearer ${humanToken}` } });
 
     expect(analytics.statusCode).toBe(200);
     expect(analytics.json()).toMatchObject({ source: "CLOUD_APPEND_ONLY_USAGE_EVENTS", windowDays: 7 });
