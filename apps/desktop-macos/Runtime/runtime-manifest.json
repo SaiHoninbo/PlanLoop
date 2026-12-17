@@ -30,21 +30,21 @@
   },
   "planloop_mcp": {
     "source_identity_type": "GIT_EXACT_HEAD",
-    "source_head_context": "e4a43742399ec2a63896aadd5277fe7552cd0f1c",
+    "source_head_context": "88949b0a56620755c00c0a5d2694908ace8cc579",
     "runtime_closure_paths": [
       "components/planloop-mcp",
       "packages/planloop-review-skills",
       "packages/shared-contracts"
     ],
-  "source_commit": "ca00daf86815187b67a759c7b6bfb4559cd40d93",
-  "source_tree": "a8326ed95770eb05091501517ca2b640a79aae90",
+    "source_commit": "051ed919a88122f078fd9d714c5303904a9c6b85",
+    "source_tree": "596b9b2dd74b4a407359a1e202b1368bd2c813e9",
   "package_lock_sha256": "b05092b3fa3df7e18f512b670ab28626b38484e2b1c1e65e10ff3fcd14984102",
-  "artifact_sha256": "7d8f51c994a7c6a637bab6187616034930e176d0bc1354a84b6bcf9acbd1e46a",
-  "runtime_module_graph_digest": "82dabed4e91aa2923785810002b326cad9cc6f069193b9874966c7f256ce8e91"
+    "artifact_sha256": "286eb54c5a9e1e9344540efe5ffd6819cebed0947e97184463195525a44535e9",
+    "runtime_module_graph_digest": "e88ef4e747c91a7081e1d29d6e90523545b4a440e0e15055a2444022ba1deff5"
   },
   "shared_contracts": {
-    "source_commit": "c818c9c9062a8418b1a66c9226548c2d318c791a",
-    "source_tree": "81f94a6f27396e4593ea7fd8230eeea5708e34bc",
+    "source_commit": "a5da84b556cf0c537a6fc3547a5ed45e38fe21f6",
+    "source_tree": "d570b2d4d29ebf03ca65f8834c64e44a19c462f1",
     "package_lock_sha256": "16365537365ead32cb72f0b9889cfeab5127a6ee9ffc1512f1fc1813399f93ed"
   },
   "review_skills": {
@@ -56,14 +56,14 @@
   },
   "companion": {
     "source_identity_type": "GIT_EXACT_HEAD",
-    "source_head_context": "e4a43742399ec2a63896aadd5277fe7552cd0f1c",
-    "source_commit": "f2abe804a2a3e798d83608f98b048c6a71d9215e",
-    "source_tree": "94de8659901d3e783e9e71a8a83aa12ee4b1774e",
+    "source_head_context": "88949b0a56620755c00c0a5d2694908ace8cc579",
+    "source_commit": "000baed225cb2f53fa1a63b86ffdb84638e507cd",
+    "source_tree": "f1ba288c85e5b611c252a07969b2ffe684779f36",
     "package_lock_sha256": "fab9450a293ce4df9dee01084267cd96e616bf6f75438c7c04e3b53d714623a5",
     "closure_paths": [
       "runtimes/codex-companion"
     ],
     "entrypoint": "codex-companion/dist/src/companionProcess.js",
-    "artifact_sha256": "67a9a52bc808d61c13f1af464bc227403c7badcc3c896536d84a1caec6d87a2c"
+    "artifact_sha256": "17d35e0d52611850d4dfc2a447cb378a9c0e0fbb56f1cdc96990798606289cff"
   }
 }

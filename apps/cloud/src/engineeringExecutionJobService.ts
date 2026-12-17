@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { Prisma, type PrismaClient } from "@prisma/client";
 import {
+  CAPABILITY_OPERATION_RUNTIME_IDS,
   canonicalGoalVersionBytes,
   computePayloadDigest,
   engineeringIntentDigest,
@@ -9,6 +10,7 @@ import {
   goalContinuationSuccessorPlanDigestV1,
   evaluateGoalContinuationOrphanAuthorizationV2,
   parseEngineeringIntentByVersion,
+  requiredCapabilitiesForOperation,
   parseGoalContractPayloadByVersion,
   goalContinuationOrphanAuthorizationDigestV2,
   parseOrphanGoalContinuationLineageV2,
@@ -19,11 +21,13 @@ import {
   readGoalContinuationSuccessorAuthorizationV1,
 } from "@planloop/shared-contracts";
 import { CloudDomainError } from "./errors.js";
+import { parseExecutionPlanV2 } from "./executionPlanV2.js";
 import { verifyStoredAppliedOrphanDispositionV1 } from "./orphanExecutionDispositionService.js";
 import type { OrphanDispositionSupervisorVerifier } from "./orphanDispositionSupervisorVerifier.js";
 import { verifyOrphanGoalRepoBindingV1ToV2SuccessorEdgeV2 } from "./goalRepoBindingSuccessorEvidence.js";
 import { canonicalizeApprovedRelativePaths, canonicalizeExecutionPlanPayload, executionPlanDigest, executionScopeDigest } from "./executionScopeApprovalService.js";
 import { createWriterLeaseLedgerReaderInTransaction, readWriterLeaseCustody, WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS, type WriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
+import type { RecordVerifiedCompanionCapabilityEventInput } from "./platformCapabilityUsageAnalyticsService.js";
 
 const DIGEST = /^[a-f0-9]{64}$/u;
 const HEAD = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/iu;
@@ -954,6 +958,116 @@ export interface EngineeringExecutionTerminalResultInput {
   testSummary: string | null;
   buildSummary: string | null;
   failureReason: string | null;
+}
+
+/**
+ * Derives a Companion usage event only from the Cloud-held admission, approved
+ * SOURCE_MUTATION scope, active WriterLease terminal receipt, and persisted Job
+ * result. It never trusts a client-provided capability id or runtime id.
+ */
+export async function verifiedCompanionCapabilityEventForTerminalResult(input: {
+  prisma: PrismaClient;
+  writerLeaseCustody: WriterLeaseCustodyStore;
+  result: EngineeringExecutionTerminalResultInput;
+  persistedJob: Record<string, unknown>;
+  actorUserId: string | null;
+  now?: number;
+}): Promise<RecordVerifiedCompanionCapabilityEventInput | null> {
+  const { result, persistedJob } = input;
+  if (result.status !== "COMPLETED" && result.status !== "FAILED") return null;
+  const job = persistedJob as Record<string, any>;
+  const storedTerminal = job.terminalResult as Record<string, unknown> | null;
+  if (job.id !== result.jobId || job.organizationId !== result.organizationId || job.workspaceId !== result.workspaceId
+    || typeof job.goalId !== "string" || typeof job.repositoryId !== "string" || job.repositoryBindingId !== result.repositoryBindingId
+    || job.targetDeviceId !== result.deviceId || job.executionRunId !== result.executionRunId || job.writerLeaseId !== result.writerLeaseId
+    || job.status !== result.status || !storedTerminal || storedTerminal.terminalProofDigest !== result.terminalProofDigest
+    || storedTerminal.status !== result.status || storedTerminal.finalHead !== result.finalHead.toLowerCase()) return null;
+
+  const scope = { organizationId: result.organizationId, workspaceId: result.workspaceId, repositoryBindingId: result.repositoryBindingId };
+  const events = await input.writerLeaseCustody.listEvents(scope);
+  const issued = events.find(event => event.action === "WRITER_LEASE_ISSUED"
+    && event.lease?.leaseId === result.writerLeaseId
+    && event.lease?.executionRunId === result.executionRunId
+    && event.lease?.ownerId === result.deviceId
+    && event.admission?.requestId
+    && event.admission.scopeApprovalId
+    && event.admission.sessionId);
+  const terminal = events.find(event => (event.action === "WRITER_LEASE_TERMINAL_RECORDED" || event.action === "WRITER_LEASE_RELEASED")
+    && event.lease?.leaseId === result.writerLeaseId
+    && event.lease?.executionRunId === result.executionRunId
+    && event.terminal?.terminalProofDigest === result.terminalProofDigest
+    && event.terminal?.canonicalHead?.toLowerCase() === result.finalHead.toLowerCase()
+    && event.terminal?.executionStatus?.toUpperCase() === result.status);
+  const admission = issued?.admission;
+  if (!issued || !terminal || !admission || !admission.sessionId
+    || !issued.actorUserId || issued.actorUserId !== input.actorUserId
+    || admission.scopeDigest !== issued.lease.scopeDigest
+    || !DIGEST.test(admission.scopeDigest)) return null;
+
+  const db = input.prisma as any;
+  if (!db.executionScopeApprovalVersion?.findUnique) return null;
+  const approvedScope = await db.executionScopeApprovalVersion.findUnique({ where: { id: admission.scopeApprovalId } });
+  if (!approvedScope || approvedScope.id !== admission.scopeApprovalId
+    || approvedScope.organizationId !== result.organizationId || approvedScope.workspaceId !== result.workspaceId
+    || approvedScope.goalId !== job.goalId || approvedScope.goalVersionId !== job.goalVersionId
+    || approvedScope.repositoryBindingId !== result.repositoryBindingId
+    || approvedScope.scopeDigest !== admission.scopeDigest || approvedScope.scopeDigest !== issued.lease.scopeDigest
+    || (approvedScope.status !== "ACTIVE" && approvedScope.status !== "SUPERSEDED")
+    || !Number.isSafeInteger(approvedScope.scopeVersion) || approvedScope.scopeVersion < 1
+    || typeof approvedScope.planVersionId !== "string") return null;
+
+  let approvedPaths: string[];
+  let canonicalPlan: { bytes: string; payload: Record<string, unknown> };
+  let executionPlan: ReturnType<typeof parseExecutionPlanV2>;
+  try {
+    approvedPaths = canonicalizeApprovedRelativePaths(approvedScope.allowedRelativePaths);
+    canonicalPlan = canonicalizeExecutionPlanPayload(approvedScope.planPayload);
+    executionPlan = parseExecutionPlanV2(canonicalPlan.payload);
+  } catch {
+    return null;
+  }
+  if (JSON.stringify(approvedPaths) !== JSON.stringify(approvedScope.allowedRelativePaths)
+    || executionPlanDigest(canonicalPlan.bytes) !== approvedScope.planDigest
+    || executionScopeDigest({
+      organizationId: result.organizationId,
+      workspaceId: result.workspaceId,
+      goalId: job.goalId,
+      goalVersionId: job.goalVersionId,
+      repositoryBindingId: result.repositoryBindingId,
+      planVersionId: approvedScope.planVersionId,
+      planDigest: approvedScope.planDigest,
+      scopeVersion: approvedScope.scopeVersion,
+      allowedRelativePaths: approvedPaths,
+    }) !== approvedScope.scopeDigest
+    || executionPlan.operationClass !== "SOURCE_MUTATION") return null;
+
+  const operationId = "runtime.source_mutation";
+  const required = requiredCapabilitiesForOperation(operationId) as readonly string[] | null;
+  const runtimes: readonly string[] = CAPABILITY_OPERATION_RUNTIME_IDS[operationId];
+  if (!input.actorUserId || !required?.includes("LOCAL_SOURCE_WRITE") || !runtimes.includes("codex-companion")) return null;
+  const eventRequest: RecordVerifiedCompanionCapabilityEventInput = {
+    organizationId: result.organizationId,
+    workspaceId: result.workspaceId,
+    actorUserId: input.actorUserId,
+    sessionId: admission.sessionId,
+    repositoryId: job.repositoryId,
+    goalRef: job.goalId,
+    requestId: admission.requestId,
+    receiptDigest: computePayloadDigest({
+      admissionRequestId: admission.requestId,
+      scopeApprovalId: admission.scopeApprovalId,
+      scopeDigest: admission.scopeDigest,
+      jobId: result.jobId,
+      executionRunId: result.executionRunId,
+      writerLeaseId: result.writerLeaseId,
+      terminalProofDigest: result.terminalProofDigest,
+      terminalStatus: result.status,
+    }),
+    eventType: "USED",
+    result: result.status === "COMPLETED" ? "SUCCEEDED" : "FAILED",
+    now: input.now,
+  };
+  return eventRequest;
 }
 
 /** Persist terminal Job facts only after matching the exact verified

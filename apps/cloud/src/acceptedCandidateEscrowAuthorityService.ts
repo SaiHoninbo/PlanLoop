@@ -165,6 +165,15 @@ function materializeReviewEvidenceSet(input: {
   return canonicalContractBytes("REVIEW_EVIDENCE_SET_V1", fields);
 }
 
+export function acceptedCandidateReviewEvidenceSetDigestV1(input: {
+  job: Row;
+  acceptance: Row;
+  candidateContentDigest: string;
+  evidenceRows: readonly Row[];
+}): string {
+  return sha256(materializeReviewEvidenceSet(input));
+}
+
 function materializeVerifierEvidence(input: { job: Row; acceptance: Row; verification: Row; candidateContentDigest: string }): Uint8Array {
   const claim = input.verification.claim;
   if (!claim) reject("ACCEPTED_ESCROW_VERIFICATION_INVALID", "the exact independent verification claim is missing");
@@ -184,6 +193,22 @@ function materializeVerifierEvidence(input: { job: Row; acceptance: Row; verific
     ["evidence_item_ids", JSON.stringify((input.verification.evidenceItemIds as string[]).slice().sort())],
     ["pm_evidence_digest", String(input.acceptance.evidenceDigest).toLowerCase()],
   ]);
+}
+
+export interface AcceptedCandidateVerifierEvidenceDigestInputV1 {
+  job: Record<string, any>;
+  acceptance: Record<string, any>;
+  verification: Record<string, any>;
+  candidateContentDigest: string;
+}
+
+/** Rebuild the original escrow verifier bytes from current persisted authorities. */
+export function acceptedCandidateVerifierEvidenceDigestV1(input: AcceptedCandidateVerifierEvidenceDigestInputV1): string {
+  return sha256(materializeVerifierEvidence(input));
+}
+
+export function matchesAcceptedCandidateVerifierEvidenceDigestV1(input: AcceptedCandidateVerifierEvidenceDigestInputV1 & { expectedDigest: string }): boolean {
+  return acceptedCandidateVerifierEvidenceDigestV1(input) === input.expectedDigest.toLowerCase();
 }
 
 function authorityRequestDigest(input: {

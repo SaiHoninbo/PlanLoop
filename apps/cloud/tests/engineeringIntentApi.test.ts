@@ -488,6 +488,31 @@ describe("Engineering Intent Cloud API", () => {
       headers: { "cf-access-jwt-assertion": assertion }, payload: { organizationId, workspaceId, payload: cfPayload, payloadDigest: engineeringIntentDigest(cfPayload as any) } });
     expect(cfCreated.statusCode).toBe(201);
     expect(cfCreated.json()).toMatchObject({ authority: "CLOUD_AUTHORITATIVE", intent: { id: cfPayload.intentId, revision: 1, state: "INTENT_DRAFT" } });
+    const cfReadyPayload = {
+      ...draftPayload(),
+      intentId: "intent-cloudflare-access-ready-rejected",
+      state: "INTENT_READY",
+      requestedPaths: ["src/ready-change.ts"],
+      acceptance: [{
+        criterionId: "criterion-cloudflare-ready",
+        description: "The original MCP Access lane cannot directly create a ready Intent.",
+        required: true,
+        verification: {
+          verifierId: "planloop.verifier",
+          verifierVersion: "1",
+          verifierPolicyVersion: "1",
+          typedParameters: { mode: "bounded" },
+          expectedResult: { outcome: "PASS" },
+          freeFormCommand: false,
+        },
+      }],
+      revisionIdentity: { revisionId: "revision-cloudflare-ready-rejected", revisionNumber: 1, reason: "HUMAN_REQUIREMENT_CHANGED" },
+    };
+    const cfReadyCreate = await app.inject({ method: "POST", url: "/v1/engineering-intents",
+      headers: { "cf-access-jwt-assertion": assertion }, payload: { organizationId, workspaceId, payload: cfReadyPayload, payloadDigest: engineeringIntentDigest(cfReadyPayload as any) } });
+    expect(cfReadyCreate.statusCode).toBe(403);
+    expect(cfReadyCreate.json()).toEqual({ error: "PM_DRAFT_REQUIRED" });
+    expect(persistenceStore.state.heads.has(cfReadyPayload.intentId)).toBe(false);
     const cloudflareReadback = await app.inject({ method: "GET", url: "/v1/pm/bootstrap?intentId=" + cfPayload.intentId + "&workspaceId=" + workspaceId, headers: { "cf-access-jwt-assertion": assertion } });
     expect(cloudflareReadback.statusCode).toBe(200);
     expect(cloudflareReadback.json()).toMatchObject({ intent: { id: cfPayload.intentId, payloadDigest: engineeringIntentDigest(cfPayload as any) }, authority: { executionAuthorized: false } });

@@ -3,8 +3,10 @@ import type { PrismaClient } from "@prisma/client";
 import {
   createDeploymentCustodyRecord,
   parseDeploymentCustodyRecord,
+  deploymentIdentityV1Digest,
   type DeploymentCustodyInput,
   type DeploymentCustodyRecord,
+  type DeploymentTargetV1,
 } from "@planloop/shared-contracts";
 import { CloudDomainError } from "./errors.js";
 
@@ -26,9 +28,16 @@ export interface DeploymentCustodyReadQuery {
   sourceCommit?: string;
 }
 
+export interface DeploymentCustodyTargetReadQuery {
+  organizationId: string;
+  target: DeploymentTargetV1;
+  serviceId: string;
+}
+
 export interface DeploymentCustodyStore {
   record(input: RecordDeploymentCustodyInput): Promise<DeploymentCustodyRecord>;
   read(input: DeploymentCustodyReadQuery): Promise<DeploymentCustodyRecord | null>;
+  readLatestTarget?(input: DeploymentCustodyTargetReadQuery): Promise<DeploymentCustodyRecord | null>;
 }
 
 function domain(code: string, message: string, status = 409): CloudDomainError {
@@ -112,6 +121,12 @@ function mergeRecord(previous: DeploymentCustodyRecord | null, incoming: Deploym
   if (!sameOptional(previous.sourceCommit, incoming.sourceCommit) || !sameOptional(previous.sourceTree, incoming.sourceTree) || !sameOptional(previous.sourceDiffDigest, incoming.sourceDiffDigest) || !sameOptional(previous.buildContextDigest, incoming.buildContextDigest) || !sameOptional(previous.imageDigest, incoming.imageDigest) || !sameOptional(previous.runtimeManifestDigest, incoming.runtimeManifestDigest)) {
     throw domain("DEPLOYMENT_CUSTODY_IDENTITY_CONFLICT", "deployment custody evidence conflicts", 409);
   }
+  if (previous.targetIdentity && incoming.targetIdentity
+    && deploymentIdentityV1Digest(previous.targetIdentity) !== deploymentIdentityV1Digest(incoming.targetIdentity)) {
+    throw domain("DEPLOYMENT_CUSTODY_IDENTITY_CONFLICT", "deployment target identity conflicts", 409);
+  }
+  const targetIdentity = previous.targetIdentity ?? incoming.targetIdentity;
+  const targetTrustEvidence = previous.trustEvidence ?? incoming.trustEvidence;
   return createDeploymentCustodyRecord(
     incoming.organizationId,
     {
@@ -124,6 +139,7 @@ function mergeRecord(previous: DeploymentCustodyRecord | null, incoming: Deploym
       buildContextDigest: previous.buildContextDigest ?? incoming.buildContextDigest,
       imageDigest: previous.imageDigest ?? incoming.imageDigest,
       runtimeManifestDigest: previous.runtimeManifestDigest ?? incoming.runtimeManifestDigest,
+      ...(targetIdentity && targetTrustEvidence ? { targetIdentity, trustEvidence: targetTrustEvidence } : {}),
     },
     incoming.recordedAt,
   );
@@ -137,6 +153,12 @@ async function serializable<T>(prisma: DeploymentCustodyDb, operation: (tx: Reco
 async function lockDeployment(tx: Record<string, any>, organizationId: string, deploymentId: string): Promise<void> {
   if (typeof tx.$executeRaw === "function") {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`${DEPLOYMENT_CUSTODY_RESOURCE_TYPE}:${organizationId}:${deploymentId}`}, 0))`;
+  }
+}
+
+async function lockDeploymentTargetScope(tx: Record<string, any>, organizationId: string, target: DeploymentTargetV1, serviceId: string): Promise<void> {
+  if (typeof tx.$executeRaw === "function") {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`${DEPLOYMENT_CUSTODY_RESOURCE_TYPE}:target:${organizationId}:${target}:${serviceId}`}, 0))`;
   }
 }
 
@@ -171,6 +193,7 @@ export class PrismaDeploymentCustodyStore implements DeploymentCustodyStore {
     const incoming = projectCanonicalRecord(createDeploymentCustodyRecord(input.organizationId, input, input.recordedAt));
     return serializable(this.prisma, async (tx) => {
       await lockDeployment(tx, incoming.organizationId, incoming.deploymentId);
+      if (incoming.targetIdentity) await lockDeploymentTargetScope(tx, incoming.organizationId, incoming.targetIdentity.target, incoming.targetIdentity.serviceId);
       const rows = await tx.auditEvent.findMany({
         where: { organizationId: incoming.organizationId, action: DEPLOYMENT_CUSTODY_ACTION, resourceType: DEPLOYMENT_CUSTODY_RESOURCE_TYPE, resourceId: incoming.deploymentId },
         orderBy: { createdAt: "asc" },
@@ -215,6 +238,25 @@ export class PrismaDeploymentCustodyStore implements DeploymentCustodyStore {
     });
     return rowsForQuery(rows, { organizationId, deploymentId, sourceCommit });
   }
+
+  async readLatestTarget(input: DeploymentCustodyTargetReadQuery): Promise<DeploymentCustodyRecord | null> {
+    const organizationId = bounded(input.organizationId, "organizationId", 64).toLowerCase();
+    const serviceId = bounded(input.serviceId, "serviceId", 256);
+    const rows = await this.prisma.$queryRaw<Array<Record<string, unknown>>>`
+      SELECT "id", "organizationId", "metadata", "createdAt"
+      FROM "AuditEvent"
+      WHERE "organizationId" = ${organizationId}
+        AND "action" = ${DEPLOYMENT_CUSTODY_ACTION}
+        AND "resourceType" = ${DEPLOYMENT_CUSTODY_RESOURCE_TYPE}
+        AND "metadata"->'record'->'targetIdentity'->>'target' = ${input.target}
+        AND "metadata"->'record'->'targetIdentity'->>'serviceId' = ${serviceId}
+      ORDER BY "createdAt" DESC, "id" DESC
+      LIMIT 1
+    `;
+    if (!rows.length) return null;
+    const record = parseLedgerRow(rows[0]).record;
+    return record.targetIdentity?.target === input.target && record.targetIdentity.serviceId === serviceId ? record : null;
+  }
 }
 
 /** Disposable store for isolated service/API tests; production uses Prisma. */
@@ -247,6 +289,17 @@ export class InMemoryDeploymentCustodyStore implements DeploymentCustodyStore {
     }
     const projections = [...byDeployment.values()].map(history => history.reduce<DeploymentCustodyRecord | null>((acc, record) => mergeRecord(acc, record), null)!);
     return projections.sort((left, right) => Date.parse(left.recordedAt) - Date.parse(right.recordedAt)).at(-1) ?? null;
+  }
+
+  async readLatestTarget(input: DeploymentCustodyTargetReadQuery): Promise<DeploymentCustodyRecord | null> {
+    const organizationId = bounded(input.organizationId, "organizationId", 64).toLowerCase();
+    const serviceId = bounded(input.serviceId, "serviceId", 256);
+    return this.records
+      .map(item => item.record)
+      .filter(record => record.organizationId === organizationId
+        && record.targetIdentity?.target === input.target
+        && record.targetIdentity.serviceId === serviceId)
+      .sort((left, right) => Date.parse(right.recordedAt) - Date.parse(left.recordedAt))[0] ?? null;
   }
 }
 

@@ -446,6 +446,71 @@ describe("Cloud execution admission service", () => {
     await server.close();
   });
 
+  it("records Companion unmet demand only for the Cloud-observed source-write policy denial", async () => {
+    const database = createAdmissionDatabase();
+    const claimedJob = {
+      id: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+      intentId,
+      goalId,
+      organizationId,
+      workspaceId,
+      repositoryBindingId,
+      targetDeviceId: deviceId,
+      executionRunId: null,
+      writerLeaseId: null,
+      status: "CLAIMED",
+      intentRevisionId: admissionIntentPayload.revisionIdentity.revisionId,
+    };
+    database.tx.engineeringExecutionJob.findUnique = async () => claimedJob;
+    database.tx.workspaceCapabilityPolicy = {
+      findUnique: async () => ({ overrides: [{ effect: "RESTRICT" }] }),
+    };
+    const companionEvents: any[] = [];
+    const analytics = {
+      recordVerifiedCompanionCapabilityEvent: async (input: unknown) => {
+        companionEvents.push(input);
+        return { eventId: "companion-event-1", eventDigest: "f".repeat(64), occurredAt: new Date().toISOString(), idempotent: false };
+      },
+    };
+    const server = buildCloudApp({
+      nativeHumanAuth: createNativeApiTestRuntime(provider.organizationId),
+      providerStore: new InMemoryProviderCandidateStore([provider]),
+      deviceStore: new InMemoryDeviceStore(),
+      writerLeaseCustody: {} as any,
+      goalBindingPrisma: database.prisma,
+      platformCapabilityUsageAnalytics: analytics as any,
+      resolveMembership: async () => ({
+        membershipActive: true,
+        role: "member",
+        membershipId: actorUserId,
+        userId: actorUserId,
+      }),
+    });
+    const requestId = "admission-source-write-denied";
+    const response = await server.inject({
+      method: "POST",
+      url: "/v1/execution-admissions",
+      headers: { authorization: `Bearer ${await humanBearer()}` },
+      payload: signedRequest({ requestId, nonce: "nonce-source-write-denied", now: Date.now() }),
+    });
+    expect(response.statusCode).toBe(403);
+    expect(response.json()).toEqual({ error: "EXECUTION_SOURCE_WRITE_NOT_ALLOWED" });
+    expect(companionEvents).toHaveLength(1);
+    expect(companionEvents[0]).toMatchObject({
+      organizationId,
+      workspaceId,
+      actorUserId,
+      sessionId,
+      repositoryId,
+      goalRef: goalId,
+      requestId,
+      eventType: "UNMET_DEMAND",
+      result: "DENIED",
+    });
+    expect(companionEvents[0].receiptDigest).toMatch(/^[a-f0-9]{64}$/u);
+    await server.close();
+  });
+
   it("exposes Cloud-verified V2 intent only to the human who owns the admission", async () => {
     const baseScope = makeScope();
     const canonicalPlan = canonicalizeExecutionPlanPayload({

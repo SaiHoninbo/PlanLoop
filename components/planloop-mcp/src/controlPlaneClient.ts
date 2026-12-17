@@ -79,6 +79,14 @@ export interface ControlPlaneClient {
   getEngineeringWorkStatus?(token: string, query: EngineeringWorkStatusClientQuery, traceContext?: McpTraceContext): Promise<Record<string, unknown>>;
   getPmBootstrap?(token: string, intentId: string, workspaceId: string, traceContext?: McpTraceContext): Promise<EngineeringIntentBootstrapContext>;
   getPmBootstrapFromAccessAssertion?(assertion: string, intentId: string, workspaceId: string, traceContext?: McpTraceContext): Promise<EngineeringIntentBootstrapContext>;
+  recordCapabilityUsageEvent?(token: string, event: {
+    requestId: string;
+    runtimeId: "planloop-mcp";
+    capabilityId: string;
+    operationId: string;
+    eventType: "USED" | "UNMET_DEMAND";
+    result: "SUCCEEDED" | "FAILED" | "DENIED";
+  }, traceContext?: McpTraceContext): Promise<void>;
 }
 
 /**
@@ -643,4 +651,51 @@ export class HttpControlPlaneClient implements ControlPlaneClient {
       clearTimeout(timeout);
     }
   }
+
+  async recordCapabilityUsageEvent(token: string, event: {
+    requestId: string;
+    runtimeId: "planloop-mcp";
+    capabilityId: string;
+    operationId: string;
+    eventType: "USED" | "UNMET_DEMAND";
+    result: "SUCCEEDED" | "FAILED" | "DENIED";
+  }, traceContext?: McpTraceContext): Promise<void> {
+    const maxAttempts = 3;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
+      const startedAt = Date.now();
+      traceContext?.channel.write({ request_id: traceContext.requestId, stage: "capability.usage.attempted", attempted: true });
+      try {
+        const response = await this.fetchImpl(`${this.baseUrl}/v1/control-capabilities/usage-events`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+          body: JSON.stringify(event),
+          signal: controller.signal,
+          redirect: "error",
+        });
+        if (!response.ok) {
+          const code = await readSafeResponseErrorCode(response, "CAPABILITY_USAGE_EVENT_REJECTED");
+          traceContext?.channel.write({ request_id: traceContext.requestId, stage: "capability.usage.result", http_status: response.status, error_code: code, elapsed_ms: Date.now() - startedAt });
+          const error = new ControlledAuthorityError(code, "Cloud rejected the runtime capability usage event.", response.status >= 500 ? 503 : 403);
+          if (error.httpStatus !== 503 || attempt === maxAttempts) throw error;
+        } else {
+          traceContext?.channel.write({ request_id: traceContext.requestId, stage: "capability.usage.result", http_status: response.status, error_code: null, elapsed_ms: Date.now() - startedAt });
+          return;
+        }
+      } catch (error) {
+        if (error instanceof ControlledAuthorityError) {
+          if (error.httpStatus !== 503 || attempt === maxAttempts) throw error;
+        } else {
+          const code = controller.signal.aborted ? "CAPABILITY_USAGE_EVENT_TIMEOUT" : "CAPABILITY_USAGE_EVENT_UNAVAILABLE";
+          traceContext?.channel.write({ request_id: traceContext.requestId, stage: "capability.usage.result", http_status: null, error_code: code, elapsed_ms: Date.now() - startedAt });
+          if (attempt === maxAttempts) throw new ControlledAuthorityError(code, "Cloud capability usage analytics is unavailable.", 503);
+        }
+      } finally {
+        clearTimeout(timeout);
+      }
+      if (attempt < maxAttempts) await new Promise(resolve => setTimeout(resolve, 50 * attempt));
+    }
+  }
+
 }
