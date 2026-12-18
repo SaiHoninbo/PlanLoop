@@ -25,6 +25,7 @@ import type {
 } from "./executionRunRecoveryStore.js";
 import { computeWriterLeaseDigest, type ExecutionCommandObservationBatchV1, type WriterLease } from "@planloop/shared-contracts";
 import { CommandCompletionObservationV1 } from "./commandCompletionObservationV1.js";
+import { hasExactLocalExecutorProcessIdentityV1 } from "./localProcessRecoverySafety.js";
 
 export type CompanionHostState = "IDLE" | "RUNNING" | "FENCED" | "TERMINAL" | "NOT_PROVEN";
 export type TurnTerminalStatus = "completed" | "interrupted" | "failed" | "cancelled";
@@ -299,7 +300,7 @@ export class CodexExecutionHost {
         if (processCheckpointed) return;
         processIdentity = await this.options.transport.readExecutorProcessIdentity?.() ?? null;
         localProcess = await this.options.transport.readLocalExecutorProcessIdentity?.() ?? null;
-        if (this.options.executionRecovery && !localProcess) {
+        if (this.options.executionRecovery && !hasExactLocalExecutorProcessIdentityV1(localProcess)) {
           throw new Error("EXECUTION_RUN_RECOVERY_LOCAL_PROCESS_IDENTITY_NOT_PROVEN");
         }
         if (this.options.executionRecovery && this.recoveryRecord) {

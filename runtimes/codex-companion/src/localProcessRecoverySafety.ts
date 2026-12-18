@@ -67,6 +67,13 @@ export function validateLocalExecutorProcessIdentityV1(value: unknown): asserts 
   if (identityDigest(payload) !== _digest) fail("IDENTITY_DIGEST_MISMATCH");
 }
 
+export function hasExactLocalExecutorProcessIdentityV1(value: unknown): value is LocalExecutorProcessIdentityV1 {
+  try { validateLocalExecutorProcessIdentityV1(value); }
+  catch { return false; }
+  const identity = value as LocalExecutorProcessIdentityV1;
+  return identity.leaderStartTime !== PROCESS_START_UNVERIFIED && identity.hostBootId !== HOST_BOOT_UNVERIFIED;
+}
+
 async function hostBootId(): Promise<string> {
   if (process.platform === "darwin") {
     const { stdout } = await execFile("/usr/sbin/sysctl", ["-n", "kern.boottime"], { encoding: "utf8", timeout: 2_000, maxBuffer: 8_192 });

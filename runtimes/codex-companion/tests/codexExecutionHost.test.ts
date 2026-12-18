@@ -1,4 +1,5 @@
 import test from "node:test";
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import {
   CodexExecutionHost,
@@ -263,15 +264,22 @@ test("a recovered Run resumes only its exact persisted Codex Thread", async () =
 });
 
 function recoveryRecord(phase: "TURN_ACTIVE" = "TURN_ACTIVE"): ExecutionRunRecoveryRecordV1 {
-  const localProcess: LocalExecutorProcessIdentityV1 = {
-    schemaVersion: 1,
+  const localProcessPayload = {
+    schemaVersion: 1 as const,
     pid: 1234,
     processGroupId: 1234,
     leaderStartTime: "Sat Nov 14 00:00:00 2026",
     hostBootId: "boot-1",
     workspacePathDigest: "d".repeat(64),
-    identityDigest: "e".repeat(64),
     observedAt: new Date().toISOString(),
+  };
+  const localProcess: LocalExecutorProcessIdentityV1 = {
+    ...localProcessPayload,
+    identityDigest: createHash("sha256").update(JSON.stringify([
+      localProcessPayload.schemaVersion, localProcessPayload.pid, localProcessPayload.processGroupId,
+      localProcessPayload.leaderStartTime, localProcessPayload.hostBootId,
+      localProcessPayload.workspacePathDigest, localProcessPayload.observedAt,
+    ]), "utf8").digest("hex"),
   };
   return {
     schemaVersion: 1,
@@ -523,6 +531,50 @@ test("startup failure without a local process identity leaves an explicit non-re
 
   await assert.rejects(() => failed.start(), /EXECUTION_RUN_RECOVERY_LOCAL_PROCESS_IDENTITY_NOT_PROVEN/);
 
+  assert.equal(recovery.read().phase, "PROCESS_STARTING");
+  assert.equal(recovery.read().localProcess, null);
+  assert.deepEqual(transport.requests, []);
+});
+
+test("managed recovery rejects sentinel process identity before starting a Thread", async () => {
+  const initial: ExecutionRunRecoveryRecordV1 = {
+    ...recoveryRecord(),
+    revision: 1,
+    phase: "WORKSPACE_READY",
+    threadId: null,
+    turnId: null,
+    process: null,
+    localProcess: null,
+  };
+  const recovery = mockRecoveryStore(initial);
+  const transport = new FakeTransport();
+  const payload = {
+    schemaVersion: 1 as const,
+    pid: 1234,
+    processGroupId: 1234,
+    leaderStartTime: "PROCESS_START_UNVERIFIED",
+    hostBootId: "HOST_BOOT_UNVERIFIED",
+    workspacePathDigest: "a".repeat(64),
+    observedAt: new Date().toISOString(),
+  };
+  transport.localProcessIdentity = {
+    ...payload,
+    identityDigest: createHash("sha256").update(JSON.stringify([
+      payload.schemaVersion, payload.pid, payload.processGroupId, payload.leaderStartTime,
+      payload.hostBootId, payload.workspacePathDigest, payload.observedAt,
+    ]), "utf8").digest("hex"),
+  };
+  const host = new CodexExecutionHost({
+    binding,
+    repository,
+    lease,
+    transport,
+    admission: new FailClosedAdmission(),
+    repositoryPath: "/private/tmp/disposable",
+    executionRecovery: { store: recovery.store, record: initial },
+  });
+
+  await assert.rejects(() => host.start(), /EXECUTION_RUN_RECOVERY_LOCAL_PROCESS_IDENTITY_NOT_PROVEN/);
   assert.equal(recovery.read().phase, "PROCESS_STARTING");
   assert.equal(recovery.read().localProcess, null);
   assert.deepEqual(transport.requests, []);
