@@ -55,7 +55,6 @@ function fixture(originalMcpCloudflareAudience: string | null = provider.canonic
     deviceStore: new InMemoryDeviceStore(),
     resolveMembership,
     resolveFreshSessionWorkspaces,
-    originalMcpCloudflareAudience: "cloudflare-access-aud-test",
     cloudAdministrationPrisma: { user: { findUnique: async () => ({ id: NATIVE_API_TEST_USER_ID, emailNormalized: "native-api-fixture@example.test", active: true }) } } as any,
     engineeringIntentPrisma: {} as any,
   });

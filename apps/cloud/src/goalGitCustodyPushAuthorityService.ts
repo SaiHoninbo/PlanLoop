@@ -46,6 +46,8 @@ export async function persistGoalGitCustodyPushAuthority(input: {
   registeredRemoteIdentity: string;
   registeredDefaultBranch: string;
   actorUserId: string;
+  writerLeaseExpiresAt: string;
+  desktopLeaseExpiresAt: number;
 }): Promise<GoalGitCustodyPushAuthorityV1> {
   return input.prisma.$transaction(async raw => {
     const tx = raw as any;
@@ -84,6 +86,7 @@ export async function persistGoalGitCustodyPushAuthority(input: {
     const acceptedLease = verified.evaluation.acceptedIdentity.writerLease;
     if (lease.resolutionStatus !== "ACTIVE" || lease.writerAuthority !== "ACTIVE"
       || lease.lease?.leaseId !== acceptedLease.leaseId || !lease.lease
+      || lease.lease.expiresAt !== input.writerLeaseExpiresAt
       || computeWriterLeaseDigest(lease.lease) !== acceptedLease.leaseDigest
       || lease.lease.ownerId !== verified.signedObservationBinding.signedObservation.facts.deviceId
       || lease.currentEpoch !== acceptedLease.epoch
@@ -110,7 +113,10 @@ export async function persistGoalGitCustodyPushAuthority(input: {
     }
     const grant = issueGoalGitCustodyPushAuthorityV1({
       readback: verified, registeredRemoteIdentity: input.registeredRemoteIdentity,
-      registeredDefaultBranch: input.registeredDefaultBranch, now,
+      registeredDefaultBranch: input.registeredDefaultBranch,
+      writerLeaseExpiresAt: input.writerLeaseExpiresAt,
+      desktopLeaseExpiresAt: input.desktopLeaseExpiresAt,
+      now,
     });
     await tx.auditEvent.create({ data: {
       id: grant.authorityId, organizationId: grant.organizationId, actorUserId: input.actorUserId,

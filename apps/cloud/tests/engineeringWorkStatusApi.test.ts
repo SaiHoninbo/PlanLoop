@@ -102,7 +102,7 @@ function persistence() {
         const scope = where.workspaceId_organizationId;
         const overrides = state.workspaceCapabilityPolicies.get(`${scope.workspaceId}:${scope.organizationId}`);
         return overrides ? { overrides: overrides.filter((entry: { capabilityId: string }) =>
-          entry.capabilityId === select.overrides.where.capabilityId) } : null;
+          entry.capabilityId === select.overrides.where.capabilityId) } : state.workspaceCapabilityPolicy ?? null;
       },
     },
     membership: { findUnique: async ({ where }: any) => where.userId_workspaceId?.userId === actorUserId && where.userId_workspaceId?.workspaceId === workspaceId ? { id: state.membershipId, userId: actorUserId, workspaceId, status: "ACTIVE", role: "workspace_owner" } : null },
@@ -137,9 +137,6 @@ function persistence() {
       findFirst: async ({ where }: any) => [...state.executionScopeApprovalVersions.values()].find((row: any) =>
         row.repositoryBindingId === where.repositoryBindingId && row.status === where.status,
       ) ?? null,
-    },
-    workspaceCapabilityPolicy: {
-      findUnique: async () => state.workspaceCapabilityPolicy ?? null,
     },
     authoritySnapshotNonce: {
       create: async ({ data }: any) => { state.authoritySnapshotNonces.push(data); return data; },

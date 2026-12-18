@@ -673,8 +673,10 @@ describe("Phase B durable custody reconciled with Phase A", () => {
     const binding = prisma._state.bindings.get(ids.repositoryBindingId);
     Object.assign(binding, { sessionId: deviceAttestation.facts.sessionId,
       canonicalRemoteIdentity: "https://github.com/example/planloop", branch: "main" });
+    const desktopLeaseExpiresAt = Date.now() + 60_000;
     const input = { prisma, readback, registeredRemoteIdentity: binding.canonicalRemoteIdentity,
-      registeredDefaultBranch: "main", actorUserId: ids.userId };
+      registeredDefaultBranch: "main", actorUserId: ids.userId,
+      writerLeaseExpiresAt: LEASE.expiresAt, desktopLeaseExpiresAt };
     const grant = await persistGoalGitCustodyPushAuthority(input);
     expect((await persistGoalGitCustodyPushAuthority(input)).authorityId).toBe(grant.authorityId);
     const issued = prisma._state.audits.get(grant.authorityId);
