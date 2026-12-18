@@ -259,6 +259,8 @@ jobs:
     steps:
       - name: Check out pull request
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Record exact Release source and toolchain
         run: |
@@ -268,6 +270,26 @@ jobs:
           sw_vers
           xcodebuild -version
           swift --version
+
+      - name: Prepare the exact SwiftPM source mirror
+        env:
+          PLANLOOP_SWIFT_BUILD_PATH: /private/tmp/planloop-swift-release-${{ github.run_id }}-${{ github.run_attempt }}
+          SWIFTPM_MIRROR_ROOT: /private/tmp/planloop-swiftpm-mirrors-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          revision="$(jq -er '.pins[] | select(.identity == "codexusagestatus") | .state.revision' apps/desktop-macos/Package.resolved)"
+          [[ "$revision" =~ ^[a-f0-9]{40}$ ]]
+          (umask 077; mkdir -p "$PLANLOOP_SWIFT_BUILD_PATH/config" "$SWIFTPM_MIRROR_ROOT")
+          mirror="$SWIFTPM_MIRROR_ROOT/CodexUsageStatus"
+          git clone --depth 1 --no-checkout https://github.com/SaiHoninbo/CodexUsageStatus.git "$mirror"
+          git -C "$mirror" fetch --depth 1 origin "$revision"
+          git -C "$mirror" checkout --detach "$revision"
+          test "$(git -C "$mirror" rev-parse HEAD)" = "$revision"
+          test -z "$(git -C "$mirror" status --porcelain)"
+          jq -n --arg original "https://github.com/SaiHoninbo/CodexUsageStatus.git" --arg mirror "file://$mirror" \
+            '{version: 1, object: [{original: $original, mirror: $mirror}]}' \
+            > "$PLANLOOP_SWIFT_BUILD_PATH/config/mirrors.json"
+          chmod 600 "$PLANLOOP_SWIFT_BUILD_PATH/config/mirrors.json"
 
       - name: Build signed Release Desktop bundle
         env:
