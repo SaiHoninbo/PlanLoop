@@ -3261,12 +3261,14 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
         for ownerBinding: DesktopCompanionOwnerBinding,
         admission: DesktopExecutionAdmissionBinding,
         releaseFacts: DesktopWriterLeaseReleaseFacts,
+        localObservation: EngineeringRepositoryObservation,
         integrationReceipt: CloudVerifiedGoalGitCustodyIntegrationReceiptV1,
         integrationObservationReceipt: GoalGitCustodyObservationCloudReadback,
         integrationPreparedRequest: GoalGitCustodyIntegrationPreparedRequest,
         terminalContext: DesktopVerifiedTerminalExecutionContext,
         now: Date = Date(),
     ) async throws -> DesktopWriterLeaseCustodyReadback {
+        let observedCanonicalPath = BundleRuntimeLocator.canonicalFilesystemPath(localObservation.root.path)
         guard terminalContext.isValid,
               integrationReceipt.matches(
                   receipt: integrationObservationReceipt,
@@ -3284,7 +3286,13 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
               terminalContext.writerLeaseId == admission.writerLease.leaseId,
               terminalContext.writerEpoch == admission.writerLease.epoch,
               terminalContext.writerFencingToken == admission.writerLease.fencingToken,
-              releaseFacts.matches(terminalContext) else {
+              releaseFacts.matches(terminalContext),
+              localObservation.status == .fresh,
+              let localHead = localObservation.currentHead,
+              localHead.caseInsensitiveCompare(terminalContext.canonicalHead) == .orderedSame,
+              let localStatusDigest = localObservation.currentStatusDigest,
+              localStatusDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              let observedCanonicalPath else {
             throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
         }
         guard admission.matches(ownerBinding: ownerBinding),
@@ -3301,6 +3309,12 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
               authority.deviceId == ownerBinding.deviceId,
               authority.authorityRevision == ownerBinding.authorityRevision,
               Self.custodyAuthority(authority, matches: terminalContext),
+              authority.repositoryBindings.filter({ $0.repositoryId == terminalContext.repositoryId }).count == 1,
+              let matchingRepositoryBinding = authority.repositoryBindings.first(where: { $0.repositoryId == terminalContext.repositoryId }),
+              localObservation.root.alias == matchingRepositoryBinding.root.alias,
+              localObservation.root.normalizedRemoteIdentity == matchingRepositoryBinding.root.normalizedRemoteIdentity,
+              let bindingCanonicalPath = BundleRuntimeLocator.canonicalFilesystemPath(matchingRepositoryBinding.root.path),
+              observedCanonicalPath == bindingCanonicalPath,
               authority.sessionStatus == "ACTIVE",
               let credential = activeCredential, credential.isReusable(),
               let configuration = activeLifecycleConfiguration,

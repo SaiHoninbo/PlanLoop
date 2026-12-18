@@ -1700,6 +1700,38 @@ final class DesktopStore: ObservableObject {
         )
     }
 
+    private func currentFreshExecutionAdmissionObservationOffMain() async throws -> EngineeringRepositoryObservation {
+        let selectedRoot = selectedRootID.flatMap { selectedId in
+            configuration.roots.first { $0.id == selectedId }
+        } ?? configuration.roots.first
+        guard let configuredRoot = selectedRoot else {
+            throw RepositoryIdentityError.gitCommandFailed("selected repository")
+        }
+        let alias = configuredRoot.alias
+        let path = configuredRoot.path
+        let id = configuredRoot.id
+        let expectedRemoteIdentity = configuredRoot.normalizedRemoteIdentity
+        return try await Task.detached(priority: .utility) {
+            let root = try Self.materializeRepositoryRoot(alias: alias, path: path, id: id)
+            guard expectedRemoteIdentity == nil || root.normalizedRemoteIdentity == expectedRemoteIdentity,
+                  let branch = try Self.currentCheckoutBranch(for: root.path),
+                  let head = root.observedHead,
+                  head.range(of: "^[a-f0-9]{40}$", options: .regularExpression) != nil,
+                  let statusDigest = root.observedStatusDigest,
+                  statusDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil else {
+                throw RepositoryIdentityError.gitCommandFailed("fresh execution admission observation")
+            }
+            return EngineeringRepositoryObservation(
+                root: root,
+                currentBranch: branch,
+                currentHead: head,
+                currentStatusDigest: statusDigest,
+                status: .fresh,
+                reason: "Release boundary captured a fresh readonly Git observation off the main actor.",
+            )
+        }.value
+    }
+
     var canRequestExecutionAdmission: Bool {
         guard let owner = activeCompanionOwnerBinding,
               owner.expiresAt > Date(),
@@ -4077,10 +4109,12 @@ final class DesktopStore: ObservableObject {
               verified.matches(receipt: receipt, preparedRequest: prepared, terminalContext: context) else {
             throw DesktopExecutionOwnerCallbackError("RELEASE_REJECTED")
         }
+        let localObservation = try await currentFreshExecutionAdmissionObservationOffMain()
         let released = try await identityLifecycleService.releaseWriterLeaseAfterVerifiedTerminal(
             for: owner,
             admission: admission,
             releaseFacts: releaseFacts,
+            localObservation: localObservation,
             integrationReceipt: verified,
             integrationObservationReceipt: receipt,
             integrationPreparedRequest: .v1(prepared),
@@ -5431,14 +5465,6 @@ final class DesktopStore: ObservableObject {
                   record.terminalContext.writerFencingToken == admission.writerLease.fencingToken else {
                 throw DesktopExecutionOwnerCallbackError("BINDING_MISMATCH")
             }
-            let observation = try currentFreshExecutionAdmissionObservation()
-            guard observation.status == .fresh,
-                  let currentHead = observation.currentHead,
-                  currentHead.caseInsensitiveCompare(record.terminalContext.canonicalHead) == .orderedSame,
-                  let currentStatusDigest = observation.currentStatusDigest,
-                  currentStatusDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil else {
-                throw DesktopExecutionOwnerCallbackError("RELEASE_REJECTED")
-            }
             let integrationReceipt: GoalGitCustodyObservationCloudReadback
             let integrationPreparedRequest: GoalGitCustodyIntegrationPreparedRequest
             let verifiedIntegrationReceipt: CloudVerifiedGoalGitCustodyIntegrationReceiptV1
@@ -5486,10 +5512,12 @@ final class DesktopStore: ObservableObject {
                                                      terminalContext: record.terminalContext) else {
                 throw DesktopExecutionOwnerCallbackError("RELEASE_REJECTED")
             }
+            let observation = try await currentFreshExecutionAdmissionObservationOffMain()
             let released = try await identityLifecycleService.releaseWriterLeaseAfterVerifiedTerminal(
                 for: owner,
                 admission: admission,
                 releaseFacts: releaseFacts,
+                localObservation: observation,
                 integrationReceipt: verifiedIntegrationReceipt,
                 integrationObservationReceipt: integrationReceipt,
                 integrationPreparedRequest: integrationPreparedRequest,
@@ -6077,7 +6105,7 @@ final class DesktopStore: ObservableObject {
         }
     }
 
-    static func currentCheckoutBranch(for path: String) throws -> String? {
+    nonisolated static func currentCheckoutBranch(for path: String) throws -> String? {
         let output = try runGit(
             arguments: ["symbolic-ref", "--quiet", "--short", "HEAD"],
             in: URL(fileURLWithPath: path),
