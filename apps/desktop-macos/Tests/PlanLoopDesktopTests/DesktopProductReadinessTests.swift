@@ -36,7 +36,10 @@ struct DesktopProductReadinessTests {
 
     @Test
     func signedInEmptyWorkspaceOffersRefreshBeforeRepositorySetup() {
-        let identity = DesktopIdentityLifecycleSnapshot(state: .awaitingFirstWork)
+        let identity = DesktopIdentityLifecycleSnapshot(
+            state: .awaitingFirstWork,
+            hasRetainedPlanLoopCredential: true,
+        )
         let snapshot = resolve(roots: [], identity: identity, tunnel: TunnelSnapshot(state: .notConfigured))
 
         #expect(identity.isAccountSignedIn)

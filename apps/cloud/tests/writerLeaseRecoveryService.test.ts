@@ -1,7 +1,7 @@
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
-import { canonicalGoalGitCustodyObservationV1Bytes, computeWriterLeaseDigest, parseGoalGitCustodyObservationV1 } from "@planloop/shared-contracts";
+import { canonicalGoalGitCustodyObservationV1Bytes, computeWriterLeaseDigest, goalGitCustodyIdentityDigest, parseGoalGitCustodyObservationV1 } from "@planloop/shared-contracts";
 import {
   InMemoryWriterLeaseCustodyStore,
   PrismaWriterLeaseCustodyStore,
@@ -248,9 +248,24 @@ describe("Writer lease orphan recovery authority", () => {
     const state = "INTEGRATION_PROVEN";
     const decision = { state };
     const decisionDigest = digest(decision);
-    const identityDigest = digest(acceptedIdentity);
-    const revision = { organizationId, workspaceId, goalId, custodyId, revision: request.integrationCustodyRevision,
-      observedAt, state, decision, decisionDigest, identityDigest, evaluation, evaluationDigest: digest(evaluation) };
+    const identityDigest = goalGitCustodyIdentityDigest(acceptedIdentity);
+    const auditEventId = "77777777-7777-4777-8777-777777777781";
+    const writerLeaseAuditEventId = null;
+    const requestDigest = digest({ evaluation, writerLeaseAuditEventId });
+    const evaluationDigest = digest(evaluation);
+    const revision = { id: "88888888-8888-4888-8888-888888888890", organizationId, workspaceId, goalId, custodyId,
+      revision: request.integrationCustodyRevision, mode: "SOURCE_CHANGE", idempotencyKey: envelope.facts.requestId,
+      observedAt, state, decision, decisionDigest, identityDigest, evaluation, evaluationDigest, requestDigest,
+      auditEventId, writerLeaseAuditEventId,
+      recordedByUserId: null, createdAt: observedAt };
+    const auditEvent = {
+      id: auditEventId, organizationId, actorUserId: null, resourceType: "GOAL_GIT_CUSTODY", resourceId: custodyId,
+      action: "GOAL_GIT_CUSTODY_REVISION_RECORDED", createdAt: observedAt,
+      metadata: {
+        custodyId, goalId, mode: revision.mode, revision: revision.revision, identityDigest, state,
+        decisionDigest, evaluationDigest, requestDigest, writerLeaseAuditEventId,
+      },
+    };
     const escrow = {
       ...scope, id: "77777777-7777-4777-8777-777777777778", custodyRevision, terminalProofDigest, candidateContentDigest,
       baselineCommit, acceptedEscrowDigest: escrowDigest, acceptedDiffSha256: diffSha256, changedPathsDigest,
@@ -279,10 +294,11 @@ describe("Writer lease orphan recovery authority", () => {
         terminalResult: { ...scope, status: "COMPLETED", terminalProofDigest, candidateContentDigest, changedPathsDigest,
           finalHead: baselineCommit, evidenceReference: `writer-lease-release:${request.leaseId}:${terminalProofDigest}` },
       }) },
-      goalGitCustody: { findMany: async () => [{ ...scope, id: custodyId, mode: "SOURCE_CHANGE", identityDigest,
+      goalGitCustody: { findMany: async () => [{ ...scope, id: custodyId, mode: "SOURCE_CHANGE", custodyRevision, acceptedIdentity, identityDigest,
         currentState: state, currentDecisionDigest: decisionDigest, currentRevision: revision.revision }] },
       goalGitCustodyRevision: { findUnique: readRevision },
       expectedCommitTreeAuthority: { findUnique: readTree },
+      auditEvent: { findUnique: vi.fn().mockImplementation(async ({ where }: any) => where.id === auditEventId ? auditEvent : null) },
       goalRepoBinding: { findUnique: async () => ({ ...scope, sessionId }) },
       device: { findUnique: async () => ({ id: deviceId, organizationId, workspaceId, status: "ACTIVE",
         publicKeyPem: publicKey.export({ type: "spki", format: "pem" }).toString() }) },
@@ -296,8 +312,22 @@ describe("Writer lease orphan recovery authority", () => {
     await expect(read()).resolves.toBeNull();
     readTree.mockResolvedValueOnce({ ...treeWithAudit, expectedCommitTreeOid: "c".repeat(40) });
     await expect(read()).resolves.toBeNull();
-    readRevision.mockResolvedValueOnce({ ...revision, evaluation: { ...evaluation, proofs: { ...evaluation.proofs, explicitPushAuthority: false } },
-      evaluationDigest: digest({ ...evaluation, proofs: { ...evaluation.proofs, explicitPushAuthority: false } }) });
+    const rejectedEvaluation = { ...evaluation, proofs: { ...evaluation.proofs, explicitPushAuthority: false } };
+    const rejectedEvaluationDigest = digest(rejectedEvaluation);
+    const rejectedRequestDigest = digest({ evaluation: rejectedEvaluation, writerLeaseAuditEventId });
+    const rejectedRevision = {
+      ...revision,
+      evaluation: rejectedEvaluation,
+      evaluationDigest: rejectedEvaluationDigest,
+      requestDigest: rejectedRequestDigest,
+    };
+    const rejectedAuditEvent = {
+      ...auditEvent,
+      metadata: { ...auditEvent.metadata, evaluationDigest: rejectedEvaluationDigest, requestDigest: rejectedRequestDigest },
+    };
+    const findAuditEvent = tx.auditEvent.findUnique as ReturnType<typeof vi.fn>;
+    readRevision.mockImplementation(async () => rejectedRevision);
+    findAuditEvent.mockImplementation(async ({ where }: any) => where.id === auditEventId ? rejectedAuditEvent : null);
     await expect(read()).resolves.toBeNull();
   });
 

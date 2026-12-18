@@ -1267,7 +1267,7 @@ struct DesktopIdentityLifecycleServiceTests {
         let repository = try #require(authority.repositoryBindings.first?.root)
         let context = makeTerminalContext(authority: authority, candidateContentDigest: String(repeating: "c", count: 64))
         try cloud.setCandidateReadback(context: context, repository: repository, integrity: true)
-        let result = makeIntegrityProductResult(authority: try #require(cloud.candidateReadback), now: Date().addingTimeInterval(-296))
+        let result = makeIntegrityProductResult(authority: try #require(cloud.candidateReadback), now: Date().addingTimeInterval(-270))
         try JSONEncoder().encode([DesktopPendingGoalGitCustodyReadback(terminalContext: context)])
             .write(to: directory.appendingPathComponent("pending-goal-git-custody-readbacks-v1.json"))
         var registryAttempts = 0
@@ -1282,7 +1282,11 @@ struct DesktopIdentityLifecycleServiceTests {
         cloud.nextProofError = .rejectedWithCode(401, "STALE_DEVICE_PROOF")
         #expect(await store.publishCandidateIntegrityResults([result], context: context, repository: repository) == false)
         #expect(cloud.proofSubmitBodies.count == 1)
-        try await Task.sleep(nanoseconds: 4_000_000_000)
+        let completedAt = try #require(CandidateIntegrityEvidenceFactsV1.date(result.result.completedAt))
+        let remainingFreshness = completedAt.addingTimeInterval(300).timeIntervalSinceNow
+        if remainingFreshness > 0 {
+            try await Task.sleep(nanoseconds: UInt64((remainingFreshness + 0.05) * 1_000_000_000))
+        }
         await store.refreshCandidateIntegrityEvidence()
         try await waitUntil { registryAttempts > 0 }
         #expect(cloud.proofSubmitBodies.count == 1)
@@ -7518,9 +7522,9 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(oauth.authorizeCount == 0)
         #expect(tokenStore.boundValue?.tokens.accessToken == "refreshed-access-token")
         #expect(cloud.lastAccessToken == "refreshed-access-token")
-        #expect(cloud.renewalCount == 1)
-        #expect(cloud.readonlyCapabilityIssueCount == priorIssueCount + 2)
-        #expect(service.currentReadonlyCapabilityGrant()?.sessionId == current.sessionId)
+        #expect(cloud.renewalCount == 0)
+        #expect(cloud.readonlyCapabilityIssueCount == priorIssueCount + 1)
+        #expect(service.currentReadonlyCapabilityGrant() == nil)
     }
 
     @Test

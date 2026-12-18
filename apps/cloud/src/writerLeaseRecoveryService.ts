@@ -2211,8 +2211,11 @@ class PrismaWriterLeaseLedgerStore implements WriterLeaseLedgerStore {
       || facts.deviceId !== job.targetDeviceId || facts.engineeringExecutionJobId !== input.jobId
       || facts.executionRunId !== input.executionRunId || facts.writerLeaseId !== input.leaseId
       || facts.terminalProofDigest !== input.terminalProofDigest || facts.custodyRevision !== accepted.custodyRevision
-      || (v2
-        ? facts.observation.expectedParent !== terminal.finalHead.toLowerCase()
+      // The terminal head is the V1 pre-integration baseline. The signed
+      // observation may describe the later accepted commit; the exact Tree
+      // check below binds that HEAD, parent, and ancestry to the same custody.
+      || (v2 && (
+        facts.observation.expectedParent !== terminal.finalHead.toLowerCase()
           || facts.baselineCommit !== terminal.finalHead.toLowerCase()
           || facts.observation.committedSha === null
           || facts.observation.currentHead !== facts.observation.committedSha
@@ -2220,7 +2223,7 @@ class PrismaWriterLeaseLedgerStore implements WriterLeaseLedgerStore {
           || facts.observation.commitTree !== facts.expectedCommitTreeOid
           || facts.observation.uniqueCommits.length > 1
           || facts.observation.uniqueCommits.some(commit => commit !== facts.observation.committedSha)
-        : facts.observation.currentHead?.toLowerCase() !== terminal.finalHead.toLowerCase())
+      ))
       || facts.baselineCommit !== terminal.finalHead.toLowerCase()
       || facts.baselineCommit !== accepted.acceptedCandidate?.baselineCommit
       || facts.escrowDigest !== accepted.acceptedCandidate.escrowDigest

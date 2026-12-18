@@ -1431,6 +1431,40 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
                   refreshed.authorityRevision == successor.authorityRevision else {
                 throw DesktopIdentityLifecycleError.responseBindingMismatch
             }
+            if currentReadonlyCapabilityGrant() == nil,
+               let confirmedGeneration = refreshedGeneration,
+               readonlyCapabilityBlockedAuthorityGeneration == confirmedGeneration {
+                // A normal capability request never refreshes Attestation. This
+                // one refresh is explicitly scoped to the Owner-confirmed,
+                // exact-successor repair above, after Cloud's fresh binding
+                // readback and the exact Session have both been verified.
+                try await refreshBoundProviderAttestation(
+                    authority: refreshed,
+                    accessToken: credential.tokens.accessToken,
+                    stillOwnsOperation: { [self] in
+                        authorityGeneration == confirmedGeneration
+                            && activeAuthority == refreshed
+                            && activeCredential?.tokens.accessToken == credential.tokens.accessToken
+                            && activeCredential?.isReusable() == true
+                    },
+                )
+                guard authorityGeneration == confirmedGeneration,
+                      activeAuthority == refreshed,
+                      activeCredential?.tokens.accessToken == credential.tokens.accessToken,
+                      activeCredential?.isReusable() == true else {
+                    throw DesktopIdentityLifecycleError.goalRepoBindingRepairResultUnverified
+                }
+                readonlyCapabilityBlockedAuthorityGeneration = nil
+                await issueReadonlyCapabilityIfAvailable(
+                    accessToken: credential.tokens.accessToken,
+                    authority: refreshed,
+                )
+                guard authorityGeneration == confirmedGeneration,
+                      activeAuthority == refreshed,
+                      activeCredential?.tokens.accessToken == credential.tokens.accessToken else {
+                    throw DesktopIdentityLifecycleError.goalRepoBindingRepairResultUnverified
+                }
+            }
             let capabilityReady = currentReadonlyCapabilityGrant() != nil
             return GoalRepoSessionBindingRepairResult(
                 binding: successor,

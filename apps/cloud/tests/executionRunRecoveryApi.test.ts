@@ -229,12 +229,12 @@ async function makeFixture(options: { sessionId?: string; jobStatus?: string; le
     evidenceItem: { findFirst: async () => options.hasRunEvidence ? { id: "recorded-run-evidence" } : null },
     goalRepoBinding: { findUnique: async () => binding },
     engineeringIntent: { findUnique: async () => ({ id: persistedIntentId, organizationId, workspaceId, goalId,
+      currentRevision: persistedIntentRevision.revisionNumber, currentState: "INTENT_READY" }) },
     deviceRepositoryLocation: { findUnique: async () => ({
       organizationId, workspaceId, deviceId, repositoryId, membershipId,
       canonicalRepoPathHash: originalRepositoryObservation.worktreeIdentity.pathDigest,
       locationRevision: options.observedLocationRevision ?? originalRepositoryObservation.worktreeIdentity.locationRevision,
     }) },
-      currentRevision: persistedIntentRevision.revisionNumber, currentState: "INTENT_READY" }) },
     engineeringIntentRevision: { findUnique: async () => persistedIntentRevision },
     goal: { findUnique: async () => ({ id: goalId, organizationId, workspaceId, status: "ACTIVE" }) },
     goalVersion: { findUnique: async () => ({ id: goalVersionId, organizationId, workspaceId, goalId, version: 4, status: "ACTIVE",

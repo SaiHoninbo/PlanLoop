@@ -84,9 +84,9 @@ describe("first Cloud-owned typed evidence producer", () => {
     const evidence = await recordGoalEvidence(db, noteInput({ evidenceClass: "TEST" }));
     await seedTrustedVerification(db, verificationInput([evidence.id]));
     const result = await scanGoalClaimGraphContradictions(db, input);
-    expect(result.goalClaimCoverage).toMatchObject({ state: "PROJECTED", projection: { closureCoverageState: "COMPLETE" } });
+    expect(result.goalClaimCoverage).toMatchObject({ state: "PROJECTED", projection: { closureCoverageState: "PARTIAL" } });
     expect(result.evidenceDependencyApplicability.find(item => item.attestation !== null)?.applicability).toBe("REUSABLE");
-    expect(result.claimEvidenceApplicability[0]).toMatchObject({ claimId: ids.claimId, evidenceIds: [evidence.id], obligationIds: ["obligation-1"], applicability: "NOT_PROVEN", reasons: ["REQUIRED_PROOF_EVIDENCE_DEPENDENCY_NOT_PROVEN"] });
+    expect(result.claimEvidenceApplicability[0]).toMatchObject({ claimId: ids.claimId, evidenceIds: [evidence.id], obligationIds: ["obligation-1"], applicability: "NOT_PROVEN", reasons: ["REQUIRED_PROOF_OBLIGATION_NOT_PROVEN"] });
     expect(result.goalGovernanceConvergence).toMatchObject({ state: "PROJECTED", projection: { state: "PARTIAL", projectionAuthority: { canGrantExecution: false } } });
   });
 

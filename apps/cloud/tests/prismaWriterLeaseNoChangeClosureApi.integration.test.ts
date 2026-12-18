@@ -431,7 +431,7 @@ describe.skipIf(!databaseUrl)("HTTP WriterLease no-change closure route", () => 
         engineeringIntentPrisma: db,
         authoritySnapshotStore: new PrismaAuthoritySnapshotStore(db),
         desktopConcurrencyStore: {
-          listDevices: async () => [{ deviceId: ids.deviceId, status: "ACTIVE", leaseActive: true }],
+          listDevices: async () => [{ deviceId: ids.deviceId, status: "ACTIVE", leaseActive: true, desktopLeaseExpiresAt: new Date(now + 60 * 60_000).getTime() }],
         } as any,
         writerLeaseCustody: store,
         nativeHumanAuth: {

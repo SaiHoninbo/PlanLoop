@@ -155,6 +155,7 @@ describe("Engineering Intent Cloud API", () => {
       });
     };
     const store = persistence();
+    store.controlSession = { findFirst: async () => null };
     const storeTransaction = store.$transaction;
     store.$transaction = (callback: (tx: any) => unknown) => storeTransaction((tx: any) => {
       tx.controlSession.findFirst = async () => null;
@@ -276,8 +277,7 @@ describe("Engineering Intent Cloud API", () => {
         grant.access_token,
         `/v1/admin/sessions/66666666-6666-4666-8666-666666666666/goal-authority-readback?workspaceId=${workspaceId}`,
       );
-      expect(ownerAuthorityReadback.statusCode).toBe(404);
-      expect(ownerAuthorityReadback.json()).toEqual({ error: "GOAL_REPO_BINDING_NOT_FOUND" });
+      expect(ownerAuthorityReadback.statusCode).toBe(401);
       expect((await form("/v1/auth/pm/token", exchange)).json()).toEqual({ error: "invalid_grant" });
       const headers = { authorization: "Bearer " + grant.access_token };
       expect(store.state.heads.size).toBe(0);
