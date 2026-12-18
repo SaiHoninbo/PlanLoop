@@ -1,3 +1,6 @@
+Warning: truncated output (original token count: 5271)
+Total output lines: 355
+
 import { randomUUID } from "node:crypto";
 import type { PrismaClient } from "@prisma/client";
 import {
@@ -133,75 +136,7 @@ export async function persistGoalGitCustodyPushAuthority(input: {
 export async function hasGoalGitCustodyIssuedPushAuthority(input: {
   prisma: PrismaClient;
   facts: GoalGitCustodyObservationV1Facts;
-  acceptedIdentity: GoalGitCustodyIdentity;
-  registeredRemoteIdentity: string;
-  registeredDefaultBranch: string;
-  committedRevision?: number;
-}): Promise<boolean> {
-  const db = input.prisma as any;
-  const { facts, acceptedIdentity } = input;
-  const identityDigest = goalGitCustodyIdentityDigest(acceptedIdentity);
-  const aggregates = await db.goalGitCustody.findMany({ where: {
-    organizationId: facts.organizationId, workspaceId: facts.workspaceId,
-    goalId: facts.goalId, identityDigest,
-  }, take: 2 });
-  if (!Array.isArray(aggregates) || aggregates.length !== 1) return false;
-  const aggregate = aggregates[0];
-  if ((input.committedRevision === undefined
-    ? aggregate.currentState !== "COMMITTED"
-    : aggregate.currentState !== "INTEGRATION_PROVEN" || aggregate.currentRevision !== input.committedRevision + 1)
-    || aggregate.repositoryId !== facts.repositoryId
-    || aggregate.repositoryBindingId !== facts.repositoryBindingId || aggregate.goalVersionId !== facts.goalVersionId) return false;
-  const revision = await db.goalGitCustodyRevision.findUnique({
-    where: { custodyId_revision: { custodyId: aggregate.id, revision: input.committedRevision ?? aggregate.currentRevision } },
-  });
-  if (!revision || revision.state !== "COMMITTED") return false;
-  const committed = await readGoalGitCustodyHistoricalRevision(db, aggregate, revision);
-  if (!committed.signedObservationBinding || committed.evaluation.mode !== "SOURCE_CHANGE") return false;
-  const previous = committed.signedObservationBinding.signedObservation.facts;
-  const observation = facts.observation;
-  const remoteAt = observation.remoteObservedAt === null ? Number.NaN : Date.parse(observation.remoteObservedAt);
-  if (!Number.isFinite(remoteAt) || Date.parse(facts.issuedAt) < remoteAt
-    || previous.organizationId !== facts.organizationId || previous.workspaceId !== facts.workspaceId
-    || previous.sessionId !== facts.sessionId || previous.deviceId !== facts.deviceId
-    || previous.repositoryId !== facts.repositoryId || previous.goalId !== facts.goalId
-    || previous.goalVersionId !== facts.goalVersionId || previous.repositoryBindingId !== facts.repositoryBindingId
-    || previous.engineeringExecutionJobId !== facts.engineeringExecutionJobId
-    || previous.executionRunId !== facts.executionRunId || previous.writerLeaseId !== facts.writerLeaseId
-    || previous.terminalProofDigest !== facts.terminalProofDigest || previous.custodyRevision !== facts.custodyRevision
-    || previous.baselineCommit !== facts.baselineCommit || previous.escrowDigest !== facts.escrowDigest
-    || previous.diffSha256 !== facts.diffSha256 || previous.changedPathsDigest !== facts.changedPathsDigest
-    || previous.expectedCommitTreeOid !== facts.expectedCommitTreeOid
-    || previous.observation.currentCandidateBytesDigest !== observation.currentCandidateBytesDigest
-    || previous.observation.committedSha !== observation.committedSha
-    || previous.observation.commitTree !== observation.commitTree
-    || previous.observation.expectedParent !== observation.expectedParent
-    || previous.observation.currentHead !== observation.currentHead
-    || previous.observation.canonicalHead !== observation.canonicalHead
-    || facts.branch !== input.registeredDefaultBranch
-    || ![facts.branch, `refs/heads/${facts.branch}`].includes(observation.branchRef ?? "")) return false;
-  const remote = normalizeRepositoryRemoteIdentity(input.registeredRemoteIdentity);
-  const rows = await db.auditEvent.findMany({ where: {
-    organizationId: facts.organizationId, resourceType: PUSH_GRANT_RESOURCE,
-    resourceId: aggregate.id, action: PUSH_GRANT_ACTION,
-  }, take: 129 });
-  if (!Array.isArray(rows) || rows.length > 128) return false;
-  const matching = rows.map((row: any) => parseIssuedGrant(row, aggregate.id)).filter((grant: GoalGitCustodyPushAuthorityV1) =>
-    grant.organizationId === facts.organizationId && grant.workspaceId === facts.workspaceId
-    && grant.repositoryId === facts.repositoryId && grant.deviceId === facts.deviceId && grant.sessionId === facts.sessionId
-    && goalGitCustodyIdentityDigest(grant.custodyIdentity) === identityDigest
-    && grant.committedReadback.revisionId === committed.revisionId
-    && grant.committedReadback.revision === committed.revision
-    && grant.committedReadback.decisionDigest === revision.decisionDigest
-    && grant.jobId === facts.engineeringExecutionJobId && grant.executionRunId === facts.executionRunId
-    && grant.terminalProofDigest === facts.terminalProofDigest
-    && grant.candidateContentDigest === observation.currentCandidateBytesDigest
-    && grant.commit.sha === observation.committedSha && grant.commit.tree === observation.commitTree
-    && grant.commit.expectedParent === observation.expectedParent
-    && grant.remoteObservation.requestId === previous.requestId
-    && grant.remoteObservation.bindingDigest === committed.signedObservationBinding!.bindingDigest
-    && grant.remoteObservation.observedAt === previous.observation.remoteObservedAt
-    && grant.target.remoteIdentity === remote && grant.target.ref === `refs/heads/${facts.branch}`
+  acce…1271 tokens truncated…`refs/heads/${facts.branch}`
     && grant.target.expectedRemoteHead === previous.observation.remoteHead
     && Date.parse(grant.issuedAt) <= remoteAt && remoteAt <= Date.parse(grant.expiresAt));
   if (matching.length > 1) reject("GOAL_GIT_CUSTODY_PUSH_AUTHORITY_AUDIT_INVALID", "multiple push grants match the signed integration", 500);
@@ -249,7 +184,8 @@ export function issueGoalGitCustodyPushAuthorityV1(input: {
   const managedWorktreeBranch = `codex/planloop-run-${facts.executionRunId}`;
   const worktreeBranchMatches = observation.branchRef === managedWorktreeBranch
     || observation.branchRef === `refs/heads/${managedWorktreeBranch}`
-    || observation.branchRef === expectedRef;
+    || observation.branchRef === expectedRef
+    || observation.branchRef === input.registeredDefaultBranch;
   let remoteIdentity: string;
   try {
     remoteIdentity = normalizeRepositoryRemoteIdentity(input.registeredRemoteIdentity);
@@ -268,7 +204,6 @@ export function issueGoalGitCustodyPushAuthorityV1(input: {
     || facts.executionRunId !== attestation.facts.executionRunId
     || facts.terminalProofDigest !== attestation.facts.terminalProofDigest
     || facts.branch !== input.registeredDefaultBranch
-    || (observation.branchRef !== expectedRef && observation.branchRef !== input.registeredDefaultBranch)
     || !worktreeBranchMatches
     || !COMMIT.test(observation.committedSha ?? "") || !COMMIT.test(observation.commitTree ?? "")
     || !COMMIT.test(observation.expectedParent ?? "") || !COMMIT.test(observation.remoteHead ?? "")
