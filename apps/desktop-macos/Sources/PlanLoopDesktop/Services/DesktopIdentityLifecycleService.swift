@@ -3292,6 +3292,8 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
               localHead.caseInsensitiveCompare(terminalContext.canonicalHead) == .orderedSame,
               let localStatusDigest = localObservation.currentStatusDigest,
               localStatusDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              let localRemoteIdentity = localObservation.root.normalizedRemoteIdentity,
+              !localRemoteIdentity.isEmpty,
               let observedCanonicalPath else {
             throw DesktopIdentityLifecycleError.authoritativeReadbackUnavailable
         }
@@ -3312,7 +3314,9 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
               authority.repositoryBindings.filter({ $0.repositoryId == terminalContext.repositoryId }).count == 1,
               let matchingRepositoryBinding = authority.repositoryBindings.first(where: { $0.repositoryId == terminalContext.repositoryId }),
               localObservation.root.alias == matchingRepositoryBinding.root.alias,
-              localObservation.root.normalizedRemoteIdentity == matchingRepositoryBinding.root.normalizedRemoteIdentity,
+              let bindingRemoteIdentity = matchingRepositoryBinding.root.normalizedRemoteIdentity,
+              !bindingRemoteIdentity.isEmpty,
+              bindingRemoteIdentity == localRemoteIdentity,
               let bindingCanonicalPath = BundleRuntimeLocator.canonicalFilesystemPath(matchingRepositoryBinding.root.path),
               observedCanonicalPath == bindingCanonicalPath,
               authority.sessionStatus == "ACTIVE",
