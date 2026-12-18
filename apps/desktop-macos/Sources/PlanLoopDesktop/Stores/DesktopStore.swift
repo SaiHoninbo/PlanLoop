@@ -4083,7 +4083,7 @@ final class DesktopStore: ObservableObject {
             releaseFacts: releaseFacts,
             integrationReceipt: verified,
             integrationObservationReceipt: receipt,
-            integrationPreparedRequest: prepared,
+            integrationPreparedRequest: .v1(prepared),
             terminalContext: context,
         )
         guard identityLifecycleService.currentAuthority == authority,
@@ -5424,6 +5424,7 @@ final class DesktopStore: ObservableObject {
                   terminalProof.terminalProofDigest.caseInsensitiveCompare(record.terminalContext.terminalProofDigest) == .orderedSame,
                   terminalProof.canonicalHead.caseInsensitiveCompare(record.terminalContext.canonicalHead) == .orderedSame,
                   terminalProof.changedPathsDigest.caseInsensitiveCompare(record.terminalContext.changedPathsDigest) == .orderedSame,
+                  let candidateDigest = terminalProof.candidateContentDigest,
                   candidateDigest.caseInsensitiveCompare(record.terminalContext.candidateContentDigest ?? "") == .orderedSame,
                   record.terminalContext.writerLeaseId == admission.writerLease.leaseId,
                   record.terminalContext.writerEpoch == admission.writerLease.epoch,
@@ -5431,6 +5432,13 @@ final class DesktopStore: ObservableObject {
                 throw DesktopExecutionOwnerCallbackError("BINDING_MISMATCH")
             }
             let observation = try currentFreshExecutionAdmissionObservation()
+            guard observation.status == .fresh,
+                  let currentHead = observation.currentHead,
+                  currentHead.caseInsensitiveCompare(record.terminalContext.canonicalHead) == .orderedSame,
+                  let currentStatusDigest = observation.currentStatusDigest,
+                  currentStatusDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil else {
+                throw DesktopExecutionOwnerCallbackError("RELEASE_REJECTED")
+            }
             let integrationReceipt: GoalGitCustodyObservationCloudReadback
             let integrationPreparedRequest: GoalGitCustodyIntegrationPreparedRequest
             let verifiedIntegrationReceipt: CloudVerifiedGoalGitCustodyIntegrationReceiptV1
@@ -5482,8 +5490,6 @@ final class DesktopStore: ObservableObject {
                 for: owner,
                 admission: admission,
                 releaseFacts: releaseFacts,
-                localObservation: observation,
-                terminalProof: terminalProof,
                 integrationReceipt: verifiedIntegrationReceipt,
                 integrationObservationReceipt: integrationReceipt,
                 integrationPreparedRequest: integrationPreparedRequest,

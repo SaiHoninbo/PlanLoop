@@ -743,7 +743,6 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
     private let lifecycleTraceFileChannel: LifecycleTraceFileChannel?
     private let heartbeatIntervalNanoseconds: UInt64
     private let readonlyCapabilityNow: () -> Date
-    private let readonlyCapabilityNow: () -> Date
     private let credentialNow: () -> Date
     private let logger = Logger(subsystem: "com.planloop.desktop", category: "identity-lifecycle")
     private var lifecycleTask: Task<Void, Never>?
