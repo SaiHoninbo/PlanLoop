@@ -23,7 +23,10 @@ import { verifyStoredAppliedOrphanDispositionV1 } from "./orphanExecutionDisposi
 import type { OrphanDispositionSupervisorVerifier } from "./orphanDispositionSupervisorVerifier.js";
 import { verifyOrphanGoalRepoBindingV1ToV2SuccessorEdgeV2 } from "./goalRepoBindingSuccessorEvidence.js";
 import { canonicalizeApprovedRelativePaths, canonicalizeExecutionPlanPayload, executionPlanDigest, executionScopeDigest } from "./executionScopeApprovalService.js";
-import { createWriterLeaseLedgerReaderInTransaction, readWriterLeaseCustody, WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS, type WriterLeaseCustodyStore } from "./writerLeaseRecoveryService.js";
+import {
+  createWriterLeaseLedgerReaderInTransaction, PrismaWriterLeaseCustodyStore, readWriterLeaseCustody, requireScopeLock,
+  withWriterLeaseScopeLockInTransaction, WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS, type WriterLeaseCustodyStore,
+} from "./writerLeaseRecoveryService.js";
 
 const DIGEST = /^[a-f0-9]{64}$/u;
 const HEAD = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/iu;
@@ -57,7 +60,7 @@ function canonicalJson(value: unknown): string {
   return JSON.stringify(value) ?? "null";
 }
 
-function canonicalRequestedPaths(value: readonly string[]): string[] {
+export function canonicalRequestedPaths(value: readonly string[]): string[] {
   if (!Array.isArray(value) || value.length === 0 || value.length > 64) {
     fail("EXECUTION_JOB_REQUESTED_PATHS_REQUIRED", "an execution Job requires a bounded per-run requested path set");
   }
@@ -985,41 +988,30 @@ export async function persistEngineeringExecutionTerminalResult(input: {
   }
 
   const scope = { organizationId: result.organizationId, workspaceId: result.workspaceId, repositoryBindingId: result.repositoryBindingId };
-  const events = await input.writerLeaseCustody.listEvents(scope);
-  const terminalEvent = events.find(event => (event.action === "WRITER_LEASE_TERMINAL_RECORDED" || event.action === "WRITER_LEASE_RELEASED")
-    && event.lease?.leaseId === result.writerLeaseId
-    && event.lease?.executionRunId === result.executionRunId
-    && event.terminal?.terminalProofDigest === result.terminalProofDigest
-    && event.terminal?.canonicalHead?.toLowerCase() === result.finalHead.toLowerCase()
-    && event.terminal?.changedPathsDigest === result.changedPathsDigest
-    && event.terminal?.executionStatus?.toUpperCase() === result.status
-    && (event.terminal?.testSummary ?? null) === result.testSummary
-    && (event.terminal?.buildSummary ?? null) === result.buildSummary
-    && (event.terminal?.candidateContentDigest ?? null) === (result.candidateContentDigest ?? null));
-  if (!terminalEvent) fail("EXECUTION_JOB_TERMINAL_PROOF_UNPROVEN", "the requested result has no matching immutable WriterLease terminal record", 409);
-  if (terminalEvent.action === "WRITER_LEASE_TERMINAL_RECORDED") {
-    const custody = await readWriterLeaseCustody(input.writerLeaseCustody, scope, (input.now ?? new Date()).getTime());
-    if (custody.resolutionStatus !== "ACTIVE" || custody.writerAuthority !== "ACTIVE"
-      || !custody.lease || custody.lease.leaseId !== result.writerLeaseId
-      || custody.lease.executionRunId !== result.executionRunId
-      || custody.lease.repositoryBindingId !== result.repositoryBindingId
-      || custody.lease.ownerId !== result.deviceId
-      || custody.lease.epoch !== terminalEvent.lease.epoch
-      || custody.lease.fencingToken !== terminalEvent.lease.fencingToken
-      || custody.currentEpoch !== terminalEvent.lease.epoch
-      || custody.currentFencingToken !== terminalEvent.lease.fencingToken) {
-      fail("EXECUTION_JOB_TERMINAL_WRITER_NOT_ACTIVE", "terminal result persistence requires the exact unexpired active WriterLease", 409);
-    }
-  }
-  const terminalAt = new Date(terminalEvent.terminal!.terminalAt);
-
-  return input.prisma.$transaction(async rawTx => {
-    const tx = rawTx as any;
-    await tx.$queryRaw`SELECT "id" FROM "EngineeringExecutionJob" WHERE "id" = ${result.jobId}::uuid FOR UPDATE`;
+  const rejectInactiveWriter = () => fail("EXECUTION_JOB_TERMINAL_WRITER_NOT_ACTIVE", "terminal result persistence requires the exact unexpired active WriterLease", 409);
+  const persist = async (tx: Prisma.TransactionClient, ledger: Pick<WriterLeaseCustodyStore, "listEvents">): Promise<Record<string, unknown>> => {
+    await tx.$queryRaw`SELECT "id" FROM "EngineeringExecutionJob" WHERE "id" = ${result.jobId}::uuid AND "organizationId" = ${scope.organizationId}::uuid AND "workspaceId" = ${scope.workspaceId}::uuid FOR UPDATE`;
     const job = await tx.engineeringExecutionJob.findUnique({ where: { id: result.jobId } });
     if (!job || job.organizationId !== result.organizationId || job.workspaceId !== result.workspaceId || job.targetDeviceId !== result.deviceId || job.repositoryBindingId !== result.repositoryBindingId || job.writerLeaseId !== result.writerLeaseId || job.executionRunId !== result.executionRunId) {
       fail("EXECUTION_JOB_RESULT_IDENTITY_MISMATCH", "the terminal result does not match one authoritative Job, Run, Device and WriterLease", 409);
     }
+    const events = await ledger.listEvents(scope);
+    const terminalEvent = events.find(event => event.action === "WRITER_LEASE_TERMINAL_RECORDED"
+      && event.lease.leaseId === result.writerLeaseId
+      && event.lease.executionRunId === result.executionRunId
+      && event.lease.ownerId === result.deviceId
+      && event.terminal?.terminalProofDigest === result.terminalProofDigest
+      && event.terminal.canonicalHead.toLowerCase() === result.finalHead.toLowerCase()
+      && event.terminal.changedPathsDigest === result.changedPathsDigest
+      && event.terminal.executionStatus?.toUpperCase() === result.status
+      && (event.terminal.testSummary ?? null) === result.testSummary
+      && (event.terminal.buildSummary ?? null) === result.buildSummary
+      && (event.terminal.candidateContentDigest ?? null) === (result.candidateContentDigest ?? null));
+    if (!terminalEvent?.terminal) fail("EXECUTION_JOB_TERMINAL_PROOF_UNPROVEN", "the requested result has no matching immutable WriterLease terminal record", 409);
+    const now = input.now ?? new Date();
+    // Validate the complete captured ledger, without reacquiring its scope lock.
+    const custody = await readWriterLeaseCustody({ listEvents: async () => events }, scope, now.getTime());
+    const terminalAt = new Date(terminalEvent.terminal.terminalAt);
     const terminalResult = {
       jobId: job.id,
       executionRunId: result.executionRunId,
@@ -1047,12 +1039,37 @@ export async function persistEngineeringExecutionTerminalResult(input: {
       fail("EXECUTION_JOB_TERMINAL_RESULT_CONFLICT", "the authoritative terminal result is immutable", 409);
     }
     if (job.status !== "RUNNING" || !TERMINAL.has(result.status)) fail("EXECUTION_JOB_TERMINAL_STATE_INVALID", "only the active Run may receive its first terminal result", 409);
-    if (terminalAt.getTime() < new Date(job.startedAt).getTime() || terminalAt.getTime() > (input.now ?? new Date()).getTime()) fail("EXECUTION_JOB_TERMINAL_PROOF_INVALID", "terminalAt is outside the admitted execution interval", 409);
+    const lease = custody.lease;
+    if (custody.resolutionStatus !== "ACTIVE" || custody.writerAuthority !== "ACTIVE"
+      || !lease || lease.leaseId !== result.writerLeaseId
+      || lease.executionRunId !== result.executionRunId || lease.repositoryBindingId !== scope.repositoryBindingId
+      || lease.ownerId !== result.deviceId
+      || lease.epoch !== terminalEvent.lease.epoch || lease.fencingToken !== terminalEvent.lease.fencingToken
+      || custody.currentEpoch !== lease.epoch || custody.currentFencingToken !== lease.fencingToken) {
+      return rejectInactiveWriter();
+    }
+    const expiresAt = Date.parse(lease.expiresAt);
+    const writeAt = input.now ?? new Date();
+    if (expiresAt <= writeAt.getTime()) return rejectInactiveWriter();
+    if (!job.startedAt || terminalAt.getTime() < job.startedAt.getTime() || terminalAt.getTime() > writeAt.getTime()) {
+      fail("EXECUTION_JOB_TERMINAL_PROOF_INVALID", "terminalAt is outside the admitted execution interval", 409);
+    }
     const updated = await tx.engineeringExecutionJob.updateMany({
       where: { id: job.id, executionRunId: result.executionRunId, writerLeaseId: result.writerLeaseId, status: "RUNNING", terminalResult: { equals: Prisma.DbNull } },
-      data: { status: result.status, terminalAt, terminalResult, updatedAt: input.now ?? new Date() },
+      data: { status: result.status, terminalAt, terminalResult, updatedAt: writeAt },
     });
     if (updated.count !== 1) fail("EXECUTION_JOB_TERMINAL_RESULT_CONFLICT", "the Job changed before the terminal result could be stored", 409);
+    if (expiresAt <= (input.now ?? new Date()).getTime()) return rejectInactiveWriter();
     return { ...job, status: result.status, terminalAt, terminalResult };
-  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+  };
+
+  const ledger = input.writerLeaseCustody;
+  if (ledger instanceof PrismaWriterLeaseCustodyStore) {
+    // Under the explicit scope and Job locks, read committed sees custody
+    // events committed by the previous lock holder before the ledger read.
+    return input.prisma.$transaction(tx => withWriterLeaseScopeLockInTransaction(tx, scope, locked => persist(tx, locked)),
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
+  }
+  return requireScopeLock(ledger)(scope, store => input.prisma.$transaction(tx => persist(tx, store),
+    { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }));
 }

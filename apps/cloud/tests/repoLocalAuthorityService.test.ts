@@ -180,7 +180,10 @@ describe("repo-local authority service", () => {
     }]);
   });
 
-  it("creates a successor formal GoalRepoBinding when a declared location advances session authority", async () => {
+  it.each([
+    ["a changed path", "b".repeat(64)],
+    ["the same path", base.canonicalRepoPathHash],
+  ])("creates a successor formal GoalRepoBinding when a declaration advances authority for %s", async (_scenario, previousPathHash) => {
     const sessionId = "00000000-0000-4000-8000-000000000014";
     const previousBindingId = "00000000-0000-4000-8000-000000000015";
     const session: Record<string, any> = {
@@ -223,7 +226,7 @@ describe("repo-local authority service", () => {
       membershipId: base.membershipId,
       deviceId: base.deviceId,
       repositoryId: session.repositoryId,
-      canonicalRepoPathHash: "b".repeat(64),
+      canonicalRepoPathHash: previousPathHash,
       locationRevision: 1,
       observedAt: new Date("2026-10-01T00:00:00.000Z"),
     });

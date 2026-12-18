@@ -1,7 +1,7 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { canonicalJson, ENGINEERING_EVIDENCE_DEPENDENCY_ATTESTATION_V1_KEY as KEY } from "@planloop/shared-contracts";
-import { readGoalClaimGraph, recordGoalEvidence, recordGoalVerification, scanGoalClaimGraphContradictions } from "../src/claimEvidenceService.js";
+import { readGoalClaimGraph, recordGoalEvidence, scanGoalClaimGraphContradictions } from "../src/claimEvidenceService.js";
 import { evidenceIds as ids, evidenceTestTime, makeEvidenceAttestationPrisma, scopedEvidenceInput as input } from "./helpers/evidenceDependencyAttestationFixture.js";
 
 function reseal(row: any): void {
@@ -16,6 +16,14 @@ function verificationInput(evidenceItemIds: string[], extra = {}): any {
   return { organizationId: ids.organizationId, workspaceId: ids.workspaceId, goalId: ids.goalId, claimId: ids.claimId,
     epistemicState: "SUPPORTED", classificationReason: "NONE", sourceV1State: null, evidenceItemIds, evaluatedAt: evidenceTestTime,
     verifierId: "fixture-verifier", verifierVersion: "1", independent: true, complete: true, fresh: true, obligationIds: ["obligation-1"], ...extra };
+}
+
+function seedTrustedVerification(db: any, input: any): any {
+  // These tests consume a previously persisted independent verification.
+  // The generic verification writer cannot self-assert that provenance.
+  return db.verification.create({
+    data: { id: randomUUID(), ...input, evaluatedAt: new Date(input.evaluatedAt) },
+  });
 }
 
 describe("first Cloud-owned typed evidence producer", () => {
@@ -74,7 +82,7 @@ describe("first Cloud-owned typed evidence producer", () => {
   it("correlates real Verification evidence and preserves NOT_PROVEN despite ordinary claim coverage", async () => {
     const db = makeEvidenceAttestationPrisma();
     const evidence = await recordGoalEvidence(db, noteInput({ evidenceClass: "TEST" }));
-    await recordGoalVerification(db, verificationInput([evidence.id]));
+    await seedTrustedVerification(db, verificationInput([evidence.id]));
     const result = await scanGoalClaimGraphContradictions(db, input);
     expect(result.goalClaimCoverage).toMatchObject({ state: "PROJECTED", projection: { closureCoverageState: "COMPLETE" } });
     expect(result.evidenceDependencyApplicability.find(item => item.attestation !== null)?.applicability).toBe("REUSABLE");
@@ -84,7 +92,7 @@ describe("first Cloud-owned typed evidence producer", () => {
 
   it("does not substitute an attested contradiction proof for the required TEST class", async () => {
     const db = makeEvidenceAttestationPrisma(); await scanGoalClaimGraphContradictions(db, input);
-    await recordGoalVerification(db, verificationInput([db.state.evidence[0].id]));
+    await seedTrustedVerification(db, verificationInput([db.state.evidence[0].id]));
     const result = await readGoalClaimGraph(db, input);
     expect(result.claimEvidenceApplicability[0]).toMatchObject({ applicability: "NOT_PROVEN", reasons: ["REQUIRED_PROOF_OBLIGATION_NOT_PROVEN"] });
   });
@@ -92,7 +100,7 @@ describe("first Cloud-owned typed evidence producer", () => {
   it.each(["wrong-obligation", "ambiguous-verification", "missing-evidence", "duplicate-evidence"])("fails closed for exact proof correlation %s", async kind => {
     const db = makeEvidenceAttestationPrisma();
     const evidence = await recordGoalEvidence(db, noteInput({ evidenceClass: "TEST" }));
-    await recordGoalVerification(db, verificationInput([evidence.id]));
+    await seedTrustedVerification(db, verificationInput([evidence.id]));
     if (kind === "wrong-obligation") db.state.verifications[0].obligationIds = ["another-obligation"];
     if (kind === "ambiguous-verification") db.state.verifications.push({ ...db.state.verifications[0], id: "another-verification" });
     if (kind === "missing-evidence") db.state.verifications[0].evidenceItemIds = ["unknown-evidence"];

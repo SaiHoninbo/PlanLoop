@@ -24,8 +24,8 @@ export const READONLY_TOOL_ANNOTATIONS = Object.freeze({
 export const PHASE2_TOOL_ROUTING_GUIDANCE: Readonly<Record<string, string>> = Object.freeze({
   list_dir: "Use for bounded directory names and safe root metadata after selecting repository_alias. Next best tool: search_text for a scoped name/content lookup.",
   list_repositories: "Use to discover repository metadata; omit source_scope for Cloud-validated discovery or use LOCAL_ONLY for explicitly classified local repositories. Next best tool: resolve_repository once an alias or display name is known.",
-  planloop_context_get: "Use for bounded local PlanLoop context, or provide intent_id and workspace_id for an explicitly nested Cloud PM bootstrap; neither path grants execution authority.",
-  planloop_engineering_work_status_get: "Use to read authoritative engineering work status for the bound session and repository. It never grants execution or approval authority.",
+  planloop_context_get: "Use for bounded local PlanLoop context, or provide intent_id and workspace_id for an explicitly nested Cloud PM bootstrap. The correlated nested response may include cloud_acc2_shadow_attempt_history_v1 as NOT_PROVEN read-only context; neither path grants execution authority.",
+  planloop_engineering_work_status_get: "Use to read authoritative engineering work status and bounded ACC-2 Shadow history for the bound session and repository. Set acc2_history_before_sequence from nextBeforeSequence to page older history. History is NOT_PROVEN context only; it never grants execution or approval authority.",
   planloop_genesis_admission_intent_prepare: "Use only after the caller supplies an explicit Goal contract; it prepares a non-authoritative Desktop handoff and never calls Cloud or creates a Goal.",
   planloop_goal_state_get: "Use to inspect a locally projected Goal state; do not treat it as an execution or acceptance decision.",
   planloop_implementation_gap_get: "Use for evidence-backed implementation gaps in local artifacts; it does not infer failure or authorize repair.",
@@ -77,8 +77,8 @@ export const HUMAN_TOOL_TITLES: Readonly<Record<FrozenToolName, string>> = Objec
 const HUMAN_TOOL_DESCRIPTIONS: Readonly<Record<FrozenToolName, string>> = Object.freeze({
   list_dir: "List safe names and metadata within an allowlisted repository root.",
   list_repositories: "List safe metadata for repositories available to this readonly session.",
-  planloop_context_get: "Read bounded local context or an explicitly nested Cloud PM bootstrap without execution authority.",
-  planloop_engineering_work_status_get: "Read authoritative engineering work status for the bound session and repository.",
+  planloop_context_get: "Read bounded local context or an explicitly nested Cloud PM bootstrap; the correlated nested response may include NOT_PROVEN ACC-2 Shadow history without execution authority.",
+  planloop_engineering_work_status_get: "Read authoritative engineering work status and bounded ACC-2 Shadow history for the bound session and repository.",
   planloop_genesis_admission_intent_prepare: "Prepare a readonly Genesis intent for explicit Desktop confirmation.",
   planloop_goal_state_get: "Read a locally projected PlanLoop Goal state.",
   planloop_implementation_gap_get: "Read evidence-backed implementation gaps from local artifacts.",

@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   canonicalJson,
   computeWriterLeaseDigest,
+  evaluateGoalGitCustody,
   evaluateGoalGitLifecycleReconciliation,
   evaluateGoalGitLifecycleReconciliationV2,
   goalGitCustodyIdentityDigest,
@@ -155,7 +156,7 @@ function noSourceEvaluation(): any {
 
 function signedObservation(
   requestId: string,
-  overrides: { issuedAt?: string; observation?: Record<string, unknown> } = {},
+  overrides: { issuedAt?: string; expectedCommitTreeOid?: string; observation?: Record<string, unknown> } = {},
 ) {
   const fixture = JSON.parse(readFileSync(new URL("../../../packages/shared-contracts/fixtures/goalGitCustodyObservationV1.json", import.meta.url), "utf8")) as { payload: Record<string, any> };
   const payload = fixture.payload;
@@ -178,6 +179,7 @@ function signedObservation(
       terminalProofDigest: HASH,
       custodyRevision: 3,
       baselineCommit: BASELINE,
+      ...(overrides.expectedCommitTreeOid ? { expectedCommitTreeOid: overrides.expectedCommitTreeOid } : {}),
       escrowDigest: HASH_B,
       diffSha256: HASH,
       changedPathsDigest: HASH_B,
@@ -524,14 +526,17 @@ describe("Phase B durable custody reconciled with Phase A", () => {
     expect(prisma._state.revisions).toHaveLength(0);
   });
 
-  it("does not issue push authority without independently proven expected commit tree", () => {
+  it("requires the independently proven commit tree and limits push authority to both current leases", () => {
     const committedSha = "d".repeat(40);
     const commitTree = "e".repeat(40);
     const issuedAt = "2026-09-05T23:59:01.000Z";
     const remoteObservedAt = "2026-09-05T23:59:00.000Z";
-    const envelope = signedObservation("custody-push-authority", {
+    const envelope = signedObservation("99999999-9999-4999-8999-999999999998", {
       issuedAt,
+      expectedCommitTreeOid: commitTree,
       observation: {
+        worktreeState: "CLEAN",
+        indexState: "EMPTY",
         currentHead: committedSha,
         canonicalHead: committedSha,
         remoteHead: BASELINE,
@@ -548,6 +553,9 @@ describe("Phase B durable custody reconciled with Phase A", () => {
       deviceAttestation: envelope,
       observation: {
         ...sourceEvaluation().observation,
+        worktreeState: "CLEAN",
+        indexState: "EMPTY",
+        uniqueCommits: [committedSha],
         currentHead: committedSha,
         canonicalHead: committedSha,
         remoteHead: BASELINE,
@@ -555,11 +563,13 @@ describe("Phase B durable custody reconciled with Phase A", () => {
       },
       proofs: {
         matchingCommitObserved: true,
+        canonicalLineageAdvanced: true,
         commitTreeMatchesAcceptedRevision: false,
         expectedParentMatches: true,
         freshRemoteReadback: true,
         remoteContainsMatchingCommit: false,
         integrationContainmentProven: false,
+        explicitPushAuthority: false,
       },
     });
     const custodyId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
@@ -587,12 +597,54 @@ describe("Phase B durable custody reconciled with Phase A", () => {
       },
     };
 
-    expect(() => issueGoalGitCustodyPushAuthorityV1({
+    const now = Date.parse("2026-09-06T00:00:00.000Z");
+    const authorityInput = {
       readback,
       registeredRemoteIdentity: "https://github.com/example/planloop.git",
       registeredDefaultBranch: "main",
-      now: Date.parse("2026-09-06T00:00:00.000Z"),
-    })).toThrowError(expect.objectContaining({ code: "GOAL_GIT_CUSTODY_PUSH_AUTHORITY_NOT_READY" }));
+      writerLeaseExpiresAt: LEASE.expiresAt,
+      desktopLeaseExpiresAt: now + 60_000,
+      now,
+    };
+    expect(() => issueGoalGitCustodyPushAuthorityV1(authorityInput))
+      .toThrowError(expect.objectContaining({ code: "GOAL_GIT_CUSTODY_PUSH_AUTHORITY_NOT_READY" }));
+
+    readback.evaluation.proofs.commitTreeMatchesAcceptedRevision = true;
+    expect(evaluateGoalGitCustody(evaluation).state).toBe("COMMITTED");
+    expect(evaluateGoalGitCustody({ ...evaluation, proofs: { ...evaluation.proofs, remoteLineageAdvanced: true } }).state)
+      .toBe("RECONCILIATION_REQUIRED");
+    expect(issueGoalGitCustodyPushAuthorityV1(authorityInput).expiresAt).toBe(new Date(now + 15_000).toISOString());
+    const writerExpiry = new Date(now + 750).toISOString();
+    expect(issueGoalGitCustodyPushAuthorityV1({ ...authorityInput, writerLeaseExpiresAt: writerExpiry }).expiresAt).toBe(writerExpiry);
+    const desktopExpiry = now + 500;
+    expect(issueGoalGitCustodyPushAuthorityV1({ ...authorityInput, desktopLeaseExpiresAt: desktopExpiry }).expiresAt)
+      .toBe(new Date(desktopExpiry).toISOString());
+    expect(() => issueGoalGitCustodyPushAuthorityV1({ ...authorityInput, writerLeaseExpiresAt: new Date(now).toISOString() }))
+      .toThrowError(expect.objectContaining({ code: "GOAL_GIT_CUSTODY_PUSH_AUTHORITY_WRITER_INVALID" }));
+    expect(() => issueGoalGitCustodyPushAuthorityV1({ ...authorityInput, desktopLeaseExpiresAt: now }))
+      .toThrowError(expect.objectContaining({ code: "DESKTOP_LEASE_REQUIRED" }));
+
+    const withWorktreeBranch = (branchRef: string) => {
+      const signed = signedObservation(envelope.facts.requestId, {
+        issuedAt,
+        expectedCommitTreeOid: commitTree,
+        observation: { ...envelope.facts.observation, branchRef },
+      });
+      return {
+        ...authorityInput,
+        readback: {
+          ...readback,
+          evaluation: { ...evaluation, deviceAttestation: signed },
+          signedObservationBinding: { ...readback.signedObservationBinding, signedObservation: signed },
+        },
+      };
+    };
+    const worktreeBranch = `codex/planloop-run-${envelope.facts.executionRunId}`;
+    for (const ref of [worktreeBranch, `refs/heads/${worktreeBranch}`]) {
+      expect(issueGoalGitCustodyPushAuthorityV1(withWorktreeBranch(ref)).target.ref).toBe("refs/heads/main");
+    }
+    expect(() => issueGoalGitCustodyPushAuthorityV1(withWorktreeBranch("codex/planloop-run-55555555-5555-4555-8555-555555555555")))
+      .toThrowError(expect.objectContaining({ code: "GOAL_GIT_CUSTODY_PUSH_AUTHORITY_BINDING_INVALID" }));
   });
 
   it("persists one exact push grant and rejects mismatched or out-of-window integration", async () => {

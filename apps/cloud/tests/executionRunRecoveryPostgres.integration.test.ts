@@ -7,6 +7,7 @@ import {
   createGoalContinuationSuccessorLineageV1, engineeringIntentDigest, engineeringIntentToGoalContractPayloadV2,
   canonicalExecutionAdmissionObservationV1Bytes, goalContinuationSuccessorAuthorizationDigestV1, parseEngineeringIntent,
   parseEngineeringIntentV3, unstartedExecutionRunObservationDigestV1, type ExecutionAdmissionObservationV1ProofPayload,
+  canonicalWriterLeaseRenewalProofV1Bytes,
 } from "@planloop/shared-contracts";
 import { buildCloudApp } from "../src/app.js";
 import { admitExecutionAndIssueWriterLease, readUnstartedWriterRecoveryCandidate } from "../src/executionAdmissionService.js";
@@ -20,8 +21,10 @@ import { InMemoryProviderCandidateStore, type ValidatedCloudIdentity } from "../
 import { PrismaControlPlaneStore } from "../src/stores/prismaControlPlaneStore.js";
 import { PrismaDesktopConcurrencyStore } from "../src/stores/prismaDesktopConcurrencyStore.js";
 import { PrismaDeviceStore } from "../src/stores/prismaDeviceStore.js";
+import { publicKeyHashFromPem } from "../src/deviceService.js";
 import { InMemoryWriterLeaseCustodyStore, PrismaWriterLeaseCustodyStore, issueWriterLeaseWithinLockedTransaction, readWriterLeaseCustody,
-  recordWriterLeaseTerminal, recoverOrphanedWriter, releaseWriterLease } from "../src/writerLeaseRecoveryService.js";
+  recordWriterLeaseTerminal, recoverOrphanedWriter, releaseWriterLease, renewWriterLeaseWithinLockedTransaction,
+  type WriterLeaseRenewalProofReceipt } from "../src/writerLeaseRecoveryService.js";
 import { canonicalizeExecutionPlanPayload, executionPlanDigest, executionScopeDigest } from "../src/executionScopeApprovalService.js";
 import { createPrismaFixture } from "./helpers/prismaFixtures.js";
 import { createNativeApiTestRuntime, issueNativeApiTestBearer } from "./helpers/nativeApiAuthFixture.js";
@@ -66,6 +69,7 @@ async function createFixture(prisma: PrismaClient, elapsedMs = 0, typedRootGoal 
   const paths = ["components/planloop-mcp/tests/engineeringIntentMcpAdapter.test.ts"];
   const started = Date.now() - elapsedMs;
   const keys = generateKeyPairSync("ed25519");
+  const publicKeyPem = keys.publicKey.export({ format: "pem", type: "spki" }).toString();
   const pathDigest = sha256(bindingId);
   const statusDigest = "b".repeat(64);
 
@@ -82,7 +86,7 @@ async function createFixture(prisma: PrismaClient, elapsedMs = 0, typedRootGoal 
 
   await prisma.device.create({ data: {
     id: deviceId, organizationId: identity.organizationId, workspaceId: identity.workspaceId,
-    membershipId: identity.membershipId, publicKeyPem: keys.publicKey.export({ format: "pem", type: "spki" }).toString(), publicKeyHash: sha256(deviceId),
+    membershipId: identity.membershipId, publicKeyPem, publicKeyHash: publicKeyHashFromPem(publicKeyPem),
     status: "ACTIVE", desktopLeaseExpiresAt: new Date(Date.now() + 600_000),
   } });
   await prisma.logicalRepository.create({ data: {
@@ -355,6 +359,94 @@ describe.skipIf(!databaseUrl)("PostgreSQL recovery readback persistence", () => 
     await expect(prisma.auditEvent.count({ where: { organizationId } })).resolves.toBe(auditCount);
     await expect(prisma.engineeringExecutionJob.findUnique({ where: { id: f.jobId } })).resolves.toMatchObject({ status: "RUNNING", writerLeaseId: f.issuedLease.leaseId, terminalAt: null });
     await expect(prisma.controlSession.findUnique({ where: { id: f.sessionId } })).resolves.toMatchObject({ authorityRevision: session.authorityRevision, currentGoalRepoBindingId: f.bindingId });
+  });
+
+
+  it("persists a same-Run V10 renewal receipt and replays an exact lost response without a second append", async () => {
+    const prisma = client();
+    const f = await createFixture(prisma, 72_000, true);
+    const store = new PrismaWriterLeaseCustodyStore(prisma);
+    const now = Date.now();
+    const requestId = randomUUID();
+    const nonce = randomUUID();
+    const facts = {
+      organizationId: f.identity.organizationId,
+      workspaceId: f.identity.workspaceId,
+      sessionId: f.sessionId,
+      deviceId: f.deviceId,
+      goalId: f.goalId,
+      goalVersionId: f.goalVersionId,
+      repositoryId: f.repositoryId,
+      repositoryBindingId: f.bindingId,
+      jobId: f.jobId,
+      executionRunId: f.runId,
+      leaseId: f.issuedLease.leaseId,
+      expectedEpoch: f.issuedLease.epoch,
+      expectedFencingToken: f.issuedLease.fencingToken,
+      expectedExpiresAt: f.issuedLease.expiresAt,
+      expectedRenewBy: f.issuedLease.renewBy,
+      requestId,
+      nonce,
+      issuedAt: new Date(now).toISOString(),
+      locationRevision: 1,
+      locationPathDigest: f.pathDigest,
+    };
+    const canonicalBytes = Buffer.from(canonicalWriterLeaseRenewalProofV1Bytes(facts));
+    const signature = sign(null, canonicalBytes, f.keys.privateKey).toString("base64url");
+    const publicKeyPem = f.keys.publicKey.export({ type: "spki", format: "pem" }).toString();
+    const renewalProof: WriterLeaseRenewalProofReceipt = {
+      proofVersion: 1,
+      purpose: "PLANLOOP_WRITER_LEASE_RENEWAL_V1",
+      httpMethod: "POST",
+      requestPath: "/v1/writer-leases/renew",
+      ...facts,
+      devicePublicKeyHash: publicKeyHashFromPem(publicKeyPem),
+      requestDigest: createHash("sha256").update(canonicalBytes).digest("hex"),
+      proofDigest: createHash("sha256").update(Buffer.from(signature, "base64url")).digest("hex"),
+      deviceKeySignature: signature,
+    };
+    const renewalInput = {
+      organizationId: f.identity.organizationId,
+      workspaceId: f.identity.workspaceId,
+      repositoryBindingId: f.bindingId,
+      deviceId: f.deviceId,
+      executionRunId: f.runId,
+      leaseId: f.issuedLease.leaseId,
+      expectedEpoch: f.issuedLease.epoch,
+      expectedFencingToken: f.issuedLease.fencingToken,
+      expectedExpiresAt: f.issuedLease.expiresAt,
+      expectedRenewBy: f.issuedLease.renewBy,
+      actorUserId: f.identity.userId,
+      renewalProof,
+    };
+    const first = await store.withScopeLock(f.custodyScope, locked =>
+      renewWriterLeaseWithinLockedTransaction(locked, renewalInput));
+    expect(first.resolutionStatus).toBe("ACTIVE");
+    expect(first.lease).toMatchObject({
+      leaseId: f.issuedLease.leaseId,
+      executionRunId: f.runId,
+      repositoryBindingId: f.bindingId,
+      epoch: f.issuedLease.epoch,
+      fencingToken: f.issuedLease.fencingToken,
+    });
+    expect(Date.parse(first.lease!.expiresAt)).toBeGreaterThan(Date.parse(f.issuedLease.expiresAt));
+    const rows = await prisma.auditEvent.findMany({
+      where: { organizationId: f.identity.organizationId, resourceType: "WRITER_LEASE", resourceId: f.bindingId },
+      orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+    });
+    expect(rows.map(row => row.action)).toEqual(["WRITER_LEASE_ISSUED", "WRITER_LEASE_RENEWED"]);
+    expect(rows[1]?.metadata).toMatchObject({ schemaVersion: 10, action: "WRITER_LEASE_RENEWED", terminal: null, renewalProof });
+    await expect(readWriterLeaseCustody(store, f.custodyScope)).resolves.toMatchObject({
+      resolutionStatus: "ACTIVE",
+      lease: { leaseId: f.issuedLease.leaseId, executionRunId: f.runId, expiresAt: first.lease!.expiresAt },
+    });
+
+    const retry = await store.withScopeLock(f.custodyScope, locked =>
+      renewWriterLeaseWithinLockedTransaction(locked, renewalInput));
+    expect(retry).toEqual(first);
+    await expect(prisma.auditEvent.count({
+      where: { organizationId: f.identity.organizationId, resourceType: "WRITER_LEASE", resourceId: f.bindingId },
+    })).resolves.toBe(2);
   });
 
   it("replaces an expired, never-dispatched root lease exactly once while preserving the original Run and old receipt", async () => {

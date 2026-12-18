@@ -128,34 +128,52 @@ async function validateStored(tx: any, row: any, envelope: CandidateIntegrityEvi
 export async function recordCandidateIntegrityEvidence(prisma: PrismaClient, input: {
   envelope: CandidateIntegrityEvidenceEnvelopeV1;
   approvedRuntime?: CandidateIntegrityApprovedRuntimeV1 | null;
+  expectedApprovalDigest?: string;
   now?: number;
 }) {
   if (!input.approvedRuntime) reject("CANDIDATE_INTEGRITY_RUNTIME_NOT_CONFIGURED", 503);
   const approved = parseCandidateIntegrityApprovedRuntimeV1(input.approvedRuntime);
+  const approvalDigest = candidateIntegrityRuntimeApprovalDigestV1(approved);
   const envelope = parseCandidateIntegrityEvidenceEnvelopeV1(input.envelope), facts = envelope.facts;
-  const requestDigest = candidateIntegrityEvidenceRequestDigestV1(facts), now = input.now ?? Date.now();
+  const requestDigest = candidateIntegrityEvidenceRequestDigestV1(facts);
   const evidenceId = identityId(`${facts.organizationId}:${facts.workspaceId}:${facts.goalId}:${facts.deviceId}:${facts.requestId}`);
   return prisma.$transaction(raw => withWriterLeaseScopeLockInTransaction(raw, facts, async ledger => {
     const tx = raw as any;
     const { authority, claim, timeoutMs } = await validateBinding(tx, ledger, facts);
     const device = await tx.device.findUnique({ where: { id: facts.deviceId } });
     if (!device || device.status !== "ACTIVE" || device.membershipId !== facts.membershipId
-      || device.organizationId !== facts.organizationId || device.workspaceId !== facts.workspaceId
-      || !device.desktopLeaseExpiresAt || new Date(device.desktopLeaseExpiresAt).getTime() <= now) reject("CANDIDATE_INTEGRITY_DEVICE_LEASE_REQUIRED", 403);
+      || device.organizationId !== facts.organizationId || device.workspaceId !== facts.workspaceId) reject("CANDIDATE_INTEGRITY_DEVICE_LEASE_REQUIRED", 403);
+    const leaseExpiresAt = new Date(device.desktopLeaseExpiresAt ?? "").getTime();
+    const requireCurrentDeviceLease = (now: number) => {
+      if (!Number.isFinite(now) || !Number.isFinite(leaseExpiresAt) || leaseExpiresAt <= now) {
+        reject("CANDIDATE_INTEGRITY_DEVICE_LEASE_REQUIRED", 403);
+      }
+    };
+    requireCurrentDeviceLease(input.now ?? Date.now());
     verifyDeviceSignature(envelope, device.publicKeyPem);
+    if (input.expectedApprovalDigest !== undefined && input.expectedApprovalDigest !== approvalDigest) {
+      reject("CANDIDATE_INTEGRITY_RUNTIME_APPROVAL_CHANGED", 412);
+    }
     validateRuntime(facts, approved);
     const existing = await tx.evidenceItem.findUnique({ where: { id: evidenceId } });
     if (existing) {
-      return (await validateStored(tx, existing, envelope, approved, claim.id)).receipt;
+      const { receipt } = await validateStored(tx, existing, envelope, approved, claim.id);
+      requireCurrentDeviceLease(input.now ?? Date.now());
+      return receipt;
     }
-    if (!Number.isFinite(now) || Date.parse(facts.issuedAt) > now || now - Date.parse(facts.issuedAt) > MAX_AGE_MS
-      || now - Date.parse(facts.completedAt) >= MAX_AGE_MS
-      // Runner timestamps include preparation/cleanup; process timeout is separate.
-      || Date.parse(facts.completedAt) - Date.parse(facts.startedAt) > timeoutMs + 60_000) reject("STALE_DEVICE_PROOF", 401);
+    const requireFreshProof = (now: number) => {
+      if (Date.parse(facts.issuedAt) > now || now - Date.parse(facts.issuedAt) > MAX_AGE_MS
+        || now - Date.parse(facts.completedAt) >= MAX_AGE_MS
+        // Runner timestamps include preparation/cleanup; process timeout is separate.
+        || Date.parse(facts.completedAt) - Date.parse(facts.startedAt) > timeoutMs + 60_000) reject("STALE_DEVICE_PROOF", 401);
+    };
+    requireFreshProof(input.now ?? Date.now());
     const nonce = await tx.authoritySnapshotNonce.findUnique({ where: { deviceId_nonce: { deviceId: facts.deviceId, nonce: facts.nonce } } });
+    const now = input.now ?? Date.now();
+    requireCurrentDeviceLease(now);
+    requireFreshProof(now);
     if (nonce) reject("CANDIDATE_INTEGRITY_NONCE_REPLAY", 401);
     const observedAt = new Date(now).toISOString(), expiresAt = new Date(Date.parse(facts.completedAt) + MAX_AGE_MS).toISOString();
-    const approvalDigest = candidateIntegrityRuntimeApprovalDigestV1(approved);
     const verificationId = identityId(`${evidenceId}:verification`), edgeId = identityId(`${evidenceId}:edge`);
     const receipt = receiptFor(facts, evidenceId, claim.id, approvalDigest, observedAt, expiresAt);
     const dependencyAttestation = attestation(facts, evidenceId, requestDigest, approvalDigest, observedAt, expiresAt);

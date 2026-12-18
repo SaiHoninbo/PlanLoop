@@ -6,12 +6,16 @@ import { GOAL_LIFECYCLE_STATUSES, GOAL_RUNTIME_DISPOSITIONS, PROVIDER_GOAL_STATE
 import {
   EngineeringIntentCloudClient,
   EngineeringIntentCloudError,
+  acc2ShadowAttemptReportsReadbackSchema,
+  goalAuthorityReadbackOutputSchema,
   type EngineeringIntentCreateRequest,
   type EngineeringIntentRevisionAppendRequest,
   type GoalLifecycleStatusReadback,
   type EngineeringIntentWorkspaceContext,
   type ManagedRepositoryAdmissionReadback,
   managedRepositoryAdmissionReadbackSchema,
+  type GoalAuthorityReadbackResult,
+  type Acc2ShadowAttemptReportsReadback,
 } from "./engineeringIntentCloudClient.js";
 import { buildPmIntentWwwAuthenticate, WORKSPACE_MCP_OAUTH_SCOPE } from "./engineeringIntentOAuth.js";
 import { MCP_MAX_TOOL_INPUT_ELEMENTS } from "../mcpRequestLimits.js";
@@ -21,6 +25,8 @@ const serverInfo = { name: "planloop-engineering-intent", version: "1.0.0" };
 export const ENGINEERING_INTENT_TOOL_NAMES = [
   "planloop_pm_context_get",
   "planloop_goal_lifecycle_get",
+  "planloop_goal_authority_readback_get",
+  "planloop_acc2_shadow_attempt_reports_get",
   "planloop_engineering_intent_create",
   "planloop_engineering_intent_revision_append",
 ] as const;
@@ -87,6 +93,14 @@ const digest = z.string().regex(/^[a-f0-9]{64}$/iu);
 const contextGetInput = z.object({ intentId, workspaceId: uuid }).strict();
 const goalLifecycleInput = z.object({ goalId: uuid, workspaceId: uuid }).strict();
 const managedRepositoryAdmissionDiagnosticInput = z.object({ workspace_id: uuid, session_id: uuid, repository_alias: z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/u) }).strict();
+const goalAuthorityReadbackInput = z.object({ sessionId: uuid, workspaceId: uuid }).strict();
+const acc2ShadowAttemptReportsInput = z.object({
+  goalId: uuid,
+  sessionId: uuid,
+  workspaceId: uuid,
+  limit: z.number().int().min(1).max(64).optional(),
+  beforeSequence: z.number().int().positive().optional(),
+}).strict();
 const createInput = z.object({ organizationId: uuid, workspaceId: uuid, payload: z.unknown(), payloadDigest: digest }).strict();
 export const PLUGIN_PM_DRAFT_CREATE_INPUT_SCHEMA = createInput.extend({ repository_alias: z.string().trim().min(1).max(128) }).strict();
 const appendInput = z.object({ intentId, organizationId: uuid, workspaceId: uuid, expectedCurrentRevision: z.number().int().positive(), payload: z.unknown(), payloadDigest: digest }).strict();
@@ -104,6 +118,14 @@ const goalLifecycleOutput = z.object({
   }).strict(),
   authority: z.literal("CLOUD_AUTHORITATIVE"),
   source: z.literal("CLOUD_CONTROL_PLANE"),
+  executionAuthorized: z.literal(false),
+}).strict();
+const goalAuthorityReadbackOutput = z.object({
+  readback: goalAuthorityReadbackOutputSchema,
+  executionAuthorized: z.literal(false),
+}).strict();
+const acc2ShadowAttemptReportsOutput = z.object({
+  readback: acc2ShadowAttemptReportsReadbackSchema,
   executionAuthorized: z.literal(false),
 }).strict();
 const workspaceContextOutput = z.object({
@@ -265,6 +287,41 @@ export function registerEngineeringIntentTools(server: McpServer, context: Engin
         executionAuthorized: false as const,
       };
       return { structuredContent: result, content: [{ type: "text", text: JSON.stringify(result) }] };
+    } catch (error) {
+      return safeErrorResponse(error, context);
+    }
+  });
+
+  server.registerTool("planloop_goal_authority_readback_get", {
+    description: "Read the owner/admin-scoped Cloud GoalRepoBinding and GoalVersion identity for one exact Session. The client strips the full contract payload; the result is read-only and explicitly carries no execution authorization.",
+    inputSchema: goalAuthorityReadbackInput,
+    outputSchema: goalAuthorityReadbackOutput,
+    ...metadata(true, true, context.oauthScopes),
+  }, async ({ sessionId, workspaceId }) => {
+    try {
+      // Reuse the existing read-only PM context capability. Cloud independently
+      // enforces workspace_owner/workspace_admin on this exact Session readback.
+      await requireCapability(context, "pm.planloop_pm_context_get");
+      const result: GoalAuthorityReadbackResult = await requireClient(context).readGoalAuthority(context.bearer, sessionId, workspaceId);
+      return { structuredContent: result as unknown as Record<string, unknown>, content: [{ type: "text", text: JSON.stringify(result) }] };
+    } catch (error) {
+      return safeErrorResponse(error, context);
+    }
+  });
+
+  server.registerTool("planloop_acc2_shadow_attempt_reports_get", {
+    description: "Read a bounded page of Cloud-persisted, registered-Device-signed ACC-2 Shadow attempt reports for the exact current Goal authority. Reports are historical metadata only: attempt attribution and all six gains remain NOT_PROVEN; this read grants no execution or verifier authority.",
+    inputSchema: acc2ShadowAttemptReportsInput,
+    outputSchema: acc2ShadowAttemptReportsOutput,
+    ...metadata(true, true, context.oauthScopes),
+  }, async ({ goalId, sessionId, workspaceId, limit, beforeSequence }) => {
+    try {
+      await requireCapability(context, "pm.planloop_pm_context_get");
+      const result: { readback: Acc2ShadowAttemptReportsReadback; executionAuthorized: false } = await requireClient(context).readAcc2ShadowAttemptReports(
+        context.bearer,
+        { goalId, sessionId, workspaceId, ...(limit === undefined ? {} : { limit }), ...(beforeSequence === undefined ? {} : { beforeSequence }) },
+      );
+      return { structuredContent: result as unknown as Record<string, unknown>, content: [{ type: "text", text: JSON.stringify(result) }] };
     } catch (error) {
       return safeErrorResponse(error, context);
     }

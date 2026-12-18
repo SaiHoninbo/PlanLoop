@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { HttpControlPlaneClient } from "../src/controlPlaneClient.js";
 import { ControlledAuthorityError } from "../src/controlledAuthority.js";
+import { parseAcc2ShadowAttemptHistoryReadbackV1 } from "@planloop/shared-contracts";
 
 const authority = {
   snapshotVersion: 1 as const,
@@ -249,6 +250,85 @@ test("HttpControlPlaneClient forwards the complete signed V2 binding and worktre
   assert.equal(parsed.searchParams.get("worktreeDevice"), "42");
   assert.equal(parsed.searchParams.get("worktreeInode"), "9001");
   assert.equal(parsed.searchParams.get("worktreeLocationRevision"), "7");
+});
+
+test("HttpControlPlaneClient reads bounded ACC-2 history through the exact session capability", async () => {
+  const history = parseAcc2ShadowAttemptHistoryReadbackV1({
+    contractVersion: 1,
+    authority: "CLOUD_AUTHORITATIVE",
+    source: "CLOUD_CONTROL_PLANE",
+    scope: {
+      organizationId: "11111111-1111-4111-8111-111111111111",
+      workspaceId: "22222222-2222-4222-8222-222222222222",
+      sessionId: "33333333-3333-4333-8333-333333333333",
+      membershipId: "44444444-4444-4444-8444-444444444444",
+      deviceId: "55555555-5555-4555-8555-555555555555",
+      goalId: "66666666-6666-4666-8666-666666666666",
+      goalVersionId: "77777777-7777-4777-8777-777777777777",
+      goalVersionDigest: "a".repeat(64),
+      repositoryId: "88888888-8888-4888-8888-888888888888",
+      repositoryBindingId: "99999999-9999-4999-8999-999999999999",
+      authorityRevision: 7,
+    },
+    reportedAttemptHistoryV1: {
+      contractVersion: 1,
+      source: "CLOUD_DEVICE_SIGNED_SHADOW_REPORTS",
+      attemptAttribution: "NOT_PROVEN",
+      observedThrough: "2026-12-12T12:00:10.000Z",
+      reports: [{
+        reportId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        sequence: 1,
+        reportDigest: "b".repeat(64),
+        acceptedAt: "2026-12-12T12:00:05.000Z",
+        jobId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        attempt: {
+          goalId: "66666666-6666-4666-8666-666666666666",
+          repositoryId: "88888888-8888-4888-8888-888888888888",
+          executionRunId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+          authorityRevision: 7,
+          laneId: "writer:goal",
+          strategyId: `acc2-v1-${"c".repeat(64)}`,
+          turn: 1,
+          attemptOrdinal: 1,
+          completionOrdinal: 2,
+          startedAt: "2026-12-12T12:00:00.000Z",
+          completedAt: "2026-12-12T12:00:01.000Z",
+        },
+      }],
+      hasMore: false,
+      nextBeforeSequence: null,
+    },
+    executionControl: "NONE",
+    enforcement: "DISABLED",
+  });
+  let seenUrl = "";
+  let seenInit: RequestInit | undefined;
+  const client = new HttpControlPlaneClient("https://cloud.example", 1000, async (url, init) => {
+    seenUrl = String(url);
+    seenInit = init;
+    return response(history);
+  });
+  const result = await client.getAcc2ShadowAttemptHistory("capability-token-1234567890", {
+    workspaceId: history.scope.workspaceId,
+    sessionId: history.scope.sessionId,
+    deviceId: history.scope.deviceId,
+    goalId: history.scope.goalId,
+    limit: 8,
+    beforeSequence: 4,
+  });
+  const parsed = new URL(seenUrl);
+  assert.equal(parsed.pathname, "/v1/control-capabilities/acc2-shadow-attempt-history");
+  assert.equal(parsed.searchParams.get("workspaceId"), history.scope.workspaceId);
+  assert.equal(parsed.searchParams.get("sessionId"), history.scope.sessionId);
+  assert.equal(parsed.searchParams.get("deviceId"), history.scope.deviceId);
+  assert.equal(parsed.searchParams.get("goalId"), history.scope.goalId);
+  assert.equal(parsed.searchParams.get("limit"), "8");
+  assert.equal(parsed.searchParams.get("beforeSequence"), "4");
+  assert.deepEqual(seenInit?.headers, { authorization: "Bearer capability-token-1234567890" });
+  assert.equal(seenInit?.method, "GET");
+  assert.equal(seenInit?.cache, "no-store");
+  assert.equal(seenInit?.redirect, "error");
+  assert.equal(result.reportedAttemptHistoryV1.reports.length, 1);
 });
 
 test("HttpControlPlaneClient exchanges only the Cloudflare assertion header and opaque endpoint identity", async () => {

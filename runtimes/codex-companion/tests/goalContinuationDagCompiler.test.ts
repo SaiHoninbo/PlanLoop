@@ -292,6 +292,41 @@ test("no explicit Goal verifier binding yields no inferred ACC-2 strategy identi
   assert.equal(verifier.semanticStrategyIdV1, undefined);
 });
 
+test("ACC-2 compiler binds Normal readonly and mutation lanes without inferring an unbound verifier", () => {
+  const input = base({
+    coverage: coverage({
+      coverageState: "PARTIAL",
+      closureCoverageState: "PARTIAL",
+      unresolvedRequiredClaimIds: ["db-claim-1"],
+      unresolvedObligationIds: ["proof-1"],
+      coverageNumerator: 0,
+      coverageRatio: 0,
+      satisfiedObligationCount: 0,
+      obligationCoverageRatio: 0,
+    }),
+    obligationEvidence: [{ ...base().obligationEvidence[0], applicability: { applicability: "STALE", reasons: ["HEAD_CHANGED"], contentDigest: "e".repeat(64) } }],
+  });
+  const compiled = compileGoalToContinuationDag(input);
+  const readonly = compiled.lanes.find(lane => lane.mode === "READONLY");
+  const writer = compiled.lanes.find(lane => lane.mode === "WRITER");
+  const verifier = compiled.lanes.find(lane => lane.laneId === "verifier:proof-1");
+  assert.match(readonly?.semanticStrategyIdV1 ?? "", /^acc2-v1-[a-f0-9]{64}$/u);
+  assert.match(writer?.semanticStrategyIdV1 ?? "", /^acc2-v1-[a-f0-9]{64}$/u);
+  assert.match(verifier?.semanticStrategyIdV1 ?? "", /^acc2-v1-[a-f0-9]{64}$/u);
+
+  const refreshed = compileGoalToContinuationDag({
+    ...input,
+    coverageIdentity: { ...input.coverageIdentity, semanticRevision: input.coverageIdentity.semanticRevision + 1 },
+  });
+  assert.equal(refreshed.lanes.find(lane => lane.laneId === readonly!.laneId)?.semanticStrategyIdV1, readonly!.semanticStrategyIdV1);
+  assert.equal(refreshed.lanes.find(lane => lane.laneId === writer!.laneId)?.semanticStrategyIdV1, writer!.semanticStrategyIdV1);
+
+  const unboundInput = baseWithContractPayload({ ...contractPayload, verificationPolicy: {} });
+  unboundInput.obligationEvidence = input.obligationEvidence;
+  const unbound = compileGoalToContinuationDag(unboundInput);
+  assert.equal(unbound.lanes.find(lane => lane.laneId === "verifier:proof-1")?.semanticStrategyIdV1, undefined);
+});
+
 test("ACC-2 compilation refuses an unbound repository identity", () => {
   const result = compileGoalToContinuationDag(base({
     repositoryIdentity: { repositoryId: "repo-1", repositoryBindingId: "", expectedHead: "not-a-head" },

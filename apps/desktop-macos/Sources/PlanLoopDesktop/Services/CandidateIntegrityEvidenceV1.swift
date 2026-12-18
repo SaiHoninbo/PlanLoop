@@ -68,7 +68,8 @@ struct CandidateIntegrityEvidenceFactsV1: Codable, Equatable, Sendable {
     static func produce(_ product: CandidateBoundVerifierProductResultV1, context: DesktopVerifiedTerminalExecutionContext,
                         repository: RepoRoot, authority: CandidateVerifierCloudAuthorityV1, now: Date = Date()) throws -> Self {
         let result = product.result
-        guard authority == product.authority, authority.matches(context, repository: repository), authority.contractSchemaVersion == 2,
+        guard authority.hasSameExecutionAuthority(as: product.authority),
+              authority.matches(context, repository: repository), authority.contractSchemaVersion == 2,
               product.jobId == authority.jobId, product.executionRunId == authority.executionRunId,
               product.goalVersionId == authority.goalVersionId, product.repositoryBindingId == authority.repositoryBindingId,
               product.contractDigest == authority.contractDigest,
@@ -89,7 +90,7 @@ struct CandidateIntegrityEvidenceFactsV1: Codable, Equatable, Sendable {
             startedAt: result.startedAt, completedAt: result.completedAt, runtimeIdentity: CandidateIntegrityRuntimeIdentityV1(result.runtimeIdentity),
             requestId: UUID().uuidString.lowercased(), nonce: UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased(), issuedAt: timestamp(now)
         )
-        guard value.isValid, value.isFresh(now: now) else { throw CandidateIntegrityEvidenceV1Error.rejected }
+        guard value.matches(authority), value.isFresh(now: now) else { throw CandidateIntegrityEvidenceV1Error.rejected }
         return value
     }
 
@@ -144,6 +145,7 @@ struct CandidateIntegrityEvidenceFactsV1: Codable, Equatable, Sendable {
     var requestDigest: String? { (try? canonicalBytes()).map { SHA256.hash(data: $0).map { String(format: "%02x", $0) }.joined() } }
     func matches(_ authority: CandidateVerifierCloudAuthorityV1) -> Bool {
         guard isValid, authority.contractSchemaVersion == 2,
+              authority.candidateIntegrityApprovedRuntimeV1?.matches(runtimeIdentity) ?? true,
               let binding = authority.proofObligationBindings?.first(where: { $0.obligationId.utf8.elementsEqual(obligationId.utf8) }),
               binding.claimId.utf8.elementsEqual(claimId.utf8), binding.semanticScope == Self.semanticScope else { return false }
         return organizationId == authority.organizationId && workspaceId == authority.workspaceId && sessionId == authority.sessionId
@@ -165,8 +167,17 @@ struct CandidateIntegrityEvidenceEnvelopeV1: Codable, Equatable, Sendable {
 struct PreparedCandidateIntegrityEvidenceRequestV1: Equatable, Sendable {
     let envelope: CandidateIntegrityEvidenceEnvelopeV1
     let encodedBody: Data
+    let expectedApprovalDigest: String?
+
+    init(envelope: CandidateIntegrityEvidenceEnvelopeV1, encodedBody: Data, expectedApprovalDigest: String? = nil) {
+        self.envelope = envelope
+        self.encodedBody = encodedBody
+        self.expectedApprovalDigest = expectedApprovalDigest
+    }
+
     func isValid() -> Bool {
         guard envelope.schemaVersion == 1, envelope.purpose == CandidateIntegrityEvidenceFactsV1.purpose, envelope.facts.isValid,
+              expectedApprovalDigest.map(CandidateIntegrityEvidenceFactsV1.isDigest) ?? true,
               envelope.signature.range(of: "^[A-Za-z0-9_-]{86}$", options: .regularExpression) != nil,
               let signature = Data(base64Encoded: envelope.signature.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/") + "=="), signature.count == 64,
               signature.base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "") == envelope.signature,
@@ -219,7 +230,8 @@ struct CandidateIntegrityEvidencePendingV1 {
         return requests.removeValue(forKey: requestId) != nil
     }
     mutating func accept(_ receipt: CandidateIntegrityEvidenceCloudReceiptV1) -> Bool {
-        guard let request = requests[receipt.requestId], receipt.matches(request.envelope.facts) else { return false }
+        guard let request = requests[receipt.requestId], receipt.matches(request.envelope.facts),
+              request.expectedApprovalDigest.map({ $0 == receipt.approvalDigest }) ?? true else { return false }
         requests.removeValue(forKey: receipt.requestId); return true
     }
 }

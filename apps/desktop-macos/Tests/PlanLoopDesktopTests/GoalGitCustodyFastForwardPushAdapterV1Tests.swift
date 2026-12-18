@@ -5,13 +5,15 @@ import Testing
 @Suite(.serialized)
 struct GoalGitCustodyFastForwardPushAdapterV1Tests {
     @Test
-    func exactPushPlanUsesOnlyTheGrantedCommitAndRefWithoutForceOptions() throws {
+    func exactPushPlanBindsTheGrantedCommitRefAndExpectedRemoteHead() throws {
+        let expectedRemoteHead = String(repeating: "b", count: 40)
         let args = try GoalGitCustodyFastForwardPushAdapterV1.exactPushArguments(
             commitSha: String(repeating: "a", count: 40),
             ref: "refs/heads/main",
+            expectedRemoteHead: expectedRemoteHead,
         )
-        #expect(args == ["push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no", "origin", "\(String(repeating: "a", count: 40)):refs/heads/main"])
-        #expect(!args.contains(where: { $0.localizedCaseInsensitiveContains("force") }))
+        #expect(args == ["push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no",
+                         "--force-with-lease=refs/heads/main:\(expectedRemoteHead)", "origin", "\(String(repeating: "a", count: 40)):refs/heads/main"])
         #expect(!args.contains(where: { $0.hasPrefix("+") }))
         #expect(!args.contains(where: { $0.contains("@")}))
     }
@@ -22,18 +24,28 @@ struct GoalGitCustodyFastForwardPushAdapterV1Tests {
             try GoalGitCustodyFastForwardPushAdapterV1.exactPushArguments(
                 commitSha: "HEAD~1",
                 ref: "refs/heads/main",
+                expectedRemoteHead: String(repeating: "b", count: 40),
             )
         }
         #expect(throws: GoalGitCustodyFastForwardPushAdapterV1Error.repositoryMismatch) {
             try GoalGitCustodyFastForwardPushAdapterV1.exactPushArguments(
                 commitSha: String(repeating: "a", count: 40),
                 ref: "refs/heads/main..other",
+                expectedRemoteHead: String(repeating: "b", count: 40),
             )
         }
         #expect(throws: GoalGitCustodyFastForwardPushAdapterV1Error.repositoryMismatch) {
             try GoalGitCustodyFastForwardPushAdapterV1.exactPushArguments(
                 commitSha: String(repeating: "a", count: 40),
                 ref: "refs/heads/main@{1}",
+                expectedRemoteHead: String(repeating: "b", count: 40),
+            )
+        }
+        #expect(throws: GoalGitCustodyFastForwardPushAdapterV1Error.repositoryMismatch) {
+            try GoalGitCustodyFastForwardPushAdapterV1.exactPushArguments(
+                commitSha: String(repeating: "a", count: 40),
+                ref: "refs/heads/main",
+                expectedRemoteHead: "HEAD",
             )
         }
     }
@@ -82,23 +94,27 @@ struct GoalGitCustodyFastForwardPushAdapterV1Tests {
     @Test
     func exactPushUsesOnlyTheMockRunnerAndRejectsItsFailure() throws {
         let sha = String(repeating: "a", count: 40)
+        let expectedRemoteHead = String(repeating: "b", count: 40)
         let directory = URL(fileURLWithPath: "/private/tmp/mock-goal-worktree", isDirectory: true)
         let runner = PushRunnerStub(exitStatus: 0)
         try GoalGitCustodyFastForwardPushAdapterV1.executeExactPush(
             commitSha: sha,
             ref: "refs/heads/main",
+            expectedRemoteHead: expectedRemoteHead,
             workingDirectory: directory,
             commandRunner: runner,
         )
         #expect(runner.callCount == 1)
         #expect(runner.lastWorkingDirectory == directory)
-        #expect(runner.lastArguments == ["push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no", "origin", "\(sha):refs/heads/main"])
+        #expect(runner.lastArguments == ["push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no",
+                                         "--force-with-lease=refs/heads/main:\(expectedRemoteHead)", "origin", "\(sha):refs/heads/main"])
 
         let rejectingRunner = PushRunnerStub(exitStatus: 1)
         #expect(throws: GoalGitCustodyFastForwardPushAdapterV1Error.gitCommandFailed) {
             try GoalGitCustodyFastForwardPushAdapterV1.executeExactPush(
                 commitSha: sha,
                 ref: "refs/heads/main",
+                expectedRemoteHead: expectedRemoteHead,
                 workingDirectory: directory,
                 commandRunner: rejectingRunner,
             )
@@ -153,6 +169,51 @@ struct GoalGitCustodyFastForwardPushAdapterV1Tests {
     }
 
     @Test
+    func pushPreflightRechecksGrantExpiryAfterRemoteObservationBeforeGit() throws {
+        let grant = GrantStub(
+            authorityId: "00000000-0000-4000-8000-000000000101",
+            remoteIdentity: "https://github.com/example/repo",
+            ref: "refs/heads/main",
+            expectedRemoteHead: String(repeating: "b", count: 40),
+            commitSha: String(repeating: "a", count: 40),
+            commitTree: String(repeating: "c", count: 40),
+            expiresAt: "2026-10-04T12:00:01Z",
+        )
+        let observation = GoalGitCustodyRemoteObservationV1(
+            registeredRemoteIdentity: grant.remoteIdentity,
+            registeredBranch: "main",
+            registeredRef: grant.ref,
+            canonicalHead: grant.commitSha,
+            remoteHead: grant.expectedRemoteHead,
+            remoteObservedAt: "2026-10-04T12:00:00Z",
+            canonicalAncestors: [grant.commitSha, grant.expectedRemoteHead],
+            remoteAncestors: [grant.expectedRemoteHead],
+            uniqueCommits: [grant.commitSha],
+            remoteContainment: .notProven,
+            integrationContainment: .notProven,
+        )
+        var currentTime = ISO8601DateFormatter().date(from: "2026-10-04T12:00:00Z")!
+        let expiredAfterObservation = ISO8601DateFormatter().date(from: "2026-10-04T12:00:02Z")!
+        var observationCount = 0
+        var gitPushCount = 0
+
+        #expect(throws: GoalGitCustodyFastForwardPushAdapterV1Error.authorityExpired) {
+            try GoalGitCustodyFastForwardPushAdapterV1.executeAuthorizedPushAfterFreshRemoteObservation(
+                grant: grant,
+                now: { currentTime },
+                remoteObservation: {
+                    observationCount += 1
+                    currentTime = expiredAfterObservation
+                    return observation
+                },
+                executePush: { _, _ in gitPushCount += 1 },
+            )
+        }
+        #expect(observationCount == 1)
+        #expect(gitPushCount == 0)
+    }
+
+    @Test
     func cloudGrantConsumptionIsOneShotAndProcessMemoryOnly() throws {
         let consumer = GoalGitCustodyPushAuthorityConsumptionV1()
         let id = "00000000-0000-4000-8000-000000000101"
@@ -202,6 +263,12 @@ struct GoalGitCustodyFastForwardPushAdapterV1Tests {
         #expect(composed.observation.remoteHead == pushed)
         #expect(composed.observation.remoteContainment == "PROVEN")
         #expect(composed.observation.integrationContainment == "PROVEN")
+        #expect(composed.requestId != facts.requestId)
+        #expect(composed.nonce != facts.nonce)
+        #expect(UUID(uuidString: composed.requestId) != nil)
+        #expect(UUID(uuidString: composed.nonce) != nil)
+        #expect(composed.issuedAt == "2026-10-04T12:00:02.000Z")
+        #expect(composed.terminalProofDigest == facts.terminalProofDigest)
 
         let uncertain = GoalGitCustodyRemoteObservationV1(
             registeredRemoteIdentity: observation.registeredRemoteIdentity,

@@ -12,6 +12,8 @@ import {
   type CapabilityHello,
   type ExecutionAdmissionBinding,
   type ExecutionOwnerV2TrustedIntentProjection,
+  type InformationGainAttemptV1,
+  type InformationGainObservationV1,
   type CompanionOwnerBinding,
   parseControlAuthoritySnapshotV2,
 } from "@planloop/shared-contracts";
@@ -59,6 +61,52 @@ export interface CompanionProcessRuntimeOwnerInput {
   readonly materialAuthorization: AuthenticatedCloudMaterialAuthorizationTransport;
 }
 
+/** Read-only ACC-2 sidecar exchanged over the existing Desktop-owned stdio pipe. */
+export interface CompanionSemanticProgressReadRequestV1 {
+  readonly contractVersion: 1;
+  readonly messageType: "semantic.progress.read.request";
+  readonly requestId: string;
+  readonly scope: {
+    readonly organizationId: string;
+    readonly workspaceId: string;
+    readonly sessionId: string;
+    readonly deviceId: string;
+    readonly goalId: string;
+    readonly goalVersionId: string;
+    readonly goalVersionDigest: string;
+    readonly repositoryId: string;
+    readonly repositoryBindingId: string;
+    readonly jobId: string;
+    readonly executionRunId: string;
+    readonly authorityRevision: number;
+  };
+  readonly baselineSemanticRevision: number;
+  readonly attempt: InformationGainAttemptV1;
+}
+
+export interface CompanionSemanticProgressReadResponseV1 {
+  readonly contractVersion: 1;
+  readonly messageType: "semantic.progress.read.response";
+  readonly requestId: string;
+  readonly scope: CompanionSemanticProgressReadRequestV1["scope"];
+  readonly attempt: InformationGainAttemptV1;
+  readonly observedThrough: string;
+  readonly gains: InformationGainObservationV1["gains"];
+  readonly sharedGoalProgressV1?: InformationGainObservationV1["sharedGoalProgressV1"];
+}
+
+/** One-way, non-authorizing request for Desktop to persist a device-signed Shadow attempt report. */
+export interface CompanionSemanticProgressAttemptReportRequestV1 {
+  readonly contractVersion: 1;
+  readonly messageType: "semantic.progress.attempt.report.request";
+  readonly requestId: string;
+  readonly nonce: string;
+  readonly issuedAt: string;
+  readonly scope: CompanionSemanticProgressReadRequestV1["scope"];
+  readonly baselineSemanticRevision: number;
+  readonly attempt: InformationGainAttemptV1;
+}
+
 /**
  * Desktop-owned Companion process entrypoint.  The owner supplies the
  * already-authenticated runtime factory and exact Cloud readback; this module
@@ -94,6 +142,8 @@ export interface CompanionProcessOwnerInput {
   readonly executeDirective?: CompanionDirectiveExecutor;
   /** Owner-held Cloud/runtime context for V2. Missing context keeps V2 fail-closed. */
   readonly trustedDirectiveV2OwnerContext?: (request: DirectiveRequestEnvelopeV2) => Promise<TrustedDirectiveExecutionV2OwnerContext>;
+  /** Packaged Desktop launch requires its private durable checkpoint store for V2 closeout. */
+  readonly requireDurableV2ContinuationCheckpoint?: boolean;
   readonly now?: () => number;
   readonly onProtocolError?: (error: Error) => void;
 }
@@ -109,6 +159,7 @@ export async function runCompanionProcess(input: CompanionProcessOwnerInput): Pr
   const admissionBinding = input.executionAdmissionBinding
     ? parseExecutionAdmissionBinding(input.executionAdmissionBinding, now)
     : null;
+  let currentWriterLease = admissionBinding?.writerLease ?? null;
   let authority: CompanionBridgeAuthorityIdentity;
   if (admissionBinding) {
     if (admissionBinding.ownerBindingId !== ownerBinding.bindingId
@@ -168,6 +219,7 @@ export async function runCompanionProcess(input: CompanionProcessOwnerInput): Pr
       requestTimeoutMs: input.ownerCapabilityRequestTimeoutMs ?? OWNER_CAPABILITY_SOCKET_DEFAULT_TIMEOUT_MS,
     })
     : null;
+  let authorizedRecoveryRecordDigest: string | undefined;
   let runtimePromise: Promise<ManagedCompanionRuntime> | null = null;
   const createRuntime = (): Promise<ManagedCompanionRuntime> => {
     if (!input.createRuntime) throw new Error("COMPANION_MATERIAL_RUNTIME_UNAVAILABLE");
@@ -176,7 +228,7 @@ export async function runCompanionProcess(input: CompanionProcessOwnerInput): Pr
     }
     return runtimePromise;
   };
-  const trustedDirectiveV2OwnerContext = input.trustedDirectiveV2OwnerContext ?? (executionOwnerClient && admissionBinding
+  const baseTrustedDirectiveV2OwnerContext = input.trustedDirectiveV2OwnerContext ?? (executionOwnerClient && admissionBinding
     ? async (request: DirectiveRequestEnvelopeV2): Promise<TrustedDirectiveExecutionV2OwnerContext> => {
       const payload = await executionOwnerClient.readRuntimeContext({
         planVersionId: request.identity.planVersionId,
@@ -188,6 +240,11 @@ export async function runCompanionProcess(input: CompanionProcessOwnerInput): Pr
       const lease = admissionBinding.writerLease;
       const isolatedBranch = managedRunWorktreeBranch(lease.executionRunId);
       const recoveryRequestedPaths = [...trustedIntent.requestedPaths].sort();
+      if (admissionBinding.recoveryRequired
+        && (authorizedRecoveryRecordDigest === undefined
+          || JSON.stringify(recoveryRequestedPaths) !== JSON.stringify(admissionBinding.recoveryRequestedPaths))) {
+        throw new Error("COMPANION_RECOVERY_RECORD_NOT_APPROVED");
+      }
       const recoveryIdentity = admissionBinding.engineeringExecutionJobId ? {
         goalId: admissionBinding.goalId,
         goalVersionId: admissionBinding.goalVersionId,
@@ -220,6 +277,9 @@ export async function runCompanionProcess(input: CompanionProcessOwnerInput): Pr
         } as TrustedDirectiveExecutionV2OwnerContext["intent"],
         ownerBinding,
         admissionBinding,
+        readCandidateIntegrityRunEvidenceReadback: () => executionOwnerClient.readCandidateIntegrityRunEvidenceReadback(),
+        verifyCandidateIntegrity: () => executionOwnerClient.verifyCandidateIntegrity(),
+        readPmAcceptanceReadback: () => executionOwnerClient.readPmAcceptanceReadback(),
         capabilitySnapshot: parseControlAuthoritySnapshotV2(payload.capabilityPolicyV2),
         runBinding: {
           ...(admissionBinding.engineeringExecutionJobId
@@ -231,6 +291,9 @@ export async function runCompanionProcess(input: CompanionProcessOwnerInput): Pr
           expectedBranch: branchRef,
           branchRef: isolatedBranch,
           ...(recoveryIdentity ? { recoveryIdentity } : {}),
+          ...(admissionBinding.recoveryRequired
+            ? { expectedRecoveryRecordDigest: authorizedRecoveryRecordDigest }
+            : {}),
           execution: {
             goalVersionId: admissionBinding.goalVersionId,
             repositoryBindingId: admissionBinding.repositoryBindingId,
@@ -245,6 +308,38 @@ export async function runCompanionProcess(input: CompanionProcessOwnerInput): Pr
       };
     }
     : undefined);
+  const trustedDirectiveV2OwnerContext = baseTrustedDirectiveV2OwnerContext
+    ? async (request: DirectiveRequestEnvelopeV2): Promise<TrustedDirectiveExecutionV2OwnerContext> => {
+      const context = await baseTrustedDirectiveV2OwnerContext(request);
+      if (!admissionBinding?.recoveryRequired) return context;
+      const lease = admissionBinding.writerLease;
+      const recoveryIdentity = context.runBinding.recoveryIdentity;
+      const paths = admissionBinding.recoveryRequestedPaths;
+      if (!authorizedRecoveryRecordDigest || !paths
+        || JSON.stringify(request.allowedRelativePaths) !== JSON.stringify(paths)
+        || !recoveryIdentity
+        || recoveryIdentity.goalId !== admissionBinding.goalId
+        || recoveryIdentity.goalVersionId !== admissionBinding.goalVersionId
+        || recoveryIdentity.jobId !== admissionBinding.engineeringExecutionJobId
+        || recoveryIdentity.executionRunId !== lease.executionRunId
+        || recoveryIdentity.repositoryId !== admissionBinding.repositoryId
+        || recoveryIdentity.repositoryBindingId !== admissionBinding.repositoryBindingId
+        || recoveryIdentity.deviceId !== admissionBinding.deviceId
+        || recoveryIdentity.sessionId !== admissionBinding.sessionId
+        || recoveryIdentity.authorityRevision !== admissionBinding.authorityRevision
+        || recoveryIdentity.leaseId !== lease.leaseId
+        || recoveryIdentity.leaseEpoch !== lease.epoch
+        || recoveryIdentity.fencingToken !== lease.fencingToken
+        || recoveryIdentity.expectedHead !== lease.expectedHead
+        || recoveryIdentity.scopeDigest !== lease.scopeDigest
+        || recoveryIdentity.allowedPathsDigest !== computePayloadDigest([...lease.allowedRelativePaths].sort())
+        || recoveryIdentity.requestedPathsDigest !== executionRunRecoveryRequestedPathsDigestV1(paths)
+        || JSON.stringify(recoveryIdentity.requestedPaths) !== JSON.stringify(paths)) {
+        throw new Error("COMPANION_RECOVERY_ADMISSION_BINDING_MISMATCH");
+      }
+      return { ...context, runBinding: { ...context.runBinding, expectedRecoveryRecordDigest: authorizedRecoveryRecordDigest } };
+    }
+    : undefined;
   const createSourceMutationRuntime = input.createSourceMutationRuntime ?? (executionOwnerClient && admissionBinding
     ? async (_ownerContext?: TrustedDirectiveExecutionV2OwnerContext): Promise<ManagedSourceMutationRuntime> => {
       const canonicalRepositoryPath = process.env.PLANLOOP_CANONICAL_REPOSITORY_PATH;
@@ -270,6 +365,17 @@ export async function runCompanionProcess(input: CompanionProcessOwnerInput): Pr
       const authority: ManagedExecutionAuthority = {
         read: async (_binding: CodexExecutionBinding) => {
           const payload = await executionOwnerClient.readAuthority();
+          const currentLease = currentWriterLease;
+          if (!currentLease || !admissionBinding
+            || currentLease.leaseId !== admissionBinding.writerLease.leaseId
+            || currentLease.executionRunId !== admissionBinding.writerLease.executionRunId
+            || currentLease.repositoryBindingId !== admissionBinding.writerLease.repositoryBindingId
+            || currentLease.expectedHead !== admissionBinding.writerLease.expectedHead
+            || currentLease.scopeDigest !== admissionBinding.writerLease.scopeDigest
+            || currentLease.epoch !== admissionBinding.writerLease.epoch
+            || currentLease.fencingToken !== admissionBinding.writerLease.fencingToken) {
+            throw new Error("COMPANION_CURRENT_WRITER_LEASE_BINDING_MISMATCH");
+          }
           return {
             repository: payload.repository as { head: string; changedPaths: readonly string[] },
             custody: {
@@ -278,7 +384,7 @@ export async function runCompanionProcess(input: CompanionProcessOwnerInput): Pr
               // against this immutable admission before returning its bounded
               // current-status projection. Preserve the complete admitted
               // lease scope locally without retransmitting it over the socket.
-              lease: { ...admissionBinding.writerLease, status: "ACTIVE" },
+              lease: { ...currentLease, status: "ACTIVE" },
             } as CloudWriterLeaseReadback,
           };
         },
@@ -318,21 +424,51 @@ export async function runCompanionProcess(input: CompanionProcessOwnerInput): Pr
     ...(createSourceMutationRuntime ? { createSourceMutationRuntime } : {}),
     authority,
     ...(admissionBinding ? { initialWriterLease: admissionBinding.writerLease } : {}),
+    ...(admissionBinding ? { onWriterLeaseUpdated: (lease: ExecutionAdmissionBinding["writerLease"]) => {
+      const previous = currentWriterLease;
+      if (!previous || lease.leaseId !== previous.leaseId || lease.executionRunId !== previous.executionRunId
+        || lease.repositoryBindingId !== previous.repositoryBindingId || lease.ownerId !== previous.ownerId
+        || lease.scopeDigest !== previous.scopeDigest || lease.expectedHead !== previous.expectedHead
+        || JSON.stringify([...lease.allowedRelativePaths].sort()) !== JSON.stringify([...previous.allowedRelativePaths].sort())
+        || lease.issuedAt !== previous.issuedAt || lease.epoch !== previous.epoch || lease.fencingToken !== previous.fencingToken
+        || Date.parse(lease.expiresAt) <= Date.parse(previous.expiresAt)
+        || Date.parse(lease.renewBy) <= Date.parse(previous.renewBy)) {
+        throw new Error("COMPANION_CURRENT_WRITER_LEASE_RENEWAL_MISMATCH");
+      }
+      executionOwnerClient?.updateWriterLease(lease);
+      currentWriterLease = lease;
+    } } : {}),
     output: input.output,
     localCapabilities: input.localCapabilities,
     initialPeerCapabilities: input.initialPeerCapabilities,
     executeDirective: input.executeDirective,
     trustedDirectiveV2OwnerContext,
+    requireDurableV2ContinuationCheckpoint: input.requireDurableV2ContinuationCheckpoint,
     now: input.now,
     onProtocolError: input.onProtocolError,
   });
   if (admissionBinding?.engineeringExecutionJobId) {
+    const writeRecoveryObservation = (messageType: "execution.recovery.available" | "execution.recovery.blocked", fields: {
+      jobId: string; executionRunId: string; leaseId: string; scopeDigest: string; expectedHead: string;
+      requestedPaths: readonly string[]; phase: string; recoveryRecordDigest?: string; reason?: string;
+    }): void => {
+      input.output.write(`${JSON.stringify({ contractVersion: 1, messageType, ...fields })}\n`);
+    };
     const codexHome = process.env.CODEX_HOME;
+    const lease = admissionBinding.writerLease;
+    const recoveryBlockedBase = {
+      jobId: admissionBinding.engineeringExecutionJobId,
+      executionRunId: lease.executionRunId,
+      leaseId: lease.leaseId,
+      scopeDigest: lease.scopeDigest,
+      expectedHead: lease.expectedHead,
+      requestedPaths: admissionBinding.recoveryRequestedPaths ?? [],
+      phase: "NOT_FOUND",
+    };
     if (codexHome && pathToFileURL(codexHome).protocol === "file:") {
       try {
         const store = new FileExecutionRunRecoveryStoreV1(join(codexHome, "planloop-execution-recovery-v1"));
         const record = await store.read(admissionBinding.writerLease.executionRunId);
-        const lease = admissionBinding.writerLease;
         const exactRecord = record
           && record.identity.goalId === ownerBinding.goalId
           && record.identity.goalVersionId === admissionBinding.goalVersionId
@@ -349,9 +485,11 @@ export async function runCompanionProcess(input: CompanionProcessOwnerInput): Pr
           && record.identity.expectedHead.toLowerCase() === lease.expectedHead.toLowerCase()
           && record.identity.scopeDigest === lease.scopeDigest
           && record.identity.allowedPathsDigest === computePayloadDigest([...lease.allowedRelativePaths].sort())
-          && record.identity.requestedPaths.every(requested => lease.allowedRelativePaths.some(allowed => isRelativePathWithinAllowedPath(requested, allowed)));
+          && record.identity.requestedPaths.every(requested => lease.allowedRelativePaths.some(allowed => isRelativePathWithinAllowedPath(requested, allowed)))
+          && (!admissionBinding.recoveryRequired
+            || JSON.stringify(record.identity.requestedPaths) === JSON.stringify(admissionBinding.recoveryRequestedPaths));
         if (exactRecord) {
-          const processState = record.phase === "WORKSPACE_READY" && record.threadId === null && record.localProcess === null
+          const processState = record.phase === "WORKSPACE_READY" && record.threadId === null && record.process === null && record.localProcess === null
             ? "SAFE_TO_RESUME"
             : record.phase === "PROCESS_STARTING" && record.localProcess === null
               ? "NOT_PROVEN"
@@ -366,25 +504,33 @@ export async function runCompanionProcess(input: CompanionProcessOwnerInput): Pr
                   ? "WRITER_PROCESS_GROUP_NOT_PROVEN"
                   : null;
           const messageType = reason ? "execution.recovery.blocked" : "execution.recovery.available";
-          input.output.write(`${JSON.stringify({
-            contractVersion: 1,
-            messageType,
+          if (admissionBinding.recoveryRequired && !reason) authorizedRecoveryRecordDigest = record.recordDigest;
+          writeRecoveryObservation(messageType, {
             jobId: record.identity.jobId,
             executionRunId: record.identity.executionRunId,
             leaseId: record.identity.leaseId,
             scopeDigest: record.identity.scopeDigest,
             expectedHead: record.identity.expectedHead,
             requestedPaths: record.identity.requestedPaths,
-            recoveryRecordDigest: record.recordDigest,
             phase: record.phase,
-            ...(reason ? { reason } : {}),
-          })}\n`);
+            ...(reason ? { reason } : { recoveryRecordDigest: record.recordDigest }),
+          });
+        } else if (admissionBinding.recoveryRequired) {
+          writeRecoveryObservation("execution.recovery.blocked", {
+            ...recoveryBlockedBase,
+            reason: record ? "RECOVERY_RECORD_SCOPE_MISMATCH" : "RECOVERY_RECORD_UNAVAILABLE",
+          });
         }
       } catch {
         // A corrupt, stale, or OS-unobservable recovery record never becomes a
         // resume hint. Cloud admission and the ordinary control path remain
         // independently fail-closed.
+        if (admissionBinding.recoveryRequired) {
+          writeRecoveryObservation("execution.recovery.blocked", { ...recoveryBlockedBase, reason: "RECOVERY_RECORD_UNREADABLE" });
+        }
       }
+    } else if (admissionBinding.recoveryRequired) {
+      writeRecoveryObservation("execution.recovery.blocked", { ...recoveryBlockedBase, reason: "RECOVERY_STORE_UNAVAILABLE" });
     }
   }
   if (input.inputLines) await session.consumeLines(input.inputLines);
@@ -509,6 +655,7 @@ async function runBundledCompanionEntrypoint(): Promise<void> {
             initialPeerCapabilities: peerCapabilities,
             localCapabilities: companionProcessCapabilityHello(),
             output: process.stdout,
+            requireDurableV2ContinuationCheckpoint: true,
             onProtocolError: error => process.stderr.write(`${safeProtocolDiagnostic(error)}\n`),
           });
           return;

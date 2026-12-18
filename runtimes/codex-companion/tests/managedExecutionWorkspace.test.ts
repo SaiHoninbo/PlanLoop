@@ -339,7 +339,18 @@ test("managed lifecycle reattaches an exact retained Run/worktree/Thread only af
       changedPaths = ["src/file.ts"];
     });
 
-    await lifecycle.run(binding, async context => {
+    const exactRecoveryRecord = await store.read("run-1");
+    assert.ok(exactRecoveryRecord);
+    const changedRecoveryDigest = exactRecoveryRecord.recordDigest === "a".repeat(64) ? "b".repeat(64) : "a".repeat(64);
+    await assert.rejects(
+      lifecycle.run({
+        ...binding,
+        expectedRecoveryRecordDigest: changedRecoveryDigest,
+      }, async () => assert.fail("a changed journal must not enter the Writer")),
+      /MANAGED_RECOVERY_RECORD_CHANGED_OR_MISSING/u,
+    );
+    assert.equal(worktree.calls.some(call => call.startsWith("resumeNamed:")), false);
+    await lifecycle.run({ ...binding, expectedRecoveryRecordDigest: exactRecoveryRecord.recordDigest }, async context => {
       assert.equal(context.resumedFromRecovery, true);
       assert.equal(context.repositoryPath, admitted.path);
       assert.equal(context.recoveryRecord?.threadId, "thread-run-1");
@@ -806,6 +817,40 @@ test("managed lifecycle refuses a saved Thread when previous process termination
     );
     assert.equal(callbackCalled, false);
     assert.equal(worktree.calls.some(call => call.startsWith("resumeNamed:")), false);
+  } finally {
+    await import("node:fs/promises").then(fs => fs.rm(directory, { recursive: true, force: true }));
+  }
+});
+
+test("recovery-only binding cannot create a worktree when its exact journal is missing", async () => {
+  const directory = await import("node:fs/promises").then(fs => fs.mkdtemp(path.join(os.tmpdir(), "planloop-recovery-required-")));
+  try {
+    const store = new FileExecutionRunRecoveryStoreV1(directory);
+    const scopeDigest = "c".repeat(64);
+    const recoveryIdentity: ExecutionRunRecoveryIdentityV1 = {
+      goalId: "goal-1", goalVersionId: "goal-managed", jobId: "job-1", executionRunId: "run-1",
+      repositoryId: "repo-1", repositoryBindingId: "repo-managed", deviceId: "device-1", sessionId: "session-1",
+      authorityRevision: 3, leaseId: "lease-managed", leaseEpoch: 1, fencingToken: 1, expectedHead,
+      scopeDigest, allowedPathsDigest: computePayloadDigest(["src/file.ts"]),
+      requestedPaths: ["src/file.ts"], requestedPathsDigest: executionRunRecoveryRequestedPathsDigestV1(["src/file.ts"]),
+    };
+    let creations = 0;
+    const worktree = provider({
+      async createNamed(head, branchRef) { creations += 1; return { ...admitted, baselineHead: head, branchRef }; },
+    });
+    const binding: ManagedExecutionRunBinding = {
+      ...runBinding, engineeringExecutionJobId: "job-1", branchRef: "main",
+      execution: { ...runBinding.execution, executionRunId: "run-1" },
+      recoveryIdentity,
+      expectedRecoveryRecordDigest: "a".repeat(64),
+    };
+    const lifecycle = new ManagedExecutionWorkspaceLifecycle({ provider: worktree, authority: authority(), recoveryStore: store });
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await assert.rejects(lifecycle.run(binding, async () => assert.fail("Writer must stay stopped")), /MANAGED_RECOVERY_RECORD_CHANGED_OR_MISSING/u);
+    }
+    assert.equal(creations, 0);
+    const release = await store.acquireWriterLock("run-1");
+    await release();
   } finally {
     await import("node:fs/promises").then(fs => fs.rm(directory, { recursive: true, force: true }));
   }

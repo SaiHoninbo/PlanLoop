@@ -23,12 +23,14 @@ final class CompanionChildProcess {
         onExit: (@MainActor @Sendable (Int32) -> Void)? = nil,
     ) throws {
         guard !isRunning else { return }
+        reset()
 
         let process = Process()
         process.executableURL = executableURL
         process.arguments = arguments
         process.environment = environment.isEmpty ? nil : environment
         process.currentDirectoryURL = currentDirectoryURL
+        let childIdentity = ObjectIdentifier(process)
 
         let inputPipe = Pipe()
         let outputPipe = Pipe()
@@ -40,21 +42,24 @@ final class CompanionChildProcess {
             let data = handle.availableData
             guard !data.isEmpty else { return }
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.process.map(ObjectIdentifier.init) == childIdentity else { return }
                 self.outputBuffer.append(data)
                 self.drainFrames(onMessage: onMessage)
             }
         }
-        errorPipe.fileHandleForReading.readabilityHandler = { handle in
+        errorPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
             guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
-            Task { @MainActor in onErrorOutput?(text) }
+            Task { @MainActor [weak self] in
+                guard self?.process.map(ObjectIdentifier.init) == childIdentity else { return }
+                onErrorOutput?(text)
+            }
         }
         process.terminationHandler = { [weak self] process in
             let status = process.terminationStatus
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.clearHandlers()
+                guard let self, self.process.map(ObjectIdentifier.init) == childIdentity else { return }
+                self.reset()
                 onExit?(status)
             }
         }
@@ -74,6 +79,14 @@ final class CompanionChildProcess {
         var framed = data
         framed.append(0x0A)
         try inputPipe.fileHandleForWriting.write(contentsOf: framed)
+    }
+
+    /// EOF lets the Companion drain its active request before it exits.
+    func finishInput() throws {
+        if let inputPipe {
+            try inputPipe.fileHandleForWriting.close()
+            self.inputPipe = nil
+        }
     }
 
     func stop(timeout: TimeInterval = 3) {
@@ -120,4 +133,5 @@ enum CompanionChildProcessError: Error, Equatable {
     case notRunning
     case invalidJSON
     case frameTooLarge
+    case admissionMismatch
 }

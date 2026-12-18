@@ -10,11 +10,19 @@ if [[ "$MODE" == "staging-package" || "$MODE" == "--staging-package" ]]; then
   BUNDLE_ID="com.planloop.desktop.staging-verification"
 fi
 MIN_SYSTEM_VERSION="27.0"
+DESKTOP_SOURCE_IDENTITY_MODE="${PLANLOOP_DESKTOP_SOURCE_IDENTITY_MODE:-GIT_EXACT_HEAD}"
+[[ "$DESKTOP_SOURCE_IDENTITY_MODE" == "GIT_EXACT_HEAD" || "$DESKTOP_SOURCE_IDENTITY_MODE" == "CONTENT_ADDRESSED_SOURCE_SNAPSHOT" ]] || {
+  echo "PLANLOOP_DESKTOP_SOURCE_IDENTITY_MODE must be GIT_EXACT_HEAD or CONTENT_ADDRESSED_SOURCE_SNAPSHOT." >&2
+  exit 2
+}
 SWIFT_CONFIGURATION="${PLANLOOP_SWIFT_CONFIGURATION:-debug}"
 [[ "$SWIFT_CONFIGURATION" == "debug" || "$SWIFT_CONFIGURATION" == "release" ]] || {
   echo "PLANLOOP_SWIFT_CONFIGURATION must be debug or release." >&2
   exit 2
 }
+SWIFT_BUILD_PATH="${PLANLOOP_SWIFT_BUILD_PATH:-}"
+PLANLOOP_NPM_OFFLINE="${PLANLOOP_NPM_OFFLINE:-true}"
+[[ "$PLANLOOP_NPM_OFFLINE" == "true" || "$PLANLOOP_NPM_OFFLINE" == "false" ]] || { echo "PLANLOOP_NPM_OFFLINE must be true or false." >&2; exit 2; }
 
 SWIFTPM_HANDOFF_RECEIPT="${PLANLOOP_SWIFTPM_HANDOFF_RECEIPT:-}"
 SWIFTPM_SCRATCH="${PLANLOOP_SWIFTPM_SCRATCH_PATH:-}"
@@ -40,12 +48,175 @@ if [[ -n "${PLANLOOP_APP_DIST_DIR:-}" ]]; then
     echo "PLANLOOP_APP_DIST_DIR must be under /private/tmp." >&2
     exit 1
   }
-  mkdir -p "$DIST_DIR"
-  DIST_DIR="$(cd "$DIST_DIR" && pwd -P)"
-  [[ "$DIST_DIR" == /private/tmp/* ]] || {
+  DIST_PARENT="$(dirname "$DIST_DIR")"
+  [[ -d "$DIST_PARENT" ]] || {
+    echo "PLANLOOP_APP_DIST_DIR parent must already exist." >&2
+    exit 1
+  }
+  DIST_PARENT="$(cd "$DIST_PARENT" && pwd -P)"
+  [[ "$DIST_PARENT" == /private/tmp || "$DIST_PARENT" == /private/tmp/* ]] || {
+    echo "PLANLOOP_APP_DIST_DIR parent resolves outside /private/tmp." >&2
+    exit 1
+  }
+  DIST_LEAF="$(basename "$DIST_DIR")"
+  [[ -n "$DIST_LEAF" && "$DIST_LEAF" != "." && "$DIST_LEAF" != ".." ]] || {
+    echo "PLANLOOP_APP_DIST_DIR must name a directory under /private/tmp." >&2
+    exit 1
+  }
+  DIST_DIR="$DIST_PARENT/$DIST_LEAF"
+  [[ ! -L "$DIST_DIR" ]] || {
+    echo "PLANLOOP_APP_DIST_DIR may not be a symbolic link." >&2
+    exit 1
+  }
+  if [[ ! -e "$DIST_DIR" ]]; then
+    (umask 077; mkdir "$DIST_DIR")
+  fi
+  [[ -d "$DIST_DIR" ]] || {
+    echo "PLANLOOP_APP_DIST_DIR must be a directory." >&2
+    exit 1
+  }
+  DIST_DIR_RESOLVED="$(cd "$DIST_DIR" && pwd -P)"
+  [[ "$DIST_DIR_RESOLVED" == "$DIST_DIR" && "$DIST_DIR_RESOLVED" == /private/tmp/* ]] || {
     echo "PLANLOOP_APP_DIST_DIR resolves outside /private/tmp." >&2
     exit 1
   }
+  DIST_OWNER="$(stat -f '%u' "$DIST_DIR")"
+  DIST_MODE="$(stat -f '%Lp' "$DIST_DIR")"
+  [[ "$DIST_OWNER" == "$(id -u)" && "$DIST_MODE" =~ ^[0-7]{3,4}$ ]] || {
+    echo "PLANLOOP_APP_DIST_DIR owner or permission mode is invalid." >&2
+    exit 1
+  }
+  DIST_MODE_VALUE=$((8#$DIST_MODE))
+  (( (DIST_MODE_VALUE & 077) == 0 )) || {
+    echo "PLANLOOP_APP_DIST_DIR must be owner-only." >&2
+    exit 1
+  }
+fi
+if [[ "$DESKTOP_SOURCE_IDENTITY_MODE" == "CONTENT_ADDRESSED_SOURCE_SNAPSHOT" ]]; then
+  [[ "$MODE" == "package" || "$MODE" == "--package" ]] || {
+    echo "Content-addressed Desktop source snapshots are allowed only in package mode." >&2
+    exit 1
+  }
+  [[ -n "${PLANLOOP_APP_DIST_DIR:-}" && "$DIST_DIR" == /private/tmp/* ]] || {
+    echo "Content-addressed Desktop source snapshots require an explicit /private/tmp PLANLOOP_APP_DIST_DIR." >&2
+    exit 1
+  }
+  [[ -n "$SWIFT_BUILD_PATH" ]] || {
+    echo "Content-addressed Desktop packaging requires an isolated PLANLOOP_SWIFT_BUILD_PATH under /private/tmp." >&2
+    exit 1
+  }
+fi
+if [[ -n "$SWIFT_BUILD_PATH" ]]; then
+  [[ "$MODE" == "package" || "$MODE" == "--package" ]] || {
+    echo "PLANLOOP_SWIFT_BUILD_PATH is allowed only in package mode." >&2
+    exit 1
+  }
+  [[ "$SWIFT_BUILD_PATH" == /private/tmp/* ]] || {
+    echo "PLANLOOP_SWIFT_BUILD_PATH must be under /private/tmp." >&2
+    exit 1
+  }
+  SWIFT_BUILD_PARENT="$(dirname "$SWIFT_BUILD_PATH")"
+  [[ -d "$SWIFT_BUILD_PARENT" ]] || {
+    echo "PLANLOOP_SWIFT_BUILD_PATH parent must already exist." >&2
+    exit 1
+  }
+  SWIFT_BUILD_PARENT="$(cd "$SWIFT_BUILD_PARENT" && pwd -P)"
+  [[ "$SWIFT_BUILD_PARENT" == /private/tmp || "$SWIFT_BUILD_PARENT" == /private/tmp/* ]] || {
+    echo "PLANLOOP_SWIFT_BUILD_PATH parent resolves outside /private/tmp." >&2
+    exit 1
+  }
+  SWIFT_BUILD_LEAF="$(basename "$SWIFT_BUILD_PATH")"
+  [[ -n "$SWIFT_BUILD_LEAF" && "$SWIFT_BUILD_LEAF" != "." && "$SWIFT_BUILD_LEAF" != ".." ]] || {
+    echo "PLANLOOP_SWIFT_BUILD_PATH must name a directory under /private/tmp." >&2
+    exit 1
+  }
+  SWIFT_BUILD_PATH="$SWIFT_BUILD_PARENT/$SWIFT_BUILD_LEAF"
+  [[ ! -L "$SWIFT_BUILD_PATH" ]] || {
+    echo "PLANLOOP_SWIFT_BUILD_PATH may not be a symbolic link." >&2
+    exit 1
+  }
+  if [[ ! -e "$SWIFT_BUILD_PATH" ]]; then
+    (umask 077; mkdir "$SWIFT_BUILD_PATH")
+  fi
+  [[ -d "$SWIFT_BUILD_PATH" ]] || {
+    echo "PLANLOOP_SWIFT_BUILD_PATH must be a directory." >&2
+    exit 1
+  }
+  SWIFT_BUILD_PATH_RESOLVED="$(cd "$SWIFT_BUILD_PATH" && pwd -P)"
+  [[ "$SWIFT_BUILD_PATH_RESOLVED" == "$SWIFT_BUILD_PATH" && "$SWIFT_BUILD_PATH_RESOLVED" == /private/tmp/* ]] || {
+    echo "PLANLOOP_SWIFT_BUILD_PATH resolves outside /private/tmp." >&2
+    exit 1
+  }
+  SWIFT_BUILD_OWNER="$(stat -f '%u' "$SWIFT_BUILD_PATH")"
+  SWIFT_BUILD_MODE="$(stat -f '%Lp' "$SWIFT_BUILD_PATH")"
+  [[ "$SWIFT_BUILD_OWNER" == "$(id -u)" && "$SWIFT_BUILD_MODE" =~ ^[0-7]{3,4}$ ]] || {
+    echo "PLANLOOP_SWIFT_BUILD_PATH owner or permission mode is invalid." >&2
+    exit 1
+  }
+  SWIFT_BUILD_MODE_VALUE=$((8#$SWIFT_BUILD_MODE))
+  (( (SWIFT_BUILD_MODE_VALUE & 077) == 0 )) || {
+    echo "PLANLOOP_SWIFT_BUILD_PATH must be owner-only." >&2
+    exit 1
+  }
+  for SWIFT_CACHE_NAME in cache config security clang-module-cache swift-module-cache; do
+    SWIFT_CACHE_PATH="$SWIFT_BUILD_PATH/$SWIFT_CACHE_NAME"
+    [[ ! -L "$SWIFT_CACHE_PATH" ]] || {
+      echo "Swift module cache path may not be a symbolic link: $SWIFT_CACHE_NAME" >&2
+      exit 1
+    }
+    if [[ ! -e "$SWIFT_CACHE_PATH" ]]; then
+      (umask 077; mkdir "$SWIFT_CACHE_PATH")
+    fi
+    [[ -d "$SWIFT_CACHE_PATH" ]] || {
+      echo "Swift module cache path must be a directory: $SWIFT_CACHE_NAME" >&2
+      exit 1
+    }
+    SWIFT_CACHE_PATH_RESOLVED="$(cd "$SWIFT_CACHE_PATH" && pwd -P)"
+    [[ "$SWIFT_CACHE_PATH_RESOLVED" == "$SWIFT_BUILD_PATH/$SWIFT_CACHE_NAME" ]] || {
+      echo "Swift module cache path resolves outside PLANLOOP_SWIFT_BUILD_PATH: $SWIFT_CACHE_NAME" >&2
+      exit 1
+    }
+  done
+  [[ -f "$SWIFT_BUILD_PATH/config/mirrors.json" ]] || {
+    echo "Isolated SwiftPM packaging requires the pinned local mirror at $SWIFT_BUILD_PATH/config/mirrors.json." >&2
+    exit 1
+  }
+  SWIFT_CODEX_USAGE_MIRROR="$(jq -er '.object[] | select(.original == "https://github.com/SaiHoninbo/CodexUsageStatus.git") | .mirror' "$SWIFT_BUILD_PATH/config/mirrors.json")"
+  [[ "$SWIFT_CODEX_USAGE_MIRROR" =~ ^file:///private/tmp/[A-Za-z0-9._/-]+$ ]] || {
+    echo "CodexUsageStatus must resolve through a local /private/tmp SwiftPM mirror." >&2
+    exit 1
+  }
+  SWIFT_CODEX_USAGE_MIRROR_PATH="${SWIFT_CODEX_USAGE_MIRROR#file://}"
+  [[ ! -L "$SWIFT_CODEX_USAGE_MIRROR_PATH" && -d "$SWIFT_CODEX_USAGE_MIRROR_PATH" ]] || {
+    echo "Pinned CodexUsageStatus SwiftPM mirror is unavailable." >&2
+    exit 1
+  }
+  SWIFT_CODEX_USAGE_MIRROR_PATH_RESOLVED="$(cd "$SWIFT_CODEX_USAGE_MIRROR_PATH" && pwd -P)"
+  [[ "$SWIFT_CODEX_USAGE_MIRROR_PATH_RESOLVED" == /private/tmp/* \
+    && "$SWIFT_CODEX_USAGE_MIRROR_PATH_RESOLVED" == "$SWIFT_CODEX_USAGE_MIRROR_PATH" ]] || {
+    echo "Pinned CodexUsageStatus SwiftPM mirror resolves outside /private/tmp." >&2
+    exit 1
+  }
+  SWIFT_CODEX_USAGE_PINNED_REVISION="$(jq -er '.pins[] | select(.identity == "codexusagestatus") | .state.revision' "$ROOT_DIR/Package.resolved")"
+  [[ "$SWIFT_CODEX_USAGE_PINNED_REVISION" =~ ^[a-f0-9]{40}$ ]] || {
+    echo "Package.resolved does not contain an exact CodexUsageStatus revision." >&2
+    exit 1
+  }
+  if [[ "$(git -C "$SWIFT_CODEX_USAGE_MIRROR_PATH_RESOLVED" rev-parse --is-bare-repository)" != true ]]; then
+    git -C "$SWIFT_CODEX_USAGE_MIRROR_PATH_RESOLVED" merge-base --is-ancestor \
+      "$SWIFT_CODEX_USAGE_PINNED_REVISION" HEAD \
+      && git -C "$SWIFT_CODEX_USAGE_MIRROR_PATH_RESOLVED" diff --quiet \
+      && git -C "$SWIFT_CODEX_USAGE_MIRROR_PATH_RESOLVED" diff --cached --quiet || {
+      echo "Non-bare CodexUsageStatus mirror must be clean and contain the locked revision from HEAD." >&2
+      exit 1
+    }
+  fi
+  git -C "$SWIFT_CODEX_USAGE_MIRROR_PATH_RESOLVED" cat-file -e "${SWIFT_CODEX_USAGE_PINNED_REVISION}^{commit}" 2>/dev/null || {
+    echo "Pinned CodexUsageStatus revision is missing from the isolated SwiftPM mirror." >&2
+    exit 1
+  }
+  export CLANG_MODULE_CACHE_PATH="$SWIFT_BUILD_PATH/clang-module-cache"
+  export SWIFT_MODULECACHE_PATH="$SWIFT_BUILD_PATH/swift-module-cache"
 fi
 APP_BUNDLE="$DIST_DIR/PlanLoop Desktop.app"
 if [[ "$STAGING_PACKAGE" == "true" && ( -e "$APP_BUNDLE" || -L "$APP_BUNDLE" ) ]]; then
@@ -91,6 +262,8 @@ REVIEW_SKILLS_BUILD_DIR=""
 SHARED_CONTRACTS_INPUT_DIR=""
 SHARED_CONTRACTS_SOURCE_DIR=""
 FORBIDDEN_STATUS_BEFORE=""
+DESKTOP_BUILD_TIMESTAMP_UTC=""
+DESKTOP_SOURCE_SNAPSHOT_DIGEST_BEFORE=""
 
 NODE_RUNTIME_BIN="${PLANLOOP_NODE_RUNTIME:-}"
 NODE_RUNTIME_ARCHIVE="${PLANLOOP_NODE_RUNTIME_ARCHIVE:-}"
@@ -127,7 +300,11 @@ CODEX_RUNTIME_BIN=""
 CODEX_RUNTIME_SOURCE_KIND=""
 CODEX_RUNTIME_BINARY_SHA256=""
 CLOUDFLARED_BIN="${PLANLOOP_CLOUDFLARED_BIN:-$(command -v cloudflared 2>/dev/null || true)}"
-RIPGREP_BIN="${PLANLOOP_RIPGREP_BIN:-$(command -v rg 2>/dev/null || true)}"
+RIPGREP_ARCHIVE_INPUT="${PLANLOOP_RIPGREP_ARCHIVE:-}"
+RIPGREP_BIN_INPUT="${PLANLOOP_RIPGREP_BIN:-}"
+RIPGREP_BIN="${RIPGREP_BIN_INPUT:-$(command -v rg 2>/dev/null || true)}"
+RIPGREP_TEMP_DIR=""
+RIPGREP_SOURCE_KIND=""
 NODE_DEPENDENCY_ROOTS_RAW="${PLANLOOP_NODE_DEPENDENCY_ROOTS:-}"
 NODE_DEPENDENCY_ROOTS=()
 
@@ -147,6 +324,9 @@ cleanup_mcp_snapshot() {
   fi
   if [[ -n "$CODEX_RUNTIME_TEMP_DIR" && -d "$CODEX_RUNTIME_TEMP_DIR" ]]; then
     rm -rf "$CODEX_RUNTIME_TEMP_DIR"
+  fi
+  if [[ -n "$RIPGREP_TEMP_DIR" && "$RIPGREP_TEMP_DIR" == /private/tmp/planloop-ripgrep-runtime.* && -d "$RIPGREP_TEMP_DIR" ]]; then
+    rm -rf "$RIPGREP_TEMP_DIR"
   fi
 }
 
@@ -202,6 +382,118 @@ cloudflared_version() {
 
 ripgrep_version() {
   "$1" --version 2>&1 | awk 'NR == 1 && $1 == "ripgrep" { print $2; exit }'
+}
+
+prepare_ripgrep_runtime_input() {
+  [[ -z "$RIPGREP_ARCHIVE_INPUT" || -z "$RIPGREP_BIN_INPUT" ]] || {
+    echo "Specify either PLANLOOP_RIPGREP_ARCHIVE or PLANLOOP_RIPGREP_BIN, not both." >&2
+    exit 1
+  }
+  [[ -n "$RIPGREP_ARCHIVE_INPUT" ]] || {
+    RIPGREP_SOURCE_KIND="DIRECT_BINARY"
+    return 0
+  }
+
+  [[ "$RIPGREP_ARCHIVE_INPUT" == /private/tmp/* && -f "$RIPGREP_ARCHIVE_INPUT" && ! -L "$RIPGREP_ARCHIVE_INPUT" ]] || {
+    echo "PLANLOOP_RIPGREP_ARCHIVE must be a regular file under /private/tmp." >&2
+    exit 1
+  }
+  local archive_resolved expected_archive expected_source expected_version expected_arch
+  local expected_archive_sha expected_binary_sha actual_archive_sha actual_binary_sha actual_arch
+  local archive_copy archive_root expected_member archive_listing member member_count verbose_listing
+  archive_resolved="$(realpath "$RIPGREP_ARCHIVE_INPUT")"
+  [[ "$archive_resolved" == /private/tmp/* ]] || {
+    echo "PLANLOOP_RIPGREP_ARCHIVE resolves outside /private/tmp." >&2
+    exit 1
+  }
+
+  expected_archive="$(manifest_value '.ripgrep.asset')"
+  expected_source="$(manifest_value '.ripgrep.source')"
+  expected_version="$(manifest_value '.ripgrep.version')"
+  expected_arch="$(manifest_value '.ripgrep.architecture')"
+  expected_archive_sha="$(manifest_value '.ripgrep.archive_sha256')"
+  expected_binary_sha="$(manifest_value '.ripgrep.sha256')"
+  [[ "$expected_arch" == "arm64" \
+    && "$expected_source" == "GitHub:BurntSushi/ripgrep release $expected_version" \
+    && "$expected_archive" == "ripgrep-${expected_version}-aarch64-apple-darwin.tar.gz" \
+    && "$expected_archive_sha" =~ ^[a-f0-9]{64}$ \
+    && "$expected_binary_sha" =~ ^[a-f0-9]{64}$ ]] || {
+    echo "Runtime manifest does not contain an exact official ARM64 ripgrep release pin." >&2
+    exit 1
+  }
+
+  RIPGREP_TEMP_DIR="$(mktemp -d /private/tmp/planloop-ripgrep-runtime.XXXXXX)"
+  chmod 700 "$RIPGREP_TEMP_DIR"
+  archive_copy="$RIPGREP_TEMP_DIR/$expected_archive"
+  cp "$archive_resolved" "$archive_copy"
+  chmod 600 "$archive_copy"
+  actual_archive_sha="$(sha256_file "$archive_copy")"
+  [[ "$actual_archive_sha" == "$expected_archive_sha" ]] || {
+    echo "Pinned ripgrep archive SHA-256 mismatch." >&2
+    exit 1
+  }
+
+  archive_root="${expected_archive%.tar.gz}"
+  expected_member="$archive_root/rg"
+  archive_listing="$(tar -tzf "$archive_copy")" || {
+    echo "Pinned ripgrep archive is not a readable gzip tar archive." >&2
+    exit 1
+  }
+  member_count=0
+  while IFS= read -r member; do
+    [[ -n "$member" ]] || continue
+    case "$member" in
+      /*|../*|*/../*|*/..|./*|*"\\"*)
+        echo "Pinned ripgrep archive contains an unsafe member path." >&2
+        exit 1
+        ;;
+    esac
+    case "/$member/" in
+      */../*|*/./*)
+        echo "Pinned ripgrep archive contains an unsafe member path." >&2
+        exit 1
+        ;;
+    esac
+    [[ "$member" == "$archive_root/" || "$member" == "$archive_root/"* ]] || {
+      echo "Pinned ripgrep archive contains an unexpected top-level path." >&2
+      exit 1
+    }
+    [[ "$member" == "$expected_member" ]] && ((member_count += 1))
+  done <<< "$archive_listing"
+  [[ "$member_count" -eq 1 ]] || {
+    echo "Pinned ripgrep archive must contain exactly one expected rg executable." >&2
+    exit 1
+  }
+  verbose_listing="$(tar -tvzf "$archive_copy" "$expected_member")" || {
+    echo "Pinned ripgrep executable entry could not be inspected." >&2
+    exit 1
+  }
+  [[ "${verbose_listing:0:1}" == "-" ]] || {
+    echo "Pinned ripgrep archive member is not a regular file." >&2
+    exit 1
+  }
+
+  RIPGREP_BIN="$RIPGREP_TEMP_DIR/rg"
+  tar -xOzf "$archive_copy" "$expected_member" > "$RIPGREP_BIN" || {
+    echo "Pinned ripgrep executable could not be extracted." >&2
+    exit 1
+  }
+  chmod 755 "$RIPGREP_BIN"
+  [[ -f "$RIPGREP_BIN" && -x "$RIPGREP_BIN" && ! -L "$RIPGREP_BIN" ]] || {
+    echo "Pinned ripgrep archive did not produce a regular executable." >&2
+    exit 1
+  }
+  actual_binary_sha="$(sha256_file "$RIPGREP_BIN")"
+  [[ "$actual_binary_sha" == "$expected_binary_sha" ]] || {
+    echo "Pinned ripgrep executable SHA-256 mismatch." >&2
+    exit 1
+  }
+  actual_arch="$(binary_architecture "$RIPGREP_BIN")"
+  [[ "$actual_arch" == "$expected_arch" ]] || {
+    echo "Pinned ripgrep executable architecture mismatch." >&2
+    exit 1
+  }
+  RIPGREP_SOURCE_KIND="PINNED_OFFICIAL_ARCHIVE"
 }
 
 prepare_node_dependency_roots() {
@@ -454,14 +746,38 @@ prepare_codex_runtime_input() {
 }
 
 require_signed_codex_runtime_inputs() {
-  [[ -n "$CODEX_RUNTIME_SIGNED_BINARIES_ZIP_INPUT" && -n "$CODEX_RUNTIME_SIGNING_REPORT_ZIP_INPUT" && -z "$CODEX_RUNTIME_ARCHIVE_INPUT" ]] || {
-    echo "Desktop packaging needs PLANLOOP_CODEX_RUNTIME_SIGNED_BINARIES_ZIP and PLANLOOP_CODEX_RUNTIME_SIGNING_REPORT_ZIP for the complete Codex runtime." >&2
-    exit 1
-  }
+  local declared_status
+  declared_status="$(manifest_value '.codex_runtime.status')"
+  case "$declared_status" in
+    NOT_INCLUDED)
+      [[ -z "$CODEX_RUNTIME_SIGNED_BINARIES_ZIP_INPUT" \
+        && -z "$CODEX_RUNTIME_SIGNING_REPORT_ZIP_INPUT" \
+        && -z "$CODEX_RUNTIME_ARCHIVE_INPUT" ]] || {
+        echo "Codex input supplied while the runtime manifest declares NOT_INCLUDED." >&2
+        exit 1
+      }
+      CODEX_RUNTIME_SOURCE_KIND="NOT_INCLUDED"
+      CODEX_RUNTIME_BIN=""
+      CODEX_RUNTIME_BINARY_SHA256=""
+      ;;
+    INCLUDED)
+      [[ -n "$CODEX_RUNTIME_SIGNED_BINARIES_ZIP_INPUT" \
+        && -n "$CODEX_RUNTIME_SIGNING_REPORT_ZIP_INPUT" \
+        && -z "$CODEX_RUNTIME_ARCHIVE_INPUT" ]] || {
+        echo "A manifest that declares Codex INCLUDED requires the signed-binaries ZIP and signing report." >&2
+        exit 1
+      }
+      ;;
+    *)
+      echo "Runtime manifest must explicitly set codex_runtime.status to INCLUDED or NOT_INCLUDED." >&2
+      exit 1
+      ;;
+  esac
 }
 
 stage_codex_runtime() {
   local member source_directory
+  [[ "$CODEX_RUNTIME_SOURCE_KIND" == "NOT_INCLUDED" ]] && return 0
   [[ "$CODEX_RUNTIME_SOURCE_KIND" == "OPENAI_GITHUB_ACTIONS_SIGNED_ARTIFACT" ]] || {
     echo "Desktop packaging requires the complete signed Codex runtime." >&2
     exit 1
@@ -474,9 +790,16 @@ stage_codex_runtime() {
 }
 
 run_npm() {
-  local node_bin_dir
+  local node_bin_dir argument
+  local npm_arguments=()
   node_bin_dir="$(cd "$(dirname "$NODE_RUNTIME_BIN")" && pwd)"
-  env PATH="$node_bin_dir:${PATH:-/usr/bin:/bin}" "$node_bin_dir/npm" "$@"
+  for argument in "$@"; do
+    if [[ "$PLANLOOP_NPM_OFFLINE" == "false" && "$argument" == "--offline" ]]; then
+      continue
+    fi
+    npm_arguments+=("$argument")
+  done
+  env PATH="$node_bin_dir:${PATH:-/usr/bin:/bin}" "$node_bin_dir/npm" "${npm_arguments[@]}"
 }
 
 runtime_source_content_digest() {
@@ -544,6 +867,31 @@ snapshot_content_digest() {
 
 companion_source_digest() {
   runtime_source_content_digest "$1" runtimes/codex-companion
+}
+
+desktop_source_content_digest() {
+  runtime_source_content_digest "$1" apps/desktop-macos
+}
+
+assert_desktop_source_snapshot_has_no_symlinks() {
+  local source="$1" symlink
+  symlink="$(find "$source/apps/desktop-macos" \
+    -type d \( -name node_modules -o -name dist -o -name .build -o -name .mcp-runtime -o -name .codebase-memory \) -prune \
+    -o -type l -print -quit)"
+  [[ -z "$symlink" ]] || {
+    echo "Content-addressed Desktop source contains a symlink: $symlink" >&2
+    return 1
+  }
+}
+
+assert_desktop_source_snapshot_unchanged() {
+  [[ "$DESKTOP_SOURCE_IDENTITY_MODE" == "CONTENT_ADDRESSED_SOURCE_SNAPSHOT" ]] || return 0
+  local source_snapshot_digest_after
+  source_snapshot_digest_after="$(desktop_source_content_digest "$REPO_DIR")"
+  [[ "$source_snapshot_digest_after" == "$DESKTOP_SOURCE_SNAPSHOT_DIGEST_BEFORE" ]] || {
+    echo "Content-addressed Desktop source changed during packaging." >&2
+    exit 1
+  }
 }
 
 assert_runtime_source_snapshot_has_no_symlinks() {
@@ -686,10 +1034,14 @@ verify_runtime_inputs() {
   prepare_node_dependency_roots
   [[ -f "$MCP_MANIFEST" ]] || { echo "Missing runtime manifest: $MCP_MANIFEST" >&2; exit 1; }
   prepare_node_runtime_input
+  prepare_ripgrep_runtime_input
   [[ -x "$NODE_RUNTIME_BIN" ]] || { echo "Missing Node runtime input. Set PLANLOOP_NODE_RUNTIME." >&2; exit 1; }
   [[ -x "$CLOUDFLARED_BIN" ]] || { echo "Missing cloudflared input. Set PLANLOOP_CLOUDFLARED_BIN." >&2; exit 1; }
   [[ -x "$RIPGREP_BIN" ]] || { echo "Missing ripgrep input. Set PLANLOOP_RIPGREP_BIN." >&2; exit 1; }
-  prepare_codex_runtime_input
+  require_signed_codex_runtime_inputs
+  if [[ "$(manifest_value '.codex_runtime.status')" == "INCLUDED" ]]; then
+    prepare_codex_runtime_input
+  fi
 
   local expected_node_version expected_node_arch expected_node_sha
   local expected_cloudflared_version expected_cloudflared_arch expected_cloudflared_sha
@@ -712,7 +1064,14 @@ verify_runtime_inputs() {
   actual_cloudflared_version="$(cloudflared_version "$CLOUDFLARED_BIN")"
   actual_cloudflared_arch="$(binary_architecture "$CLOUDFLARED_BIN")"
   actual_cloudflared_sha="$(sha256_file "$CLOUDFLARED_BIN")"
-  actual_ripgrep_version="$(ripgrep_version "$RIPGREP_BIN")"
+  if [[ "$RIPGREP_SOURCE_KIND" == "PINNED_OFFICIAL_ARCHIVE" ]]; then
+    # The official archive SHA, extracted payload SHA, architecture and release
+    # metadata jointly pin the executable. Do not execute a quarantined raw
+    # artifact merely to read its self-reported version.
+    actual_ripgrep_version="$expected_ripgrep_version"
+  else
+    actual_ripgrep_version="$(ripgrep_version "$RIPGREP_BIN")"
+  fi
   actual_ripgrep_arch="$(binary_architecture "$RIPGREP_BIN")"
   actual_ripgrep_sha="$(sha256_file "$RIPGREP_BIN")"
 
@@ -840,7 +1199,8 @@ verify_swiftpm_build_handoff() {
 compile_with_swiftc_fallback() {
   local sdk_path
   sdk_path="${PLANLOOP_MACOS_SDK:-$(xcrun --sdk macosx26.5 --show-sdk-path 2>/dev/null || xcrun --sdk macosx --show-sdk-path)}"
-  local module_cache="${TMPDIR:-/tmp}/planloop-desktop-swift-module-cache"
+  local module_cache="${SWIFT_BUILD_PATH:+$SWIFT_BUILD_PATH/swift-module-cache}"
+  module_cache="${module_cache:-${TMPDIR:-/tmp}/planloop-desktop-swift-module-cache}"
   local source
   local swift_sources=()
   mkdir -p "$module_cache"
@@ -861,6 +1221,19 @@ compile_with_swiftc_fallback() {
     -framework Security
 }
 
+swift_build() {
+  if [[ -n "$SWIFT_BUILD_PATH" ]]; then
+    swift build "$@" \
+      --scratch-path "$SWIFT_BUILD_PATH" \
+      --cache-path "$SWIFT_BUILD_PATH/cache" \
+      --config-path "$SWIFT_BUILD_PATH/config" \
+      --security-path "$SWIFT_BUILD_PATH/security" \
+      --disable-automatic-resolution
+  else
+    swift build "$@"
+  fi
+}
+
 build_desktop_binary() {
   mkdir -p "$APP_MACOS"
   if [[ "$STAGING_PACKAGE" == "true" ]]; then
@@ -875,7 +1248,17 @@ build_desktop_binary() {
     chmod +x "$APP_BINARY"
     return 0
   fi
-  if swift build -c "$SWIFT_CONFIGURATION" --package-path "$ROOT_DIR"; then
+  if [[ -n "$SWIFT_BUILD_PATH" ]]; then
+    if swift_build -c "$SWIFT_CONFIGURATION" --package-path "$ROOT_DIR"; then
+      cp "$(swift_build --show-bin-path --configuration "$SWIFT_CONFIGURATION" --package-path "$ROOT_DIR")/$APP_NAME" "$APP_BINARY"
+    elif [[ "$SWIFT_CONFIGURATION" == "debug" ]]; then
+      echo "SwiftPM unavailable; using direct swiftc fallback with the installed macOS SDK." >&2
+      compile_with_swiftc_fallback
+    else
+      echo "SwiftPM release build failed; refusing to package a non-Release fallback executable." >&2
+      exit 1
+    fi
+  elif swift build -c "$SWIFT_CONFIGURATION" --package-path "$ROOT_DIR"; then
     cp "$(swift build --show-bin-path --configuration "$SWIFT_CONFIGURATION" --package-path "$ROOT_DIR")/$APP_NAME" "$APP_BINARY"
   elif [[ "$SWIFT_CONFIGURATION" == "debug" ]]; then
     echo "SwiftPM unavailable; using direct swiftc fallback with the installed macOS SDK." >&2
@@ -1119,6 +1502,14 @@ write_staged_mcp_manifest() {
 }
 
 write_staged_codex_runtime_manifest() {
+  if [[ "$CODEX_RUNTIME_SOURCE_KIND" == "NOT_INCLUDED" ]]; then
+    [[ "$(manifest_value '.codex_runtime.status')" == "NOT_INCLUDED" \
+      && ! -e "$APP_RESOURCES/$CODEX_RUNTIME_RELATIVE_PATH" ]] || {
+      echo "Codex NOT_INCLUDED staging does not match the source manifest." >&2
+      exit 1
+    }
+    return 0
+  fi
   verify_codex_runtime_members "$APP_RESOURCES/codex/bin"
   local destination="$APP_RESOURCES/runtime-manifest.json"
   local temporary="$destination.tmp"
@@ -1230,27 +1621,71 @@ write_desktop_build_identity_manifest() {
     }
     return 0
   fi
-  local source_commit source_tree
-  desktop_source_is_clean "$REPO_DIR" || {
-    echo "Desktop source is dirty; refusing to claim an exact committed build identity." >&2
-    exit 1
-  }
+  local source_commit source_tree source_snapshot_digest="" build_timestamp_utc normalized_build_timestamp
+  if [[ "$DESKTOP_SOURCE_IDENTITY_MODE" == "GIT_EXACT_HEAD" ]]; then
+    desktop_source_is_clean "$REPO_DIR" || {
+      echo "Desktop source is dirty; refusing to claim an exact committed build identity." >&2
+      exit 1
+    }
+  else
+    assert_desktop_source_snapshot_has_no_symlinks "$REPO_DIR" || exit 1
+    source_snapshot_digest="$(desktop_source_content_digest "$REPO_DIR")"
+    [[ "$source_snapshot_digest" =~ ^[a-f0-9]{64}$ ]] || {
+      echo "Desktop source snapshot digest is invalid." >&2
+      exit 1
+    }
+    DESKTOP_SOURCE_SNAPSHOT_DIGEST_BEFORE="$source_snapshot_digest"
+  fi
   source_commit="$(git -C "$REPO_DIR" rev-parse --verify 'HEAD^{commit}')"
   source_tree="$(git -C "$REPO_DIR" rev-parse --verify 'HEAD^{tree}')"
+  build_timestamp_utc="$DESKTOP_BUILD_TIMESTAMP_UTC"
   [[ "$source_commit" =~ ^[a-f0-9]{40}$ && "$source_tree" =~ ^[a-f0-9]{40}$ ]] || {
     echo "Desktop source provenance is not exact-HEAD content addressed." >&2
     exit 1
   }
-  jq \
-    --arg source_commit "$source_commit" \
-    --arg source_tree "$source_tree" \
-    '.desktop = {source_commit: $source_commit, source_tree: $source_tree}' \
-    "$destination" > "$temporary"
+  [[ "$build_timestamp_utc" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || {
+    echo "Desktop build timestamp is missing or invalid." >&2
+    exit 1
+  }
+  normalized_build_timestamp="$(date -u -j -f '%Y-%m-%dT%H:%M:%SZ' "$build_timestamp_utc" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null)" || {
+    echo "Desktop build timestamp is not a valid UTC date/time." >&2
+    exit 1
+  }
+  [[ "$normalized_build_timestamp" == "$build_timestamp_utc" ]] || {
+    echo "Desktop build timestamp did not round-trip as canonical UTC." >&2
+    exit 1
+  }
+  if [[ "$DESKTOP_SOURCE_IDENTITY_MODE" == "CONTENT_ADDRESSED_SOURCE_SNAPSHOT" ]]; then
+    jq \
+      --arg source_commit "$source_commit" \
+      --arg source_tree "$source_tree" \
+      --arg source_snapshot_digest "$source_snapshot_digest" \
+      --arg build_timestamp_utc "$build_timestamp_utc" \
+      '.desktop = {source_identity_type: "CONTENT_ADDRESSED_SOURCE_SNAPSHOT", source_head_context: $source_commit, source_commit: $source_commit, source_tree: $source_tree, source_snapshot_digest: $source_snapshot_digest, build_timestamp_utc: $build_timestamp_utc}' \
+      "$destination" > "$temporary"
+  else
+    jq \
+      --arg source_commit "$source_commit" \
+      --arg source_tree "$source_tree" \
+      --arg build_timestamp_utc "$build_timestamp_utc" \
+      '.desktop = {source_identity_type: "GIT_EXACT_HEAD", source_commit: $source_commit, source_tree: $source_tree, build_timestamp_utc: $build_timestamp_utc}' \
+      "$destination" > "$temporary"
+  fi
   mv "$temporary" "$destination"
-  [[ "$(jq -er '.desktop.source_commit' "$destination")" == "$source_commit" && "$(jq -er '.desktop.source_tree' "$destination")" == "$source_tree" ]] || {
+  [[ "$(jq -er '.desktop.source_identity_type' "$destination")" == "$DESKTOP_SOURCE_IDENTITY_MODE" \
+    && "$(jq -er '.desktop.source_commit' "$destination")" == "$source_commit" \
+    && "$(jq -er '.desktop.source_tree' "$destination")" == "$source_tree" \
+    && "$(jq -er '.desktop.build_timestamp_utc' "$destination")" == "$build_timestamp_utc" ]] || {
     echo "Desktop source identity manifest readback mismatch." >&2
     exit 1
   }
+  if [[ "$DESKTOP_SOURCE_IDENTITY_MODE" == "CONTENT_ADDRESSED_SOURCE_SNAPSHOT" ]]; then
+    [[ "$(jq -er '.desktop.source_head_context' "$destination")" == "$source_commit" \
+      && "$(jq -er '.desktop.source_snapshot_digest' "$destination")" == "$source_snapshot_digest" ]] || {
+      echo "Desktop content-addressed source identity manifest readback mismatch." >&2
+      exit 1
+    }
+  fi
 }
 
 stage_runtime() {
@@ -1268,7 +1703,7 @@ stage_runtime() {
     "$NODE_RUNTIME_BIN" "$ROOT_DIR/script/generate_mcp_tool_surface.mjs" --source "$MCP_BUILD_SOURCE_DIR" --output "$MCP_TOOL_SURFACE_OUTPUT"
   rm -rf "$APP_RESOURCES"
   rm -rf "$APP_LIB"
-  mkdir -p "$APP_RESOURCES/planloop-mcp" "$APP_RESOURCES/codex-companion" "$APP_RESOURCES/codex/bin" "$APP_LIB"
+  mkdir -p "$APP_RESOURCES/planloop-mcp" "$APP_RESOURCES/codex-companion" "$APP_LIB"
   cp "$NODE_RUNTIME_BIN" "$APP_RESOURCES/node"
   cp "$CLOUDFLARED_BIN" "$APP_RESOURCES/cloudflared"
   cp "$RIPGREP_BIN" "$APP_RESOURCES/rg"
@@ -1565,6 +2000,8 @@ write_info_plist() {
   /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string 0.1.0" "$INFO_PLIST"
   /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string 0.1.0" "$INFO_PLIST"
   /usr/libexec/PlistBuddy -c "Add :CFBundlePackageType string APPL" "$INFO_PLIST"
+  /usr/libexec/PlistBuddy -c "Add :CFBundleSupportedPlatforms array" "$INFO_PLIST"
+  /usr/libexec/PlistBuddy -c "Add :CFBundleSupportedPlatforms:0 string MacOSX" "$INFO_PLIST"
   /usr/libexec/PlistBuddy -c "Add :LSUIElement bool true" "$INFO_PLIST"
   /usr/libexec/PlistBuddy -c "Add :LSMinimumSystemVersion string $MIN_SYSTEM_VERSION" "$INFO_PLIST"
   /usr/libexec/PlistBuddy -c "Add :NSPrincipalClass string NSApplication" "$INFO_PLIST"
@@ -1600,17 +2037,27 @@ sign_local_bundle() {
   cloudflared_sha="$(sha256_file "$APP_RESOURCES/cloudflared")"
   artifact_sha="$(sha256_file "$APP_RESOURCES/planloop-mcp/dist/index.js")"
   companion_artifact_sha="$(sha256_file "$APP_RESOURCES/codex-companion/$COMPANION_ENTRYPOINT")"
-  codex_artifact_sha="$(sha256_file "$APP_RESOURCES/$CODEX_RUNTIME_RELATIVE_PATH")"
+  codex_artifact_sha=""
   local ripgrep_sha
   ripgrep_sha="$(sha256_file "$APP_RESOURCES/rg")"
-  [[ "$codex_artifact_sha" == "$CODEX_RUNTIME_BINARY_SHA256" ]] || {
-    echo "Codex executable changed before app signing." >&2
-    exit 1
-  }
-  [[ "$(jq -er '.codex_runtime.artifact_sha256' "$APP_RESOURCES/runtime-manifest.json")" == "$codex_artifact_sha" ]] || {
-    echo "Codex runtime manifest does not describe the staged executable bytes." >&2
-    exit 1
-  }
+  if [[ "$CODEX_RUNTIME_SOURCE_KIND" == "OPENAI_GITHUB_ACTIONS_SIGNED_ARTIFACT" ]]; then
+    codex_artifact_sha="$(sha256_file "$APP_RESOURCES/$CODEX_RUNTIME_RELATIVE_PATH")"
+    [[ "$codex_artifact_sha" == "$CODEX_RUNTIME_BINARY_SHA256" ]] || {
+      echo "Codex executable changed before app signing." >&2
+      exit 1
+    }
+    [[ "$(jq -er '.codex_runtime.artifact_sha256' "$APP_RESOURCES/runtime-manifest.json")" == "$codex_artifact_sha" ]] || {
+      echo "Codex runtime manifest does not describe the staged executable bytes." >&2
+      exit 1
+    }
+  else
+    [[ "$CODEX_RUNTIME_SOURCE_KIND" == "NOT_INCLUDED" \
+      && "$(jq -er '.codex_runtime.status' "$APP_RESOURCES/runtime-manifest.json")" == "NOT_INCLUDED" \
+      && ! -e "$APP_RESOURCES/$CODEX_RUNTIME_RELATIVE_PATH" ]] || {
+      echo "Codex NOT_INCLUDED package contains an unexpected executable or manifest status." >&2
+      exit 1
+    }
+  fi
   jq \
     --arg node "$node_sha" \
     --arg cloudflared "$cloudflared_sha" \
@@ -1631,11 +2078,19 @@ sign_local_bundle() {
     echo "Packaged Desktop nested signature verification failed." >&2
     exit 1
   }
-  verify_codex_runtime_members "$APP_RESOURCES/codex/bin"
-  [[ "$CODEX_RUNTIME_BINARY_SHA256" == "$(jq -er '.codex_runtime.artifact_sha256' "$APP_RESOURCES/runtime-manifest.json")" ]] || {
-    echo "Final Codex executable bytes differ from the runtime manifest after app signing." >&2
-    exit 1
-  }
+  if [[ "$CODEX_RUNTIME_SOURCE_KIND" == "OPENAI_GITHUB_ACTIONS_SIGNED_ARTIFACT" ]]; then
+    verify_codex_runtime_members "$APP_RESOURCES/codex/bin"
+    [[ "$CODEX_RUNTIME_BINARY_SHA256" == "$(jq -er '.codex_runtime.artifact_sha256' "$APP_RESOURCES/runtime-manifest.json")" ]] || {
+      echo "Final Codex executable bytes differ from the runtime manifest after app signing." >&2
+      exit 1
+    }
+  else
+    [[ "$CODEX_RUNTIME_SOURCE_KIND" == "NOT_INCLUDED" \
+      && ! -e "$APP_RESOURCES/$CODEX_RUNTIME_RELATIVE_PATH" ]] || {
+      echo "Codex payload appeared after signing despite NOT_INCLUDED source status." >&2
+      exit 1
+    }
+  fi
   if [[ -n "${PLANLOOP_VERIFIER_PRESEALED_CONTENTS:-}" ]]; then
     python3 "$ROOT_DIR/script/stage_verifier_runtime.py" --contents "$APP_BUNDLE/Contents" \
       --verify-only --maximum-macos "$MIN_SYSTEM_VERSION" >/dev/null
@@ -1657,9 +2112,13 @@ build_bundle() {
     exit 1
   }
   require_signed_codex_runtime_inputs
-  rm -rf "$APP_BUNDLE"
+  [[ ! -e "$APP_BUNDLE" && ! -L "$APP_BUNDLE" ]] || {
+    echo "Refusing to overwrite an existing Desktop bundle: $APP_BUNDLE" >&2
+    exit 1
+  }
   mkdir -p "$APP_MACOS"
   build_desktop_binary
+  DESKTOP_BUILD_TIMESTAMP_UTC="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
   stage_runtime
   write_info_plist
   sign_local_bundle
@@ -1696,6 +2155,7 @@ case "$MODE" in
   package|--package)
     FORBIDDEN_STATUS_BEFORE="$(capture_forbidden_status)"
     build_bundle
+    assert_desktop_source_snapshot_unchanged
     cleanup_content_addressed_snapshot_dependencies
     assert_forbidden_scope_unchanged
     echo "PlanLoop Desktop bundle created and imported subtree unchanged."

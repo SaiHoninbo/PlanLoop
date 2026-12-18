@@ -1,5 +1,7 @@
 import fs from "node:fs/promises";
+import { constants as fsConstants, realpathSync } from "node:fs";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 import {
   compileMinimumSufficientExecutionCapsuleV1,
   deriveAccelerationTraceLatencyBreakdownV1,
@@ -309,6 +311,14 @@ export interface ContinuationCheckpoint {
   goalId: string;
   repositoryId: string;
   authorityRecordId: string;
+  /**
+   * Owner-projected stable Job/Run identity for same-execution resume. This is
+   * local checkpoint correlation only; a fresh Cloud Goal-DAG readback is
+   * still required before any lane can execute.
+   */
+  executionRunBindingV1?: ContinuationExecutionRunBindingV1 | null;
+  /** Prevents another mutation in this Run after a settled Writer or Repair. */
+  mutationSettled?: true;
   lanes: readonly ContinuationLane[];
   criteria: readonly CriterionState[];
   lastOutcome: ContinuationOutcome;
@@ -325,9 +335,38 @@ export interface LaneRunResult {
   reason?: string;
 }
 
+export interface ContinuationExecutionRunBindingV1 {
+  readonly contractVersion: 1;
+  readonly organizationId: string;
+  readonly workspaceId: string;
+  readonly sessionId: string;
+  readonly deviceId: string;
+  readonly goalId: string;
+  readonly goalVersionId: string;
+  readonly goalVersionDigest: string;
+  readonly repositoryId: string;
+  readonly repositoryBindingId: string;
+  readonly jobId: string;
+  readonly executionRunId: string;
+  readonly scopeDigest: string;
+  readonly semanticRevision: number;
+  readonly authorityRevision: number;
+}
+
 export interface ContinuationCoordinatorInput {
   authority: AuthoritySatisfactionRecord | null;
   request: AuthorityEnvelopeRequest;
+  /**
+   * Ephemeral, owner-validated execution Run identity for ACC-2 attempt
+   * correlation only. It is omitted from governance evaluation and checkpoints.
+   */
+  progressExecutionRunIdV1?: string;
+  /**
+   * Fresh owner-composed identity used only to bind a durable checkpoint to
+   * the exact Job/Run. It is validated and never grants execution authority.
+   */
+  executionRunBindingV1?: ContinuationExecutionRunBindingV1;
+  mutationSettled?: true;
   materialAuthorization?: MaterialAuthorizationGrant | null;
   lanes: readonly ContinuationLane[];
   criteria?: readonly CriterionState[];
@@ -517,6 +556,9 @@ function continuationInputWithLanes(
   return {
     authority: input.authority,
     request: input.request,
+    ...(input.progressExecutionRunIdV1 === undefined ? {} : { progressExecutionRunIdV1: input.progressExecutionRunIdV1 }),
+    ...(input.executionRunBindingV1 === undefined ? {} : { executionRunBindingV1: input.executionRunBindingV1 }),
+    ...(input.mutationSettled === true ? { mutationSettled: true } : {}),
     materialAuthorization: input.materialAuthorization,
     lanes,
     ...(input.criteria === undefined ? {} : { criteria: input.criteria }),
@@ -642,6 +684,7 @@ async function continuationAccelerationObservationForTurn(
 const IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u;
 const SAFE_PATH = /^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))(?!.*\\)(?!.*\/\/)[^\u0000-\u001f\u007f]{1,512}$/u;
 const DIGEST = /^[a-f0-9]{64}$/iu;
+const MAX_CONTINUATION_CHECKPOINT_BYTES = 1_048_576;
 const unique = <T>(values: readonly T[]): T[] => [...new Set(values)];
 
 function identifier(value: string, field: string): string {
@@ -675,6 +718,62 @@ function exactKeys(value: Record<string, unknown>, allowed: readonly string[], l
 
 function requiredKeys(value: Record<string, unknown>, required: readonly string[], label: string): void {
   for (const key of required) if (!Object.prototype.hasOwnProperty.call(value, key)) throw new Error(`${label} is missing ${key}`);
+}
+
+const CONTINUATION_EXECUTION_RUN_BINDING_V1_KEYS = [
+  "contractVersion", "organizationId", "workspaceId", "sessionId", "deviceId", "goalId", "goalVersionId",
+  "goalVersionDigest", "repositoryId", "repositoryBindingId", "jobId", "executionRunId", "scopeDigest", "semanticRevision", "authorityRevision",
+] as const;
+
+function validateContinuationExecutionRunBindingV1(value: ContinuationExecutionRunBindingV1): void {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("CONTINUATION_EXECUTION_RUN_BINDING_INVALID");
+  const raw = value as unknown as Record<string, unknown>;
+  exactKeys(raw, CONTINUATION_EXECUTION_RUN_BINDING_V1_KEYS, "continuation execution Run binding");
+  requiredKeys(raw, CONTINUATION_EXECUTION_RUN_BINDING_V1_KEYS, "continuation execution Run binding");
+  if (value.contractVersion !== 1) throw new Error("CONTINUATION_EXECUTION_RUN_BINDING_VERSION_UNSUPPORTED");
+  for (const field of ["organizationId", "workspaceId", "sessionId", "deviceId", "goalId", "goalVersionId", "repositoryId", "repositoryBindingId", "jobId", "executionRunId"] as const) {
+    identifier(value[field], `continuation execution Run binding.${field}`);
+  }
+  if (typeof value.goalVersionDigest !== "string" || !DIGEST.test(value.goalVersionDigest)
+    || typeof value.scopeDigest !== "string" || !DIGEST.test(value.scopeDigest)) {
+    throw new Error("CONTINUATION_EXECUTION_RUN_BINDING_DIGEST_INVALID");
+  }
+  if (!Number.isSafeInteger(value.semanticRevision) || value.semanticRevision < 0) {
+    throw new Error("CONTINUATION_EXECUTION_RUN_BINDING_SEMANTIC_REVISION_INVALID");
+  }
+  if (!Number.isSafeInteger(value.authorityRevision) || value.authorityRevision < 1) {
+    throw new Error("CONTINUATION_EXECUTION_RUN_BINDING_AUTHORITY_INVALID");
+  }
+}
+
+/**
+ * A resumed cursor may cross an authority revision only when the fresh owner
+ * readback still binds the same GoalVersion, repository, scope, Job and Run.
+ */
+function matchesContinuationExecutionRunBindingV1(
+  saved: ContinuationExecutionRunBindingV1,
+  current: ContinuationExecutionRunBindingV1,
+): boolean {
+  try {
+    validateContinuationExecutionRunBindingV1(saved);
+    validateContinuationExecutionRunBindingV1(current);
+  } catch {
+    return false;
+  }
+  return saved.organizationId === current.organizationId
+    && saved.workspaceId === current.workspaceId
+    && saved.sessionId === current.sessionId
+    && saved.deviceId === current.deviceId
+    && saved.goalId === current.goalId
+    && saved.goalVersionId === current.goalVersionId
+    && saved.goalVersionDigest.toLowerCase() === current.goalVersionDigest.toLowerCase()
+    && saved.repositoryId === current.repositoryId
+    && saved.repositoryBindingId === current.repositoryBindingId
+    && saved.jobId === current.jobId
+    && saved.executionRunId === current.executionRunId
+    && saved.scopeDigest.toLowerCase() === current.scopeDigest.toLowerCase()
+    && current.semanticRevision >= saved.semanticRevision
+    && current.authorityRevision >= saved.authorityRevision;
 }
 
 const AUTHORITY_KEYS = ["contractVersion", "recordId", "goalId", "workspaceId", "repositoryId", "approvedScope", "allowedCapabilities", "authorityRevision", "approvedBy", "approvalEvidenceRef", "approvedAt", "validUntil", "materialBoundaryPolicy", "supersessionState", "invalidationReason", "sourceAuthority", "executionContextId"] as const;
@@ -1328,15 +1427,50 @@ export class FileAuthoritySatisfactionStore {
   }
 }
 
+const CONTINUATION_CHECKPOINT_KEYS = [
+  "checkpointVersion", "goalId", "repositoryId", "authorityRecordId", "executionRunBindingV1", "mutationSettled",
+  "lanes", "criteria", "lastOutcome", "updatedAt", "materialAuthorization", "executionResilience", "executorEvidence",
+] as const;
+
 /** Durable, reconstructable continuation cursor used across restart/handoff. */
 export class FileContinuationCheckpointStore {
-  constructor(private readonly filePath: string) {}
+  private filePath: string;
+
+  constructor(filePath: string) {
+    if (!path.isAbsolute(filePath) || filePath.includes("\0") || path.resolve(filePath) !== filePath) {
+      throw new Error("CONTINUATION_CHECKPOINT_PATH_INVALID");
+    }
+    const basename = path.basename(filePath);
+    if (!basename || basename === "." || basename === "..") throw new Error("CONTINUATION_CHECKPOINT_PATH_INVALID");
+    try {
+      this.filePath = path.join(realpathSync(path.dirname(filePath)), basename);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new Error("CONTINUATION_CHECKPOINT_DIRECTORY_UNAVAILABLE");
+      this.filePath = filePath;
+    }
+  }
+
+  private async ensurePrivateDirectory(): Promise<void> {
+    const directory = path.dirname(this.filePath);
+    await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+    const info = await fs.lstat(directory);
+    if (!info.isDirectory() || info.isSymbolicLink()
+      || (typeof process.getuid === "function" && info.uid !== process.getuid())
+      || (info.mode & 0o077) !== 0) {
+      throw new Error("CONTINUATION_CHECKPOINT_DIRECTORY_INSECURE");
+    }
+    const canonicalDirectory = await fs.realpath(directory);
+    this.filePath = path.join(canonicalDirectory, path.basename(this.filePath));
+  }
 
   async write(checkpoint: ContinuationCheckpoint): Promise<void> {
-    exactKeys(checkpoint as unknown as Record<string, unknown>, ["checkpointVersion", "goalId", "repositoryId", "authorityRecordId", "lanes", "criteria", "lastOutcome", "updatedAt", "materialAuthorization", "executionResilience", "executorEvidence"], "continuation checkpoint");
+    exactKeys(checkpoint as unknown as Record<string, unknown>, CONTINUATION_CHECKPOINT_KEYS, "continuation checkpoint");
     if (checkpoint.checkpointVersion !== CONTINUATION_ENGINE_CONTRACT_VERSION && checkpoint.checkpointVersion !== 2) throw new Error("CONTINUATION_CHECKPOINT_VERSION_UNSUPPORTED");
     if (checkpoint.executorEvidence !== undefined && checkpoint.executorEvidence !== null && checkpoint.checkpointVersion !== 2) {
       throw new Error("EXECUTOR_EVIDENCE_REQUIRES_CHECKPOINT_V2");
+    }
+    if (checkpoint.executionRunBindingV1 !== undefined && checkpoint.executionRunBindingV1 !== null && checkpoint.checkpointVersion !== 2) {
+      throw new Error("CONTINUATION_EXECUTION_RUN_BINDING_REQUIRES_CHECKPOINT_V2");
     }
     validateCheckpointState(checkpoint);
     const persistenceLanes = checkpoint.lanes.map(({ semanticStrategyIdV1: _strategyId, ...lane }) => lane);
@@ -1348,11 +1482,12 @@ export class FileContinuationCheckpointStore {
       authorityRecordId: identifier(checkpoint.authorityRecordId, "authorityRecordId"),
       updatedAt: timestamp(checkpoint.updatedAt, "updatedAt"),
       ...(checkpoint.materialAuthorization === undefined ? {} : { materialAuthorization: checkpoint.materialAuthorization }),
+      ...(checkpoint.executionRunBindingV1 === undefined ? {} : { executionRunBindingV1: checkpoint.executionRunBindingV1 }),
       ...(checkpoint.executionResilience === undefined ? {} : { executionResilience: checkpoint.executionResilience }),
       ...(checkpoint.executorEvidence === undefined ? {} : { executorEvidence: checkpoint.executorEvidence }),
     };
-    await fs.mkdir(path.dirname(this.filePath), { recursive: true, mode: 0o700 });
-    const temporaryPath = `${this.filePath}.${process.pid}.${Date.now()}.tmp`;
+    await this.ensurePrivateDirectory();
+    const temporaryPath = `${this.filePath}.${process.pid}.${randomUUID()}.tmp`;
     const handle = await fs.open(temporaryPath, "w", 0o600);
     try {
       await handle.writeFile(`${JSON.stringify(normalized, null, 2)}\n`, "utf8");
@@ -1366,13 +1501,39 @@ export class FileContinuationCheckpointStore {
   }
 
   async read(): Promise<ContinuationCheckpoint | null> {
+    let handle: Awaited<ReturnType<typeof fs.open>> | undefined;
     try {
-      const value = JSON.parse(await fs.readFile(this.filePath, "utf8")) as ContinuationCheckpoint;
+      await this.ensurePrivateDirectory();
+      const priorInfo = await fs.lstat(this.filePath);
+      if (!priorInfo.isFile() || priorInfo.isSymbolicLink()
+        || (typeof process.getuid === "function" && priorInfo.uid !== process.getuid())
+        || (priorInfo.mode & 0o777) !== 0o600
+        || priorInfo.size < 2 || priorInfo.size > MAX_CONTINUATION_CHECKPOINT_BYTES) {
+        throw new Error("CONTINUATION_CHECKPOINT_FILE_INSECURE");
+      }
+      handle = await fs.open(this.filePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+      const openedInfo = await handle.stat();
+      if (!openedInfo.isFile() || openedInfo.dev !== priorInfo.dev || openedInfo.ino !== priorInfo.ino
+        || (typeof process.getuid === "function" && openedInfo.uid !== process.getuid())
+        || (openedInfo.mode & 0o777) !== 0o600
+        || openedInfo.size < 2 || openedInfo.size > MAX_CONTINUATION_CHECKPOINT_BYTES) {
+        throw new Error("CONTINUATION_CHECKPOINT_FILE_CHANGED_OR_INSECURE");
+      }
+      const boundedBytes = Buffer.allocUnsafe(MAX_CONTINUATION_CHECKPOINT_BYTES + 1);
+      const { bytesRead } = await handle.read(boundedBytes, 0, boundedBytes.byteLength, 0);
+      if (bytesRead !== openedInfo.size || bytesRead > MAX_CONTINUATION_CHECKPOINT_BYTES) {
+        throw new Error("CONTINUATION_CHECKPOINT_FILE_CHANGED_OR_OVERSIZED");
+      }
+      const checkpointJSON = new TextDecoder("utf-8", { fatal: true }).decode(boundedBytes.subarray(0, bytesRead));
+      const value = JSON.parse(checkpointJSON) as ContinuationCheckpoint;
       if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("INVALID_CONTINUATION_CHECKPOINT");
-      exactKeys(value as unknown as Record<string, unknown>, ["checkpointVersion", "goalId", "repositoryId", "authorityRecordId", "lanes", "criteria", "lastOutcome", "updatedAt", "materialAuthorization", "executionResilience", "executorEvidence"], "continuation checkpoint");
+      exactKeys(value as unknown as Record<string, unknown>, CONTINUATION_CHECKPOINT_KEYS, "continuation checkpoint");
       if (value.checkpointVersion !== CONTINUATION_ENGINE_CONTRACT_VERSION && value.checkpointVersion !== 2) throw new Error("CONTINUATION_CHECKPOINT_VERSION_UNSUPPORTED");
       if (value.executorEvidence !== undefined && value.executorEvidence !== null && value.checkpointVersion !== 2) {
         throw new Error("EXECUTOR_EVIDENCE_REQUIRES_CHECKPOINT_V2");
+      }
+      if (value.executionRunBindingV1 !== undefined && value.executionRunBindingV1 !== null && value.checkpointVersion !== 2) {
+        throw new Error("CONTINUATION_EXECUTION_RUN_BINDING_REQUIRES_CHECKPOINT_V2");
       }
       validateCheckpointState(value);
       const checkpointLanes = value.lanes.map(({ semanticStrategyIdV1: _strategyId, ...lane }) => lane);
@@ -1384,12 +1545,15 @@ export class FileContinuationCheckpointStore {
         authorityRecordId: identifier(value.authorityRecordId, "authorityRecordId"),
         updatedAt: timestamp(value.updatedAt, "updatedAt"),
         ...(value.materialAuthorization === undefined ? {} : { materialAuthorization: value.materialAuthorization === null ? null : normalizeMaterialAuthorizationGrant(value.materialAuthorization) }),
+        ...(value.executionRunBindingV1 === undefined ? {} : { executionRunBindingV1: value.executionRunBindingV1 }),
         ...(value.executionResilience === undefined ? {} : { executionResilience: value.executionResilience }),
         ...(value.executorEvidence === undefined ? {} : { executorEvidence: value.executorEvidence }),
       };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
       throw error;
+    } finally {
+      await handle?.close();
     }
   }
 }
@@ -1414,6 +1578,17 @@ function validateCheckpointState(checkpoint: ContinuationCheckpoint): void {
   }
   if (checkpoint.materialAuthorization !== undefined && checkpoint.materialAuthorization !== null && !normalizeMaterialAuthorizationGrant(checkpoint.materialAuthorization)) throw new Error("INVALID_CONTINUATION_CHECKPOINT: material authorization");
   if (checkpoint.executionResilience !== undefined && checkpoint.executionResilience !== null) validateExecutionResilienceState(checkpoint.executionResilience);
+  if (checkpoint.executionRunBindingV1 !== undefined && checkpoint.executionRunBindingV1 !== null) {
+    if (checkpoint.checkpointVersion !== 2) throw new Error("CONTINUATION_EXECUTION_RUN_BINDING_REQUIRES_CHECKPOINT_V2");
+    validateContinuationExecutionRunBindingV1(checkpoint.executionRunBindingV1);
+    if (checkpoint.executionRunBindingV1.goalId !== checkpoint.goalId
+      || checkpoint.executionRunBindingV1.repositoryId !== checkpoint.repositoryId) {
+      throw new Error("CONTINUATION_EXECUTION_RUN_BINDING_CHECKPOINT_IDENTITY_MISMATCH");
+    }
+  }
+  if (checkpoint.mutationSettled !== undefined && (!checkpoint.executionRunBindingV1 || checkpoint.mutationSettled !== true)) {
+    throw new Error("INVALID_CONTINUATION_CHECKPOINT: settled mutation requires exact Run binding");
+  }
   if (checkpoint.executorEvidence !== undefined && checkpoint.executorEvidence !== null) {
     if (checkpoint.checkpointVersion !== 2) throw new Error("EXECUTOR_EVIDENCE_REQUIRES_CHECKPOINT_V2");
     validatePersistedExecutorIdentityEvidenceV1(checkpoint.executorEvidence);
@@ -1496,6 +1671,9 @@ export class ContinuationCoordinator {
     const effectiveInput: ContinuationCoordinatorInput = {
       authority: input.authority,
       request: input.request,
+      ...(input.progressExecutionRunIdV1 === undefined ? {} : { progressExecutionRunIdV1: input.progressExecutionRunIdV1 }),
+      ...(input.executionRunBindingV1 === undefined ? {} : { executionRunBindingV1: input.executionRunBindingV1 }),
+      ...(input.mutationSettled === true ? { mutationSettled: true } : {}),
       materialAuthorization,
       lanes: input.lanes,
       ...(input.criteria === undefined ? {} : { criteria: input.criteria }),
@@ -1512,7 +1690,22 @@ export class ContinuationCoordinator {
       criteria: effectiveInput.criteria,
       successor: effectiveInput.successor,
     }, now);
+    // ACC-0/ACC-1 keep their existing resilience-bound trace identity. The
+    // optional owner-supplied progress Run is an ephemeral ACC-2-only join key
+    // and must match the already accepted authority context exactly.
     const traceRunId = before.authority.valid ? exactContinuationTraceRunId(effectiveInput, effectiveInput.authority) : null;
+    const requestedProgressRunId = effectiveInput.progressExecutionRunIdV1;
+    const progressRunId = requestedProgressRunId === undefined
+      ? traceRunId
+      : before.authority.valid
+        && effectiveInput.authority !== null
+        && IDENTIFIER.test(requestedProgressRunId)
+        && effectiveInput.authority.executionContextId === requestedProgressRunId
+        ? requestedProgressRunId
+        : null;
+    const recordProgressAttempt = requestedProgressRunId === undefined
+      ? traceRunId !== null
+      : progressRunId !== null;
     const accelerationTraceEvents: AccelerationTraceEventV1[] = [];
     const executable = before.outcome === "CONTINUE_READY_LANES" || before.outcome === "AUTO_REPAIR" || before.outcome === "RUN_VERIFIER";
     if (!executable) {
@@ -1536,7 +1729,7 @@ export class ContinuationCoordinator {
     }
 
     const observedRunner = async (lane: ContinuationLane): Promise<LaneRunResult> => {
-      if (!traceRunId) return runner(lane);
+      if (!traceRunId && !recordProgressAttempt) return runner(lane);
       let startedAt: string | null = null;
       let startMonotonicMs: number | null = null;
       const attemptOrdinal = ++progressAttempts.eventOrdinal;
@@ -1557,22 +1750,30 @@ export class ContinuationCoordinator {
         throw error;
       } finally {
         const completionOrdinal = ++progressAttempts.eventOrdinal;
-        if (startedAt !== null && startMonotonicMs !== null) try {
+        if (startedAt !== null && startMonotonicMs !== null) {
           const completedAt = new Date().toISOString();
-          retainCompletedContinuationAttemptV1(progressAttempts, {
-            goalId: effectiveInput.request.goalId,
-            repositoryId: effectiveInput.request.repositoryId,
-            executionRunId: traceRunId,
-            authorityRevision: effectiveInput.request.authorityRevision,
-            laneId: lane.laneId,
-            ...(lane.semanticStrategyIdV1 ? { strategyId: lane.semanticStrategyIdV1 } : {}),
-            turn,
-            attemptOrdinal,
-            completionOrdinal,
-            startedAt,
-            completedAt,
-          });
-          const durationMs = Math.max(0, Math.round(performance.now() - startMonotonicMs));
+          if (recordProgressAttempt && progressRunId) try {
+            retainCompletedContinuationAttemptV1(progressAttempts, {
+              goalId: effectiveInput.request.goalId,
+              repositoryId: effectiveInput.request.repositoryId,
+              executionRunId: progressRunId,
+              authorityRevision: effectiveInput.request.authorityRevision,
+              laneId: lane.laneId,
+              // ACC-2 accepts only the exact strategy identity compiled into
+              // this lane. ACC-0's Normal trace identity is never substituted.
+              ...(lane.semanticStrategyIdV1 ? { strategyId: lane.semanticStrategyIdV1 } : {}),
+              turn,
+              attemptOrdinal,
+              completionOrdinal,
+              startedAt,
+              completedAt,
+            });
+          } catch {
+            // Missing/malformed ACC-2 identity cannot invalidate lane result.
+            progressAttempts.incomplete = true;
+          }
+          if (traceRunId) try {
+            const durationMs = Math.max(0, Math.round(performance.now() - startMonotonicMs));
           const eventClass = lane.mode === "VERIFIER" ? "VERIFICATION_EXECUTION"
             : lane.mode === "REPAIR" ? "REPAIR_EXECUTION"
               : "USEFUL_EXECUTION";
@@ -1596,9 +1797,10 @@ export class ContinuationCoordinator {
           if (isAccelerationTraceEventV1(event)) {
             accelerationTraceEvents.push(event);
           }
-        } catch {
-          // Trace construction and its optional sink are observation-only.
-          progressAttempts.incomplete = true;
+          } catch {
+            // ACC-0 trace construction is observation-only and retains its
+            // original resilience-derived identity.
+          }
         }
       }
     };
@@ -1675,11 +1877,16 @@ export class ContinuationCoordinator {
     // compatible; after restart, missing identity correctly remains NOT_PROVEN
     // until the Goal DAG is freshly compiled again.
     const checkpointLanes = lanes.map(({ semanticStrategyIdV1: _strategyId, ...lane }) => lane);
+    const mutationSettled = input.executionRunBindingV1 !== undefined && (input.mutationSettled === true
+      || lanes.some(lane => (lane.mode === "WRITER" || lane.mode === "REPAIR")
+        && (lane.status === "PASS" || lane.status === "FAIL")));
     return {
-      checkpointVersion: input.executorEvidence ? 2 : CONTINUATION_ENGINE_CONTRACT_VERSION,
+      checkpointVersion: input.executorEvidence || input.executionRunBindingV1 ? 2 : CONTINUATION_ENGINE_CONTRACT_VERSION,
       goalId: input.request.goalId,
       repositoryId: input.request.repositoryId,
       authorityRecordId: authority.recordId,
+      ...(input.executionRunBindingV1 === undefined ? {} : { executionRunBindingV1: input.executionRunBindingV1 }),
+      ...(mutationSettled ? { mutationSettled: true } : {}),
       lanes: checkpointLanes,
       criteria,
       lastOutcome,
@@ -1767,11 +1974,40 @@ export class ContinuationCoordinator {
     request: AuthorityEnvelopeRequest,
     runner: (lane: ContinuationLane) => Promise<LaneRunResult>,
     now = new Date(),
+    readAccelerationNoNewEvidenceV1?: () => ContinuationNoNewEvidenceInputV1 | undefined,
+    currentExecutionRunBindingV1?: ContinuationExecutionRunBindingV1,
+    progressExecutionRunIdV1?: string,
   ): Promise<ContinuationRunResult> {
     validateCheckpointState(checkpoint);
     if (checkpoint.goalId !== request.goalId || checkpoint.repositoryId !== request.repositoryId || !authority || checkpoint.authorityRecordId !== authority.recordId) {
       throw new Error("CONTINUATION_REBIND_MISMATCH");
     }
-    return this.runUntilStop({ authority, request, materialAuthorization: checkpoint.materialAuthorization, executionResilience: checkpoint.executionResilience, executorEvidence: checkpoint.executorEvidence, lanes: checkpoint.lanes, criteria: checkpoint.criteria }, runner, now);
+    if (checkpoint.executionRunBindingV1 || currentExecutionRunBindingV1) {
+      if (!checkpoint.executionRunBindingV1 || !currentExecutionRunBindingV1
+        || currentExecutionRunBindingV1.executionRunId !== authority.executionContextId
+        || !matchesContinuationExecutionRunBindingV1(checkpoint.executionRunBindingV1, currentExecutionRunBindingV1)) {
+        throw new Error("CONTINUATION_CHECKPOINT_EXECUTION_RUN_BINDING_MISMATCH");
+      }
+    }
+    const resumedInput: ContinuationCoordinatorInput = {
+      authority,
+      request,
+      ...(progressExecutionRunIdV1 === undefined ? {} : { progressExecutionRunIdV1 }),
+      ...(currentExecutionRunBindingV1 === undefined ? {} : { executionRunBindingV1: currentExecutionRunBindingV1 }),
+      ...(checkpoint.mutationSettled === true ? { mutationSettled: true } : {}),
+      materialAuthorization: checkpoint.materialAuthorization,
+      executionResilience: checkpoint.executionResilience,
+      executorEvidence: checkpoint.executorEvidence,
+      lanes: checkpoint.lanes,
+      criteria: checkpoint.criteria,
+    };
+    if (readAccelerationNoNewEvidenceV1) {
+      // Keep this owner-supplied observer ephemeral and lazy: it is read only
+      // after the resumed Normal turn and checkpoint write have completed.
+      Object.defineProperty(resumedInput, "accelerationNoNewEvidenceV1", {
+        get: readAccelerationNoNewEvidenceV1,
+      });
+    }
+    return this.runUntilStop(resumedInput, runner, now);
   }
 }

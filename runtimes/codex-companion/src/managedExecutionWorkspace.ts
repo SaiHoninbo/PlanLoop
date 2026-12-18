@@ -61,6 +61,8 @@ export interface ManagedExecutionRunBinding {
   execution: CodexExecutionBindingInput;
   /** Cloud-derived immutable identity for local-only recovery metadata. */
   recoveryIdentity?: ExecutionRunRecoveryIdentityV1;
+  /** Recovery-only admission binds this call to the journal observed before dispatch. */
+  expectedRecoveryRecordDigest?: string;
   /** Internal post-run scope check input, populated by the trusted V2 executor. */
   writerLeaseScope?: ManagedExecutionWriterLeaseScope;
 }
@@ -362,7 +364,6 @@ export class ManagedExecutionWorkspaceLifecycle {
     }
     if (this.busy) throw new Error("MANAGED_WORKSPACE_OVERLAP: another managed execution workspace is active.");
 
-    this.busy = true;
     let workspace: IsolatedWorkspace | undefined;
     let canonicalKey: string | undefined;
     let safeToDispose = false;
@@ -377,12 +378,18 @@ export class ManagedExecutionWorkspaceLifecycle {
     let initialAuthorityReadback: ManagedExecutionAuthorityReadback | undefined;
     const configuredRecoveryStore = this.options.recoveryStore;
     const recoveryIdentity = bindingInput.recoveryIdentity;
+    const expectedRecoveryRecordDigest = bindingInput.expectedRecoveryRecordDigest;
     if (recoveryIdentity && !configuredRecoveryStore) {
       throw new Error("MANAGED_RECOVERY_STORE_BINDING_REQUIRED: recovery identity has no local store.");
+    }
+    if (expectedRecoveryRecordDigest !== undefined && (!recoveryIdentity
+      || !/^[a-f0-9]{64}$/u.test(expectedRecoveryRecordDigest) || !configuredRecoveryStore)) {
+      throw new Error("MANAGED_RECOVERY_STORE_BINDING_REQUIRED: recovery-only admission has no valid journal identity.");
     }
     const recoveryStore = recoveryIdentity ? configuredRecoveryStore : undefined;
     let recoveryRecord: ExecutionRunRecoveryRecordV1 | undefined;
     let resumedFromRecovery = false;
+    this.busy = true;
     try {
       const expectedHead = bindingInput.execution.expectedHead;
       if (recoveryIdentity && (recoveryIdentity.goalVersionId !== bindingInput.goalVersionId
@@ -404,6 +411,10 @@ export class ManagedExecutionWorkspaceLifecycle {
       const previousRecovery = recoveryStore && recoveryIdentity
         ? await recoveryStore.read(recoveryIdentity.executionRunId)
         : null;
+      if (expectedRecoveryRecordDigest !== undefined
+        && previousRecovery?.recordDigest !== expectedRecoveryRecordDigest) {
+        throw new Error("MANAGED_RECOVERY_RECORD_CHANGED_OR_MISSING: the exact pre-dispatch journal is unavailable.");
+      }
       if (previousRecovery) {
         let approvedRecovery = previousRecovery;
         if (!executionRunRecoveryIdentityMatchesV1(previousRecovery.identity, recoveryIdentity!)) {

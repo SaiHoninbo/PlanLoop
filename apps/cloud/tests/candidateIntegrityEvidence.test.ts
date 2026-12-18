@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
-import { canonicalGoalVersionBytes, canonicalCandidateIntegrityEvidenceV1Bytes, CANDIDATE_INTEGRITY_VERIFIER_V1, ENGINEERING_EVIDENCE_DEPENDENCY_ATTESTATION_V1_KEY } from "@planloop/shared-contracts";
+import { canonicalGoalVersionBytes, canonicalCandidateIntegrityEvidenceV1Bytes, candidateIntegrityRuntimeApprovalDigestV1, CANDIDATE_INTEGRITY_VERIFIER_V1, ENGINEERING_EVIDENCE_DEPENDENCY_ATTESTATION_V1_KEY } from "@planloop/shared-contracts";
 import { recordCandidateIntegrityEvidence } from "../src/candidateIntegrityEvidenceService.js";
 import { readGoalClaimGraph, recordGoalEvidence, recordGoalVerification, linkGoalClaimEvidence, evaluateAndPersistGoalClosure } from "../src/claimEvidenceService.js";
 import { loadRuntimeConfig } from "../src/runtimeConfig.js";
@@ -59,6 +59,39 @@ describe("Cloud-owned candidate integrity evidence producer", () => {
     f.state.device.desktopLeaseExpiresAt = new Date(f.now);
     await expect(admit(f)).rejects.toMatchObject({ code: "CANDIDATE_INTEGRITY_DEVICE_LEASE_REQUIRED" });
   });
+  it("rejects an expired Device lease after waiting for the evidence transaction scope", async () => {
+    const f = makeCandidateIntegrityFixture();
+    f.state.device.desktopLeaseExpiresAt = new Date(f.now + 1);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(f.now);
+    f.overrides.$queryRaw = async () => {
+      clock.mockReturnValue(f.now + 2);
+      return [];
+    };
+    try {
+      await expect(recordCandidateIntegrityEvidence(f.prisma, { envelope: f.envelope, approvedRuntime: f.approved }))
+        .rejects.toMatchObject({ code: "CANDIDATE_INTEGRITY_DEVICE_LEASE_REQUIRED" });
+      expect(f.state.evidence).toHaveLength(0);
+      expect(f.state.nonces).toHaveLength(0);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+  it("rejects a new proof that expires during the nonce read", async () => {
+    const f = makeCandidateIntegrityFixture();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(f.now);
+    f.overrides.authoritySnapshotNonce.findUnique = async () => {
+      clock.mockReturnValue(Date.parse(f.facts.completedAt) + 300_000);
+      return null;
+    };
+    try {
+      await expect(recordCandidateIntegrityEvidence(f.prisma, { envelope: f.envelope, approvedRuntime: f.approved }))
+        .rejects.toMatchObject({ code: "STALE_DEVICE_PROOF" });
+      expect(f.state.evidence).toHaveLength(0);
+      expect(f.state.nonces).toHaveLength(0);
+    } finally {
+      clock.mockRestore();
+    }
+  });
   it("same nonce with new request rejects; a transaction failure rolls back all partial writes", async () => {
     const f = makeCandidateIntegrityFixture(); await admit(f);
     await expect(recordCandidateIntegrityEvidence(f.prisma, { envelope: f.envelopeFor({ ...f.facts, requestId: "ffffffff-ffff-4fff-8fff-ffffffffffff" }), approvedRuntime: f.approved, now: f.now })).rejects.toMatchObject({ code: "CANDIDATE_INTEGRITY_NONCE_REPLAY" });
@@ -84,6 +117,20 @@ describe("Cloud-owned candidate integrity evidence producer", () => {
       evaluatedAt: new Date(f.now).toISOString(), verifierId: "generic", verifierVersion: "1", independent: true, complete: true, fresh: true, obligationIds: ["obligation-1"] } as any)).rejects.toMatchObject({ code: "CANDIDATE_INTEGRITY_VERIFICATION_CLOUD_OWNED" });
     await expect(linkGoalClaimEvidence(f.prisma, { organizationId: ids.organizationId, workspaceId: ids.workspaceId, goalId: ids.goalId, claimId: ids.claimId, evidenceItemId: receipt.evidenceId, relation: "SUPPORTS" } as any)).rejects.toThrow();
   });
+  it("generic verification service rejects caller-supplied independent provenance before persistence", async () => {
+    const f = makeCandidateIntegrityFixture();
+    const observedAt = new Date(f.now).toISOString();
+    const evidence = await recordGoalEvidence(f.prisma, { organizationId: ids.organizationId, workspaceId: ids.workspaceId, goalId: ids.goalId,
+      evidenceClass: "TEST", payloadDigest: "3".repeat(64), observedAt, freshnessExpiresAt: new Date(f.now + 300_000).toISOString(),
+      provenance: { source: "generic-test-fixture" }, scope: {}, sourceRef: null, artifactRefs: [] });
+
+    await expect(recordGoalVerification(f.prisma, { organizationId: ids.organizationId, workspaceId: ids.workspaceId, goalId: ids.goalId,
+      claimId: ids.claimId, epistemicState: "SUPPORTED", classificationReason: "NONE", sourceV1State: null, evidenceItemIds: [evidence.id],
+      evaluatedAt: observedAt, verifierId: "caller-asserted", verifierVersion: "1", independent: true, complete: true, fresh: true,
+      obligationIds: ["obligation-1"] } as any)).rejects.toMatchObject({ code: "VERIFICATION_INDEPENDENCE_NOT_ATTESTED" });
+    expect(f.state.verifications).toHaveLength(0);
+    expect(f.state.claims[0].epistemicState).toBe("UNVERIFIED");
+  });
   it("closure without a caller GoalVersion still enforces the active candidate-integrity obligation", async () => {
     const f = makeCandidateIntegrityFixture();
     // Model a generic producer claiming a Goal Claim from ordinary TEST
@@ -96,7 +143,7 @@ describe("Cloud-owned candidate integrity evidence producer", () => {
       provenance: { source: "generic-test-fixture" }, scope: {}, sourceRef: null, artifactRefs: [] });
     await recordGoalVerification(f.prisma, { organizationId: ids.organizationId, workspaceId: ids.workspaceId, goalId: ids.goalId,
       claimId: ids.claimId, epistemicState: "SUPPORTED", classificationReason: "NONE", sourceV1State: null, evidenceItemIds: [ordinary.id],
-      evaluatedAt: observedAt, verifierId: "generic-test-verifier", verifierVersion: "1", independent: true, complete: true, fresh: true, obligationIds: ["obligation-1"] } as any);
+      evaluatedAt: observedAt, verifierId: "generic-test-verifier", verifierVersion: "1", independent: false, complete: true, fresh: true, obligationIds: ["obligation-1"] } as any);
     let activeVersionReads = 0;
     const findActiveVersion = f.prisma.goalVersion.findFirst;
     f.prisma.goalVersion.findFirst = async (...args: any[]) => { activeVersionReads += 1; return findActiveVersion(...args); };
@@ -225,6 +272,16 @@ describe("Cloud-owned candidate integrity evidence producer", () => {
       expect(response.statusCode).toBe(200);
       expect(response.headers["cache-control"]).toBe("no-store");
       const body = response.json();
+      expect(body.candidateIntegrityApprovedRuntimeV1).toEqual({
+        schemaVersion: 1,
+        state: "APPROVED",
+        approvalDigest: candidateIntegrityRuntimeApprovalDigestV1(f.approved),
+        qemuExecutableSha256: f.approved.qemuExecutableSha256,
+        qemuDependencyManifestSha256: f.approved.qemuDependencyManifestSha256,
+        guestKernelSha256: f.approved.guestKernelSha256,
+        guestInitrdSha256: f.approved.guestInitrdSha256,
+      });
+      expect(response.payload).not.toContain(f.approved.approvalRef);
       expect(body.reusableCandidateIntegrityEvidence).toHaveLength(1);
       expect(body.reusableCandidateIntegrityEvidence[0]).toMatchObject({
         evidenceId: f.state.evidence[0].id,
@@ -276,6 +333,7 @@ describe("Cloud-owned candidate integrity evidence producer", () => {
         url: `/v1/control-capabilities/goal-repo-bindings/current/${ids.sessionId}/candidate-verifier?jobId=${f.facts.jobId}&executionRunId=eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee`,
         headers: { authorization: "Bearer candidate-verifier-readonly-capability-fixture" } });
       expect(wrongRun.statusCode).toBe(409);
+      expect(wrongRun.json()).not.toHaveProperty("candidateIntegrityApprovedRuntimeV1");
     } finally { clock.mockRestore(); await app.close(); }
   });
   it("product POST authenticates the exact device proof and returns no-store producer receipt, rejecting raw bytes", async () => {
@@ -288,13 +346,26 @@ describe("Cloud-owned candidate integrity evidence producer", () => {
       writerLeaseCustody: { listEvents: vi.fn(async () => [f.state.audit.metadata]) } as any,
       resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner" }), candidateIntegrityApprovedRuntime: f.approved });
     try {
-      const response = await app.inject({ method: "POST", url: `/v1/goals/${ids.goalId}/candidate-integrity-evidence`, payload: f.envelope });
+      const post = { method: "POST" as const, url: `/v1/goals/${ids.goalId}/candidate-integrity-evidence`, payload: f.envelope };
+      const priorApprovalDigest = candidateIntegrityRuntimeApprovalDigestV1({ ...f.approved, approvalRef: "previous-approval-same-bytes" });
+      const badSignature = await app.inject({ ...post, payload: { ...f.envelope, signature: Buffer.alloc(64).toString("base64url") },
+        headers: { "if-match": `"${priorApprovalDigest}"` } });
+      expect(badSignature.statusCode).toBe(401);
+      const stale = await app.inject({ ...post, headers: { "if-match": `"${priorApprovalDigest}"` } });
+      expect(stale.statusCode).toBe(412);
+      expect(stale.json()).toEqual({ error: "CANDIDATE_INTEGRITY_RUNTIME_APPROVAL_CHANGED" });
+      expect(f.state.evidence).toHaveLength(0);
+      expect(f.state.nonces).toHaveLength(0);
+      const response = await app.inject({ ...post, headers: { "if-match": `"${candidateIntegrityRuntimeApprovalDigestV1(f.approved)}"` } });
       expect(response.statusCode).toBe(201); expect(response.headers["cache-control"]).toBe("no-store");
       const receipt = response.json();
       expect(receipt).toMatchObject({ evidenceClass: "CANDIDATE_INTEGRITY", candidateContentDigest: f.facts.candidateContentDigest });
       expect(f.state.evidence).toHaveLength(1);
       expect(f.state.verifications).toHaveLength(1);
       expect(f.state.edges).toHaveLength(1);
+      const legacyReplay = await app.inject(post);
+      expect(legacyReplay.statusCode).toBe(201);
+      expect(legacyReplay.json()).toEqual(receipt);
 
       // Recreate the Cloud app/route composition after POST. The shared fixture
       // persistence seam proves the reader does not depend on producer-instance
@@ -312,6 +383,10 @@ describe("Cloud-owned candidate integrity evidence producer", () => {
         expect(readback.statusCode).toBe(200);
         expect(readback.headers["cache-control"]).toBe("no-store");
         const projected = readback.json();
+        expect(projected.candidateIntegrityApprovedRuntimeV1).toMatchObject({
+          state: "APPROVED",
+          approvalDigest: receipt.approvalDigest,
+        });
         expect(projected.reusableCandidateIntegrityEvidence).toHaveLength(1);
         expect(projected.reusableCandidateIntegrityEvidence[0]).toMatchObject({
           evidenceId: receipt.evidenceId,
@@ -329,6 +404,7 @@ describe("Cloud-owned candidate integrity evidence producer", () => {
         expect(projected.candidateIntegrityRunEvidenceReadbackV1.evidence[0]).toMatchObject({
           evidenceId: receipt.evidenceId,
           cloudAcceptedAt: new Date(f.state.evidence[0].observedAt).toISOString(),
+          terminalProofDigest: f.facts.terminalProofDigest,
           applicability: "REUSABLE",
           attemptAttribution: "NOT_PROVEN",
         });

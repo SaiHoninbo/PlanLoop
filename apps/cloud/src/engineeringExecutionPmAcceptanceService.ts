@@ -216,6 +216,18 @@ function readback(row: any): EngineeringExecutionPmAcceptanceReadback {
   };
 }
 
+function isPositiveDecision(decision: unknown): boolean {
+  return decision === "ACCEPTED" || decision === "ACCEPTED_WITH_DECLARED_LIMITS";
+}
+
+async function rejectSelfAssertedIndependentVerification(db: any, acceptance: any): Promise<void> {
+  if (!acceptance || !isPositiveDecision(acceptance.decision)) return;
+  const verification = await db.verification.findUnique({ where: { id: acceptance.verificationId } });
+  if (verification?.independent === true) {
+    fail("EXECUTION_PM_ACCEPTANCE_VERIFICATION_NOT_QUALIFIED", "persisted independent=true has no Cloud-owned verifier provenance", 409);
+  }
+}
+
 /** Rebuild V2 PM evidence bytes from one persisted authoritative decision row. */
 export function materializeEngineeringExecutionPmAcceptanceV2Evidence(row: Record<string, any>): Uint8Array {
   if (row.reviewedCandidateSchemaVersion !== 2
@@ -274,6 +286,7 @@ export async function recordEngineeringExecutionPmAcceptance(
     const byIdempotency = await tx.engineeringExecutionPmAcceptance.findFirst({ where: { jobId: input.jobId, idempotencyKey: input.idempotencyKey } });
     if (byIdempotency) {
       if (byIdempotency.requestDigest !== requestDigest) fail("EXECUTION_PM_ACCEPTANCE_IDEMPOTENCY_CONFLICT", "idempotencyKey was reused with a different PM acceptance request");
+      await rejectSelfAssertedIndependentVerification(tx, byIdempotency);
       return readback(byIdempotency);
     }
 
@@ -288,13 +301,19 @@ export async function recordEngineeringExecutionPmAcceptance(
 
     const existingRunAcceptance = await tx.engineeringExecutionPmAcceptance.findFirst({ where: { jobId: job.id, executionRunId: input.executionRunId } });
     if (existingRunAcceptance) {
-      if (existingRunAcceptance.requestDigest === requestDigest) return readback(existingRunAcceptance);
+      if (existingRunAcceptance.requestDigest === requestDigest) {
+        await rejectSelfAssertedIndependentVerification(tx, existingRunAcceptance);
+        return readback(existingRunAcceptance);
+      }
       fail("EXECUTION_PM_ACCEPTANCE_CONFLICT", "this execution run already has a different immutable PM acceptance");
     }
 
     const verification = await tx.verification.findUnique({ where: { id: input.verificationId }, include: { claim: true } });
     if (!verification || verification.organizationId !== input.organizationId || verification.workspaceId !== input.workspaceId || verification.goalId !== job.goalId) {
       fail("EXECUTION_PM_ACCEPTANCE_VERIFICATION_NOT_FOUND", "the verification is outside the exact Goal scope", 404);
+    }
+    if (isPositiveDecision(input.decision) && verification.independent === true) {
+      fail("EXECUTION_PM_ACCEPTANCE_VERIFICATION_NOT_QUALIFIED", "persisted independent=true has no Cloud-owned verifier provenance", 409);
     }
     if (verification.epistemicState !== "SUPPORTED" || verification.classificationReason !== "NONE" || !verification.independent || !verification.complete || !verification.fresh || !verification.verifierId || !verification.verifierVersion) {
       fail("EXECUTION_PM_ACCEPTANCE_VERIFICATION_NOT_QUALIFIED", "PM acceptance requires a current independent complete supported verification");
@@ -422,5 +441,6 @@ export async function readEngineeringExecutionPmAcceptance(
   const row = await (prisma as Db).engineeringExecutionPmAcceptance.findFirst({
     where: { organizationId: input.organizationId, workspaceId: input.workspaceId, jobId: input.jobId, executionRunId: input.executionRunId },
   });
+  await rejectSelfAssertedIndependentVerification(prisma as Db, row);
   return row ? readback(row) : null;
 }

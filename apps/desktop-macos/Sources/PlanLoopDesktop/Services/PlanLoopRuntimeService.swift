@@ -8,6 +8,7 @@ final class PlanLoopRuntimeService: ObservableObject {
 
     private let process = ManagedProcess()
     private let companionProcess = CompanionChildProcess()
+    private var companionAdmission: DesktopExecutionAdmissionBinding?
     private let locator: BundleRuntimeLocator
     private let companionWorkspaceRoot: ManagedCompanionWorkspaceRoot
     private let environmentBuilder = RuntimeEnvironmentBuilder()
@@ -360,17 +361,24 @@ final class PlanLoopRuntimeService: ObservableObject {
         guard companionProcess.isRunning == false, let paths = locator.companionLaunchPaths else {
             return false
         }
+        companionAdmission = nil
         let directories: (workspace: URL, workspacePath: String, codexHomePath: String)
         let candidateBytesPath: String
+        let continuationCheckpointPath: String
         do {
             directories = try prepareCompanionDirectories()
             let candidateBytesRoot = try companionWorkspaceRoot.prepareCandidateBytesRoot()
+            let continuationCheckpointRoot = try companionWorkspaceRoot.prepareContinuationCheckpointRoot()
             guard let canonicalPath = BundleRuntimeLocator.canonicalFilesystemPath(candidateBytesRoot.path) else {
                 throw ManagedCompanionWorkspaceRootError.insecurePath
             }
+            guard let canonicalCheckpointPath = BundleRuntimeLocator.canonicalFilesystemPath(continuationCheckpointRoot.path) else {
+                throw ManagedCompanionWorkspaceRootError.insecurePath
+            }
             candidateBytesPath = canonicalPath
+            continuationCheckpointPath = canonicalCheckpointPath
         } catch {
-            fail("Desktop 管理的 Companion workspace／Codex home／candidate bytes store 無法安全初始化：\(error.localizedDescription)")
+            fail("Desktop 管理的 Companion workspace／Codex home／candidate bytes／continuation checkpoint stores 無法安全初始化：\(error.localizedDescription)")
             return false
         }
         do {
@@ -387,6 +395,7 @@ final class PlanLoopRuntimeService: ObservableObject {
                     isolatedWorkspaceRoot: directories.workspacePath,
                     runtimeDirectory: paths.runtime,
                     candidateBytesRoot: candidateBytesPath,
+                    continuationCheckpointRoot: continuationCheckpointPath,
                     ownerCapabilitySocketPath: (ownerCapabilitySocketPath ?? OwnerCapabilitySocketAdapter.defaultSocketPath()).path,
                 ),
                 currentDirectoryURL: directories.workspace,
@@ -416,6 +425,7 @@ final class PlanLoopRuntimeService: ObservableObject {
         isolatedWorkspaceRoot: String? = nil,
         runtimeDirectory: String? = nil,
         candidateBytesRoot: String? = nil,
+        continuationCheckpointRoot: String? = nil,
         ownerCapabilitySocketPath: String? = nil,
     ) -> [String: String] {
         var environment = [
@@ -429,6 +439,7 @@ final class PlanLoopRuntimeService: ObservableObject {
         if let isolatedWorkspaceRoot { environment["PLANLOOP_ISOLATED_WORKSPACE_ROOT"] = isolatedWorkspaceRoot }
         if let runtimeDirectory { environment["PLANLOOP_RUNTIME_DIRECTORY"] = runtimeDirectory }
         if let candidateBytesRoot { environment["PLANLOOP_CANDIDATE_BYTES_ROOT"] = candidateBytesRoot }
+        if let continuationCheckpointRoot { environment["PLANLOOP_CONTINUATION_CHECKPOINT_ROOT"] = continuationCheckpointRoot }
         if let ownerCapabilitySocketPath { environment["PLANLOOP_OWNER_CAPABILITY_SOCKET"] = ownerCapabilitySocketPath }
         return environment
     }
@@ -438,7 +449,7 @@ final class PlanLoopRuntimeService: ObservableObject {
     /// provision a runtime, consume a grant, or execute a directive.
     @discardableResult
     func bindCompanionOwner(_ binding: DesktopCompanionOwnerBinding) -> Bool {
-        guard companionProcess.isRunning else { return false }
+        guard isWaitingForCompanionAdmission else { return false }
         do {
             try companionProcess.writeEnvelope(binding.bridgeEnvelope)
             return true
@@ -455,11 +466,14 @@ final class PlanLoopRuntimeService: ObservableObject {
         _ binding: DesktopExecutionAdmissionBinding,
         refreshBridgeCapabilities: Bool = false,
     ) -> Bool {
-        guard companionProcess.isRunning else { return false }
+        guard companionProcess.isRunning,
+              companionAdmission == nil || companionAdmission == binding else { return false }
         do {
             if refreshBridgeCapabilities {
                 try companionProcess.writeEnvelope(Self.companionControlPlaneHello())
             }
+            // A partial write may already have delivered the admission.
+            companionAdmission = binding
             try companionProcess.writeEnvelope(binding.bridgeEnvelope)
             return true
         } catch {
@@ -468,14 +482,15 @@ final class PlanLoopRuntimeService: ObservableObject {
         }
     }
 
-    /// Sends one explicit, already-compiled V2 Execute request. Starting the
-    /// child and binding authority never call this method.
+    /// Sends one explicit, already-compiled V2 execution or closeout request.
+    /// Starting the child and binding authority never call this method.
     @discardableResult
     func sendCompanionDirectiveRequestV2(_ envelope: [String: Any]) -> Bool {
         guard companionProcess.isRunning,
               envelope["contractVersion"] as? Int == 2,
               envelope["messageType"] as? String == "directive.request",
-              envelope["directive"] as? String == "EXECUTE",
+              let directive = envelope["directive"] as? String,
+              ["EXECUTE", "CONTINUE_CLOSEOUT"].contains(directive),
               envelope["operationClass"] as? String == "SOURCE_MUTATION" else { return false }
         do {
             try companionProcess.writeEnvelope(envelope)
@@ -486,7 +501,231 @@ final class PlanLoopRuntimeService: ObservableObject {
         }
     }
 
+    /// Returns a bounded, read-only ACC-2 observation to the already-running
+    /// Companion over stdio. This path intentionally does not inspect or
+    /// require OwnerBinding, WriterLease, or execution admission.
+    @discardableResult
+    func sendCompanionSemanticProgressReadResponse(_ envelope: [String: Any]) -> Bool {
+        guard companionProcess.isRunning,
+              Self.isValidSemanticProgressReadResponse(envelope) else { return false }
+        do {
+            try companionProcess.writeEnvelope(envelope)
+            return true
+        } catch {
+            fail("Companion semantic progress readback 傳送失敗；維持 NOT_PROVEN：\(error.localizedDescription)")
+            return false
+        }
+    }
+
+    static func isValidSemanticProgressReadResponse(_ envelope: [String: Any]) -> Bool {
+        var expectedTop: Set<String> = ["contractVersion", "messageType", "requestId", "scope", "attempt", "observedThrough", "gains"]
+        let sharedGoalProgress = envelope["sharedGoalProgressV1"]
+        if sharedGoalProgress != nil { expectedTop.insert("sharedGoalProgressV1") }
+        guard Set(envelope.keys) == expectedTop,
+              envelope["contractVersion"] as? Int == 1,
+              envelope["messageType"] as? String == "semantic.progress.read.response",
+              let requestId = envelope["requestId"] as? String,
+              UUID(uuidString: requestId) != nil,
+              let scope = envelope["scope"] as? [String: Any],
+              Self.isValidSemanticProgressScope(scope),
+              let attempt = envelope["attempt"] as? [String: Any],
+              Self.isValidSemanticProgressAttempt(attempt),
+              scope["goalId"] as? String == attempt["goalId"] as? String,
+              scope["repositoryId"] as? String == attempt["repositoryId"] as? String,
+              scope["executionRunId"] as? String == attempt["executionRunId"] as? String,
+              scope["authorityRevision"] as? Int == attempt["authorityRevision"] as? Int,
+              let observedThrough = envelope["observedThrough"] as? String,
+              Self.isCanonicalSemanticProgressTimestamp(observedThrough),
+              let observedAt = Self.semanticProgressDate(observedThrough),
+              let completedAt = (attempt["completedAt"] as? String).flatMap(Self.semanticProgressDate),
+              observedAt >= completedAt,
+              sharedGoalProgress == nil || Self.isValidSharedGoalProgress(
+                sharedGoalProgress!, scope: scope, completedAt: completedAt, observedThrough: observedAt,
+              ),
+              let gains = envelope["gains"] as? [String: Any] else { return false }
+        let keys: Set<String> = ["NEW_EVIDENCE", "NEW_STATE", "NEW_CLAIM", "NEW_ARTIFACT", "NEW_FAILURE_CLASS", "NEW_DEPENDENCY"]
+        guard Set(gains.keys) == keys else { return false }
+        return gains.values.allSatisfy { raw in
+            guard let gain = raw as? [String: Any],
+                  Set(gain.keys) == ["value", "sourceRefs", "observedAt"],
+                  let value = gain["value"],
+                  (value as? Bool != nil || (value as? String) == "NOT_PROVEN"),
+                  let observedAt = gain["observedAt"] as? String,
+                  Self.isCanonicalSemanticProgressTimestamp(observedAt),
+                  let gainObservedAt = Self.semanticProgressDate(observedAt),
+                  gainObservedAt >= completedAt, gainObservedAt <= (Self.semanticProgressDate(observedThrough) ?? .distantPast),
+                  let sourceRefs = gain["sourceRefs"] as? [String],
+                  sourceRefs.count <= 64,
+                  sourceRefs.allSatisfy({ $0.range(of: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$", options: .regularExpression) != nil }),
+                  Set(sourceRefs).count == sourceRefs.count,
+                  ((value as? String) == "NOT_PROVEN" || !sourceRefs.isEmpty) else { return false }
+            return true
+        }
+    }
+
+    private static func isValidSharedGoalProgress(
+        _ value: Any,
+        scope: [String: Any],
+        completedAt: Date,
+        observedThrough: Date,
+    ) -> Bool {
+        var expectedKeys: Set<String> = ["contractVersion", "scope", "attemptAttribution", "baselineSemanticRevision", "observedSemanticRevision", "revisionAdvanced", "sourceSnapshotDigest", "observedAt"]
+        let reportedAttemptHistory = (value as? [String: Any])?["reportedAttemptHistoryV1"]
+        if reportedAttemptHistory != nil { expectedKeys.insert("reportedAttemptHistoryV1") }
+        guard let progress = value as? [String: Any],
+              Set(progress.keys) == expectedKeys,
+              progress["contractVersion"] as? Int == 1,
+              progress["scope"] as? String == "GOAL_SHARED",
+              progress["attemptAttribution"] as? String == "NOT_PROVEN",
+              let baseline = progress["baselineSemanticRevision"] as? Int, baseline >= 0,
+              let current = progress["observedSemanticRevision"] as? Int, current >= baseline,
+              progress["revisionAdvanced"] as? Bool == (current > baseline),
+              let sourceDigest = progress["sourceSnapshotDigest"] as? String,
+              sourceDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              let observedAt = progress["observedAt"] as? String,
+              isCanonicalSemanticProgressTimestamp(observedAt),
+              let observedDate = semanticProgressDate(observedAt),
+              observedDate >= completedAt, observedDate <= observedThrough else { return false }
+        if let reportedAttemptHistory {
+            return isValidReportedAttemptHistory(reportedAttemptHistory, scope: scope)
+        }
+        return true
+    }
+
+    private static func isValidReportedAttemptHistory(_ value: Any, scope: [String: Any]) -> Bool {
+        let expectedKeys: Set<String> = ["contractVersion", "source", "attemptAttribution", "observedThrough", "reports", "hasMore", "nextBeforeSequence"]
+        guard let history = value as? [String: Any],
+              Set(history.keys) == expectedKeys,
+              history["contractVersion"] as? Int == 1,
+              history["source"] as? String == "CLOUD_DEVICE_SIGNED_SHADOW_REPORTS",
+              history["attemptAttribution"] as? String == "NOT_PROVEN",
+              let observedThrough = history["observedThrough"] as? String,
+              isCanonicalSemanticProgressTimestamp(observedThrough),
+              let observedThroughDate = semanticProgressDate(observedThrough),
+              let reports = history["reports"] as? [Any], reports.count <= 64,
+              let hasMore = history["hasMore"] as? Bool,
+              let expectedGoalId = scope["goalId"] as? String,
+              let expectedRepositoryId = scope["repositoryId"] as? String,
+              let expectedAuthorityRevision = scope["authorityRevision"] as? Int else { return false }
+
+        var previousSequence: Int?
+        var reportIds = Set<String>()
+        var reportDigests = Set<String>()
+        for value in reports {
+            guard let report = value as? [String: Any],
+                  Set(report.keys) == ["reportId", "sequence", "reportDigest", "acceptedAt", "jobId", "attempt"],
+                  let reportId = report["reportId"] as? String, UUID(uuidString: reportId) != nil,
+                  let sequence = report["sequence"] as? Int, sequence > 0,
+                  let reportDigest = report["reportDigest"] as? String,
+                  reportDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+                  let acceptedAt = report["acceptedAt"] as? String,
+                  isCanonicalSemanticProgressTimestamp(acceptedAt),
+                  let acceptedDate = semanticProgressDate(acceptedAt), acceptedDate <= observedThroughDate,
+                  let jobId = report["jobId"] as? String, UUID(uuidString: jobId) != nil,
+                  let attempt = report["attempt"] as? [String: Any],
+                  Self.isValidSemanticProgressAttempt(attempt),
+                  attempt["goalId"] as? String == expectedGoalId,
+                  attempt["repositoryId"] as? String == expectedRepositoryId,
+                  attempt["authorityRevision"] as? Int == expectedAuthorityRevision,
+                  let attemptCompletedAt = (attempt["completedAt"] as? String).flatMap(Self.semanticProgressDate),
+                  acceptedDate >= attemptCompletedAt,
+                  previousSequence.map({ sequence > $0 }) ?? true,
+                  !reportIds.contains(reportId), !reportDigests.contains(reportDigest) else { return false }
+            previousSequence = sequence
+            reportIds.insert(reportId)
+            reportDigests.insert(reportDigest)
+        }
+
+        guard let nextBeforeSequence = history["nextBeforeSequence"] else { return false }
+        if let nextBeforeSequence = nextBeforeSequence as? Int {
+            return hasMore && nextBeforeSequence > 0 && reports.first.flatMap({ ($0 as? [String: Any])?["sequence"] as? Int }) == nextBeforeSequence
+        }
+        return nextBeforeSequence is NSNull && !hasMore
+    }
+
+    private static func isValidSemanticProgressScope(_ scope: [String: Any]) -> Bool {
+        let keys: Set<String> = ["organizationId", "workspaceId", "sessionId", "deviceId", "goalId", "goalVersionId", "goalVersionDigest", "repositoryId", "repositoryBindingId", "jobId", "executionRunId", "authorityRevision"]
+        return Set(scope.keys) == keys
+            && ["organizationId", "workspaceId", "sessionId", "deviceId", "goalId", "goalVersionId", "repositoryId", "repositoryBindingId", "jobId", "executionRunId"].allSatisfy({ (scope[$0] as? String).flatMap(UUID.init(uuidString:)) != nil })
+            && (scope["goalVersionDigest"] as? String)?.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil
+            && (scope["authorityRevision"] as? Int).map { $0 > 0 } == true
+    }
+
+    private static func isValidSemanticProgressAttempt(_ attempt: [String: Any]) -> Bool {
+        let keys: Set<String> = ["goalId", "repositoryId", "executionRunId", "authorityRevision", "laneId", "strategyId", "turn", "attemptOrdinal", "completionOrdinal", "startedAt", "completedAt"]
+        guard Set(attempt.keys) == keys,
+              ["goalId", "repositoryId", "executionRunId"].allSatisfy({ (attempt[$0] as? String).flatMap(UUID.init(uuidString:)) != nil }),
+              let authorityRevision = attempt["authorityRevision"] as? Int, authorityRevision > 0,
+              let turn = attempt["turn"] as? Int, turn > 0,
+              let ordinal = attempt["attemptOrdinal"] as? Int, ordinal > 0,
+              let completion = attempt["completionOrdinal"] as? Int, completion > ordinal,
+              let laneId = attempt["laneId"] as? String, !laneId.isEmpty, laneId.utf8.count <= 128,
+              let strategyId = attempt["strategyId"] as? String,
+              strategyId.range(of: "^acc2-v1-[a-f0-9]{64}$", options: .regularExpression) != nil,
+              let startedAt = attempt["startedAt"] as? String, isCanonicalSemanticProgressTimestamp(startedAt),
+              let completedAt = attempt["completedAt"] as? String, isCanonicalSemanticProgressTimestamp(completedAt),
+              let started = semanticProgressDate(startedAt),
+              let completed = semanticProgressDate(completedAt),
+              started <= completed else { return false }
+        return true
+    }
+
+    private static func isCanonicalSemanticProgressTimestamp(_ value: String) -> Bool {
+        guard let date = semanticProgressDate(value) else { return false }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter.string(from: date) == value
+    }
+
+    private static func semanticProgressDate(_ value: String) -> Date? {
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return fractional.date(from: value) ?? ISO8601DateFormatter().date(from: value)
+    }
+
+    /// Relays the exact renewed WriterLease from the already admitted Run to
+    /// the bound Companion. This is metadata refresh only: it cannot create a
+    /// lease, change scope, or dispatch work; Companion validates the frame
+    /// against its current owner binding and active Run.
+    @discardableResult
+    func sendCompanionWriterLeaseRenewal(_ binding: DesktopExecutionAdmissionBinding) -> Bool {
+        let lease = binding.writerLease
+        guard companionProcess.isRunning,
+              binding.engineeringExecutionJobId != nil,
+              lease.contractVersion == 1,
+              lease.messageType == "writer.lease",
+              lease.ownerId == binding.deviceId,
+              lease.repositoryBindingId == binding.repositoryBindingId,
+              UUID(uuidString: lease.executionRunId) != nil,
+              UUID(uuidString: binding.sessionId) != nil,
+              UUID(uuidString: binding.deviceId) != nil else { return false }
+        do {
+            try companionProcess.writeEnvelope(binding.writerLeaseRenewalEnvelope)
+            return true
+        } catch {
+            fail("Companion WriterLease renewal 傳送失敗；不會建立或重派 Writer 權限：\(error.localizedDescription)")
+            return false
+        }
+    }
+
     var isCompanionRunning: Bool { companionProcess.isRunning }
+
+    var hasCompanionProcess: Bool { companionProcess.process != nil }
+
+    var isManagedTransportReady: Bool {
+        process.isRunning && snapshot.controlledMode && snapshot.protocolReady
+    }
+
+    var isWaitingForCompanionAdmission: Bool {
+        companionProcess.isRunning && companionAdmission == nil
+    }
+
+    /// Close the execution child's stdin after Cloud confirms the release.
+    /// The existing exit callback owns starting its replacement.
+    func finishReleasedCompanion(admissionRequestId: String) throws {
+        guard companionAdmission?.requestId == admissionRequestId else { throw CompanionChildProcessError.admissionMismatch }
+        try companionProcess.finishInput()
+    }
 
     func prepareCodexGoal(objective: String, cloudGoalId: String) async throws -> PreparedDesktopCodexGoal {
         let prepared: PreparedDesktopCodexGoal = try await runCodexGoalCommand(
@@ -596,7 +835,8 @@ final class PlanLoopRuntimeService: ObservableObject {
                 "event.sequence",
                 "evidence.collection",
                 "lease.fencing",
-                "thread.resume",
+                "semantic.progress.read",
+                "semantic.progress.attempt.report",
             ],
             "requiredFeatures": [],
             "issuedAt": issuedAt,

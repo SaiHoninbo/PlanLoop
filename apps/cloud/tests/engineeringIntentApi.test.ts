@@ -12,7 +12,7 @@ import { PrismaMembershipStore } from "../src/stores/prismaMembershipStore.js";
 import { createFreshSessionDiscoveryResolvers } from "../src/freshSessionWorkContextDiscoveryService.js";
 import { createOrReplacePlanLoopPasswordCredential, InMemoryPasswordCredentialLifecycleStore } from "../src/passwordAuthService.js";
 import {
-  CHATGPT_PM_CLIENT_ID, CHATGPT_PM_REDIRECT_URI, NATIVE_PM_OAUTH_SCOPE, NATIVE_PM_OFFLINE_SCOPE,
+  CHATGPT_PM_CLIENT_ID, CHATGPT_PM_REDIRECT_URI, CODEX_PM_CLIENT_ID, NATIVE_PM_OAUTH_SCOPE, NATIVE_PM_OFFLINE_SCOPE,
   NATIVE_PM_REFRESH_TTL_SECONDS, NATIVE_PM_RENEWABLE_SCOPE, WORKSPACE_MCP_OAUTH_SCOPE,
 } from "../src/nativePmOAuth.js";
 
@@ -140,16 +140,26 @@ describe("Engineering Intent Cloud API", () => {
     };
     let metadataReads = 0;
     native.pmClientMetadataFetch = async (url, options) => {
-      expect(url).toBe(CHATGPT_PM_CLIENT_ID);
+      expect([CHATGPT_PM_CLIENT_ID, CODEX_PM_CLIENT_ID]).toContain(url);
       expect(options?.redirect).toBe("error");
       metadataReads += 1;
-      return Response.json({
+      return Response.json(url === CODEX_PM_CLIENT_ID ? {
+        client_id: CODEX_PM_CLIENT_ID, application_type: "native",
+        redirect_uris: ["http://127.0.0.1/callback", "http://localhost/callback"],
+        grant_types: ["authorization_code", "refresh_token"], response_types: ["code"],
+        token_endpoint_auth_method: "none", token_endpoint_auth_methods_supported: ["none"],
+      } : {
         client_id: CHATGPT_PM_CLIENT_ID, redirect_uris: [CHATGPT_PM_REDIRECT_URI],
         grant_types: ["authorization_code", "refresh_token"], response_types: ["code"],
         token_endpoint_auth_method: "private_key_jwt", token_endpoint_auth_methods_supported: ["none", "private_key_jwt"],
       });
     };
     const store = persistence();
+    const storeTransaction = store.$transaction;
+    store.$transaction = (callback: (tx: any) => unknown) => storeTransaction((tx: any) => {
+      tx.controlSession.findFirst = async () => null;
+      return callback(tx);
+    });
     const projects: Array<{ id: string; createdByUserId: string; name: string }> = [];
     const projectsDb = {
       organization: { findUnique: async () => ({ id: organizationId, active: true }) },
@@ -198,6 +208,9 @@ describe("Engineering Intent Cloud API", () => {
       method: "POST", url, headers: { "content-type": "application/x-www-form-urlencoded" },
       payload: new URLSearchParams(values).toString(),
     });
+    const readWith = (value: string, url = "/v1/pm/bootstrap") => app.inject({
+      method: "GET", url, headers: { authorization: "Bearer " + value },
+    });
     try {
       const discovery = await app.inject("/.well-known/oauth-authorization-server");
       expect(discovery.json()).toMatchObject({
@@ -210,6 +223,14 @@ describe("Engineering Intent Cloud API", () => {
       const unsafeClient = await getAuthorization({ client_id: "https://unregistered.example.test/client.json" });
       const unsafeCallback = await getAuthorization({ redirect_uri: CHATGPT_PM_REDIRECT_URI + "/other" });
       expect([unsafeClient.statusCode, unsafeCallback.statusCode]).toEqual([400, 400]);
+      const invalidCodexRedirects = await Promise.all([
+        "http://127.0.0.1/callback", // the runtime port must be explicit in the authorization request
+        "http://localhost:49152/callback",
+        "http://127.0.0.1:49152/other",
+        "http://127.0.0.1:49152/callback?next=https://example.test",
+        "http://user@127.0.0.1:49152/callback",
+      ].map(redirect_uri => getAuthorization({ client_id: CODEX_PM_CLIENT_ID, redirect_uri })));
+      expect(invalidCodexRedirects.map(response => response.statusCode)).toEqual([400, 400, 400, 400, 400]);
       const wrongResource = await getAuthorization({ resource: resource.replace("/pm/mcp", "/mcp") });
       expect(new URL(wrongResource.headers.location!).searchParams.get("error")).toBe("invalid_target");
       expect(new URL(wrongResource.headers.location!).searchParams.get("iss")).toBe(NATIVE_API_TEST_ISSUER);
@@ -251,6 +272,12 @@ describe("Engineering Intent Cloud API", () => {
       const grant = granted.json();
       expect(grant).toMatchObject({ token_type: "Bearer", expires_in: 600, scope: NATIVE_PM_OAUTH_SCOPE });
       expect(grant).not.toHaveProperty("refresh_token");
+      const ownerAuthorityReadback = await readWith(
+        grant.access_token,
+        `/v1/admin/sessions/66666666-6666-4666-8666-666666666666/goal-authority-readback?workspaceId=${workspaceId}`,
+      );
+      expect(ownerAuthorityReadback.statusCode).toBe(404);
+      expect(ownerAuthorityReadback.json()).toEqual({ error: "GOAL_REPO_BINDING_NOT_FOUND" });
       expect((await form("/v1/auth/pm/token", exchange)).json()).toEqual({ error: "invalid_grant" });
       const headers = { authorization: "Bearer " + grant.access_token };
       expect(store.state.heads.size).toBe(0);
@@ -298,6 +325,72 @@ describe("Engineering Intent Cloud API", () => {
       expect(revoked.size).toBe(1);
       expect((await app.inject({ method: "GET", url: "/v1/pm/bootstrap", headers })).statusCode).toBe(401);
 
+      const codexRedirectUri = "http://127.0.0.1:49152/callback";
+      const codexAuthorization = {
+        client_id: CODEX_PM_CLIENT_ID, redirect_uri: codexRedirectUri,
+        response_type: "code", scope: `${WORKSPACE_MCP_OAUTH_SCOPE} offline_access`, resource: workspaceResource,
+        state: "codex-state", code_challenge_method: "S256",
+        code_challenge: createHash("sha256").update(verifier).digest("base64url"),
+      };
+      const codexStart = await getAuthorization(codexAuthorization);
+      const codexConsentUrl = new URL(codexStart.headers.location!);
+      expect(metadataReads).toBe(2);
+      const codexConsentPage = await app.inject(codexConsentUrl.pathname + codexConsentUrl.search);
+      expect(codexConsentPage.body).toContain("Authorize Codex in PlanLoop");
+      expect(codexConsentPage.headers["content-security-policy"]).toContain(codexRedirectUri);
+      const codexFields = { transaction_id: codexConsentUrl.searchParams.get("transaction_id")!, state: codexAuthorization.state };
+      const codexCancel = await form("/v1/auth/pm/cancel", codexFields);
+      const codexCancelCallback = new URL(codexCancel.headers.location!);
+      expect(codexCancelCallback.origin + codexCancelCallback.pathname).toBe(codexRedirectUri);
+      expect(codexCancelCallback.searchParams.get("state")).toBe(codexAuthorization.state);
+      expect(codexCancelCallback.searchParams.get("iss")).toBe(NATIVE_API_TEST_ISSUER);
+      expect(codexCancelCallback.searchParams.get("error")).toBe("access_denied");
+
+      const codexStartForGrant = await getAuthorization(codexAuthorization);
+      const codexConsentForGrant = new URL(codexStartForGrant.headers.location!);
+      const codexLogin = await form("/v1/auth/human/password", {
+        transaction_id: codexConsentForGrant.searchParams.get("transaction_id")!,
+        state: codexAuthorization.state, email, password, pm_consent: "approve",
+      });
+      const codexCallback = new URL(codexLogin.headers.location!);
+      expect(codexCallback.origin + codexCallback.pathname).toBe(codexRedirectUri);
+      expect(codexCallback.searchParams.get("state")).toBe(codexAuthorization.state);
+      expect(codexCallback.searchParams.get("iss")).toBe(NATIVE_API_TEST_ISSUER);
+      const codexCode = codexCallback.searchParams.get("code")!;
+      const codexExchange = {
+        grant_type: "authorization_code", client_id: CODEX_PM_CLIENT_ID, redirect_uri: codexRedirectUri,
+        resource: workspaceResource, code: codexCode, code_verifier: verifier,
+      };
+      const mismatchedCodexCallback = await form("/v1/auth/pm/token", {
+        ...codexExchange, redirect_uri: "http://127.0.0.1:49153/callback",
+      });
+      expect(mismatchedCodexCallback.json()).toEqual({ error: "invalid_grant" });
+      const codexGrantResponse = await form("/v1/auth/pm/token", codexExchange);
+      expect(codexGrantResponse.statusCode).toBe(200);
+      const codexGrant = codexGrantResponse.json() as { access_token: string; refresh_token: string; scope: string };
+      expect(codexGrant.scope).toBe(`${WORKSPACE_MCP_OAUTH_SCOPE} offline_access`);
+      expect((await readWith(codexGrant.access_token, "/v1/pm/bootstrap?workspaceMcp=true")).statusCode).toBe(200);
+      const mismatchedCodexRefresh = await form("/v1/auth/pm/token", {
+        grant_type: "refresh_token", client_id: CHATGPT_PM_CLIENT_ID, refresh_token: codexGrant.refresh_token,
+      });
+      expect(mismatchedCodexRefresh.json()).toEqual({ error: "invalid_grant" });
+      const codexRotation = await form("/v1/auth/pm/token", {
+        grant_type: "refresh_token", client_id: CODEX_PM_CLIENT_ID, refresh_token: codexGrant.refresh_token,
+      });
+      expect(codexRotation.statusCode).toBe(200);
+      const codexRotated = codexRotation.json() as { access_token: string; refresh_token: string };
+      expect((await form("/v1/auth/pm/revoke", {
+        client_id: CHATGPT_PM_CLIENT_ID, token: codexRotated.refresh_token, token_type_hint: "refresh_token",
+      })).statusCode).toBe(200);
+      expect((await form("/v1/auth/pm/token", {
+        grant_type: "refresh_token", client_id: CODEX_PM_CLIENT_ID, refresh_token: codexRotated.refresh_token,
+      })).statusCode).toBe(200);
+      const codexRevoked = await form("/v1/auth/pm/revoke", {
+        client_id: CODEX_PM_CLIENT_ID, token: codexRotated.access_token, token_type_hint: "access_token",
+      });
+      expect(codexRevoked.statusCode).toBe(200);
+      expect((await readWith(codexRotated.access_token, "/v1/pm/bootstrap?workspaceMcp=true")).statusCode).toBe(401);
+
       const authorizeRenewal = async (scope: typeof NATIVE_PM_OAUTH_SCOPE | typeof NATIVE_PM_RENEWABLE_SCOPE = NATIVE_PM_RENEWABLE_SCOPE) => {
         const started = await getAuthorization({ scope });
         const location = new URL(started.headers.location!);
@@ -316,9 +409,6 @@ describe("Engineering Intent Cloud API", () => {
       };
       const renew = (value: string, parameters: Record<string, string> = {}) => form("/v1/auth/pm/token", {
         grant_type: "refresh_token", client_id: CHATGPT_PM_CLIENT_ID, refresh_token: value, ...parameters,
-      });
-      const readWith = (value: string, url = "/v1/pm/bootstrap") => app.inject({
-        method: "GET", url, headers: { authorization: "Bearer " + value },
       });
       const firstGrant = await authorizeRenewal(NATIVE_PM_OAUTH_SCOPE);
       expect((await readWith(firstGrant.refresh_token)).statusCode).toBe(401);
@@ -371,6 +461,12 @@ describe("Engineering Intent Cloud API", () => {
       const workspaceReadback = "/v1/pm/bootstrap?workspaceMcp=true";
       expect((await readWith(workspaceGrant.access_token, workspaceReadback)).json()).toMatchObject({ workspaces: [workspace], executionAuthorized: false });
       expect((await readWith(workspaceGrant.access_token, "/v1/account")).statusCode).toBe(401);
+      const workspaceAuthorityReadback = await readWith(
+        workspaceGrant.access_token,
+        `/v1/admin/sessions/66666666-6666-4666-8666-666666666666/goal-authority-readback?workspaceId=${workspaceId}`,
+      );
+      expect(workspaceAuthorityReadback.statusCode).toBe(404);
+      expect(workspaceAuthorityReadback.json()).toEqual({ error: "GOAL_REPO_BINDING_NOT_FOUND" });
       expect((await readWith(workspaceGrant.access_token, "/v1/pm/bootstrap?intentId=" + payload.intentId + "&workspaceId=" + workspaceId)).statusCode).toBe(200);
       const workspaceHeaders = { authorization: "Bearer " + workspaceGrant.access_token };
       const lifecycleGoalId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";

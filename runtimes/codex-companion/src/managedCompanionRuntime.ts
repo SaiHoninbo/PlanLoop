@@ -34,6 +34,8 @@ import { FileExecutionRunRecoveryStoreV1 } from "./executionRunRecoveryStore.js"
  */
 export interface ManagedCompanionContinuationInput {
   readonly input: ContinuationCoordinatorInput;
+  /** Fresh owner-composed Goal/authority projection used before every resumed turn. */
+  readonly readCurrentInput?: () => Promise<ContinuationCoordinatorInput | null>;
   /**
    * Owner-composed, read-only authoritative projection source for ACC-1.
    * The coordinator reads it after Normal completion and recompiles a fresh
@@ -78,7 +80,7 @@ export interface ManagedCompanionRuntimeInput extends LiveManagedCodexExecutionI
  */
 export type ManagedSourceMutationRuntimeInput = Pick<
   LiveManagedCodexExecutionIngressOptions,
-  "provider" | "reader" | "delegate" | "createTransport" | "createExecutorEvidenceCapture" | "recoveryStore" | "recoverySafetyVerifier" | "now"
+  "provider" | "reader" | "delegate" | "assertExecutorAvailable" | "createTransport" | "createExecutorEvidenceCapture" | "recoveryStore" | "recoverySafetyVerifier" | "now"
 >;
 
 export interface ManagedSourceMutationRuntime {
@@ -156,6 +158,20 @@ export function managedCodexAppServerEnvironment(codexHomePath: string): NodeJS.
   };
 }
 
+function resolveManagedCodexBinary(runtimeDirectory: string): string {
+  try {
+    return resolveVerifiedBundledCodexRuntime(runtimeDirectory).binaryPath;
+  } catch (error) {
+    const code = error && typeof error === "object" && "code" in error
+      ? String((error as { code: BundledCodexRuntimeErrorCode }).code)
+      : "CODEX_RUNTIME_PROVENANCE_INVALID";
+    throw new ProductionManagedCompanionRuntimeConstructionError(
+      "CODEX_BINARY_PROVENANCE_REQUIRED",
+      `PlanLoop-managed Codex runtime is not verified (${code}).`,
+    );
+  }
+}
+
 /**
  * Compose the Desktop-owned production Companion runtime from the existing
  * providers. This is a construction-only seam: the Git provider performs no
@@ -169,22 +185,19 @@ export function createProductionManagedCompanionRuntime(
   const isolatedWorkspaceRoot = requireAbsolutePath(input?.isolatedWorkspaceRoot, "WORKSPACE_ROOT_REQUIRED");
   const codexHomePath = requireAbsolutePath(input?.codexHomePath, "CODEX_HOME_PATH_REQUIRED");
   const runtimeDirectory = requireAbsolutePath(input?.runtimeDirectory, "CODEX_RUNTIME_DIRECTORY_REQUIRED");
-  let codexBinaryPath: string;
-  try {
-    codexBinaryPath = resolveVerifiedBundledCodexRuntime(runtimeDirectory).binaryPath;
-  } catch (error) {
-    const code = error && typeof error === "object" && "code" in error
-      ? String((error as { code: BundledCodexRuntimeErrorCode }).code)
-      : "CODEX_RUNTIME_PROVENANCE_INVALID";
-    throw new ProductionManagedCompanionRuntimeConstructionError(
-      "CODEX_BINARY_PROVENANCE_REQUIRED",
-      `PlanLoop-managed Codex runtime is not verified (${code}).`,
-    );
-  }
+  // Companion and PlanLoop service construction must not require the optional
+  // executor payload. Resolve its fixed, digest-verified bundle path only when
+  // an admitted engineering execution actually asks for a transport.
+  let codexBinaryPath: string | undefined;
+  const requireCodexBinaryPath = (): string => {
+    codexBinaryPath ??= resolveManagedCodexBinary(runtimeDirectory);
+    return codexBinaryPath;
+  };
+  const assertExecutorAvailable = (): void => { requireCodexBinaryPath(); };
   const provider = new GitIsolatedWorkspaceProvider(canonicalRepositoryPath, isolatedWorkspaceRoot, input.gitCommandRunner);
   const recoveryStore = input.recoveryStore ?? new FileExecutionRunRecoveryStoreV1(join(codexHomePath, "planloop-execution-recovery-v1"));
   const createTransport = (context: ManagedExecutionWorkspaceContext): CodexAppServerTransport => new CodexAppServerProcess({
-    binaryPath: codexBinaryPath,
+    binaryPath: requireCodexBinaryPath(),
     cwd: context.path,
     env: managedCodexAppServerEnvironment(codexHomePath),
     ...(input.codexAppServerTimeoutMs === undefined ? {} : { timeoutMs: input.codexAppServerTimeoutMs }),
@@ -193,6 +206,7 @@ export function createProductionManagedCompanionRuntime(
   return createManagedCompanionRuntime({
     ...input,
     provider,
+    assertExecutorAvailable,
     createTransport,
     recoveryStore,
   });
@@ -211,22 +225,16 @@ export function createProductionManagedSourceMutationRuntime(
   const isolatedWorkspaceRoot = requireAbsolutePath(input?.isolatedWorkspaceRoot, "WORKSPACE_ROOT_REQUIRED");
   const codexHomePath = requireAbsolutePath(input?.codexHomePath, "CODEX_HOME_PATH_REQUIRED");
   const runtimeDirectory = requireAbsolutePath(input?.runtimeDirectory, "CODEX_RUNTIME_DIRECTORY_REQUIRED");
-  let codexBinaryPath: string;
-  try {
-    codexBinaryPath = resolveVerifiedBundledCodexRuntime(runtimeDirectory).binaryPath;
-  } catch (error) {
-    const code = error && typeof error === "object" && "code" in error
-      ? String((error as { code: BundledCodexRuntimeErrorCode }).code)
-      : "CODEX_RUNTIME_PROVENANCE_INVALID";
-    throw new ProductionManagedCompanionRuntimeConstructionError(
-      "CODEX_BINARY_PROVENANCE_REQUIRED",
-      `PlanLoop-managed Codex runtime is not verified (${code}).`,
-    );
-  }
+  let codexBinaryPath: string | undefined;
+  const requireCodexBinaryPath = (): string => {
+    codexBinaryPath ??= resolveManagedCodexBinary(runtimeDirectory);
+    return codexBinaryPath;
+  };
+  const assertExecutorAvailable = (): void => { requireCodexBinaryPath(); };
   const provider = new GitIsolatedWorkspaceProvider(canonicalRepositoryPath, isolatedWorkspaceRoot, input.gitCommandRunner);
   const recoveryStore = input.recoveryStore ?? new FileExecutionRunRecoveryStoreV1(join(codexHomePath, "planloop-execution-recovery-v1"));
   const createTransport = (context: ManagedExecutionWorkspaceContext): CodexAppServerTransport => new CodexAppServerProcess({
-    binaryPath: codexBinaryPath,
+    binaryPath: requireCodexBinaryPath(),
     cwd: context.path,
     env: managedCodexAppServerEnvironment(codexHomePath),
     ...(input.codexAppServerTimeoutMs === undefined ? {} : { timeoutMs: input.codexAppServerTimeoutMs }),
@@ -236,6 +244,7 @@ export function createProductionManagedSourceMutationRuntime(
     provider,
     reader: input.reader,
     delegate: input.delegate,
+    assertExecutorAvailable,
     createTransport,
     recoveryStore,
     ...(input.recoverySafetyVerifier ? { recoverySafetyVerifier: input.recoverySafetyVerifier } : {}),
@@ -316,12 +325,86 @@ export function createManagedCompanionRuntime(
     ? managedContinuationInputWithAccelerationProvider(input.continuation)
     : null;
   const continueUntilStop = input.continuation && continuation
-    ? async (): Promise<ContinuationRunResult> => continuation.runUntilStop(
-      continuationInput!,
-      input.continuation!.runner,
-      input.continuation!.now?.() ?? new Date(),
-      input.continuation!.maxTurns ?? 32,
-    )
+    ? async (): Promise<ContinuationRunResult> => {
+      const runAt = input.continuation!.now?.() ?? new Date();
+      const checkpoint = await input.continuation!.checkpointStore?.read();
+      if (checkpoint && !input.continuation!.readCurrentInput) {
+        throw new Error("CONTINUATION_CHECKPOINT_FRESH_INPUT_REQUIRED");
+      }
+      const currentInput = input.continuation!.readCurrentInput
+        ? await input.continuation!.readCurrentInput()
+        : continuationInput;
+      if (!currentInput) throw new Error("CONTINUATION_CURRENT_INPUT_UNAVAILABLE");
+      if (checkpoint) {
+        const authority = currentInput.authority;
+        const request = currentInput.request;
+        const checkpointResilience = checkpoint.executionResilience;
+        const checkpointExecutorEvidence = checkpoint.executorEvidence;
+        const checkpointRunIds = [
+          ...(checkpointResilience ? [checkpointResilience.executionRunId] : []),
+          ...(checkpointExecutorEvidence ? [checkpointExecutorEvidence.executionRunId] : []),
+          ...(checkpoint.executionRunBindingV1 ? [checkpoint.executionRunBindingV1.executionRunId] : []),
+        ];
+        const currentResilience = currentInput.executionResilience;
+        const currentExecutorEvidence = currentInput.executorEvidence;
+        const currentRunIds = [
+          ...(currentResilience ? [currentResilience.executionRunId] : []),
+          ...(currentExecutorEvidence ? [currentExecutorEvidence.executionRunId] : []),
+          ...(currentInput.executionRunBindingV1 ? [currentInput.executionRunBindingV1.executionRunId] : []),
+        ];
+        // A local cursor is not execution authority. The owner must supply a
+        // fresh Goal/authority projection for the same Run; its newly compiled
+        // lanes replace saved lane statuses so an external dependency release
+        // is re-evaluated instead of replaying a stale WAITING/BLOCKED result.
+        if (!authority || checkpointRunIds.length === 0 || currentRunIds.length === 0
+          || checkpointRunIds.some(runId => runId !== authority.executionContextId)
+          || currentRunIds.some(runId => runId !== authority.executionContextId)
+          || (checkpointResilience && (checkpointResilience.goalId !== request.goalId
+            || checkpointResilience.repositoryId !== request.repositoryId
+            || checkpointResilience.authorityRevision !== request.authorityRevision))
+          || (checkpointExecutorEvidence && (checkpointExecutorEvidence.goalId !== request.goalId
+            || checkpointExecutorEvidence.repositoryId !== request.repositoryId
+            || checkpointExecutorEvidence.authorityRevision !== request.authorityRevision))
+          || (currentResilience && (currentResilience.goalId !== request.goalId
+            || currentResilience.repositoryId !== request.repositoryId
+            || currentResilience.authorityRevision !== request.authorityRevision))
+          || (currentExecutorEvidence && (currentExecutorEvidence.goalId !== request.goalId
+            || currentExecutorEvidence.repositoryId !== request.repositoryId
+            || currentExecutorEvidence.authorityRevision !== request.authorityRevision))
+          || (checkpoint.executionRunBindingV1 && (checkpoint.executionRunBindingV1.goalId !== request.goalId
+            || checkpoint.executionRunBindingV1.repositoryId !== request.repositoryId))
+          || (currentInput.executionRunBindingV1 && (currentInput.executionRunBindingV1.goalId !== request.goalId
+            || currentInput.executionRunBindingV1.repositoryId !== request.repositoryId))) {
+          throw new Error("CONTINUATION_CHECKPOINT_RUN_BINDING_MISMATCH");
+        }
+        if (!currentInput.criteria) throw new Error("CONTINUATION_CHECKPOINT_FRESH_CRITERIA_REQUIRED");
+        const resumableCheckpoint = {
+          ...checkpoint,
+          checkpointVersion: currentExecutorEvidence ? 2 as const : checkpoint.checkpointVersion,
+          lanes: currentInput.lanes,
+          criteria: currentInput.criteria,
+          materialAuthorization: currentInput.materialAuthorization ?? null,
+          executionResilience: currentResilience ?? null,
+          executorEvidence: currentExecutorEvidence ?? null,
+        };
+        return continuation.resumeFromCheckpoint(
+          resumableCheckpoint,
+          authority,
+          currentInput.request,
+          input.continuation!.runner,
+          runAt,
+          () => input.continuation!.semanticProgressProvider,
+          currentInput.executionRunBindingV1,
+          currentInput.progressExecutionRunIdV1,
+        );
+      }
+      return continuation.runUntilStop(
+        currentInput,
+        input.continuation!.runner,
+        runAt,
+        input.continuation!.maxTurns ?? 32,
+      );
+    }
     : undefined;
 
   return Object.freeze({
@@ -380,6 +463,7 @@ function managedContinuationInputWithAccelerationProvider(
     ...(input.criteria === undefined ? {} : { criteria: input.criteria }),
     ...(input.operation === undefined ? {} : { operation: input.operation }),
     ...(input.successor === undefined ? {} : { successor: input.successor }),
+    ...(input.executionRunBindingV1 === undefined ? {} : { executionRunBindingV1: input.executionRunBindingV1 }),
     ...(input.executionResilience === undefined ? {} : { executionResilience: input.executionResilience }),
     ...(Object.keys(accelerationV1).length > 0 ? { accelerationV1 } : {}),
   };

@@ -23,7 +23,7 @@ import type {
   ExecutionRunRecoveryRecordV1,
   FileExecutionRunRecoveryStoreV1,
 } from "./executionRunRecoveryStore.js";
-import type { ExecutionCommandObservationBatchV1 } from "@planloop/shared-contracts";
+import { computeWriterLeaseDigest, type ExecutionCommandObservationBatchV1, type WriterLease } from "@planloop/shared-contracts";
 import { CommandCompletionObservationV1 } from "./commandCompletionObservationV1.js";
 
 export type CompanionHostState = "IDLE" | "RUNNING" | "FENCED" | "TERMINAL" | "NOT_PROVEN";
@@ -189,6 +189,8 @@ export class CodexExecutionHost {
   private startingTurn = false;
   private readonly removeNotification: () => void;
   private readonly removeExit: () => void;
+  private leaseExpiryTimer?: ReturnType<typeof setTimeout>;
+  private leaseExpiryAtMilliseconds?: number;
 
   constructor(private readonly options: CodexExecutionHostOptions) {
     if (options.requireIsolatedWorkspace && !options.isolatedWorkspace) throw new Error("ISOLATED_WORKSPACE_REQUIRED: a managed run must provide an isolated workspace proof.");
@@ -202,6 +204,11 @@ export class CodexExecutionHost {
       throw new Error("EXECUTOR_EVIDENCE_POLICY_INVALID");
     }
     this.executorEvidenceReasonCode = evidencePolicy.mode === "UNAVAILABLE" ? evidencePolicy.reasonCode : "";
+    if (options.lease.expiresAt !== undefined) {
+      const expiry = Date.parse(options.lease.expiresAt);
+      if (!Number.isFinite(expiry)) throw new Error("WRITER_LEASE_EXPIRY_INVALID");
+      this.leaseExpiryAtMilliseconds = expiry;
+    }
     if (options.executionRecovery) {
       this.recoveryRecord = options.executionRecovery.record;
       if (this.recoveryRecord.identity.executionRunId !== options.binding.executionRunId
@@ -224,6 +231,35 @@ export class CodexExecutionHost {
   get currentExecutorEvidenceReasonCode(): string { return this.executorEvidenceReasonCode; }
   /** Exposes the injected admission port for bounded orchestration only. */
   get admission(): CodexExecutionAdmission { return this.options.admission; }
+
+  /** Applies a Cloud-confirmed monotonic renewal to this live Run only. */
+  updateWriterLease(lease: WriterLease): boolean {
+    if (this.state === "FENCED" || this.state === "TERMINAL" || this.state === "NOT_PROVEN") {
+      throw new Error("WRITER_LEASE_RENEWAL_HOST_NOT_ACTIVE");
+    }
+    if (lease.leaseId !== this.binding.leaseId || lease.executionRunId !== this.binding.executionRunId
+      || lease.repositoryBindingId !== this.binding.repositoryBindingId || lease.expectedHead !== this.binding.expectedHead
+      || lease.epoch !== this.binding.epoch || lease.fencingToken !== this.binding.fencingToken) {
+      throw new Error("WRITER_LEASE_RENEWAL_BINDING_MISMATCH");
+    }
+    const now = Date.now();
+    const previousExpiry = this.leaseExpiryMilliseconds();
+    const nextExpiry = Date.parse(lease.expiresAt);
+    const nextRenewBy = Date.parse(lease.renewBy);
+    if (previousExpiry === undefined || previousExpiry <= now || !Number.isFinite(nextExpiry) || !Number.isFinite(nextRenewBy)
+      || nextExpiry <= previousExpiry || nextExpiry <= now || nextRenewBy <= now || nextRenewBy > nextExpiry) {
+      throw new Error("WRITER_LEASE_RENEWAL_NOT_MONOTONIC");
+    }
+    this.leaseExpiryAtMilliseconds = nextExpiry;
+    this.options.lease = {
+      ...this.options.lease,
+      status: "ACTIVE",
+      expiresAt: lease.expiresAt,
+      leaseDigest: computeWriterLeaseDigest(lease),
+    };
+    this.scheduleLeaseExpiryInterrupt();
+    return true;
+  }
 
   async start(): Promise<CodexExecutionBinding> {
     assertBindingIntegrity(this.binding);
@@ -444,6 +480,12 @@ export class CodexExecutionHost {
   async startTurn(input: Array<Record<string, unknown>>): Promise<string> {
     if (this.state !== "IDLE") throw new Error(`TURN_START_DENIED: host state is ${this.state}.`);
     if (!this.binding.threadId) throw new Error("TURN_START_DENIED: thread has not been admitted.");
+    const leaseExpiresAt = this.leaseExpiryMilliseconds();
+    if (leaseExpiresAt !== undefined && leaseExpiresAt <= Date.now()) {
+      this.fenceAdmission();
+      this.state = "FENCED";
+      throw new Error("WRITER_LEASE_EXPIRED_TURN_START_BLOCKED");
+    }
     const admission: TurnAdmissionRequest = { binding: this.binding, repository: this.options.repository, lease: this.options.lease };
     await this.options.admission.admitTurnStart(admission);
     if (this.options.executionRecovery && this.recoveryRecord) {
@@ -455,17 +497,70 @@ export class CodexExecutionHost {
         updatedAt: new Date().toISOString(),
       });
     }
+    // Admission and checkpoint persistence can both await external work. The
+    // lease that was valid before those awaits may have expired before we send
+    // the actual turn/start request, so re-check the live (renewal-aware)
+    // deadline at the dispatch boundary.
+    const preDispatchLeaseExpiry = this.leaseExpiryMilliseconds();
+    if (preDispatchLeaseExpiry !== undefined && preDispatchLeaseExpiry <= Date.now()) {
+      this.fenceAdmission();
+      this.state = "FENCED";
+      throw new Error("WRITER_LEASE_EXPIRED_TURN_START_BLOCKED");
+    }
     this.verificationByTurnId.clear();
     this.commandObservationsByTurnId.clear();
     this.startingTurn = true;
+    this.scheduleLeaseExpiryInterrupt();
+    const immediateLeaseExpiry = this.leaseExpiryMilliseconds();
+    if (immediateLeaseExpiry !== undefined && immediateLeaseExpiry <= Date.now()) {
+      this.clearLeaseExpiryTimer();
+      this.startingTurn = false;
+      this.fenceAdmission();
+      this.state = "FENCED";
+      throw new Error("WRITER_LEASE_EXPIRED_TURN_START_BLOCKED");
+    }
     let result: JsonRpcMessage;
     try {
       result = await this.options.transport.request("turn/start", { threadId: this.binding.threadId, input });
+    } catch (error) {
+      this.clearLeaseExpiryTimer();
+      // The request may have reached the app-server even when its response is
+      // lost or timed out. Do not leave an untracked Host IDLE/retryable turn.
+      this.fenceAdmission();
+      this.state = "NOT_PROVEN";
+      await this.shutdownExpiredChild();
+      throw new Error("TURN_START_RESULT_NOT_PROVEN", { cause: error });
     } finally {
       this.startingTurn = false;
     }
-    this.binding = bindTurn(this.binding, nestedTurnId(result));
+    if (this.currentState === "NOT_PROVEN") throw new Error("WRITER_LEASE_EXPIRY_INTERRUPT_NOT_PROVEN");
+    // A Cloud-confirmed renewal may have advanced this exact lease while the
+    // app-server turn/start request was pending. Re-read the live timer rather
+    // than fencing from the pre-request expiry snapshot.
+    const currentLeaseExpiresAt = this.leaseExpiryMilliseconds();
+    if (currentLeaseExpiresAt !== undefined && currentLeaseExpiresAt <= Date.now()) {
+      this.clearLeaseExpiryTimer();
+      this.fenceAdmission();
+      this.state = "NOT_PROVEN";
+      await this.shutdownExpiredChild();
+      throw new Error("WRITER_LEASE_EXPIRED_TURN_START_BLOCKED");
+    }
+    try {
+      this.binding = bindTurn(this.binding, nestedTurnId(result));
+    } catch (error) {
+      // A successful RPC envelope without a usable Turn ID is still
+      // ambiguous: the app-server may already be executing that Turn. Do not
+      // leave this Host IDLE/retryable or let an unbound child outlive lease
+      // expiry.
+      this.clearLeaseExpiryTimer();
+      this.fenceAdmission();
+      this.state = "NOT_PROVEN";
+      await this.shutdownExpiredChild();
+      throw new Error("TURN_START_RESULT_NOT_PROVEN", { cause: error });
+    }
     this.state = "RUNNING";
+    this.interruptIssued = false;
+    this.activeTurnTerminal = new Promise<TurnTerminalProof>((resolve, reject) => { this.resolveTerminal = resolve; this.rejectTerminal = reject; });
     if (this.options.executionRecovery && this.recoveryRecord) {
       this.recoveryRecord = await this.options.executionRecovery.store.write({
         ...this.recoveryRecord,
@@ -475,8 +570,6 @@ export class CodexExecutionHost {
         updatedAt: new Date().toISOString(),
       });
     }
-    this.interruptIssued = false;
-    this.activeTurnTerminal = new Promise<TurnTerminalProof>((resolve, reject) => { this.resolveTerminal = resolve; this.rejectTerminal = reject; });
     const earlyProof = this.earlyTerminalProofs.get(this.binding.activeTurnId!);
     if (earlyProof) {
       this.earlyTerminalProofs.delete(this.binding.activeTurnId!);
@@ -502,10 +595,18 @@ export class CodexExecutionHost {
 
   async waitForTerminal(timeoutMs = 20_000): Promise<TurnTerminalProof> {
     if (!this.activeTurnTerminal) throw new Error("No active turn is bound.");
-    const proof = await Promise.race([
-      this.activeTurnTerminal,
-      new Promise<TurnTerminalProof>((_, reject) => setTimeout(() => reject(new Error("TURN_TERMINAL_TIMEOUT")), timeoutMs)),
-    ]);
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    let proof: TurnTerminalProof;
+    try {
+      proof = await Promise.race([
+        this.activeTurnTerminal,
+        new Promise<TurnTerminalProof>((_, reject) => {
+          timeout = setTimeout(() => reject(new Error("TURN_TERMINAL_TIMEOUT")), timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timeout !== undefined) clearTimeout(timeout);
+    }
     if (this.options.executionRecovery && this.recoveryRecord) {
       this.recoveryRecord = await this.options.executionRecovery.store.write({
         ...this.recoveryRecord,
@@ -520,6 +621,11 @@ export class CodexExecutionHost {
 
   async recordTerminalAfterTurn(proof?: TurnTerminalProof): Promise<void> {
     if (this.state !== "TERMINAL" || !this.terminalBinding) throw new Error("WRITER_TERMINAL_RECORD_BLOCKED: terminal proof is not established.");
+    const leaseExpiresAt = this.leaseExpiryMilliseconds();
+    if (leaseExpiresAt !== undefined && leaseExpiresAt <= Date.now()) {
+      this.fenceAdmission();
+      throw new Error("WRITER_LEASE_EXPIRED_TERMINAL_RECORD_BLOCKED");
+    }
     const terminalProof = proof;
     if (!terminalProof || terminalProof.threadId !== this.terminalBinding.threadId || terminalProof.turnId !== this.terminalBinding.activeTurnId || !["completed", "interrupted", "failed", "cancelled"].includes(terminalProof.status)) {
       throw new Error("WRITER_TERMINAL_RECORD_BLOCKED: terminal proof does not exactly match the bound terminal turn.");
@@ -553,6 +659,7 @@ export class CodexExecutionHost {
   }
 
   async close(): Promise<void> {
+    this.clearLeaseExpiryTimer();
     this.commandObservationsByTurnId.clear();
     this.removeNotification();
     this.removeExit();
@@ -570,6 +677,75 @@ export class CodexExecutionHost {
     const candidate = this.options.admission as unknown as { fence?: () => void };
     candidate.fence?.();
     if (this.state === "RUNNING") this.state = "FENCED";
+  }
+
+  private leaseExpiryMilliseconds(): number | undefined {
+    if (this.leaseExpiryAtMilliseconds === undefined) return undefined;
+    if (!Number.isFinite(this.leaseExpiryAtMilliseconds)) throw new Error("WRITER_LEASE_EXPIRY_INVALID");
+    return this.leaseExpiryAtMilliseconds;
+  }
+
+  private clearLeaseExpiryTimer(): void {
+    if (this.leaseExpiryTimer !== undefined) clearTimeout(this.leaseExpiryTimer);
+    this.leaseExpiryTimer = undefined;
+  }
+
+  private scheduleLeaseExpiryInterrupt(): void {
+    this.clearLeaseExpiryTimer();
+    const expiresAt = this.leaseExpiryMilliseconds();
+    if (expiresAt === undefined) return;
+    const delay = Math.max(0, expiresAt - Date.now());
+    this.leaseExpiryTimer = setTimeout(() => {
+      this.leaseExpiryTimer = undefined;
+      if (this.leaseExpiryMilliseconds() !== expiresAt || Date.now() < expiresAt) {
+        this.scheduleLeaseExpiryInterrupt();
+      } else {
+        void this.interruptExpiredLease();
+      }
+    }, Math.min(delay, 2_147_483_647));
+  }
+
+  private async interruptExpiredLease(): Promise<void> {
+    if (this.state === "TERMINAL" || this.state === "NOT_PROVEN") return;
+    if (this.state === "IDLE" && !this.startingTurn) {
+      this.fenceAdmission();
+      this.state = "FENCED";
+      return;
+    }
+    if (this.state === "FENCED" && !this.startingTurn && !this.binding.activeTurnId) return;
+    this.fenceAdmission();
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      if (this.startingTurn) throw new Error("WRITER_LEASE_EXPIRED_DURING_TURN_START");
+      await Promise.race([
+        this.fenceAndInterrupt(),
+        new Promise<never>((_, reject) => {
+          timeout = setTimeout(() => reject(new Error("WRITER_LEASE_EXPIRY_INTERRUPT_TIMEOUT")), 5_000);
+        }),
+      ]);
+    } catch {
+      // Interrupt is a local, authority-reducing operation. If current
+      // authority refuses it or no terminal arrives, stop the managed child
+      // and keep custody NOT_PROVEN; never accept the stale terminal result.
+      this.state = "NOT_PROVEN";
+      this.activeTurnTerminal?.catch(() => undefined);
+      this.rejectTerminal?.(new Error("WRITER_LEASE_EXPIRY_INTERRUPT_NOT_PROVEN"));
+      this.resolveTerminal = undefined;
+      this.rejectTerminal = undefined;
+      await this.shutdownExpiredChild();
+    } finally {
+      if (timeout !== undefined) clearTimeout(timeout);
+    }
+  }
+
+  private async shutdownExpiredChild(): Promise<void> {
+    this.clearLeaseExpiryTimer();
+    try {
+      if (this.options.transport.shutdown) await this.options.transport.shutdown();
+      else this.options.transport.close();
+    } catch {
+      // A failed local shutdown leaves terminal custody NOT_PROVEN.
+    }
   }
 
   private onNotification(message: JsonRpcMessage): void {
@@ -636,6 +812,7 @@ export class CodexExecutionHost {
   }
 
   private completeTurn(proof: TurnTerminalProof): void {
+    this.clearLeaseExpiryTimer();
     const summaries = this.verificationByTurnId.get(proof.turnId);
     const commandObservations = this.commandObservationsByTurnId.get(proof.turnId)?.finish(this.binding, proof.threadId, proof.turnId);
     const terminalProof: TurnTerminalProof = summaries ? {

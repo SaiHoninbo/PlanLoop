@@ -8,6 +8,7 @@ import {
   OWNER_CAPABILITY_FALLBACK_OPERATION,
   OWNER_CAPABILITY_FALLBACK_REQUEST_ID,
   computePayloadDigest,
+  computeWriterLeaseDigest,
   parseOwnerCapabilityRequest,
   parseExecutionOwnerV2Request,
   parseExecutionOwnerV2Response,
@@ -259,17 +260,57 @@ test("Owner V2 client reads a read-only Candidate Integrity snapshot for its exa
     attemptAttribution: "NOT_PROVEN",
     evidence: [],
   };
+  const postWriteGoalDagReevaluationV1 = {
+    schemaVersion: 1,
+    state: "NOT_PROVEN",
+    executionAuthority: "NONE",
+    scope: {
+      organizationId: owner.organizationId,
+      workspaceId: owner.workspaceId,
+      sessionId: owner.sessionId,
+      membershipId: "12121212-1212-4212-8212-121212121212",
+      deviceId: owner.deviceId,
+      goalId: owner.goalId,
+      goalVersionId: owner.goalVersionId,
+      repositoryId: owner.repositoryId,
+      repositoryBindingId: owner.goalRepoBindingId,
+      authorityRevision: owner.authorityRevision,
+      jobId,
+      executionRunId,
+      writerLeaseId: owner.writerLeaseId,
+      writerEpoch: owner.writerEpoch,
+      writerFencingToken: owner.writerFencingToken,
+      terminalProofDigest: "b".repeat(64),
+      candidateContentDigest: "f".repeat(64),
+    },
+    goalVersionDigest: "d".repeat(64),
+    semanticRevision: null,
+    readbackAt: "2026-09-28T00:00:05.000Z",
+    sourceGraphDigest: null,
+    evidenceFreshUntil: null,
+    sourceSnapshotDigest: null,
+    disposition: "NOT_PROVEN",
+    lanes: [],
+    laneBlockers: {},
+    blockers: [],
+    evidenceReuseEliminations: [],
+  };
+  let terminalReadbackState: "ABSENT" | "RECORDED" = "ABSENT";
   const requests: Record<string, unknown>[] = [];
+  const socketTimeouts: (number | undefined)[] = [];
   const framing = {
-    exchangeProtocolRequest: async (request: unknown, parseResponse: (value: unknown) => unknown) => {
+    exchangeProtocolRequest: async (request: unknown, parseResponse: (value: unknown) => unknown, timeoutMs?: number) => {
       const wire = request as Record<string, unknown>;
       requests.push(wire);
+      socketTimeouts.push(timeoutMs);
       return parseResponse({
         protocolVersion: 2,
         requestId: wire.requestId,
         operation: wire.operation,
         result: "OK",
-        payload: { candidateIntegrityRunEvidenceReadbackV1: readback },
+        payload: terminalReadbackState === "ABSENT"
+          ? { state: "ABSENT", readbackAt: "2026-09-28T00:00:04.000Z" }
+          : { candidateIntegrityRunEvidenceReadbackV1: readback, postWriteGoalDagReevaluationV1 },
       });
     },
   };
@@ -281,13 +322,262 @@ test("Owner V2 client reads a read-only Candidate Integrity snapshot for its exa
   });
   (client as unknown as { planVersionId: string }).planVersionId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
 
+  assert.deepEqual(await client.readCandidateIntegrityRunEvidenceReadback(), {
+    state: "ABSENT",
+    readbackAt: "2026-09-28T00:00:04.000Z",
+  });
+  assert.deepEqual(await client.verifyCandidateIntegrity(), {
+    state: "ABSENT",
+    readbackAt: "2026-09-28T00:00:04.000Z",
+  });
+  terminalReadbackState = "RECORDED";
   const result = await client.readCandidateIntegrityRunEvidenceReadback();
-  assert.equal(result.scope.jobId, jobId);
-  assert.equal(result.scope.executionRunId, executionRunId);
-  assert.equal(result.attemptAttribution, "NOT_PROVEN");
-  assert.equal(requests.length, 1);
-  assert.equal(requests[0].operation, "execution.candidate-integrity.readback");
-  assert.equal(requests[0].jobId, jobId);
+  if (result.state !== "RECORDED") throw new Error("expected recorded Candidate Integrity readback");
+  assert.equal(result.candidateIntegrityRunEvidenceReadbackV1.scope.jobId, jobId);
+  assert.equal(result.candidateIntegrityRunEvidenceReadbackV1.scope.executionRunId, executionRunId);
+  assert.equal(result.candidateIntegrityRunEvidenceReadbackV1.attemptAttribution, "NOT_PROVEN");
+  assert.equal(result.postWriteGoalDagReevaluationV1?.state, "NOT_PROVEN");
+  assert.deepEqual(await client.verifyCandidateIntegrity(), result);
+  readback.scope.organizationId = "99999999-9999-4999-8999-999999999999";
+  await assert.rejects(
+    client.readCandidateIntegrityRunEvidenceReadback(),
+    error => error instanceof OwnerCapabilitySocketClientError && error.code === "BINDING_MISMATCH",
+  );
+  await assert.rejects(
+    client.verifyCandidateIntegrity(),
+    error => error instanceof OwnerCapabilitySocketClientError && error.code === "BINDING_MISMATCH",
+  );
+  assert.equal(requests.length, 6);
+  assert.deepEqual(requests.map(request => request.operation), [
+    "execution.candidate-integrity.readback", "execution.candidate-integrity.verify",
+    "execution.candidate-integrity.readback", "execution.candidate-integrity.verify",
+    "execution.candidate-integrity.readback", "execution.candidate-integrity.verify",
+  ]);
+  assert.ok(requests.every(request => request.jobId === jobId));
+  assert.deepEqual(socketTimeouts, [undefined, 30_000, undefined, 30_000, undefined, 30_000]);
+  for (const request of requests) {
+    const window = Date.parse(String(request.requestExpiresAt)) - Date.parse(String(request.requestedAt));
+    assert.equal(window, request.operation === "execution.candidate-integrity.verify" ? 28_000 : 10_000);
+  }
+});
+
+test("Owner V2 terminal proof uses the latest accepted lease digest for the same Run", async () => {
+  const owner: CompanionOwnerBinding = {
+    ...binding, bindingId: "owner-binding-terminal-v2",
+    organizationId: "11111111-1111-4111-8111-111111111111",
+    workspaceId: "22222222-2222-4222-8222-222222222222",
+    sessionId: "33333333-3333-4333-8333-333333333333",
+    deviceId: "44444444-4444-4444-8444-444444444444",
+    repositoryId: "55555555-5555-4555-8555-555555555555",
+    goalId: "66666666-6666-4666-8666-666666666666",
+    goalVersionId: "77777777-7777-4777-8777-777777777777",
+    goalRepoBindingId: "88888888-8888-4888-8888-888888888888",
+  };
+  const originalLease = {
+    contractVersion: 1 as const,
+    messageType: "writer.lease" as const,
+    leaseId: owner.writerLeaseId,
+    ownerId: owner.deviceId,
+    repositoryBindingId: owner.goalRepoBindingId,
+    executionRunId: "99999999-9999-4999-8999-999999999999",
+    scopeDigest: "b".repeat(64),
+    expectedHead: owner.expectedHead,
+    allowedRelativePaths: ["src"],
+    issuedAt: new Date(NOW - 1_000).toISOString(),
+    renewBy: new Date(NOW + 10_000).toISOString(),
+    expiresAt: new Date(NOW + 20_000).toISOString(),
+    epoch: owner.writerEpoch,
+    fencingToken: owner.writerFencingToken,
+  };
+  const requests: Record<string, unknown>[] = [];
+  const framing = {
+    exchangeProtocolRequest: async (request: unknown, parseResponse: (value: unknown) => unknown) => {
+      const wire = request as Record<string, unknown>;
+      requests.push(wire);
+      return parseResponse({
+        protocolVersion: 2, requestId: wire.requestId, operation: wire.operation, result: "OK",
+        payload: {
+          terminalRecorded: true, released: false, leaseId: owner.writerLeaseId,
+          epoch: owner.writerEpoch, fencingToken: owner.writerFencingToken,
+        },
+      });
+    },
+  };
+  let now = NOW;
+  const client = new ExecutionOwnerV2SocketClient({
+    framing: framing as unknown as OwnerCapabilitySocketClient,
+    ownerBinding: owner,
+    executionAdmissionBinding: {
+      contractVersion: 1,
+      messageType: "execution.admission.binding",
+      requestId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      ownerBindingId: owner.bindingId,
+      organizationId: owner.organizationId,
+      workspaceId: owner.workspaceId,
+      sessionId: owner.sessionId,
+      deviceId: owner.deviceId,
+      repositoryId: owner.repositoryId,
+      goalId: owner.goalId,
+      goalVersionId: owner.goalVersionId,
+      repositoryBindingId: owner.goalRepoBindingId,
+      authorityRevision: owner.authorityRevision,
+      scopeApprovalId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      engineeringExecutionJobId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+      writerLease: originalLease,
+    },
+    now: () => now,
+  });
+  (client as unknown as { planVersionId: string }).planVersionId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  const renewed = {
+    ...originalLease,
+    renewBy: new Date(NOW + 30_000).toISOString(),
+    expiresAt: new Date(NOW + 40_000).toISOString(),
+  };
+  assert.throws(() => client.updateWriterLease({ ...renewed, scopeDigest: "c".repeat(64) }), /BINDING_MISMATCH/);
+  client.updateWriterLease(renewed);
+  now += 21_000;
+  await client.recordTerminalAfterTurn({
+    threadId: "thread-1", turnId: "turn-1", status: "completed",
+    canonicalHead: owner.expectedHead, changedPaths: ["src/index.ts"],
+  });
+  const request = requests[0]!;
+  assert.equal(request.operation, "execution.authority.terminal");
+  assert.equal((request.identity as Record<string, unknown>).executionRunId, originalLease.executionRunId);
+  assert.equal((request.terminalProof as Record<string, unknown>).expectedLeaseDigest, computeWriterLeaseDigest(renewed));
+  assert.notEqual(computeWriterLeaseDigest(renewed), computeWriterLeaseDigest(originalLease));
+});
+
+test("Owner V2 client reads ABSENT and RECORDED PM acceptance without treating it as Goal completion", async () => {
+  const owner: CompanionOwnerBinding = {
+    ...binding,
+    bindingId: "owner-binding-pm-readback-v1",
+    organizationId: "11111111-1111-4111-8111-111111111111",
+    workspaceId: "22222222-2222-4222-8222-222222222222",
+    sessionId: "33333333-3333-4333-8333-333333333333",
+    deviceId: "44444444-4444-4444-8444-444444444444",
+    repositoryId: "55555555-5555-4555-8555-555555555555",
+    goalId: "66666666-6666-4666-8666-666666666666",
+    goalVersionId: "77777777-7777-4777-8777-777777777777",
+    goalRepoBindingId: "88888888-8888-4888-8888-888888888888",
+    writerLeaseId: "lease-pm-readback-v1",
+    expiresAt: "2026-09-28T01:00:00.000Z",
+  };
+  const executionRunId = "99999999-9999-4999-8999-999999999999";
+  const jobId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const lease = {
+    contractVersion: 1 as const,
+    messageType: "writer.lease" as const,
+    leaseId: owner.writerLeaseId,
+    ownerId: owner.deviceId,
+    repositoryBindingId: owner.goalRepoBindingId,
+    executionRunId,
+    scopeDigest: "b".repeat(64),
+    expectedHead: owner.expectedHead,
+    allowedRelativePaths: ["src"],
+    issuedAt: "2026-09-27T23:59:00.000Z",
+    renewBy: "2026-09-28T00:30:00.000Z",
+    expiresAt: "2026-09-28T01:00:00.000Z",
+    epoch: owner.writerEpoch,
+    fencingToken: owner.writerFencingToken,
+  };
+  const admission = {
+    contractVersion: 1 as const,
+    messageType: "execution.admission.binding" as const,
+    requestId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    ownerBindingId: owner.bindingId,
+    organizationId: owner.organizationId,
+    workspaceId: owner.workspaceId,
+    sessionId: owner.sessionId,
+    deviceId: owner.deviceId,
+    repositoryId: owner.repositoryId,
+    goalId: owner.goalId,
+    goalVersionId: owner.goalVersionId,
+    repositoryBindingId: owner.goalRepoBindingId,
+    authorityRevision: owner.authorityRevision,
+    scopeApprovalId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+    engineeringExecutionJobId: jobId,
+    writerLease: lease,
+  };
+  let readbackState: "ABSENT" | "RECORDED" = "ABSENT";
+  let acceptanceOrganizationId = owner.organizationId;
+  const requests: Record<string, unknown>[] = [];
+  const framing = {
+    exchangeProtocolRequest: async (request: unknown, parseResponse: (value: unknown) => unknown) => {
+      const wire = request as Record<string, unknown>;
+      requests.push(wire);
+      const pmAcceptanceReadbackV1 = readbackState === "ABSENT"
+        ? { state: "ABSENT", readbackAt: new Date(NOW + 500).toISOString() }
+        : {
+          state: "RECORDED",
+          readbackAt: new Date(NOW + 1_000).toISOString(),
+          acceptance: {
+            id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaab",
+            organizationId: acceptanceOrganizationId,
+            workspaceId: owner.workspaceId,
+            goalId: owner.goalId,
+            jobId,
+            goalVersionId: owner.goalVersionId,
+            repositoryBindingId: owner.goalRepoBindingId,
+            repositoryId: owner.repositoryId,
+            deviceId: owner.deviceId,
+            executionRunId,
+            terminalProofDigest: "d".repeat(64),
+            reviewedCandidate: {
+              custodyRevision: 4,
+              baselineCommit: owner.expectedHead,
+              candidateContentDigest: "e".repeat(64),
+              diffSha256: "f".repeat(64),
+              changedPathsDigest: "a".repeat(64),
+            },
+            decision: "ACCEPTED_WITH_DECLARED_LIMITS",
+            acceptedClaimCeiling: "VERIFIED_EVIDENCE",
+            decisionDigest: "b".repeat(64),
+            auditEventId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbc",
+            decidedAt: "2026-09-27T23:59:00.000Z",
+            verifierId: "planloop.qemu.readonly.candidate.v1",
+            verifierVersion: "1.1.0",
+            evidenceDigest: "c".repeat(64),
+          },
+        };
+      return parseResponse({
+        protocolVersion: 2,
+        requestId: wire.requestId,
+        operation: wire.operation,
+        result: "OK",
+        payload: { pmAcceptanceReadbackV1 },
+      });
+    },
+  };
+  const client = new ExecutionOwnerV2SocketClient({
+    framing: framing as unknown as OwnerCapabilitySocketClient,
+    ownerBinding: owner,
+    executionAdmissionBinding: admission,
+    now: () => NOW,
+  });
+  (client as unknown as { planVersionId: string }).planVersionId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+
+  assert.deepEqual(await client.readPmAcceptanceReadback(), {
+    state: "ABSENT",
+    readbackAt: new Date(NOW + 500).toISOString(),
+  });
+  readbackState = "RECORDED";
+  const recorded = await client.readPmAcceptanceReadback();
+  assert.equal(recorded.state, "RECORDED");
+  if (recorded.state !== "RECORDED") throw new Error("expected recorded PM decision");
+  assert.equal(recorded.acceptance.decision, "ACCEPTED_WITH_DECLARED_LIMITS");
+  assert.equal(recorded.acceptance.acceptedClaimCeiling, "VERIFIED_EVIDENCE");
+  assert.equal(recorded.acceptance.jobId, jobId);
+  assert.equal(recorded.acceptance.executionRunId, executionRunId);
+  assert.equal("actorUserId" in recorded.acceptance, false);
+  assert.equal("evidenceItemIds" in recorded.acceptance, false);
+  assert.equal("goalComplete" in recorded, false);
+  acceptanceOrganizationId = "12121212-1212-4212-8212-121212121212";
+  await assert.rejects(
+    client.readPmAcceptanceReadback(),
+    (error: unknown) => error instanceof OwnerCapabilitySocketClientError && error.code === "BINDING_MISMATCH",
+  );
+  assert.equal(requests.length, 3);
+  assert.ok(requests.every(request => request.operation === "execution.pm-acceptance.readback" && request.jobId === jobId));
 });
 
 test("Owner V2 terminal request carries sanitized inventory without changing the legacy terminal proof digest", async () => {
@@ -500,7 +790,7 @@ async function listen(handler: (request: OwnerCapabilityRequest, socket: Socket)
     let frame = Buffer.alloc(0);
     let handled = false;
     socket.on("data", (chunk) => {
-      frame = Buffer.concat([frame, chunk]);
+      frame = Buffer.concat([frame, typeof chunk === "string" ? Buffer.from(chunk) : chunk]);
       const newline = frame.indexOf(0x0a);
       if (newline < 0 || handled) return;
       handled = true;
@@ -717,6 +1007,30 @@ test("bounded transport rejection is surfaced by code without inventing request 
         && !error.message.includes("token"));
   } finally {
     await server.close();
+  }
+});
+
+test("explicit protocol timeout bounds the whole exchange even while the peer sends data", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "planloop-owner-deadline-"));
+  const socketPath = join(directory, "owner.sock");
+  const server = createServer({ allowHalfOpen: true }, socket => {
+    socket.once("data", () => {
+      socket.write("x");
+      const stream = setInterval(() => socket.write("x"), 20);
+      socket.once("close", () => clearInterval(stream));
+      socket.on("error", () => { clearInterval(stream); socket.destroy(); });
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(socketPath, resolve);
+  });
+  try {
+    await assert.rejects(client(socketPath).exchangeProtocolRequest({}, value => value, 100), (error: unknown) =>
+      error instanceof OwnerCapabilitySocketClientError && error.code === "REQUEST_TIMEOUT");
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await rm(directory, { recursive: true, force: true });
   }
 });
 

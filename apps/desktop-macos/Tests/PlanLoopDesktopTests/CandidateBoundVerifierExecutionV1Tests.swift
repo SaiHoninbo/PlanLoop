@@ -232,12 +232,31 @@ struct CandidateBoundVerifierExecutionV1Tests {
         let guestJSON = String(data: try JSONSerialization.data(withJSONObject: guestPayload), encoding: .utf8)!
         let fake = FakeVerifierProcess(output: "PLANLOOP_VERIFIER_RESULT_V1 " + guestJSON)
         let runner = QemuReadonlyVerifierRunnerV1(processFactory: { fake }, runtimeRegistry: { registry })
-        let result = try await runner.run(materializedCandidate: candidate, candidateInput: CandidateVerifierMaterialInputV1(baselineCommit: repo.baselineCommit, binaryPatch: patch, files: entries, candidateContentDigest: digest), contract: contract)
+        let registered = registry.resolve(timeout: 2)
+        let approval = CandidateVerifierRuntimeApprovalV1(
+            schemaVersion: 1,
+            state: "APPROVED",
+            approvalDigest: String(repeating: "a", count: 64),
+            qemuExecutableSha256: registered.qemuExecutableSha256,
+            qemuDependencyManifestSha256: registered.qemuDependencyManifestSha256,
+            guestKernelSha256: registered.guestKernelSha256,
+            guestInitrdSha256: registered.guestInitrdSha256,
+        )
+        var verifierProcessStarted = false
+        let result = try await runner.run(
+            materializedCandidate: candidate,
+            candidateInput: CandidateVerifierMaterialInputV1(baselineCommit: repo.baselineCommit, binaryPatch: patch, files: entries, candidateContentDigest: digest),
+            contract: contract,
+            runtimeApproval: approval,
+            onProcessStarted: { verifierProcessStarted = true },
+        )
 
+        #expect(verifierProcessStarted)
         #expect(result.executionResult == .passed)
         #expect(result.candidateContentDigest == digest)
         #expect(result.runtimeIdentity.candidateMountMode == "ro")
         #expect(result.runtimeIdentity.scratchMountMode == "rw")
+        #expect(approval.matches(CandidateIntegrityRuntimeIdentityV1(result.runtimeIdentity)))
         #expect(fake.arguments.contains(where: { $0.contains("readonly=on") }))
 
         let productPayload: [String: Any] = [
@@ -268,18 +287,112 @@ struct CandidateBoundVerifierExecutionV1Tests {
         #expect(productResult.executionResult == .passed)
     }
 
+    @Test @MainActor
+    func productVerifierStopsBeforeMaterializationWhenCloudApprovalIsUnavailableOrMismatched() async throws {
+        let fixture = try makeRunnerFixture(status: "PASS", mutationSucceeded: false)
+        defer { try? fixture.candidate.dispose(); try? FileManager.default.removeItem(at: fixture.parent) }
+        let registered = fixture.registry.resolve(timeout: 2)
+        var materializations = 0
+        let execution = CandidateBoundVerifierExecutionV1(
+            materializer: { _, _, _ in
+                materializations += 1
+                return fixture.candidate
+            },
+            runner: QemuReadonlyVerifierRunnerV1(processFactory: { fixture.process }, runtimeRegistry: { fixture.registry }),
+        )
+        let registeredRepository = RepoRoot(alias: "fixture", path: fixture.parent.path)
+        for state in ["UNAVAILABLE", "APPROVED"] {
+            let approval = CandidateVerifierRuntimeApprovalV1(
+                schemaVersion: 1,
+                state: state,
+                approvalDigest: String(repeating: "a", count: 64),
+                qemuExecutableSha256: registered.qemuExecutableSha256,
+                qemuDependencyManifestSha256: registered.qemuDependencyManifestSha256,
+                guestKernelSha256: registered.guestKernelSha256,
+                guestInitrdSha256: registered.guestInitrdSha256 == String(repeating: "0", count: 64)
+                    ? String(repeating: "1", count: 64) : String(repeating: "0", count: 64),
+            )
+            do {
+                _ = try await execution.execute(
+                    candidate: fixture.input,
+                    registeredRepository: registeredRepository,
+                    scratchRoot: fixture.parent,
+                    verification: fixture.contract,
+                    runtimeApproval: approval,
+                )
+                Issue.record("Cloud approval must match before materialization")
+            } catch let error as QemuReadonlyVerifierRunnerV1Error {
+                #expect(error == .runtimeApprovalMismatch)
+            }
+        }
+        #expect(materializations == 0)
+        #expect(fixture.process.startCount == 0)
+    }
+
     @Test
     @MainActor
     func runnerRejectsGuestMutationEvidence() async throws {
         let fixture = try makeRunnerFixture(status: "PASS", mutationSucceeded: true)
         defer { try? fixture.candidate.dispose(); try? FileManager.default.removeItem(at: fixture.parent) }
         let runner = QemuReadonlyVerifierRunnerV1(processFactory: { fixture.process }, runtimeRegistry: { fixture.registry })
+        var verifierProcessStarted = false
         do {
-            _ = try await runner.run(materializedCandidate: fixture.candidate, candidateInput: fixture.input, contract: fixture.contract)
+            _ = try await runner.run(
+                materializedCandidate: fixture.candidate,
+                candidateInput: fixture.input,
+                contract: fixture.contract,
+                onProcessStarted: { verifierProcessStarted = true },
+            )
             Issue.record("Guest mutation evidence must fail closed")
         } catch let error as QemuReadonlyVerifierRunnerV1Error {
             #expect(error == .mutationDetected)
         }
+        #expect(verifierProcessStarted, "post-launch verification failures remain terminal for same-Run retry purposes")
+    }
+
+    @Test
+    @MainActor
+    func runnerDoesNotReportProcessStartedWhenCandidatePreflightFails() async throws {
+        let fixture = try makeRunnerFixture(status: "PASS", mutationSucceeded: false)
+        defer { try? fixture.candidate.dispose(); try? FileManager.default.removeItem(at: fixture.parent) }
+        try fixture.candidate.dispose()
+        var verifierProcessStarted = false
+        do {
+            _ = try await QemuReadonlyVerifierRunnerV1(processFactory: { fixture.process }, runtimeRegistry: { fixture.registry })
+                .run(
+                    materializedCandidate: fixture.candidate,
+                    candidateInput: fixture.input,
+                    contract: fixture.contract,
+                    onProcessStarted: { verifierProcessStarted = true },
+                )
+            Issue.record("Missing candidate root must fail before process launch")
+        } catch let error as QemuReadonlyVerifierRunnerV1Error {
+            #expect(error == .candidateRootUnavailable)
+        }
+        #expect(!verifierProcessStarted)
+    }
+
+    @Test
+    @MainActor
+    func runnerDoesNotReportProcessStartedWhenOperatingSystemLaunchFails() async throws {
+        let fixture = try makeRunnerFixture(status: "PASS", mutationSucceeded: false)
+        defer { try? fixture.candidate.dispose(); try? FileManager.default.removeItem(at: fixture.parent) }
+        fixture.process.failsToStart = true
+        var verifierProcessStarted = false
+        do {
+            _ = try await QemuReadonlyVerifierRunnerV1(processFactory: { fixture.process }, runtimeRegistry: { fixture.registry })
+                .run(
+                    materializedCandidate: fixture.candidate,
+                    candidateInput: fixture.input,
+                    contract: fixture.contract,
+                    onProcessStarted: { verifierProcessStarted = true },
+                )
+            Issue.record("A failed OS process launch must fail closed")
+        } catch let error as QemuReadonlyVerifierRunnerV1Error {
+            #expect(error == .processStartFailed)
+        }
+        #expect(!verifierProcessStarted)
+        #expect(fixture.process.startCount == 1)
     }
 
     @Test
@@ -1106,8 +1219,10 @@ struct CandidateBoundVerifierExecutionV1Tests {
         var queue = CandidateVerifierPendingContextsV1()
         let enqueuedFirst = queue.enqueue(fixture.context)
         #expect(enqueuedFirst)
+        #expect(queue.contains(fixture.context))
         let active = queue.takeNext()
         #expect(active == fixture.context)
+        #expect(queue.contains(fixture.context))
         var object = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(fixture.context)) as? [String: Any])
         object["candidateContentDigest"] = String(repeating: "f", count: 64)
         let conflict = try JSONDecoder().decode(DesktopVerifiedTerminalExecutionContext.self, from: JSONSerialization.data(withJSONObject: object))
@@ -1130,9 +1245,39 @@ struct CandidateBoundVerifierExecutionV1Tests {
         let whileActive = queue.takeNext()
         #expect(whileActive == nil)
         queue.completeActive()
+        #expect(!queue.contains(fixture.context))
         for context in expected { let next = queue.takeNext(); #expect(next == context); queue.completeActive() }
         let drained = queue.takeNext()
         #expect(drained == nil)
+    }
+
+    @Test @MainActor
+    func candidateVerifierWaitIsBoundedByOwnerRequestExpiry() async {
+        var pending = true
+        Task {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+            pending = false
+        }
+        #expect(await CandidateVerifierPendingContextsV1.waitForCompletion(
+            until: Date().addingTimeInterval(1),
+            whilePending: { pending },
+        ))
+
+        var slowPending = true
+        let slowTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            slowPending = false
+        }
+        let startedAt = Date()
+        let completedBeforeExpiry = await CandidateVerifierPendingContextsV1.waitForCompletion(
+            until: Date().addingTimeInterval(0.01),
+            whilePending: { slowPending },
+        )
+        let elapsed = Date().timeIntervalSince(startedAt)
+        #expect(!completedBeforeExpiry)
+        #expect(elapsed < 0.5)
+        slowTask.cancel()
+        await slowTask.value
     }
 
     @Test @MainActor
@@ -1245,6 +1390,7 @@ struct CandidateBoundVerifierExecutionV1Tests {
         var latestOutput = ""
         var startCount = 0
         var stopCount = 0
+        var failsToStart = false
         var currentDirectory: URL?
         var exitHandler: (@MainActor @Sendable (Int32) -> Void)?
 
@@ -1266,6 +1412,7 @@ struct CandidateBoundVerifierExecutionV1Tests {
             currentDirectory = currentDirectoryURL
             exitHandler = onExit
             startCount += 1
+            if failsToStart { throw NSError(domain: "FakeVerifierProcess", code: 1) }
             isRunning = true
             // Protocol metadata comes from this invocation, never from a stale
             // fixture scratch directory. This is still a mock process test.

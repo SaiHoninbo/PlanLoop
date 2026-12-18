@@ -55,8 +55,8 @@ function snapshotStatus(readback: CloudWriterLeaseReadback, binding: CodexExecut
   if (lease.leaseId !== binding.leaseId || lease.epoch !== binding.epoch || lease.fencingToken !== binding.fencingToken) fail("Cloud lease identity does not exactly match the execution binding.");
   if (lease.executionRunId !== binding.executionRunId) fail("Cloud lease execution run does not match the execution binding.");
   if (lease.expectedHead !== binding.expectedHead) fail("Cloud lease expected HEAD does not match the execution binding.");
-  if (readback.writerAuthority === "ACTIVE" && readback.resolutionStatus === "ACTIVE") return { leaseId: lease.leaseId, epoch: lease.epoch, fencingToken: lease.fencingToken, status: "ACTIVE" };
-  if (allowTerminal && readback.writerAuthority === "RELEASED" && readback.resolutionStatus === "FENCED") return { leaseId: lease.leaseId, epoch: lease.epoch, fencingToken: lease.fencingToken, status: "FENCED" };
+  if (readback.writerAuthority === "ACTIVE" && readback.resolutionStatus === "ACTIVE") return { leaseId: lease.leaseId, epoch: lease.epoch, fencingToken: lease.fencingToken, expiresAt: lease.expiresAt, status: "ACTIVE" };
+  if (allowTerminal && readback.writerAuthority === "RELEASED" && readback.resolutionStatus === "FENCED") return { leaseId: lease.leaseId, epoch: lease.epoch, fencingToken: lease.fencingToken, expiresAt: lease.expiresAt, status: "FENCED" };
   fail("Cloud writer authority is not admissible for this operation.");
 }
 

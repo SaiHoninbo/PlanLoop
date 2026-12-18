@@ -34,6 +34,7 @@ struct VerifierResultV1: Codable, Equatable, Sendable {
 }
 
 enum QemuReadonlyVerifierRunnerV1Error: Error, Equatable {
+    case runtimeApprovalMismatch
     case executableUnavailable
     case executableIdentityMismatch
     case guestKernelUnavailable
@@ -159,9 +160,12 @@ final class QemuReadonlyVerifierRunnerV1 {
         materializedCandidate: MaterializedCandidateV1,
         candidateInput: CandidateVerifierMaterialInputV1,
         contract: GoalVerificationContract,
+        runtimeApproval: CandidateVerifierRuntimeApprovalV1? = nil,
+        /// Called only after the managed OS process has started successfully.
+        onProcessStarted: (() -> Void)? = nil,
         now: () -> Date = { Date() },
     ) async throws -> VerifierResultV1 {
-        let verifier = try validateContract(contract)
+        let verifier = try validateContract(contract, runtimeApproval: runtimeApproval)
         guard isRegularFileWithoutSymlink(verifier.qemuExecutableURL, requireExecutable: true) else {
             throw QemuReadonlyVerifierRunnerV1Error.executableUnavailable
         }
@@ -227,6 +231,7 @@ final class QemuReadonlyVerifierRunnerV1 {
             process.reset()
             throw QemuReadonlyVerifierRunnerV1Error.processStartFailed
         }
+        onProcessStarted?()
         defer { if process.isRunning { process.stop(timeout: 0.2) }; process.reset() }
 
         let deadline = Date().addingTimeInterval(verifier.timeout)
@@ -321,8 +326,9 @@ final class QemuReadonlyVerifierRunnerV1 {
         materializedCandidate: MaterializedCandidateV1,
         candidateInput: CandidateVerifierMaterialInputV1,
         contract: GoalVerificationContract,
+        runtimeApproval: CandidateVerifierRuntimeApprovalV1? = nil,
     ) throws -> CandidateIntegrityRuntimeIdentityV1 {
-        let verifier = try validateContract(contract)
+        let verifier = try validateContract(contract, runtimeApproval: runtimeApproval)
         guard isRegularFileWithoutSymlink(verifier.qemuExecutableURL, requireExecutable: true) else {
             throw QemuReadonlyVerifierRunnerV1Error.executableUnavailable
         }
@@ -400,8 +406,14 @@ final class QemuReadonlyVerifierRunnerV1 {
         ]
     }
 
-    func validateContract(_ contract: GoalVerificationContract) throws -> RegisteredVerifierV1 {
-        try RegisteredVerifierResolverV1.resolve(contract, registry: runtimeRegistry())
+    func validateContract(
+        _ contract: GoalVerificationContract,
+        runtimeApproval: CandidateVerifierRuntimeApprovalV1? = nil,
+    ) throws -> RegisteredVerifierV1 {
+        if let runtimeApproval, !runtimeApproval.isApproved { throw QemuReadonlyVerifierRunnerV1Error.runtimeApprovalMismatch }
+        let verifier = try RegisteredVerifierResolverV1.resolve(contract, registry: runtimeRegistry())
+        if let runtimeApproval, !runtimeApproval.matches(verifier) { throw QemuReadonlyVerifierRunnerV1Error.runtimeApprovalMismatch }
+        return verifier
     }
 
     private func parse(output: String) throws -> GuestResultPayload {

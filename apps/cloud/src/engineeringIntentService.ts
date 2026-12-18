@@ -42,6 +42,7 @@ import {
   type EngineeringIntentBootstrapContext,
 } from "@planloop/shared-contracts";
 import { CloudDomainError } from "./errors.js";
+import { validateLinkedIntentScopeProposal } from "./linkedIntentScopeProposalValidation.js";
 import { createEngineeringExecutionJobForLinkedIntent } from "./engineeringExecutionJobService.js";
 import { verifyStoredAppliedOrphanDispositionV1 } from "./orphanExecutionDispositionService.js";
 import { assertAuthoritativePredecessorAnchor } from "./goalGitCustodyService.js";
@@ -683,6 +684,101 @@ export async function readEngineeringIntent(prisma: PrismaClient, intentId: stri
   assertIntentId(intentId);
   const client = db(prisma);
   return (client.$transaction as any)((tx: Tx) => readbackInTransaction(tx, intentId, { organizationId, workspaceId }));
+}
+
+/** Local review of a persisted proposal. All authority-bearing inputs are
+ * loaded in the same transaction. This does not append a revision or grant
+ * execution, and is deliberately absent from admission and scope approval. */
+export async function readLinkedIntentScopeProposalEvidence(prisma: PrismaClient, input: {
+  organizationId: string;
+  workspaceId: string;
+  intentId: string;
+  goalId: string;
+  goalVersionId: string;
+  jobId: string;
+  expectedRunId: string | null;
+  expectedWriterLeaseId: string | null;
+  decisionId: string;
+  proposedPayload: unknown;
+}) {
+  const client = db(prisma);
+  return (client.$transaction as any)(async (tx: Tx) => {
+    const head = await lockHead(tx, assertIntentId(input.intentId));
+    if (!head) domain("INTENT_NOT_FOUND", "Engineering Intent was not found", 404);
+    assertScope(head, input.organizationId, input.workspaceId);
+    if (head.currentRevision !== 2 || head.currentState !== "INTENT_READY" || head.goalId !== input.goalId
+      || !head.frozenScopeDigest) domain("LINKED_SCOPE_ROOT_MISMATCH", "the pinned root Intent is unavailable", 409);
+    const root = await readbackInTransaction(tx, head.id, input);
+    const [goalVersion, currentGoalVersion, job, decision] = await Promise.all([
+      tx.goalVersion.findUnique({ where: { id: input.goalVersionId } }),
+      tx.goalVersion.findFirst({
+        where: { goalId: input.goalId, organizationId: input.organizationId, workspaceId: input.workspaceId, status: "ACTIVE" },
+        orderBy: { version: "desc" },
+      }),
+      tx.engineeringExecutionJob.findUnique({ where: { id: input.jobId } }),
+      tx.engineeringProposalDecision.findUnique({ where: { id: input.decisionId } }),
+    ]);
+    if (!goalVersion || !job || !decision) {
+      domain("LINKED_SCOPE_READBACK_MISMATCH", "proposal evidence is unavailable", 409);
+    }
+    const decisionEvidenceReferences = Array.isArray(decision.evidenceReferences)
+      && decision.evidenceReferences.every((reference: unknown) => typeof reference === "string")
+      ? decision.evidenceReferences as string[]
+      : null;
+    if ([goalVersion, job, decision].some(row => row.organizationId !== input.organizationId || row.workspaceId !== input.workspaceId)) {
+      domain("LINKED_SCOPE_READBACK_MISMATCH", "proposal evidence is outside the requested workspace", 409);
+    }
+    if (goalVersion.status !== "ACTIVE" || goalVersion.goalId !== input.goalId || currentGoalVersion?.id !== goalVersion.id
+      || job.goalId !== input.goalId || job.goalVersionId !== goalVersion.id
+      || job.intentId !== head.id || job.intentRevisionId !== root.intent.revisionId
+      || decision.intentId !== head.id || decision.baseRevision !== head.currentRevision
+      || decision.intentRevision !== head.currentRevision + 1 || decision.frozenScopeDigest !== head.frozenScopeDigest
+      || !decisionEvidenceReferences?.length) {
+      domain("LINKED_SCOPE_READBACK_MISMATCH", "proposal evidence does not match the pinned Goal and Job", 409);
+    }
+    const decisionAudits = await tx.auditEvent.findMany({
+      where: { organizationId: head.organizationId, resourceType: "EngineeringIntent", resourceId: head.id, action: "ENGINEERING_PROPOSAL_DECISION_RECORDED" },
+      orderBy: { createdAt: "desc" },
+      take: 100,
+    });
+    const matchingAudits = decisionAudits.filter((event: any) => {
+      const metadata = event.metadata as Record<string, unknown> | null;
+      return metadata?.intentRevision === decision.intentRevision
+        && metadata.proposalDigest === decision.proposalDigest
+        && metadata.frozenScopeDigest === decision.frozenScopeDigest
+        && metadata.disposition === decision.disposition
+        && metadata.promotionBasis === decision.promotionBasis
+        && metadata.policyVersion === decision.policyVersion
+        && JSON.stringify(metadata.evidenceReferences) === JSON.stringify(decision.evidenceReferences);
+    });
+    const matchingAudit = matchingAudits.length === 1 ? matchingAudits[0] : null;
+    if (!matchingAudit?.actorUserId) domain("LINKED_SCOPE_DECISION_AUDIT_MISSING", "proposal decision has no unique matching Owner/Admin audit event", 409);
+    const [decisionActor, actorMembership, evidenceEvents] = await Promise.all([
+      tx.user.findUnique({ where: { id: matchingAudit.actorUserId } }),
+      tx.membership.findFirst({ where: { userId: matchingAudit.actorUserId, workspaceId: input.workspaceId } }),
+      tx.auditEvent.findMany({
+        where: { id: { in: decisionEvidenceReferences }, organizationId: head.organizationId, resourceType: "EngineeringIntent", resourceId: head.id },
+        take: decisionEvidenceReferences.length,
+      }),
+    ]);
+    const promotionActions = decision.promotionBasis ? PROMOTION_EVENT_ACTIONS[decision.promotionBasis as EngineeringProposalPromotionBasis] : undefined;
+    if (!decisionActor?.active || actorMembership?.status !== "ACTIVE"
+      || !["workspace_owner", "workspace_admin"].includes(actorMembership?.role ?? "")
+      || !promotionActions || evidenceEvents.length !== decisionEvidenceReferences.length
+      || evidenceEvents.some((event: any) => !promotionActions.includes(event.action))) {
+      domain("LINKED_SCOPE_DECISION_AUTHORITY_INVALID", "proposal decision lacks active Owner/Admin authority or qualifying evidence", 409);
+    }
+    const evidence = validateLinkedIntentScopeProposal({
+      rootPayload: root.intent.payload, rootPayloadDigest: root.intent.payloadDigest,
+      proposedPayload: input.proposedPayload, goalVersion: goalVersion,
+      expectedGoalId: input.goalId,
+      decision: { ...decision, evidenceReferences: decisionEvidenceReferences },
+      frozenScopeDigest: head.frozenScopeDigest, job, expectedJobId: input.jobId,
+      expectedRunId: input.expectedRunId, expectedWriterLeaseId: input.expectedWriterLeaseId,
+    });
+    return { ...evidence, intentId: head.id, rootRevisionId: root.intent.revisionId,
+      goalId: input.goalId, goalVersionId: goalVersion.id, jobId: job.id, decisionId: decision.id };
+  });
 }
 
 export async function linkEngineeringIntentGoal(prisma: PrismaClient, actorUserId: string, input: EngineeringIntentGoalLinkInput): Promise<EngineeringIntentReadback> {

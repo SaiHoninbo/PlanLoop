@@ -204,7 +204,7 @@ async function createFileBackedTestAppServer(directory: string): Promise<{ launc
   return { launcherPath, threadStatePath };
 }
 
-function authority(): ManagedExecutionAuthorityPort {
+function authority(leaseExpiresAt?: string): ManagedExecutionAuthorityPort {
   return {
     async read(admitted, workspace, expectedBranch) {
       return {
@@ -220,7 +220,7 @@ function authority(): ManagedExecutionAuthorityPort {
         repository: { head: admitted.expectedHead, changedPaths: [] },
         custody: {
           writerAuthority: "ACTIVE",
-          lease: { status: "ACTIVE", leaseId: admitted.leaseId, epoch: admitted.epoch, fencingToken: admitted.fencingToken },
+          lease: { status: "ACTIVE", leaseId: admitted.leaseId, epoch: admitted.epoch, fencingToken: admitted.fencingToken, ...(leaseExpiresAt ? { expiresAt: leaseExpiresAt } : {}) },
         },
       };
     },
@@ -273,6 +273,56 @@ test("managed ingress admits a named Goal worktree before constructing the Codex
   assert.deepEqual(transport.requests.map(request => request.method), ["thread/start", "turn/start"]);
   assert.equal(worktree.calls[0], `createNamed:${expectedHead}:${branchRef}`);
   assert.equal(worktree.calls.at(-1), `dispose:${workspacePath}`);
+});
+
+test("managed ingress forwards a same-Run lease renewal only to its active scoped Host", async () => {
+  const issuedAt = Date.now();
+  const oldExpiry = issuedAt + 120;
+  const renewedExpiry = issuedAt + 600;
+  const writerLeaseScope = {
+    executionRunId: binding.execution.executionRunId,
+    leaseId: binding.execution.leaseId,
+    repositoryBindingId: binding.repositoryBindingId,
+    expectedHead,
+    scopeDigest: "c".repeat(64),
+    allowedRelativePaths: ["src/file.ts"],
+  };
+  const runBinding = { ...binding, writerLeaseScope };
+  const worktree = provider();
+  const lifecycle = new ManagedExecutionWorkspaceLifecycle({
+    provider: worktree,
+    authority: authority(new Date(oldExpiry).toISOString()),
+  });
+  const transport = new IngressTransport();
+  const ingress = new ManagedCodexExecutionIngress({
+    lifecycle,
+    createTransport: () => transport,
+    createAdmission: () => new FailClosedAdmission(),
+  });
+
+  await ingress.run(runBinding, executionRequest, async ({ host }) => {
+    await host.start();
+    assert.equal(ingress.updateWriterLease({
+      contractVersion: 1,
+      messageType: "writer.lease",
+      leaseId: binding.execution.leaseId,
+      ownerId: "device-ingress-v1",
+      repositoryBindingId: binding.repositoryBindingId,
+      executionRunId: binding.execution.executionRunId,
+      scopeDigest: writerLeaseScope.scopeDigest,
+      expectedHead,
+      allowedRelativePaths: writerLeaseScope.allowedRelativePaths,
+      issuedAt: new Date(issuedAt).toISOString(),
+      expiresAt: new Date(renewedExpiry).toISOString(),
+      renewBy: new Date(issuedAt + 480).toISOString(),
+      epoch: binding.execution.epoch,
+      fencingToken: binding.execution.fencingToken,
+    }), true);
+    await new Promise(resolve => setTimeout(resolve, 180));
+    assert.equal(host.currentState, "IDLE");
+    assert.equal(transport.requests.some(request => request.method === "turn/interrupt"), false);
+    return "renewed";
+  });
 });
 
 test("managed ingress resumes the persisted Thread on the same Run and retained dirty worktree", async () => {
@@ -785,6 +835,32 @@ test("managed ingress runs PlanLoop admission before workspace, transport, or ca
     /EXECUTION_REQUEST_BLOCKED_BY_MATERIAL_GATE/,
   );
   assert.equal(worktree.calls.length, 0);
+  assert.equal(transportCreated, false);
+  assert.equal(callbackCalled, false);
+});
+
+test("managed ingress checks executor availability after request admission and before workspace", async () => {
+  const worktree = provider();
+  const lifecycle = new ManagedExecutionWorkspaceLifecycle({ provider: worktree, authority: authority() });
+  let executorChecks = 0;
+  let transportCreated = false;
+  let callbackCalled = false;
+  const ingress = new ManagedCodexExecutionIngress({
+    lifecycle,
+    assertExecutorAvailable: () => {
+      executorChecks += 1;
+      throw new Error("CODEX_BINARY_PROVENANCE_REQUIRED");
+    },
+    createTransport: () => { transportCreated = true; return new IngressTransport(); },
+    createAdmission: () => new FailClosedAdmission(),
+  });
+
+  await assert.rejects(
+    () => ingress.run(binding, executionRequest, async () => { callbackCalled = true; return undefined; }),
+    /CODEX_BINARY_PROVENANCE_REQUIRED/,
+  );
+  assert.equal(executorChecks, 1);
+  assert.deepEqual(worktree.calls, [], "executor readiness must fail before creating or inspecting a workspace");
   assert.equal(transportCreated, false);
   assert.equal(callbackCalled, false);
 });

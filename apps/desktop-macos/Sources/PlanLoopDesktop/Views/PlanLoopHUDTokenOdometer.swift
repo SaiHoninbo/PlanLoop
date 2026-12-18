@@ -328,6 +328,7 @@ struct PlanLoopHUDComposerButtonStyle: ButtonStyle {
     let isEnabled: Bool
     let isOutlined: Bool
     let isHovered: Bool
+    let reduceMotion: Bool
 
     func makeBody(configuration: Configuration) -> some View {
         let backgroundColor: Color
@@ -361,7 +362,7 @@ struct PlanLoopHUDComposerButtonStyle: ButtonStyle {
             }
             .opacity(isEnabled ? 1 : palette.disabledActionOpacity)
             .scaleEffect(configuration.isPressed && isEnabled ? 0.985 : 1)
-            .animation(.easeOut(duration: 0.08), value: configuration.isPressed)
-            .animation(.easeOut(duration: 0.14), value: isHovered)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.08), value: configuration.isPressed)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isHovered)
     }
 }

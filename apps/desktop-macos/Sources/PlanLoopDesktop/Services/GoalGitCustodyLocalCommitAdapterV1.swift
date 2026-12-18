@@ -153,6 +153,16 @@ enum GoalGitCustodyLocalCommitAdapterV1 {
     private static let commitPattern = "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
     private static let digestPattern = "^[a-f0-9]{64}$"
 
+    static func terminalWorktreeRef(_ context: DesktopVerifiedTerminalExecutionContext) -> String? {
+        guard let branch = context.workspaceObservation?.branchRef else { return nil }
+        if branch == "codex/planloop-run-\(context.executionRunId)" {
+            return "refs/heads/\(branch)"
+        }
+        guard branch.range(of: "^refs/heads/[A-Za-z0-9._/-]{1,240}$", options: .regularExpression) != nil,
+              !branch.contains("..") else { return nil }
+        return branch
+    }
+
     /// Replays the exact accepted candidate into a private temporary Git index
     /// based on the accepted baseline tree. The repository's real index is
     /// only observed and must remain empty; no commit or network command runs.
@@ -165,7 +175,9 @@ enum GoalGitCustodyLocalCommitAdapterV1 {
     ) throws -> String {
         guard terminalContext.isValid,
               let workspaceIdentity = terminalContext.workspaceObservation?.workspaceIdentity,
-              let expectedBranchRef = canonicalBranchRef(terminalContext.workspaceObservation?.branchRef),
+               let expectedBranchRef = canonicalBranchRef(terminalContext.workspaceObservation?.branchRef),
+               let exactWorktreeBranchRef = terminalWorktreeRef(terminalContext),
+               expectedBranchRef == exactWorktreeBranchRef,
               terminalContext.workspaceObservation?.worktreeState == "DIRTY",
               terminalContext.workspaceObservation?.indexState == "EMPTY",
               terminalContext.candidateContentDigest?.caseInsensitiveCompare(acceptedCandidate.candidateContentDigest) == .orderedSame,
@@ -176,9 +188,7 @@ enum GoalGitCustodyLocalCommitAdapterV1 {
               acceptedCandidate.changedPaths.count <= maximumFiles,
               acceptedCandidate.changedPaths == acceptedCandidate.files.map(\.path),
               Set(acceptedCandidate.changedPaths).count == acceptedCandidate.changedPaths.count,
-              acceptedCandidate.changedPaths.allSatisfy(isSafeRelativePath),
-              expectedBranchRef.range(of: "^refs/heads/[A-Za-z0-9._/-]{1,240}$", options: .regularExpression) != nil,
-              !expectedBranchRef.contains("..") else {
+              acceptedCandidate.changedPaths.allSatisfy(isSafeRelativePath) else {
             throw GoalGitCustodyLocalCommitAdapterV1Error.identityMismatch
         }
 
@@ -291,7 +301,9 @@ enum GoalGitCustodyLocalCommitAdapterV1 {
     ) throws -> GoalGitCustodyPostCommitReadbackV1 {
         guard terminalContext.isValid,
               let workspaceIdentity = terminalContext.workspaceObservation?.workspaceIdentity,
-              let expectedBranchRef = canonicalBranchRef(terminalContext.workspaceObservation?.branchRef),
+               let expectedBranchRef = canonicalBranchRef(terminalContext.workspaceObservation?.branchRef),
+               let exactWorktreeBranchRef = terminalWorktreeRef(terminalContext),
+               expectedBranchRef == exactWorktreeBranchRef,
               terminalContext.workspaceObservation?.worktreeState == "DIRTY",
               terminalContext.workspaceObservation?.indexState == "EMPTY",
               permit.isFresh(at: now()),
@@ -314,9 +326,7 @@ enum GoalGitCustodyLocalCommitAdapterV1 {
               acceptedCandidate.changedPaths.count <= maximumFiles,
               acceptedCandidate.changedPaths == acceptedCandidate.files.map(\.path),
               Set(acceptedCandidate.changedPaths).count == acceptedCandidate.changedPaths.count,
-              acceptedCandidate.changedPaths.allSatisfy(isSafeRelativePath),
-              expectedBranchRef.range(of: "^refs/heads/[A-Za-z0-9._/-]{1,240}$", options: .regularExpression) != nil,
-              !expectedBranchRef.contains("..") else {
+              acceptedCandidate.changedPaths.allSatisfy(isSafeRelativePath) else {
             throw GoalGitCustodyLocalCommitAdapterV1Error.identityMismatch
         }
 
@@ -481,7 +491,9 @@ enum GoalGitCustodyLocalCommitAdapterV1 {
     ) throws -> GoalGitCustodyRemoteObservationV1 {
         guard terminalContext.isValid,
               let identity = terminalContext.workspaceObservation?.workspaceIdentity,
-              let expectedBranchRef = canonicalBranchRef(terminalContext.workspaceObservation?.branchRef),
+               let expectedBranchRef = canonicalBranchRef(terminalContext.workspaceObservation?.branchRef),
+               let exactWorktreeBranchRef = terminalWorktreeRef(terminalContext),
+               expectedBranchRef == exactWorktreeBranchRef,
               readback.currentHead.caseInsensitiveCompare(readback.committedSha) == .orderedSame,
               readback.canonicalHead.caseInsensitiveCompare(readback.committedSha) == .orderedSame,
               readback.expectedParent.caseInsensitiveCompare(terminalContext.expectedHead) == .orderedSame,
@@ -489,8 +501,7 @@ enum GoalGitCustodyLocalCommitAdapterV1 {
               readback.changedPathsDigest.caseInsensitiveCompare(terminalContext.changedPathsDigest) == .orderedSame,
               readback.uniqueCommits == [readback.committedSha.lowercased()],
               readback.indexState == "EMPTY",
-              readback.worktreeState == "CLEAN",
-              expectedBranchRef.range(of: "^refs/heads/[A-Za-z0-9._/-]{1,240}$", options: .regularExpression) != nil else {
+              readback.worktreeState == "CLEAN" else {
             throw GoalGitCustodyLocalCommitAdapterV1Error.commitReadbackMismatch
         }
 

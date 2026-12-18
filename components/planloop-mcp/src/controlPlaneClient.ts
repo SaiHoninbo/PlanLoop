@@ -3,11 +3,13 @@ import {
   parseControlAuthoritySnapshotV2,
   parseAuthoritativeGoalRepoBindingReadbackV2,
   parseEngineeringIntentBootstrap,
+  parseAcc2ShadowAttemptHistoryReadbackV1,
   type ControlAccessExchangeResponse,
   type ControlAuthoritySnapshot,
   type ControlAuthoritySnapshotV2,
   type AuthoritativeGoalRepoBindingReadback,
   type EngineeringIntentBootstrapContext,
+  type Acc2ShadowAttemptHistoryReadbackV1,
   parseFreshSessionWorkContextReadback,
   type FreshSessionWorkContextReadback,
 } from "@planloop/shared-contracts";
@@ -76,6 +78,7 @@ export interface ControlPlaneClient {
   }>;
   getAuthoritativeGoalRepoBindingReadback(token: string, sessionId: string, traceContext?: McpTraceContext): Promise<AuthoritativeGoalRepoBindingReadback>;
   resolveFreshSessionWorkContext?(token: string, query: { workspaceId: string; sessionId: string; deviceId?: string }, traceContext?: McpTraceContext): Promise<FreshSessionWorkContextReadback>;
+  getAcc2ShadowAttemptHistory?(token: string, query: { workspaceId: string; sessionId: string; deviceId: string; goalId: string; limit?: number; beforeSequence?: number }, traceContext?: McpTraceContext): Promise<Acc2ShadowAttemptHistoryReadbackV1>;
   getEngineeringWorkStatus?(token: string, query: EngineeringWorkStatusClientQuery, traceContext?: McpTraceContext): Promise<Record<string, unknown>>;
   getPmBootstrap?(token: string, intentId: string, workspaceId: string, traceContext?: McpTraceContext): Promise<EngineeringIntentBootstrapContext>;
   getPmBootstrapFromAccessAssertion?(assertion: string, intentId: string, workspaceId: string, traceContext?: McpTraceContext): Promise<EngineeringIntentBootstrapContext>;
@@ -594,6 +597,64 @@ export class HttpControlPlaneClient implements ControlPlaneClient {
         ? new ControlledAuthorityError("CONTROL_PLANE_TIMEOUT", "Fresh-session work-context request timed out.", 503)
         : new ControlledAuthorityError("FRESH_SESSION_WORK_CONTEXT_UNAVAILABLE", "Fresh-session work-context is unavailable.", 503);
       traceContext?.channel.write({ request_id: traceContext.requestId, stage: "work-context.resolution.result", http_status: null, error_code: unavailable.code, elapsed_ms: Date.now() - startedAt, readback_valid: false });
+      throw unavailable;
+    } finally { clearTimeout(timeout); }
+  }
+
+  async getAcc2ShadowAttemptHistory(
+    token: string,
+    query: { workspaceId: string; sessionId: string; deviceId: string; goalId: string; limit?: number; beforeSequence?: number },
+    traceContext?: McpTraceContext,
+  ): Promise<Acc2ShadowAttemptHistoryReadbackV1> {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
+    const startedAt = Date.now();
+    let resultTraced = false;
+    traceContext?.channel.write({ request_id: traceContext.requestId, stage: "acc2.shadow-history.attempted", attempted: true });
+    try {
+      const params = new URLSearchParams({
+        workspaceId: query.workspaceId,
+        sessionId: query.sessionId,
+        deviceId: query.deviceId,
+        goalId: query.goalId,
+        limit: String(query.limit ?? 64),
+        ...(query.beforeSequence === undefined ? {} : { beforeSequence: String(query.beforeSequence) }),
+      });
+      const response = await this.fetchImpl(`${this.baseUrl}/v1/control-capabilities/acc2-shadow-attempt-history?${params.toString()}`, {
+        method: "GET",
+        headers: { authorization: `Bearer ${token}` },
+        signal: controller.signal,
+        redirect: "error",
+        cache: "no-store",
+      });
+      if (!response.ok) {
+        const code = await readSafeResponseErrorCode(response, "ACC2_SHADOW_ATTEMPT_HISTORY_REJECTED");
+        traceContext?.channel.write({ request_id: traceContext.requestId, stage: "acc2.shadow-history.result", http_status: response.status, error_code: code, elapsed_ms: Date.now() - startedAt, readback_valid: false });
+        resultTraced = true;
+        throw new ControlledAuthorityError(code, "ACC-2 shadow attempt history is unavailable.", response.status >= 500 ? 503 : 401);
+      }
+      let payload: unknown;
+      try { payload = await response.json(); }
+      catch { throw new ControlledAuthorityError("ACC2_SHADOW_HISTORY_RESPONSE_INVALID", "ACC-2 shadow attempt history is invalid.", 503); }
+      let parsed: Acc2ShadowAttemptHistoryReadbackV1;
+      try { parsed = parseAcc2ShadowAttemptHistoryReadbackV1(payload); }
+      catch { throw new ControlledAuthorityError("ACC2_SHADOW_HISTORY_RESPONSE_INVALID", "ACC-2 shadow attempt history is invalid.", 503); }
+      if (parsed.scope.workspaceId !== query.workspaceId || parsed.scope.sessionId !== query.sessionId
+        || parsed.scope.deviceId !== query.deviceId || parsed.scope.goalId !== query.goalId) {
+        throw new ControlledAuthorityError("ACC2_SHADOW_HISTORY_SCOPE_MISMATCH", "ACC-2 shadow attempt history is outside the requested session.", 503);
+      }
+      traceContext?.channel.write({ request_id: traceContext.requestId, stage: "acc2.shadow-history.result", http_status: response.status, error_code: null, elapsed_ms: Date.now() - startedAt, readback_valid: true });
+      resultTraced = true;
+      return parsed;
+    } catch (error) {
+      if (error instanceof ControlledAuthorityError) {
+        if (!resultTraced) traceContext?.channel.write({ request_id: traceContext.requestId, stage: "acc2.shadow-history.result", http_status: null, error_code: error.code, elapsed_ms: Date.now() - startedAt, readback_valid: false });
+        throw error;
+      }
+      const unavailable = controller.signal.aborted
+        ? new ControlledAuthorityError("CONTROL_PLANE_TIMEOUT", "ACC-2 shadow attempt history request timed out.", 503)
+        : new ControlledAuthorityError("ACC2_SHADOW_HISTORY_UNAVAILABLE", "ACC-2 shadow attempt history is unavailable.", 503);
+      traceContext?.channel.write({ request_id: traceContext.requestId, stage: "acc2.shadow-history.result", http_status: null, error_code: unavailable.code, elapsed_ms: Date.now() - startedAt, readback_valid: false });
       throw unavailable;
     } finally { clearTimeout(timeout); }
   }

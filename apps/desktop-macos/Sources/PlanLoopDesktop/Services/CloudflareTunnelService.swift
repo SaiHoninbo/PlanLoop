@@ -47,14 +47,28 @@ final class CloudflareTunnelService: ObservableObject {
             return
         }
 
-        guard !process.isRunning else {
-            snapshot.message = "managed transport 已在執行中"
+        let endpoint = "https://\(bootstrap.tunnelHostname)/mcp"
+        if process.isRunning {
+            guard URL(string: snapshot.endpoint)?.host?.caseInsensitiveCompare(bootstrap.tunnelHostname) == .orderedSame else {
+                snapshot = TunnelSnapshot(
+                    state: .degraded,
+                    endpoint: endpoint,
+                    message: "managed transport process 已在執行，但 endpoint 不同；未啟動第二個 process",
+                )
+                return
+            }
+            snapshot = TunnelSnapshot(
+                state: .starting,
+                endpoint: endpoint,
+                message: "managed transport 已在執行中；正在重新檢查 edge reachability…",
+            )
+            beginReachabilityChecks(hostname: bootstrap.tunnelHostname)
             return
         }
         tokenFileStore.recoverStaleFile()
         snapshot = TunnelSnapshot(
             state: .starting,
-            endpoint: "https://\(bootstrap.tunnelHostname)/mcp",
+            endpoint: endpoint,
             message: "正在啟動 managed transport…",
         )
 
@@ -132,6 +146,10 @@ final class CloudflareTunnelService: ObservableObject {
                     self.snapshot.state = result.reachable ? .connected : .starting
                     if let statusCode = result.statusCode, result.reachable {
                         self.snapshot.message = "managed transport 已到達 HTTP \(statusCode)；Cloud authority 仍需獨立驗證"
+                    } else if result.endpointHostMismatch {
+                        self.snapshot.message = "health probe 被重新導向至其他 host；managed origin 尚未驗證"
+                    } else if let statusCode = result.statusCode {
+                        self.snapshot.message = "managed transport health 回應 HTTP \(statusCode)；origin 尚未通過"
                     } else {
                         self.snapshot.message = "等待 managed transport reachability…"
                     }
@@ -146,19 +164,37 @@ final class CloudflareTunnelService: ObservableObject {
         }
     }
 
-    nonisolated private static func probe(url: String) async -> (reachable: Bool, statusCode: Int?) {
-        guard let endpoint = URL(string: url) else { return (false, nil) }
+    nonisolated static func isReachableResponse(
+        requestedHost: String,
+        responseHost: String?,
+        statusCode: Int,
+    ) -> Bool {
+        guard let responseHost,
+              responseHost.caseInsensitiveCompare(requestedHost) == .orderedSame else { return false }
+        return statusCode >= 200 && statusCode < 500
+    }
+
+    nonisolated private static func probe(url: String) async -> (reachable: Bool, statusCode: Int?, endpointHostMismatch: Bool) {
+        guard let endpoint = URL(string: url), let requestedHost = endpoint.host else { return (false, nil, false) }
         var request = URLRequest(url: endpoint)
         request.timeoutInterval = 3
         do {
             let (_, response) = try await URLSession.shared.data(for: request)
-            guard let http = response as? HTTPURLResponse else { return (false, nil) }
+            guard let http = response as? HTTPURLResponse else { return (false, nil, false) }
             // A response proves transport reachability only.  It never grants
             // authentication or Cloud authority; 5xx edge/origin failures
-            // remain unavailable for the managed transport lane.
-            return (http.statusCode >= 200 && http.statusCode < 500, http.statusCode)
+            // remain unavailable for the managed transport lane. A redirect
+            // to a Cloudflare Access login host is edge reachability only and
+            // does not prove that this tunnel reached its managed origin.
+            let responseHost = http.url?.host
+            let endpointHostMismatch = responseHost?.caseInsensitiveCompare(requestedHost) != .orderedSame
+            return (
+                isReachableResponse(requestedHost: requestedHost, responseHost: responseHost, statusCode: http.statusCode),
+                http.statusCode,
+                endpointHostMismatch,
+            )
         } catch {
-            return (false, nil)
+            return (false, nil, false)
         }
     }
 

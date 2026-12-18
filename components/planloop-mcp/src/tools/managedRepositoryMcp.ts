@@ -20,7 +20,7 @@ const inputs = {
   read_files: readFilesInputSchema.omit({ repository_alias: true, source_scope: true }),
   search_text: searchTextInputSchema.omit({ repository_alias: true, source_scope: true }),
   repo_git_snapshot_get: repoGitSnapshotInputSchema.omit({ repository_alias: true }),
-  planloop_engineering_work_status_get: engineeringWorkStatusInputSchema.omit({ repository_alias: true }),
+  planloop_engineering_work_status_get: engineeringWorkStatusInputSchema.omit({ repository_alias: true, workspace_id: true }),
 } satisfies Record<ManagedRepositoryTool, z.ZodObject>;
 
 const securitySchemes = [{ type: "oauth2", scopes: [WORKSPACE_MCP_OAUTH_SCOPE] }];

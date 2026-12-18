@@ -209,9 +209,11 @@ function fixture(options: { candidateDigest?: string; v1Pm?: boolean } = {}) {
   const prisma = {
     $transaction: async (callback: (value: typeof tx) => unknown) => callback(tx),
     acceptedCandidateEscrowAuthority: { findFirst: vi.fn(async () => persisted) },
+    engineeringExecutionPmAcceptance: { findUnique: vi.fn(async () => pmRow) },
+    verification: { findUnique: vi.fn(async () => verification) },
   };
   const writerLeaseCustody = { listEvents: vi.fn(async () => leaseEvents) };
-  return { prisma, tx, writerLeaseCustody, pmRow, job, verification, evidence, getPersisted: () => persisted, candidateDigest };
+  return { prisma, tx, writerLeaseCustody, pmRow, job, verification, evidence, getPersisted: () => persisted, seedPersisted: (row: Record<string, any>) => { persisted = row; }, candidateDigest };
 }
 
 function request(overrides: Record<string, unknown> = {}) {
@@ -231,46 +233,22 @@ function request(overrides: Record<string, unknown> = {}) {
 }
 
 describe("accepted candidate escrow Cloud authority", () => {
-  it("materializes one immutable V2 authority from exact Cloud PM, verification, and evidence facts", async () => {
+  it("rejects a legacy independent=true row when composing accepted escrow", async () => {
     const value = fixture();
-    const result = await composeAcceptedCandidateEscrowAuthority(
+    await expect(composeAcceptedCandidateEscrowAuthority(
       value.prisma as any,
       value.writerLeaseCustody as any,
       request(),
-    );
+    )).rejects.toMatchObject({ code: "ACCEPTED_ESCROW_VERIFICATION_INVALID" });
+    expect(value.tx.acceptedCandidateEscrowAuthority.create).not.toHaveBeenCalled();
+    expect(value.tx.auditEvent.create).not.toHaveBeenCalled();
+  });
 
-    expect(result).toMatchObject({
-      organizationId,
-      workspaceId,
-      goalId,
-      goalVersionId,
-      repositoryBindingId,
-      repositoryId,
-      deviceId,
-      jobId,
-      executionRunId,
-      pmAcceptanceId: acceptanceId,
-      terminalProofDigest,
-      candidateContentDigest,
-      durableEscrowProven: false,
-    });
-    expect(result.acceptedEscrowDigest).not.toBe(candidateContentDigest);
-    expect(value.tx.acceptedCandidateEscrowAuthority.create).toHaveBeenCalledOnce();
-    expect(value.tx.auditEvent.create).toHaveBeenCalledWith(expect.objectContaining({
-      data: expect.objectContaining({
-        action: "ACCEPTED_CANDIDATE_ESCROW_AUTHORITY_COMPOSED",
-        metadata: expect.objectContaining({ durableEscrowProven: false }),
-      }),
-    }));
+  it("rejects readback of an existing accepted escrow authority backed by a legacy row", async () => {
+    const value = fixture();
+    value.seedPersisted({ pmAcceptanceId: acceptanceId });
     await expect(readAcceptedCandidateEscrowAuthority(value.prisma as any, { organizationId, workspaceId, jobId, executionRunId }))
-      .resolves.toMatchObject({ acceptedEscrowDigest: result.acceptedEscrowDigest, durableEscrowProven: false });
-
-    const exactRetry = await composeAcceptedCandidateEscrowAuthority(
-      value.prisma as any,
-      value.writerLeaseCustody as any,
-      request(),
-    );
-    expect(exactRetry.id).toBe(result.id);
+      .rejects.toMatchObject({ code: "ACCEPTED_ESCROW_VERIFICATION_INVALID" });
   });
 
   it("rejects V1 PM approval and candidate identity substitution", async () => {
@@ -288,25 +266,23 @@ describe("accepted candidate escrow Cloud authority", () => {
     Object.assign(value.evidence.scope, { candidateContentDigest: "9".repeat(64) });
 
     await expect(composeAcceptedCandidateEscrowAuthority(value.prisma as any, value.writerLeaseCustody as any, request()))
-      .rejects.toMatchObject({ code: "ACCEPTED_ESCROW_EVIDENCE_SCOPE_OR_FRESHNESS_INVALID" });
+      .rejects.toMatchObject({ code: "ACCEPTED_ESCROW_VERIFICATION_INVALID" });
     expect(value.tx.acceptedCandidateEscrowAuthority.create).not.toHaveBeenCalled();
   });
 
-  it("rejects changed file identities that no longer reproduce the terminal candidate digest", async () => {
+  it("does not reach file-manifest acceptance using legacy independent=true", async () => {
     const value = fixture();
     await expect(composeAcceptedCandidateEscrowAuthority(value.prisma as any, value.writerLeaseCustody as any, request({
       files: [{ ...files[0]!, sha256: "9".repeat(64) }],
-    }))).rejects.toThrow(/candidateContentDigest_MISMATCH/);
+    }))).rejects.toMatchObject({ code: "ACCEPTED_ESCROW_VERIFICATION_INVALID" });
     expect(value.tx.acceptedCandidateEscrowAuthority.create).not.toHaveBeenCalled();
   });
 
   it("detects persisted authority manifest tampering on readback", async () => {
     const value = fixture();
-    const created = await composeAcceptedCandidateEscrowAuthority(value.prisma as any, value.writerLeaseCustody as any, request());
-    const row = value.getPersisted()!;
-    row.manifest = { ...row.manifest, durableEscrowProven: true };
+    value.verification.independent = false;
+    value.seedPersisted({ pmAcceptanceId: acceptanceId, manifest: { durableEscrowProven: true } });
     await expect(readAcceptedCandidateEscrowAuthority(value.prisma as any, { organizationId, workspaceId, jobId, executionRunId }))
       .rejects.toMatchObject({ code: "ACCEPTED_ESCROW_AUTHORITY_INTEGRITY_FAILURE" });
-    expect(created.durableEscrowProven).toBe(false);
   });
 });

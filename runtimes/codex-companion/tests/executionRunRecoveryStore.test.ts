@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -167,6 +168,146 @@ test("per-Run writer lock blocks a concurrent live Companion process and release
   }
 });
 
+test("stale writer-lock reclamation serializes concurrent Run contenders", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-run-stale-writer-lock-"));
+  const lockKey = createHash("sha256").update(identity.executionRunId, "utf8").digest("hex");
+  const writerLockPath = path.join(directory, `${lockKey}.writer-lock`);
+  const stalePid = 999_999_991;
+  await fs.writeFile(writerLockPath, `${JSON.stringify({
+    schemaVersion: 1,
+    executionRunId: identity.executionRunId,
+    pid: stalePid,
+    processGroupId: stalePid,
+    leaderStartTime: "stale-owner-start",
+    hostBootId: "stale-owner-boot",
+    workspacePathDigest: DIGEST,
+    identityDigest: DIGEST,
+    observedAt: NOW,
+    nonce: "stale-owner-nonce",
+  })}\n`, { mode: 0o600 });
+
+  try {
+    const stores = Array.from({ length: 8 }, () => new FileExecutionRunRecoveryStoreV1(directory));
+    const outcomes = await Promise.allSettled(stores.map(store => store.acquireWriterLock(identity.executionRunId)));
+    const winners = outcomes.filter((result): result is PromiseFulfilledResult<() => Promise<void>> => result.status === "fulfilled");
+    const losers = outcomes.filter((result): result is PromiseRejectedResult => result.status === "rejected");
+    assert.equal(winners.length, 1, JSON.stringify(outcomes.map(result => result.status)));
+    assert.equal(losers.length, stores.length - 1);
+    assert.ok(losers.every(result => /WRITER_LOCK_HELD_BY_LIVE_PROCESS/u.test(String(result.reason))));
+    const owner = JSON.parse(await fs.readFile(writerLockPath, "utf8")) as { pid: number; nonce: string };
+    assert.equal(owner.pid, globalThis.process.pid);
+    assert.notEqual(owner.nonce, "stale-owner-nonce");
+    await winners[0]!.value();
+    assert.equal(await fs.readFile(writerLockPath, "utf8").then(() => true, () => false), false);
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("separate Companion processes serialize stale writer-lock reclamation", async context => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-run-cross-process-writer-lock-"));
+  const lockKey = createHash("sha256").update(identity.executionRunId, "utf8").digest("hex");
+  const writerLockPath = path.join(directory, `${lockKey}.writer-lock`);
+  const releasePath = path.join(directory, "release-winner");
+  const stalePid = 999_999_991;
+  await fs.writeFile(writerLockPath, `${JSON.stringify({
+    schemaVersion: 1,
+    executionRunId: identity.executionRunId,
+    pid: stalePid,
+    processGroupId: stalePid,
+    leaderStartTime: "stale-owner-start",
+    hostBootId: "stale-owner-boot",
+    workspacePathDigest: DIGEST,
+    identityDigest: DIGEST,
+    observedAt: NOW,
+    nonce: "stale-owner-nonce",
+  })}\n`, { mode: 0o600 });
+
+  const children: ChildProcess[] = [];
+  const childClosures: Promise<void>[] = [];
+  try {
+    const moduleUrl = new URL(
+      import.meta.url.endsWith(".ts") ? "../src/executionRunRecoveryStore.ts" : "../src/executionRunRecoveryStore.js",
+      import.meta.url,
+    ).href;
+    const script = `import { access } from "node:fs/promises"; import { FileExecutionRunRecoveryStoreV1 } from ${JSON.stringify(moduleUrl)}; const store = new FileExecutionRunRecoveryStoreV1(process.env.RECOVERY_DIR); try { const release = await store.acquireWriterLock(process.env.RUN_ID); console.log("ACQUIRED:" + process.pid); await new Promise(resolve => { const timer = setInterval(async () => { try { await access(process.env.RELEASE_PATH); clearInterval(timer); resolve(); } catch {} }, 10); }); await release(); } catch (error) { console.log("REJECTED:" + error.message); process.exitCode = 3; }`;
+    const childArgs = [...globalThis.process.execArgv.filter(argument => argument !== "--test" && !argument.startsWith("--test-")), "--input-type=module", "-e", script];
+    const startContender = () => {
+      const child = spawn(globalThis.process.execPath, childArgs, {
+        env: { ...globalThis.process.env, RECOVERY_DIR: directory, RELEASE_PATH: releasePath, RUN_ID: identity.executionRunId },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      children.push(child);
+      child.stdout?.setEncoding("utf8");
+      child.stderr?.setEncoding("utf8");
+      let output = "";
+      let errorOutput = "";
+      let resolveStatus!: (value: string) => void;
+      let rejectStatus!: (error: Error) => void;
+      const status = new Promise<string>((resolve, reject) => { resolveStatus = resolve; rejectStatus = reject; });
+      const statusLine = () => output.split(/\r?\n/u).find(value => value.startsWith("ACQUIRED:") || value.startsWith("REJECTED:"));
+      child.stdout?.on("data", chunk => {
+        output += String(chunk);
+        const line = statusLine();
+        if (line) resolveStatus(line);
+      });
+      child.stderr?.on("data", chunk => { errorOutput += String(chunk); });
+      child.once("error", rejectStatus);
+      const closed = new Promise<void>(resolve => child.once("close", () => resolve()));
+      childClosures.push(closed);
+      child.once("close", code => {
+        if (!statusLine()) rejectStatus(Object.assign(new Error(errorOutput || `child exited ${code}`), { exitCode: code }));
+      });
+      return { child, status, closed };
+    };
+    const contenders = [startContender(), startContender()];
+    let outcomes: string[];
+    try {
+      outcomes = await Promise.all(contenders.map(contender => contender.status));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EPERM") {
+        context.skip("sandbox does not permit spawning separate Companion processes for the lock-race probe");
+        return;
+      }
+      throw error;
+    }
+    assert.equal(outcomes.filter(value => value.startsWith("ACQUIRED:")).length, 1, JSON.stringify(outcomes));
+    assert.equal(outcomes.filter(value => value.startsWith("REJECTED:EXECUTION_RUN_RECOVERY_WRITER_LOCK_HELD_BY_LIVE_PROCESS")).length, 1, JSON.stringify(outcomes));
+    const owner = JSON.parse(await fs.readFile(writerLockPath, "utf8")) as { pid: number; nonce: string };
+    assert.equal(owner.pid, Number(outcomes.find(value => value.startsWith("ACQUIRED:"))!.slice("ACQUIRED:".length)));
+    assert.notEqual(owner.nonce, "stale-owner-nonce");
+    await fs.writeFile(releasePath, "release\n", { mode: 0o600 });
+    await Promise.all(contenders.map(contender => contender.closed));
+    await assert.rejects(() => fs.readFile(writerLockPath), (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT");
+  } finally {
+    await fs.writeFile(releasePath, "cleanup\n", { mode: 0o600 }).catch(() => undefined);
+    for (const child of children) {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.stdin?.end("cleanup\n");
+        child.kill("SIGTERM");
+      }
+    }
+    await Promise.all(childClosures);
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("per-Run mutation gate serializes concurrent checkpoint revision writes", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-run-recovery-write-gate-"));
+  try {
+    const first = new FileExecutionRunRecoveryStoreV1(directory);
+    const second = new FileExecutionRunRecoveryStoreV1(directory);
+    const writes = await Promise.allSettled([first.write(draft()), second.write(draft())]);
+    assert.equal(writes.filter(result => result.status === "fulfilled").length, 1);
+    const rejected = writes.find((result): result is PromiseRejectedResult => result.status === "rejected");
+    assert.ok(rejected);
+    assert.match(String(rejected.reason), /REVISION_CONFLICT/u);
+    assert.equal((await first.read(identity.executionRunId))?.revision, 1);
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("PROCESS_STARTING is durably distinct from an untouched workspace before process identity is saved", async () => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-process-starting-"));
   try {
@@ -267,6 +408,64 @@ test("pending terminal proof survives recovery approval and is immutable until t
     assert.equal((await store.read(identity.executionRunId))?.pendingTerminalProof, null);
     await store.removeTerminal(identity.executionRunId);
     assert.equal(approved.phase, "RECOVERY_APPROVED");
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("a stopped provider at TURN_STARTING can be checkpointed as recovery-approved", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-turn-starting-recovery-"));
+  try {
+    const store = new FileExecutionRunRecoveryStoreV1(directory);
+    const localProcessPayload = {
+      schemaVersion: 1 as const,
+      pid: 1234,
+      processGroupId: 1234,
+      leaderStartTime: "current-test-process",
+      hostBootId: "boot-test",
+      workspacePathDigest: workspace.workspacePathDigest,
+      observedAt: NOW,
+    };
+    const localProcess = {
+      ...localProcessPayload,
+      identityDigest: createHash("sha256").update(JSON.stringify([
+        localProcessPayload.schemaVersion, localProcessPayload.pid, localProcessPayload.processGroupId,
+        localProcessPayload.leaderStartTime, localProcessPayload.hostBootId,
+        localProcessPayload.workspacePathDigest, localProcessPayload.observedAt,
+      ])).digest("hex"),
+    };
+    await store.write(draft());
+    await store.write(draft({
+      revision: 2,
+      phase: "THREAD_STARTING",
+      threadId: "thread-resume",
+      process,
+      localProcess,
+    }));
+    await store.write(draft({
+      revision: 3,
+      phase: "THREAD_BOUND",
+      threadId: "thread-resume",
+      process,
+      localProcess,
+    }));
+    await store.write(draft({
+      revision: 4,
+      phase: "TURN_STARTING",
+      threadId: "thread-resume",
+      process,
+      localProcess,
+    }));
+    const approved = await store.write(draft({
+      revision: 5,
+      phase: "RECOVERY_APPROVED",
+      recoveryOriginPhase: "TURN_STARTING",
+      threadId: "thread-resume",
+      process,
+      localProcess,
+    }));
+    assert.equal(approved.phase, "RECOVERY_APPROVED");
+    assert.equal(approved.recoveryOriginPhase, "TURN_STARTING");
   } finally {
     await fs.rm(directory, { recursive: true, force: true });
   }

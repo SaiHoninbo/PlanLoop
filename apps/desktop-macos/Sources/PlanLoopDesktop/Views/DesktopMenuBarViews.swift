@@ -39,6 +39,7 @@ enum DesktopMenuTab: String, CaseIterable, Identifiable {
 }
 
 struct MenuBarView: View {
+    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var store: DesktopStore
     @ObservedObject private var hudController: PlanLoopFloatingHUDController
     @ObservedObject private var usageProjection: CodexUsageProjectionProvider
@@ -123,6 +124,10 @@ struct MenuBarView: View {
         .onChange(of: preferences.appearance) { _, appearance in
             applyHUDAppearance(appearance)
         }
+        .onChange(of: colorScheme) { _, _ in
+            guard preferences.appearance == .system else { return }
+            applyHUDAppearance(.system)
+        }
     }
 
     private var header: some View {
@@ -189,11 +194,17 @@ struct MenuBarView: View {
                 .accessibilityAddTraits(selectedTab == tab ? .isSelected : [])
             }
             Spacer(minLength: 20)
-            Label("PlanLoop v\(versionText)", systemImage: "info.circle")
-                .font(.caption)
-                .foregroundStyle(DesktopPalette.muted)
-                .padding(.horizontal, 12)
-                .padding(.bottom, 8)
+            VStack(alignment: .leading, spacing: 3) {
+                Label("PlanLoop v\(versionText)", systemImage: "info.circle")
+                    .font(.caption)
+                    .foregroundStyle(DesktopPalette.muted)
+                Text(store.desktopBuildIdentity?.buildTimestampLabel ?? "建置時間未知")
+                    .font(.system(size: 9, design: .monospaced))
+                    .foregroundStyle(DesktopPalette.muted)
+                    .accessibilityIdentifier("planloop.build-date")
+            }
+            .padding(.horizontal, 12)
+            .padding(.bottom, 8)
         }
         .padding(10)
         .frame(width: 185)
@@ -211,8 +222,8 @@ struct MenuBarView: View {
 
     private var versionText: String {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "未提供"
-        guard let commit = store.desktopBuildIdentity?.sourceCommit else { return version }
-        return "\(version) (\(commit.prefix(7)))"
+        guard let sourceIdentityLabel = store.desktopBuildIdentity?.sourceIdentityLabel else { return version }
+        return "\(version) (\(sourceIdentityLabel))"
     }
 
     private func openCloud() {
@@ -224,7 +235,9 @@ struct MenuBarView: View {
 
     private func applyHUDAppearance(_ appearance: DesktopAppearance) {
         switch appearance {
-        case .system: hudController.setAppearance(nil)
+        case .system:
+            let systemAppearance = DesktopAppearance.resolvedSystemAppearance(isDark: colorScheme == .dark)
+            hudController.setAppearance(NSAppearance(named: systemAppearance == .dark ? .darkAqua : .aqua))
         case .dark: hudController.setAppearance(NSAppearance(named: .darkAqua))
         case .light: hudController.setAppearance(NSAppearance(named: .aqua))
         }

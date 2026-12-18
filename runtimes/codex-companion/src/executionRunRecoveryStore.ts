@@ -1,4 +1,6 @@
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { constants as fsConstants, existsSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import {
@@ -17,6 +19,8 @@ const SHA256 = /^[a-f0-9]{64}$/u;
 const HEAD = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/iu;
 const IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/u;
 const PHASES = ["WORKSPACE_READY", "PROCESS_STARTING", "THREAD_STARTING", "THREAD_BOUND", "TURN_STARTING", "TURN_ACTIVE", "TURN_INTERRUPTED", "TURN_FINISHED_AWAITING_CLOUD", "RECOVERY_APPROVED", "TERMINAL"] as const;
+const DARWIN_O_EXLOCK = 0x20; // <sys/fcntl.h>: O_EXLOCK, omitted from node:fs.constants on Darwin.
+const MUTATION_GATE_READY = "PLANLOOP_RUN_MUTATION_GATE_READY";
 
 export type ExecutionRunRecoveryPhaseV1 = typeof PHASES[number];
 
@@ -212,6 +216,105 @@ export function executionRunRecoveryRequestedPathsDigestV1(paths: readonly strin
   return createHash("sha256").update(JSON.stringify(stable({ requestedPaths: [...paths] })), "utf8").digest("hex");
 }
 
+async function ensurePrivateMutationGateFile(filePath: string): Promise<void> {
+  try {
+    const handle = await fs.open(filePath, "wx", 0o600);
+    try { await handle.sync(); } finally { await handle.close(); }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+  }
+  const info = await fs.lstat(filePath);
+  if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1 || info.size !== 0
+    || (info.mode & 0o077) !== 0 || (info.mode & 0o200) === 0) fail("MUTATION_GATE_FILE_INVALID");
+}
+
+async function acquireDarwinMutationGate(filePath: string): Promise<() => Promise<void>> {
+  const deadline = Date.now() + 10_000;
+  const flags = fsConstants.O_RDWR | fsConstants.O_NONBLOCK | fsConstants.O_NOFOLLOW | DARWIN_O_EXLOCK;
+  while (Date.now() < deadline) {
+    let handle: Awaited<ReturnType<typeof fs.open>> | undefined;
+    try {
+      handle = await fs.open(filePath, flags);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "EAGAIN" || code === "EWOULDBLOCK") {
+        await new Promise(resolve => setTimeout(resolve, 20));
+        continue;
+      }
+      throw error;
+    }
+    try {
+      const [opened, current] = await Promise.all([handle.stat(), fs.lstat(filePath)]);
+      if (!opened.isFile() || !current.isFile() || current.isSymbolicLink()
+        || opened.dev !== current.dev || opened.ino !== current.ino
+        || current.nlink !== 1 || current.size !== 0 || (current.mode & 0o077) !== 0) {
+        fail("MUTATION_GATE_FILE_CHANGED");
+      }
+      return async () => { await handle!.close(); };
+    } catch (error) {
+      await handle.close();
+      throw error;
+    }
+  }
+  return fail("MUTATION_GATE_TIMEOUT");
+}
+
+async function acquireLinuxMutationGate(filePath: string): Promise<() => Promise<void>> {
+  const flockPath = ["/usr/bin/flock", "/bin/flock"].find(candidate => existsSync(candidate));
+  if (!flockPath) return fail("MUTATION_GATE_UNAVAILABLE");
+  const command = "printf 'PLANLOOP_RUN_MUTATION_GATE_READY\\n'; exec /bin/cat >/dev/null";
+  const child = spawn(flockPath, ["-x", "-w", "10", filePath, "/bin/sh", "-c", command], {
+    env: { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", LANG: "C" },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  const closed = new Promise<void>(resolve => {
+    child.once("close", () => resolve());
+    child.once("error", () => resolve());
+  });
+  let stderr = "";
+  child.stderr?.on("data", chunk => { if (stderr.length < 1_024) stderr += String(chunk); });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      let stdout = "";
+      const finish = (error?: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (error) reject(error); else resolve();
+      };
+      const timer = setTimeout(() => finish(new Error("MUTATION_GATE_TIMEOUT")), 12_000);
+      child.stdout?.on("data", chunk => {
+        stdout = (stdout + String(chunk)).slice(-256);
+        if (stdout.includes(`${MUTATION_GATE_READY}\n`)) finish();
+      });
+      child.once("error", error => finish(error));
+      child.once("close", (code, signal) => finish(new Error(`MUTATION_GATE_HELPER_EXITED:${code ?? signal ?? "UNKNOWN"}:${stderr}`)));
+    });
+  } catch (error) {
+    child.stdin?.end();
+    child.kill("SIGTERM");
+    await closed;
+    return fail("MUTATION_GATE_UNAVAILABLE");
+  }
+  let released = false;
+  return async () => {
+    if (released) return;
+    released = true;
+    child.stdin?.end();
+    const timer = setTimeout(() => child.kill("SIGTERM"), 5_000);
+    await closed;
+    clearTimeout(timer);
+  };
+}
+
+async function acquireRunMutationGate(filePath: string): Promise<() => Promise<void>> {
+  await ensurePrivateMutationGateFile(filePath);
+  if (process.platform === "darwin") return acquireDarwinMutationGate(filePath);
+  if (process.platform === "linux") return acquireLinuxMutationGate(filePath);
+  return fail("MUTATION_GATE_PLATFORM_UNSUPPORTED");
+}
+
 export function validateExecutionRunRecoveryRecordV1(value: unknown): asserts value is ExecutionRunRecoveryRecordV1 {
   if (!value || typeof value !== "object" || Array.isArray(value)) fail("RECORD_INVALID");
   const record = value as Record<string, unknown>;
@@ -304,7 +407,7 @@ function nextPhaseAllowed(previous: ExecutionRunRecoveryPhaseV1, next: Execution
     PROCESS_STARTING: ["PROCESS_STARTING", "THREAD_STARTING", "THREAD_BOUND", "TURN_ACTIVE", "TURN_INTERRUPTED", "TURN_FINISHED_AWAITING_CLOUD", "RECOVERY_APPROVED"],
     THREAD_STARTING: ["THREAD_STARTING", "TURN_STARTING", "THREAD_BOUND", "RECOVERY_APPROVED"],
     THREAD_BOUND: ["THREAD_BOUND", "TURN_STARTING", "RECOVERY_APPROVED", "TURN_INTERRUPTED", "TERMINAL"],
-    TURN_STARTING: ["TURN_STARTING", "TURN_ACTIVE", "TURN_INTERRUPTED"],
+    TURN_STARTING: ["TURN_STARTING", "TURN_ACTIVE", "TURN_INTERRUPTED", "RECOVERY_APPROVED"],
     TURN_ACTIVE: ["TURN_ACTIVE", "RECOVERY_APPROVED", "TURN_FINISHED_AWAITING_CLOUD", "TURN_INTERRUPTED"],
     TURN_FINISHED_AWAITING_CLOUD: ["TURN_FINISHED_AWAITING_CLOUD", "RECOVERY_APPROVED", "TERMINAL"],
     TURN_INTERRUPTED: ["TURN_INTERRUPTED", "RECOVERY_APPROVED", "TURN_STARTING", "TURN_ACTIVE", "THREAD_BOUND", "TERMINAL"],
@@ -334,57 +437,104 @@ export class FileExecutionRunRecoveryStoreV1 {
     return path.join(this.directory, `${key}.writer-lock`);
   }
 
+  private mutationGatePath(executionRunId: string): string {
+    const key = createHash("sha256").update(executionRunId, "utf8").digest("hex");
+    return path.join(this.directory, `${key}.mutation-gate`);
+  }
+
+  private async ensurePrivateDirectory(): Promise<void> {
+    await fs.mkdir(this.directory, { recursive: true, mode: 0o700 });
+    const info = await fs.lstat(this.directory);
+    if (!info.isDirectory() || info.isSymbolicLink() || (info.mode & 0o077) !== 0) fail("DIRECTORY_PERMISSIONS_INVALID");
+  }
+
+  /** The kernel gate serializes per-Run writer-lock and checkpoint-file mutations. */
+  private async withMutationGate<T>(executionRunId: string, action: () => Promise<T>): Promise<T> {
+    await this.ensurePrivateDirectory();
+    const release = await acquireRunMutationGate(this.mutationGatePath(executionRunId));
+    try { return await action(); } finally { await release(); }
+  }
+
   /** Cross-process single-Run writer exclusion. Stale lock removal is permitted only after OS PID/start identity proves its owner exited. */
   async acquireWriterLock(executionRunId: string): Promise<() => Promise<void>> {
     identifier(executionRunId, "EXECUTION_RUN_ID");
     const ownerIdentity = await readLocalProcessInstanceIdentityV1(process.pid);
     if (!ownerIdentity) fail("WRITER_LOCK_OWNER_IDENTITY_NOT_PROVEN");
-    await fs.mkdir(this.directory, { recursive: true, mode: 0o700 });
-    const directoryInfo = await fs.lstat(this.directory);
-    if (!directoryInfo.isDirectory() || directoryInfo.isSymbolicLink() || (directoryInfo.mode & 0o077) !== 0) fail("DIRECTORY_PERMISSIONS_INVALID");
     const filePath = this.runLockPath(executionRunId);
-
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      const nonce = createHash("sha256").update(`${process.pid}:${Date.now()}:${Math.random()}`, "utf8").digest("hex");
-      const owner = { schemaVersion: 1, executionRunId, ...ownerIdentity, nonce };
-      try {
-        const handle = await fs.open(filePath, "wx", 0o600);
+    return this.withMutationGate(executionRunId, async () => {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const nonce = createHash("sha256").update(`${process.pid}:${Date.now()}:${Math.random()}`, "utf8").digest("hex");
+        const owner = { schemaVersion: 1, executionRunId, ...ownerIdentity, nonce };
+        const temporaryPath = `${filePath}.${process.pid}.${nonce}.tmp`;
+        const temporaryHandle = await fs.open(temporaryPath, "wx", 0o600);
         try {
-          await handle.writeFile(`${JSON.stringify(owner)}\n`, "utf8");
-          await handle.sync();
+          await temporaryHandle.writeFile(`${JSON.stringify(owner)}\n`, "utf8");
+          await temporaryHandle.sync();
+        } catch (error) {
+          await fs.rm(temporaryPath, { force: true });
+          throw error;
         } finally {
-          await handle.close();
+          await temporaryHandle.close();
         }
-        return async () => {
+        let lockCreated = false;
+        try {
+          // A fully written file is linked into place atomically, with no
+          // visible partial writer-lock record after a process crash.
+          await fs.link(temporaryPath, filePath);
+          lockCreated = true;
+        } catch (error) {
+          await fs.rm(temporaryPath, { force: true });
+          if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        }
+        const releaseOwnedWriterLock = async () => {
           const current = JSON.parse(await fs.readFile(filePath, "utf8")) as Record<string, unknown>;
           if (current.nonce !== nonce || current.executionRunId !== executionRunId || current.pid !== process.pid) fail("WRITER_LOCK_OWNER_CHANGED");
           await fs.rm(filePath);
         };
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-        const info = await fs.lstat(filePath);
-        if (!info.isFile() || info.isSymbolicLink() || (info.mode & 0o077) !== 0 || info.size > 4_096) fail("WRITER_LOCK_INVALID");
-        const prior = JSON.parse(await fs.readFile(filePath, "utf8")) as Record<string, unknown>;
-        if (prior.schemaVersion !== 1 || prior.executionRunId !== executionRunId
-          || !Number.isSafeInteger(prior.pid) || typeof prior.leaderStartTime !== "string" || typeof prior.hostBootId !== "string") fail("WRITER_LOCK_INVALID");
-        const state = await inspectLocalProcessInstanceV1({
-          pid: prior.pid as number,
-          leaderStartTime: prior.leaderStartTime,
-          hostBootId: prior.hostBootId,
-        });
-        if (state === "ALIVE") fail("WRITER_LOCK_HELD_BY_LIVE_PROCESS");
-        if (state === "UNKNOWN") fail("WRITER_LOCK_OWNER_LIVENESS_NOT_PROVEN");
-        const stalePath = `${filePath}.stale.${process.pid}.${nonce}`;
+        if (lockCreated) {
+          try {
+            const directoryHandle = await fs.open(this.directory, "r");
+            try { await directoryHandle.sync(); } finally { await directoryHandle.close(); }
+          } catch (error) {
+            const cleanupFailures: unknown[] = [];
+            try { await releaseOwnedWriterLock(); } catch (cleanupError) { cleanupFailures.push(cleanupError); }
+            try { await fs.rm(temporaryPath, { force: true }); } catch (cleanupError) { cleanupFailures.push(cleanupError); }
+            if (cleanupFailures.length > 0) throw new AggregateError([error, ...cleanupFailures], "writer lock install failed and cleanup was incomplete");
+            throw error;
+          }
+          await fs.rm(temporaryPath, { force: true });
+          return async () => this.withMutationGate(executionRunId, releaseOwnedWriterLock);
+        }
+
         try {
-          await fs.rename(filePath, stalePath);
-          await fs.rm(stalePath, { force: true });
-        } catch (renameError) {
-          if ((renameError as NodeJS.ErrnoException).code === "ENOENT") continue;
-          throw renameError;
+          const info = await fs.lstat(filePath);
+          if (!info.isFile() || info.isSymbolicLink() || (info.mode & 0o077) !== 0 || info.size > 4_096) fail("WRITER_LOCK_INVALID");
+          const prior = JSON.parse(await fs.readFile(filePath, "utf8")) as Record<string, unknown>;
+          if (prior.schemaVersion !== 1 || prior.executionRunId !== executionRunId
+            || !Number.isSafeInteger(prior.pid) || typeof prior.leaderStartTime !== "string" || typeof prior.hostBootId !== "string"
+            || typeof prior.nonce !== "string") fail("WRITER_LOCK_INVALID");
+          const state = await inspectLocalProcessInstanceV1({
+            pid: prior.pid as number,
+            leaderStartTime: prior.leaderStartTime,
+            hostBootId: prior.hostBootId,
+          });
+          if (state === "ALIVE") fail("WRITER_LOCK_HELD_BY_LIVE_PROCESS");
+          if (state === "UNKNOWN") fail("WRITER_LOCK_OWNER_LIVENESS_NOT_PROVEN");
+          // The per-Run OS gate serializes every create, reclaim, and release.
+          // Recheck the exact stale record before removing it; no contender
+          // can replace it while this gate is held.
+          const currentInfo = await fs.lstat(filePath);
+          const current = JSON.parse(await fs.readFile(filePath, "utf8")) as Record<string, unknown>;
+          if (currentInfo.dev !== info.dev || currentInfo.ino !== info.ino || current.nonce !== prior.nonce
+            || current.pid !== prior.pid || current.executionRunId !== executionRunId) fail("WRITER_LOCK_CHANGED_DURING_RECLAIM");
+          await fs.rm(filePath);
+        } catch (error) {
+          await fs.rm(temporaryPath, { force: true });
+          throw error;
         }
       }
-    }
-    return fail("WRITER_LOCK_ACQUIRE_RACE");
+      return fail("WRITER_LOCK_ACQUIRE_RACE");
+    });
   }
 
   async read(executionRunId: string): Promise<ExecutionRunRecoveryRecordV1 | null> {
@@ -403,22 +553,8 @@ export class FileExecutionRunRecoveryStoreV1 {
   }
 
   async write(input: Omit<ExecutionRunRecoveryRecordV1, "schemaVersion" | "recordDigest">): Promise<ExecutionRunRecoveryRecordV1> {
-    const filePath = this.filePath(input.identity.executionRunId);
-    await fs.mkdir(this.directory, { recursive: true, mode: 0o700 });
-    const directoryInfo = await fs.lstat(this.directory);
-    if (!directoryInfo.isDirectory() || directoryInfo.isSymbolicLink() || (directoryInfo.mode & 0o077) !== 0) fail("DIRECTORY_PERMISSIONS_INVALID");
-
-    const lockPath = `${filePath}.lock`;
-    let lock;
-    try {
-      lock = await fs.open(lockPath, "wx", 0o600);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "EEXIST") fail("WRITE_LOCKED");
-      throw error;
-    }
-    try {
-      await lock.writeFile(`${JSON.stringify({ pid: process.pid, executionRunId: input.identity.executionRunId })}\n`, "utf8");
-      await lock.sync();
+    return this.withMutationGate(input.identity.executionRunId, async () => {
+      const filePath = this.filePath(input.identity.executionRunId);
       const previous = await this.read(input.identity.executionRunId);
       if (!Number.isSafeInteger(input.revision) || input.revision !== (previous?.revision ?? 0) + 1) fail("REVISION_CONFLICT");
       const discardingUnstartedThread = previous?.phase === "THREAD_STARTING"
@@ -447,26 +583,30 @@ export class FileExecutionRunRecoveryStoreV1 {
       const record: ExecutionRunRecoveryRecordV1 = { ...payload, recordDigest: digestRecord(payload) };
       validateExecutionRunRecoveryRecordV1(record);
       const temporaryPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-      const handle = await fs.open(temporaryPath, "wx", 0o600);
       try {
-        await handle.writeFile(`${JSON.stringify(record, null, 2)}\n`, "utf8");
-        await handle.sync();
-      } finally {
-        await handle.close();
+        const handle = await fs.open(temporaryPath, "wx", 0o600);
+        try {
+          await handle.writeFile(`${JSON.stringify(record, null, 2)}\n`, "utf8");
+          await handle.sync();
+        } finally {
+          await handle.close();
+        }
+        await fs.rename(temporaryPath, filePath);
+        const directoryHandle = await fs.open(this.directory, "r");
+        try { await directoryHandle.sync(); } finally { await directoryHandle.close(); }
+        return record;
+      } catch (error) {
+        await fs.rm(temporaryPath, { force: true });
+        throw error;
       }
-      await fs.rename(temporaryPath, filePath);
-      const directoryHandle = await fs.open(this.directory, "r");
-      try { await directoryHandle.sync(); } finally { await directoryHandle.close(); }
-      return record;
-    } finally {
-      await lock.close();
-      await fs.rm(lockPath, { force: true });
-    }
+    });
   }
 
   async removeTerminal(executionRunId: string): Promise<void> {
-    const record = await this.read(executionRunId);
-    if (record && record.phase !== "TERMINAL") fail("ACTIVE_RECORD_CANNOT_BE_REMOVED");
-    if (record) await fs.rm(this.filePath(executionRunId));
+    await this.withMutationGate(executionRunId, async () => {
+      const record = await this.read(executionRunId);
+      if (record && record.phase !== "TERMINAL") fail("ACTIVE_RECORD_CANNOT_BE_REMOVED");
+      if (record) await fs.rm(this.filePath(executionRunId));
+    });
   }
 }

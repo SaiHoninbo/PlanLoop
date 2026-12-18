@@ -339,6 +339,23 @@ struct BundleRuntimeLocatorTests {
         #expect(locator.codexBinaryURL == nil)
         #expect(!locator.missingCodexRuntimeResources().isEmpty)
     }
+
+    @Test(.enabled(
+        if: ProcessInfo.processInfo.environment["PLANLOOP_CODEX_RUNTIME_TEST_BUNDLE"] != nil,
+        "Requires the already verified Codex 0.157.1 binaries staged in a temporary Desktop app bundle",
+    ))
+    func resolvesVerifiedCodexRuntimeFromDesktopAppBundleLayout() throws {
+        let path = try #require(ProcessInfo.processInfo.environment["PLANLOOP_CODEX_RUNTIME_TEST_BUNDLE"])
+        let bundle = try #require(Bundle(url: URL(fileURLWithPath: path)))
+        let locator = BundleRuntimeLocator(bundle: bundle)
+        let codex = try #require(locator.codexBinaryURL)
+        #expect(codex.path.hasSuffix("/Contents/Resources/Runtime/codex/bin/codex"))
+        #expect(locator.missingCodexRuntimeResources().isEmpty)
+        for name in ["codex-code-mode-host", "codex-responses-api-proxy"] {
+            let helper = codex.deletingLastPathComponent().appendingPathComponent(name)
+            #expect(FileManager.default.isExecutableFile(atPath: helper.path))
+        }
+    }
 }
 
 @Suite

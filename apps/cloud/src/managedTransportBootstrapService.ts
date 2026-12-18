@@ -31,6 +31,27 @@ export interface ManagedTransportBootstrapBinding extends ManagedTransportBootst
   membershipId: string;
 }
 
+export interface ManagedTransportBootstrapIssueContext {
+  tunnelHostname: string;
+  ttlSeconds: number;
+  now: number;
+  appRequestId?: string;
+  /** Untrusted correlation-only header; never use for authority or identity. */
+  railwayRequestIdHeader?: string;
+}
+
+/**
+ * Normalize untrusted request-correlation metadata before crossing provider
+ * boundaries. This value is diagnostic only and must never affect authority.
+ */
+export function sanitizeManagedTransportCorrelationId(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const normalized = value.trim();
+  return normalized && normalized.length <= 128 && /^[A-Za-z0-9._:-]+$/u.test(normalized)
+    ? normalized
+    : undefined;
+}
+
 export interface ManagedTransportBootstrapResponse {
   kind: typeof MANAGED_TRANSPORT_BOOTSTRAP_KIND;
   version: typeof MANAGED_TRANSPORT_BOOTSTRAP_VERSION;
@@ -52,7 +73,7 @@ export interface ManagedTransportBootstrapResponse {
 export interface ManagedTransportBootstrapIssuer {
   issue(
     input: ManagedTransportBootstrapBinding,
-    context: { tunnelHostname: string; ttlSeconds: number; now: number },
+    context: ManagedTransportBootstrapIssueContext,
   ): Promise<ManagedTransportBootstrapResponse>;
   /**
    * Consume the opaque grant at the provider/runtime boundary. Issuance and
@@ -75,7 +96,7 @@ export interface ManagedTransportBootstrapProvider {
   /** Provider-specific issuance. Secret/API handling stays inside this adapter. */
   issue(
     input: ManagedTransportBootstrapBinding,
-    context: { tunnelHostname: string; ttlSeconds: number; now: number },
+    context: ManagedTransportBootstrapIssueContext,
   ): Promise<ManagedTransportBootstrapProviderIssueResult>;
 }
 
@@ -199,6 +220,7 @@ export async function issueManagedTransportBootstrap(
   runtime: ManagedTransportBootstrapRuntime | undefined,
   dependencies: ManagedTransportBootstrapAuthorizationDependencies,
   now = Date.now(),
+  diagnostics?: Pick<ManagedTransportBootstrapIssueContext, "appRequestId" | "railwayRequestIdHeader">,
 ): Promise<ManagedTransportBootstrapResponse> {
   if (!runtime || !isManagedTransportBootstrapHostname(runtime.tunnelHostname)) {
     throw new CloudDomainError("MANAGED_TRANSPORT_BOOTSTRAP_UNAVAILABLE", "managed transport bootstrap is not configured", 503);
@@ -253,10 +275,14 @@ export async function issueManagedTransportBootstrap(
     workspaceId: session.workspaceId,
     membershipId: session.membershipId,
   };
+  const appRequestId = sanitizeManagedTransportCorrelationId(diagnostics?.appRequestId);
+  const railwayRequestIdHeader = sanitizeManagedTransportCorrelationId(diagnostics?.railwayRequestIdHeader);
   const response = await runtime.issuer.issue(binding, {
     tunnelHostname: runtime.tunnelHostname,
     ttlSeconds,
     now,
+    ...(appRequestId ? { appRequestId } : {}),
+    ...(railwayRequestIdHeader ? { railwayRequestIdHeader } : {}),
   });
   validateManagedTransportBootstrapResponse(response, binding, now);
   return response;
@@ -488,7 +514,7 @@ export class ProviderManagedTransportBootstrapIssuer implements ManagedTransport
     private readonly replayStore: ManagedTransportBootstrapReplayStore = new InMemoryManagedTransportBootstrapReplayStore(),
   ) {}
 
-  async issue(input: ManagedTransportBootstrapBinding, context: { tunnelHostname: string; ttlSeconds: number; now: number }): Promise<ManagedTransportBootstrapResponse> {
+  async issue(input: ManagedTransportBootstrapBinding, context: ManagedTransportBootstrapIssueContext): Promise<ManagedTransportBootstrapResponse> {
     let grant: ManagedTransportBootstrapProviderIssueResult;
     try {
       grant = await this.provider.issue(input, context);

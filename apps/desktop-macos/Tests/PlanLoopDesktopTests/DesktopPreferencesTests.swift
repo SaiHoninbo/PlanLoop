@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 @testable import PlanLoopDesktop
@@ -41,6 +42,8 @@ struct DesktopPreferencesTests {
         #expect(restored.appearance == .light)
         #expect(restored.reduceMotion)
         #expect(storage.writes.count == 2)
+        #expect(DesktopAppearance.resolvedSystemAppearance(isDark: true) == .dark)
+        #expect(DesktopAppearance.resolvedSystemAppearance(isDark: false) == .light)
     }
 
     @Test
@@ -70,6 +73,24 @@ struct DesktopPreferencesTests {
         #expect(login.settingsOpenCount == 0)
         preferences.openLoginItemSettings()
         #expect(login.settingsOpenCount == 1)
+
+        login.status = .enabled
+        preferences.refreshLoginItemStatus()
+        #expect(preferences.loginItemStatus == .enabled)
+    }
+
+    @Test
+    func appActivationRefreshesTheReadOnlyLoginItemStatus() {
+        let login = FakeLoginItemManager(status: .requiresApproval)
+        let preferences = DesktopPreferences(storage: MemoryPreferenceStorage(), loginItemManager: login)
+        let appDelegate = AppDelegate()
+        appDelegate.onDidBecomeActive = { preferences.refreshLoginItemStatus() }
+
+        login.status = .enabled
+        appDelegate.applicationDidBecomeActive(Notification(name: NSApplication.didBecomeActiveNotification))
+
+        #expect(preferences.loginItemStatus == .enabled)
+        #expect(login.requests.isEmpty)
     }
 }
 

@@ -94,6 +94,44 @@ test("ACC-2 missing six-dimensional evidence never interprets identical PASS res
   assert.equal(result.lanes.every(lane => lane.status === "PASS"), true);
 });
 
+test("ACC-2 does not read progress without an exact ephemeral execution Run identity", async () => {
+  for (const progressRunId of [undefined, "run-mismatch"] as const) {
+    const input = normalInput();
+    delete input.executionResilience;
+    if (progressRunId !== undefined) input.progressExecutionRunIdV1 = progressRunId;
+    let reads = 0;
+    input.accelerationNoNewEvidenceV1 = shadow(attempt => {
+      reads += 1;
+      return gains(attempt);
+    });
+    const result = await new ContinuationCoordinator().runUntilStop(input, run);
+    assert.equal(reads, 0);
+    assert.deepEqual(result.accelerationNoNewEvidenceV1?.observations, []);
+    assert.equal(result.accelerationNoNewEvidenceV1?.enforcement, "DISABLED");
+    assert.equal(result.accelerationNoNewEvidenceV1?.executionControl, "NONE");
+  }
+});
+
+test("ACC-2 uses the exact owner-validated progress Run as ephemeral attempt identity", async () => {
+  const input = normalInput();
+  delete input.executionResilience;
+  input.progressExecutionRunIdV1 = input.authority!.executionContextId;
+  const strategyId = `acc2-v1-${"b".repeat(64)}`;
+  input.lanes = input.lanes.map(lane => ({ ...lane, semanticStrategyIdV1: strategyId }));
+  const attempts: InformationGainAttemptV1[] = [];
+  input.accelerationNoNewEvidenceV1 = shadow(attempt => {
+    attempts.push(attempt);
+    return gains(attempt);
+  });
+  const result = await new ContinuationCoordinator().runUntilStop(input, run);
+  assert.equal(attempts.length, input.lanes.length);
+  assert.ok(attempts.every(attempt => attempt.executionRunId === input.progressExecutionRunIdV1));
+  assert.equal(result.accelerationNoNewEvidenceV1?.observations.length, input.lanes.length);
+  assert.equal(result.accelerationNoNewEvidenceV1?.enforcement, "DISABLED");
+  assert.equal(result.accelerationNoNewEvidenceV1?.executionControl, "NONE");
+  assert.equal(JSON.stringify(result.checkpoint).includes("progressExecutionRunIdV1"), false);
+});
+
 test("ACC-2 uses the compiled Goal DAG strategy identity without an external lane mapping", async () => {
   const strategyId = `acc2-v1-${"a".repeat(64)}`;
   const input = normalInput();

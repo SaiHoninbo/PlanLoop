@@ -6,6 +6,7 @@ import SwiftUI
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var onDidFinishLaunching: (() -> Void)?
+    var onDidBecomeActive: (() -> Void)?
     var onWillTerminate: (() -> Void)?
     var onOpenURL: ((URL) -> Void)?
 
@@ -14,6 +15,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // foreground a legacy document window at launch.
         NSApp.setActivationPolicy(.accessory)
         onDidFinishLaunching?()
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        onDidBecomeActive?()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -152,13 +157,18 @@ struct PlanLoopDesktopApp: App {
             hudController.start()
             if showValidationHUD { hudController.showHUDManually() }
             sessionNotifications.startObserving(usageProjection)
-            store.autoStartIfConfigured()
+            if !isIsolatedUIValidation {
+                store.autoStartIfConfigured()
+            }
+        }
+        appDelegate.onDidBecomeActive = {
+            desktopPreferences.refreshLoginItemStatus()
         }
         appDelegate.onWillTerminate = {
             sessionNotifications.stop()
             hudController.stop()
             usageProjection.stop()
-            store.stopEverything()
+            store.stopEverything(preservingRecoverableSessionBinding: true)
         }
         appDelegate.onOpenURL = { url in store.receiveGenesisDeepLink(url) }
     }

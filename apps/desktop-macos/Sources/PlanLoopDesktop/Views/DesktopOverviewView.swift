@@ -1,6 +1,11 @@
 import CodexUsageStatusCore
 import SwiftUI
 
+private struct GoalRepoBindingReadbackSnapshot: Equatable {
+    let authority: DesktopIdentityAuthority
+    let binding: CurrentGoalRepoBindingReadback?
+}
+
 struct DesktopOverviewView: View {
     @ObservedObject var store: DesktopStore
     @ObservedObject var usageProjection: CodexUsageProjectionProvider
@@ -17,6 +22,18 @@ struct DesktopOverviewView: View {
     @State private var isConfirmingGoalRepoBindingRepair = false
     @State private var goalRepoBindingRepairNotice: String?
     @State private var goalRepoBindingRepairNoticeIsError = false
+    @State private var isReadingGoalRepoBinding = false
+    @State private var goalRepoBindingReadback: GoalRepoBindingReadbackSnapshot?
+    @State private var goalRepoBindingReadbackNotice: String?
+    @State private var goalRepoBindingReadbackNoticeIsError = false
+    @State private var isReadingRecoverableGoalRepoBinding = false
+    @State private var recoverableGoalRepoBindingReadback: DesktopRecoverableGoalRepoBindingReadback?
+    @State private var recoverableGoalRepoBindingReadbackNotice: String?
+    @State private var recoverableGoalRepoBindingReadbackNoticeIsError = false
+    @State private var isReadingRecoverableGoalAuthorityDiagnostics = false
+    @State private var recoverableGoalAuthorityDiagnostics: GoalAuthorityLocationHistoryEnvelope?
+    @State private var recoverableGoalAuthorityDiagnosticsNotice: String?
+    @State private var recoverableGoalAuthorityDiagnosticsNoticeIsError = false
 
     private var usage: DesktopUsagePresentation {
         DesktopUsagePresentation(snapshot: usageProjection.snapshot.accountQuotaSnapshot)
@@ -27,11 +44,11 @@ struct DesktopOverviewView: View {
         let connector = store.mcpCompatibilityState.connectorSync
         let identity = store.identityLifecycleService.snapshot
         let cloud = identity.state
-        let cloudStatus = switch cloud {
-        case .active: "已連線"
-        case .awaitingFirstWork: "已登入，尚無工作"
-        case .authenticating, .enrolling, .awaitingApproval: cloud.title
-        default: "尚未連線"
+        let cloudStatus = cloud.overviewCloudStatus
+        let cloudTone: OverviewConnection.Tone = switch cloud.cloudConnectionHealth {
+        case .connected: .good
+        case .attention: .attention
+        case .unknown: .unknown
         }
         let companion = store.runtimeService.isCompanionRunning
         return [
@@ -45,7 +62,7 @@ struct DesktopOverviewView: View {
             ),
             OverviewConnection(
                 name: "PlanLoop Cloud", icon: "cloud", value: cloudStatus,
-                tone: identity.isAccountSignedIn ? .good : cloud == .failed || cloud == .revoked ? .attention : .unknown,
+                tone: cloudTone,
             ),
             OverviewConnection(
                 name: "本機 Companion", icon: "desktopcomputer", value: companion ? "執行中" : "未啟動",
@@ -103,6 +120,152 @@ struct DesktopOverviewView: View {
             VStack(alignment: .leading, spacing: 16) {
                 DesktopPageHeading(title: "概覽", english: "Overview", subtitle: "PlanLoop 狀態與資源一覽")
 
+                if let observation = store.latestAcc2ShadowObservation {
+                    DesktopCard {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("最近一次 ACC-2 Shadow（僅觀察，不控制派工）").font(.headline)
+                            Text("Run：\(observation.executionRunId)")
+                                .font(.caption.monospaced())
+                                .textSelection(.enabled)
+                            Text(observation.summary)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(DesktopPalette.muted)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(18)
+                    }
+                    .accessibilityIdentifier("planloop.overview.acc2-shadow")
+                }
+
+                if let authority = store.identityLifecycleService.currentAuthority,
+                   authority.sessionStatus == "ACTIVE" {
+                    DesktopCard {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("Cloud Goal／Repo 繫結讀回").font(.headline)
+                            Text("唯讀讀取目前 Control Session 的 Cloud GoalRepoBinding。這裡會顯示 Session、Goal、GoalVersion、Repo 與 revision 的實際關聯；不建立或修改任何綁定。")
+                                .font(.callout).foregroundStyle(DesktopPalette.muted)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Button(isReadingGoalRepoBinding ? "正在讀取 Cloud 綁定…" : "讀取目前 Goal／Repo 繫結") {
+                                readCurrentGoalRepoBinding(for: authority)
+                            }
+                            .disabled(isReadingGoalRepoBinding)
+                            .accessibilityIdentifier("planloop.overview.goal-repo-binding.read")
+
+                            if let goalRepoBindingReadbackNotice {
+                                Label(goalRepoBindingReadbackNotice, systemImage: goalRepoBindingReadbackNoticeIsError ? "exclamationmark.circle" : "info.circle")
+                                    .font(.callout)
+                                    .foregroundStyle(goalRepoBindingReadbackNoticeIsError ? DesktopPalette.warning : DesktopPalette.muted)
+                                    .textSelection(.enabled)
+                                    .accessibilityIdentifier("planloop.overview.goal-repo-binding.read-notice")
+                            }
+                            if let snapshot = goalRepoBindingReadback,
+                               snapshot.authority.sessionId == authority.sessionId {
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Text("Session：\(snapshot.authority.sessionId) · Workspace：\(snapshot.authority.workspaceId)")
+                                    Text("Desktop authority revision：\(snapshot.authority.authorityRevision) · activeGoalRef：\(snapshot.authority.activeGoalRef ?? "未設定")")
+                                    if let binding = snapshot.binding {
+                                        Text("Cloud Goal：\(binding.goalId) · GoalVersion：v\(binding.goalVersion)（\(binding.goalVersionId)）")
+                                        Text("Cloud Repo：\(binding.repositoryId) · \(binding.canonicalRemoteIdentity) · \(binding.branch)")
+                                        Text("Cloud binding：\(binding.bindingId) · revision \(binding.authorityRevision)")
+                                        Text("Cloud legacyActiveGoalRef：\(binding.legacyActiveGoalRef)")
+                                        Text("Session/ref 對應：\(binding.sessionId == snapshot.authority.sessionId && binding.workspaceId == snapshot.authority.workspaceId && (snapshot.authority.activeGoalRef.map { $0 == binding.legacyActiveGoalRef } ?? false) ? "一致" : "不一致或未完整核對")")
+                                        if let goalId = snapshot.authority.goalId {
+                                            Text("Desktop Goal ID 對應：\(goalId == binding.goalId ? "一致" : "不一致")")
+                                        } else {
+                                            Text("Desktop Goal ID：尚未由目前 authority 提供")
+                                        }
+                                        if let goalVersionId = snapshot.authority.goalVersionId {
+                                            Text("Desktop GoalVersion ID 對應：\(goalVersionId == binding.goalVersionId ? "一致" : "不一致")")
+                                        } else {
+                                            Text("Desktop GoalVersion ID：尚未由目前 authority 提供")
+                                        }
+                                        if let repositoryId = snapshot.authority.repositoryId {
+                                            Text("Desktop Repo ID 對應：\(repositoryId == binding.repositoryId ? "一致" : "不一致")")
+                                        } else {
+                                            Text("Desktop Repo ID：尚未由目前 authority 提供")
+                                        }
+                                    } else {
+                                        Text("Cloud 未回傳目前 binding（HTTP 404：GOAL_REPO_BINDING_NOT_FOUND）。這是讀回結果；尚未執行綁定。")
+                                    }
+                                }
+                                .font(.caption)
+                                .textSelection(.enabled)
+                                .accessibilityIdentifier("planloop.overview.goal-repo-binding.readback")
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(18)
+                    }
+                    .accessibilityIdentifier("planloop.overview.goal-repo-binding.read-card")
+                }
+
+                if store.identityLifecycleService.currentAuthority == nil,
+                   (store.identityLifecycleService.snapshot.state == .connectionInterrupted
+                    || store.identityLifecycleService.snapshot.state == .notConfigured
+                    || store.identityLifecycleService.snapshot.state == .failed),
+                   DesktopRecoverableSessionBinding(configuration: store.configuration) != nil {
+                    DesktopCard {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("保存 Session 的 Cloud Goal／Repo 唯讀讀回").font(.headline)
+                            Text("使用本機保存的 Session locator 唯讀讀取 Cloud binding。這不證明 Session 仍 ACTIVE，也不讀取 Device Lease、Endpoint 或 Tunnel 狀態；不建立 Session 或修改 binding。")
+                                .font(.callout).foregroundStyle(DesktopPalette.muted)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Button(isReadingRecoverableGoalRepoBinding ? "正在讀取保存 Session…" : "唯讀讀取保存 Session 的 Goal／Repo 繫結") {
+                                readRecoverableGoalRepoBinding()
+                            }
+                            .disabled(isReadingRecoverableGoalRepoBinding)
+                            .accessibilityIdentifier("planloop.overview.recoverable-goal-repo-binding.read")
+
+                            if let recoverableGoalRepoBindingReadbackNotice {
+                                Label(
+                                    recoverableGoalRepoBindingReadbackNotice,
+                                    systemImage: recoverableGoalRepoBindingReadbackNoticeIsError ? "exclamationmark.circle" : "info.circle",
+                                )
+                                .font(.callout)
+                                .foregroundStyle(recoverableGoalRepoBindingReadbackNoticeIsError ? DesktopPalette.warning : DesktopPalette.muted)
+                                .textSelection(.enabled)
+                                .accessibilityIdentifier("planloop.overview.recoverable-goal-repo-binding.notice")
+                            }
+                            if let readback = recoverableGoalRepoBindingReadback {
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Text("保存 Session：\(readback.sessionId) · Workspace：\(readback.workspaceId)")
+                                    if let binding = readback.binding {
+                                        Text("Cloud Goal：\(binding.goalId) · GoalVersion：v\(binding.goalVersion)（\(binding.goalVersionId)）")
+                                        Text("Cloud Repo：\(binding.repositoryId) · \(binding.canonicalRemoteIdentity) · \(binding.branch)")
+                                        Text("Cloud binding：\(binding.bindingId) · revision \(binding.authorityRevision)")
+                                        Text("Cloud legacyActiveGoalRef：\(binding.legacyActiveGoalRef)")
+                                    } else {
+                                        Text("Cloud 未回傳此 Session 的 current GoalRepoBinding（404）。")
+                                    }
+                                    Text("此 GET 不證明 Session、Device、Lease、Endpoint 或 Tunnel 目前有效。")
+                                        .foregroundStyle(DesktopPalette.muted)
+                                }
+                                .font(.caption)
+                                .textSelection(.enabled)
+                                .accessibilityIdentifier("planloop.overview.recoverable-goal-repo-binding.readback")
+                            }
+
+                            Divider().overlay(DesktopPalette.stroke)
+
+                            goalAuthorityDiagnosticsContent
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(18)
+                    }
+                    .accessibilityIdentifier("planloop.overview.recoverable-goal-repo-binding.card")
+                }
+
+                if store.identityLifecycleService.currentAuthority != nil {
+                    DesktopCard {
+                        goalAuthorityDiagnosticsContent
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(18)
+                    }
+                    .accessibilityIdentifier("planloop.overview.active-goal-authority-diagnostics.card")
+                }
+
                 if let authority = store.identityLifecycleService.currentAuthority,
                    authority.repositoryId != nil,
                    let activeGoalRef = authority.activeGoalRef,
@@ -110,8 +273,8 @@ struct DesktopOverviewView: View {
                    activeGoalRef != authority.projectRef {
                     DesktopCard {
                         VStack(alignment: .leading, spacing: 10) {
-                            Text("M2-C Goal／Repo 繫結").font(.headline)
-                            Text("唯讀檢查目前 Cloud GoalRepoBinding、Control Session revision、正式 Repo declaration 與本機 planloop 路徑。只有所有身分一致且 revision 差一時，才會提供一次明確的 successor 確認。")
+                            Text("既有 Goal／Repo successor 修復").font(.headline)
+                            Text("唯讀檢查目前 Cloud GoalRepoBinding、Control Session revision、正式 Repo declaration、本機 planloop 路徑及 RUNNING Job 的 Writer Lease custody。只有身分與位置修訂符合契約，且舊 Run 已無開放工作或 Lease 已 fencing 收束時，才會提供一次明確的 successor 確認。")
                                 .font(.callout).foregroundStyle(DesktopPalette.muted)
                                 .fixedSize(horizontal: false, vertical: true)
                             HStack {
@@ -547,6 +710,273 @@ struct DesktopOverviewView: View {
                 goalRepoBindingRepairNoticeIsError = true
             }
         }
+    }
+
+    private func readCurrentGoalRepoBinding(for authority: DesktopIdentityAuthority) {
+        isReadingGoalRepoBinding = true
+        goalRepoBindingReadback = nil
+        goalRepoBindingReadbackNotice = nil
+        Task { @MainActor in
+            defer { isReadingGoalRepoBinding = false }
+            do {
+                let binding = try await store.identityLifecycleService.readCurrentGoalRepoBindingForActiveSession()
+                guard store.identityLifecycleService.currentAuthority == authority else {
+                    goalRepoBindingReadbackNotice = "讀取期間 Session authority 已改變；請以目前 Session 重新讀取。"
+                    goalRepoBindingReadbackNoticeIsError = true
+                    return
+                }
+                goalRepoBindingReadback = GoalRepoBindingReadbackSnapshot(authority: authority, binding: binding)
+                if binding == nil {
+                    goalRepoBindingReadbackNotice = "Cloud 已回傳 GOAL_REPO_BINDING_NOT_FOUND（404）；未執行任何綁定操作。"
+                } else {
+                    goalRepoBindingReadbackNotice = "已取得目前 Session 的 Cloud 權威 GoalRepoBinding；未執行任何綁定操作。"
+                }
+                goalRepoBindingReadbackNoticeIsError = false
+            } catch {
+                goalRepoBindingReadbackNotice = error.localizedDescription
+                goalRepoBindingReadbackNoticeIsError = true
+            }
+        }
+    }
+
+    private func readRecoverableGoalRepoBinding() {
+        let configuration = store.configuration
+        isReadingRecoverableGoalRepoBinding = true
+        recoverableGoalRepoBindingReadback = nil
+        recoverableGoalRepoBindingReadbackNotice = nil
+        Task { @MainActor in
+            defer { isReadingRecoverableGoalRepoBinding = false }
+            do {
+                let readback = try await store.identityLifecycleService.readRecoverableGoalRepoBinding(
+                    configuration: configuration,
+                )
+                guard store.identityLifecycleService.currentAuthority == nil,
+                      store.configuration.enrolledDeviceId == configuration.enrolledDeviceId,
+                      store.configuration.activeSessionId == configuration.activeSessionId,
+                      store.configuration.workspaceId == configuration.workspaceId else {
+                    recoverableGoalRepoBindingReadbackNotice = "讀取期間保存的 Session locator 已改變；請重新讀取目前狀態。"
+                    recoverableGoalRepoBindingReadbackNoticeIsError = true
+                    return
+                }
+                recoverableGoalRepoBindingReadback = readback
+                recoverableGoalRepoBindingReadbackNotice = readback.binding == nil
+                    ? "Cloud 回傳 GOAL_REPO_BINDING_NOT_FOUND（404）；沒有執行綁定操作。"
+                    : "已讀取保存 Session 的 binding；Session 與 Device 執行狀態尚未核對。"
+                recoverableGoalRepoBindingReadbackNoticeIsError = false
+            } catch {
+                recoverableGoalRepoBindingReadbackNotice = error.localizedDescription
+                recoverableGoalRepoBindingReadbackNoticeIsError = true
+            }
+        }
+    }
+
+    private func readRecoverableGoalAuthorityDiagnostics() {
+        let configuration = store.configuration
+        let startingAuthority = store.identityLifecycleService.currentAuthority
+        isReadingRecoverableGoalAuthorityDiagnostics = true
+        recoverableGoalAuthorityDiagnostics = nil
+        recoverableGoalAuthorityDiagnosticsNotice = nil
+        Task { @MainActor in
+            defer { isReadingRecoverableGoalAuthorityDiagnostics = false }
+            do {
+                let envelope = try await store.identityLifecycleService.readRecoverableGoalAuthorityDiagnostics(
+                    configuration: configuration,
+                )
+                guard store.identityLifecycleService.currentAuthority == startingAuthority,
+                      store.configuration.enrolledDeviceId == configuration.enrolledDeviceId,
+                      store.configuration.activeSessionId == configuration.activeSessionId,
+                      store.configuration.workspaceId == configuration.workspaceId,
+                      store.configuration.organizationId == configuration.organizationId else {
+                    recoverableGoalAuthorityDiagnosticsNotice = "讀取期間保存的 Session／Workspace locator 或權威狀態已改變；請以目前狀態重新讀取。"
+                    recoverableGoalAuthorityDiagnosticsNoticeIsError = true
+                    return
+                }
+                recoverableGoalAuthorityDiagnostics = envelope
+                recoverableGoalAuthorityDiagnosticsNotice = "已取得 Cloud Owner／Admin 唯讀權威診斷；未建立 Session、未授予執行權、未修改 Cloud。"
+                recoverableGoalAuthorityDiagnosticsNoticeIsError = false
+            } catch {
+                recoverableGoalAuthorityDiagnosticsNotice = error.localizedDescription
+                recoverableGoalAuthorityDiagnosticsNoticeIsError = true
+            }
+        }
+    }
+
+    private var goalAuthorityDiagnosticsContent: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Owner／Admin 權威診斷").font(.subheadline.weight(.semibold))
+            Text("使用目前合法的 Cloud Owner／Admin 身分，唯讀取得 GoalVersion、完整綁定診斷、位置歷史與執行權摘要。結果只供診斷，不會建立 Session、授予執行權或修改 Cloud。")
+                .font(.callout).foregroundStyle(DesktopPalette.muted)
+                .fixedSize(horizontal: false, vertical: true)
+            Button(isReadingRecoverableGoalAuthorityDiagnostics ? "正在讀取管理者診斷…" : "唯讀讀取 Goal／Repo 權威診斷") {
+                readRecoverableGoalAuthorityDiagnostics()
+            }
+            .disabled(isReadingRecoverableGoalAuthorityDiagnostics)
+            .accessibilityIdentifier("planloop.overview.recoverable-goal-authority-diagnostics.read")
+
+            if let recoverableGoalAuthorityDiagnosticsNotice {
+                Label(
+                    recoverableGoalAuthorityDiagnosticsNotice,
+                    systemImage: recoverableGoalAuthorityDiagnosticsNoticeIsError ? "exclamationmark.circle" : "info.circle",
+                )
+                .font(.callout)
+                .foregroundStyle(recoverableGoalAuthorityDiagnosticsNoticeIsError ? DesktopPalette.warning : DesktopPalette.muted)
+                .textSelection(.enabled)
+                .accessibilityIdentifier("planloop.overview.recoverable-goal-authority-diagnostics.notice")
+            }
+            if let diagnostics = recoverableGoalAuthorityDiagnostics {
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(Self.authorityDiagnosticsLines(diagnostics), id: \.self) { line in
+                        Text(line)
+                            .font(.caption)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .accessibilityIdentifier("planloop.overview.recoverable-goal-authority-diagnostics.readback")
+            }
+        }
+    }
+
+    private static func authorityDiagnosticsLines(
+        _ envelope: GoalAuthorityLocationHistoryEnvelope,
+    ) -> [String] {
+        let readback = envelope.readback
+        let detailed = readback.staleBindingDiagnostics ?? envelope.staleBindingDiagnostics
+        var lines = [
+            "Authority：\(readback.authority) · bindingAuthority：\(readback.bindingAuthority ?? "未提供") · executionAuthority：\(readback.executionAuthority.map { String(describing: $0) } ?? "未提供")",
+            "Source：\(readback.source) · scope：\(readback.scope ?? "未提供") · reason：\(readback.reason ?? "未提供")",
+        ]
+
+        if let session = detailed?.session {
+            let repositoryMatch: String
+            if let bindingRepositoryId = readback.binding?.repositoryId {
+                repositoryMatch = bindingRepositoryId.caseInsensitiveCompare(session.repositoryId) == .orderedSame ? "一致" : "不一致"
+            } else {
+                repositoryMatch = "無法比對"
+            }
+            lines.append("Session：\(session.id) · status：\(session.status) · revision：\(session.authorityRevision) · activeGoalRef：\(session.activeGoalRef ?? "未提供")")
+            lines.append("Session repositoryId：\(session.repositoryId) · 與 Binding Repo 對應：\(repositoryMatch)")
+        } else if let session = readback.session {
+            lines.append("Session：\(session.sessionId) · status：\(session.status ?? "未提供") · revision：\(number(session.authorityRevision)) · activeGoalRef：\(session.activeGoalRef ?? "未提供")")
+            lines.append("Session repositoryId：詳細唯讀投影未提供 · reason：\(detailed?.reason ?? "未提供")")
+        }
+        if let goal = readback.goal {
+            lines.append("Goal：\(goal.goalId ?? "未提供") · status：\(goal.status ?? "未提供") · workspace：\(goal.workspaceId ?? "未提供")")
+        }
+        if let goalVersion = readback.goalVersion {
+            lines.append("GoalVersion：\(number(goalVersion.goalVersion)) · ID：\(goalVersion.goalVersionId ?? "未提供") · contractDigest：\(goalVersion.contractDigest == nil ? "未提供" : "已提供（隱藏）")")
+        }
+        if let binding = readback.binding {
+            lines.append("Binding：\(binding.bindingId ?? "未提供") · revision：\(number(binding.authorityRevision)) · Session：\(binding.sessionId ?? "未提供")")
+            lines.append("Goal／GoalVersion／Repo：\(binding.goalId ?? "未提供") / \(binding.goalVersionId ?? "未提供") / \(binding.repositoryId ?? "未提供") · workspace：\(binding.workspaceId ?? "未提供")")
+        } else if let binding = detailed?.currentBinding {
+            lines.append("Binding：\(binding.id) · revision：\(binding.authorityRevision) · Goal／GoalVersion：\(binding.goalId) / \(binding.goalVersionId) v\(binding.goalVersion)")
+        } else {
+            lines.append("Binding：Cloud 未提供綁定 tuple")
+        }
+
+        if let checks = readback.diagnostics?.sessionBinding {
+            lines.append("Session／Binding checks：bindingPresent=\(flag(checks.bindingPresent)) · bindingId=\(match(checks.bindingIdMatches)) · organization=\(match(checks.bindingOrganizationIdMatches)) · workspace=\(match(checks.bindingWorkspaceIdMatches)) · session=\(match(checks.sessionIdMatches)) · repo=\(match(checks.repositoryIdMatches)) · GoalRef=\(match(checks.activeGoalRefMatches)) · revision=\(match(checks.authorityRevisionMatches))")
+        }
+        if let checks = readback.diagnostics?.goalVersion {
+            lines.append("GoalVersion checks：present=\(flag(checks.present)) · active=\(flag(checks.active)) · Goal=\(match(checks.goalIdMatches)) · version=\(match(checks.versionMatches)) · contract=\(match(checks.contractDigestMatches))")
+        }
+        if let attestation = readback.diagnostics?.attestation {
+            lines.append("Attestation：\(attestation.status ?? "未提供") · active=\(flag(attestation.observedActive)) · expiryValid=\(flag(attestation.expiryValid)) · observationFresh=\(flag(attestation.observationFresh)) · proofTimeValid=\(flag(attestation.proofTimeValid)) · binding=\(match(attestation.bindingMatches)) · session=\(match(attestation.sessionMatches)) · device=\(match(attestation.deviceMatches)) · repo=\(match(attestation.repositoryMatches)) · GoalVersion=\(match(attestation.goalVersionMatches)) · contract=\(match(attestation.contractDigestMatches)) · providerThread=\(match(attestation.providerThreadMatches)) · location=\(match(attestation.locationRevisionMatches)) · pathDigest=\(match(attestation.pathDigestMatches)) · provenance=\(match(attestation.provenanceMatches))")
+        }
+        if let history = readback.diagnostics?.locationHistory {
+            lines.append(locationHistoryLine(history))
+        } else if let history = detailed?.locationHistory {
+            lines.append(locationHistoryLine(history))
+        }
+        if let detailed {
+            if let device = detailed.device {
+                lines.append("Device：status=\(device.status ?? "未提供") · heartbeat=\(device.lastHeartbeatAt ?? "未提供") · leaseExpires=\(device.desktopLeaseExpiresAt ?? "未提供")")
+            }
+            if let location = detailed.location {
+                lines.append("Current repository location：revision=\(location.locationRevision) · observedAt=\(location.observedAt ?? "未提供") · pathHash=已提供（隱藏）")
+            }
+            if let matches = detailed.locationCurrentMatchesHistory {
+                lines.append("Current location matches history：\(match(matches))")
+            }
+            if let change = detailed.adjacentLocationChange {
+                lines.append("相鄰位置變更分類：\(change)")
+            }
+            if let bindings = detailed.bindingHistory {
+                lines.append("Binding history：rows=\(bindings.count) · truncated=\(flag(detailed.coverage?.bindingHistoryTruncated))")
+                for binding in bindings.prefix(8) {
+                    lines.append("Binding \(binding.id)：revision=\(binding.authorityRevision) · Goal=\(binding.goalId) · GoalVersion=\(binding.goalVersionId) v\(binding.goalVersion) · boundAt=\(binding.boundAt)")
+                }
+            }
+            if let events = detailed.audit {
+                lines.append("Authority audit：rows=\(events.count) · truncated=\(flag(detailed.coverage?.auditTruncated))")
+                for event in events.prefix(12) {
+                    let revision = event.revisions
+                    let revisionParts = [
+                        revision?.authorityRevisionBefore.map { "authorityBefore=\($0)" },
+                        revision?.authorityRevisionAfter.map { "authorityAfter=\($0)" },
+                        revision?.authorityRevision.map { "authority=\($0)" },
+                        revision?.locationRevision.map { "location=\($0)" },
+                        revision?.deviceRepositoryLocationRevision.map { "deviceLocation=\($0)" },
+                        revision?.registryRevision.map { "registry=\($0)" },
+                        revision?.capabilitiesRevoked.map { "capabilitiesRevoked=\($0)" },
+                    ].compactMap { $0 }
+                    let revisionText = revisionParts.isEmpty ? "" : " · " + revisionParts.joined(separator: " ")
+                    lines.append("Audit \(event.createdAt ?? "未提供")：\(event.action ?? "未提供") · \(event.resourceType ?? "未提供") \(event.resourceId ?? "")\(revisionText)")
+                }
+            }
+            if let jobs = detailed.jobs {
+                lines.append("Execution Jobs：rows=\(jobs.count) · truncated=\(flag(detailed.coverage?.jobsTruncated))")
+                for job in jobs.prefix(12) {
+                    lines.append("Job \(job.id ?? "未提供")：status=\(job.status ?? "未提供") · GoalVersion=\(job.goalVersionId ?? "未提供") · Binding=\(job.repositoryBindingId ?? "未提供") · Run=\(job.executionRunId ?? "未提供") · Lease=\(job.writerLeaseId ?? "未提供")")
+                }
+            }
+            if let custody = detailed.writerCustody {
+                lines.append("Writer custody：rows=\(custody.count) · scope=\(detailed.coverage?.writerScope ?? "未提供")")
+                for entry in custody.prefix(12) {
+                    lines.append("Custody \(entry.repositoryBindingId ?? "未提供")：scope=\(entry.authorityScope ?? "未提供") · resolution=\(entry.resolutionStatus ?? "未提供") · writer=\(entry.writerAuthority ?? "未提供") · reason=\(entry.reason ?? "未提供") · lease=\(entry.leaseId ?? "未提供") · expires=\(entry.expiresAt ?? "未提供") · epoch=\(number(entry.currentEpoch))")
+                }
+            }
+            if let recovery = detailed.historicalRunRecovery {
+                lines.append("Historical run recovery：authority=\(recovery.authority ?? "未提供") · executionAuthority=\(recovery.executionAuthority.map { String(describing: $0) } ?? "未提供") · automaticContinuation=\(recovery.automaticContinuation.map { String(describing: $0) } ?? "未提供") · processTermination=\(recovery.processTermination ?? "未提供") · disposition=\(recovery.disposition ?? "未提供")")
+                for run in (recovery.runs ?? []).prefix(4) {
+                    let job = run.job
+                    lines.append("Historical Run：job=\(job?.id ?? "未提供") · status=\(job?.status ?? "未提供") · run=\(job?.executionRunId ?? "未提供") · lease=\(job?.writerLeaseId ?? "未提供") · admissionMatches=\(flag(run.admission?.recordMatchesOriginalJob)) · custody=\(run.custody?.resolutionStatus ?? "未提供")/\(run.custody?.writerAuthority ?? "未提供") · custodyReason=\(run.custody?.reason ?? "未提供") · custodyMatchesJob=\(flag(run.custody?.matchesJob)) · custodyMatchesAdmission=\(flag(run.custody?.matchesOriginalAdmission)) · runEvidenceClear=\(flag(run.evidence?.dispatchedRunEvidenceClear)) · terminalEvents=\(number(run.evidence?.terminalLedgerEventCount)) · competingJob=\(run.evidence?.competingRunningJobId ?? "無")")
+                }
+                lines.append("Historical run coverage：truncated=\(flag(recovery.coverage?.runningJobsTruncated)) · scope=\(recovery.coverage?.bindingScope ?? "未提供")")
+            }
+            if let coverage = detailed.coverage {
+                lines.append("Diagnostic coverage：bindingHistoryTruncated=\(flag(coverage.bindingHistoryTruncated)) · locationHistoryTruncated=\(flag(coverage.locationHistoryTruncated)) · auditTruncated=\(flag(coverage.auditTruncated)) · jobsTruncated=\(flag(coverage.jobsTruncated)) · repairEligibility=\(coverage.causeAndRepairEligibility ?? "未提供")")
+            }
+        }
+        lines.append("此為管理者唯讀診斷；不代表 Session／Lease／Endpoint／Tunnel 已就緒或取得執行權。")
+        return lines
+    }
+
+    private static func locationHistoryLine(
+        _ history: GoalAuthorityLocationHistoryEnvelope.LocationHistory,
+    ) -> String {
+        switch history {
+        case .summary(let summary):
+            return "Location history：current=\(number(summary.currentRevision)) · previous=\(number(summary.previousRevision)) · changedSincePrevious=\(flag(summary.changedSincePrevious)) · changedSinceAttestation=\(flag(summary.pathChangedSinceAttestation)) · attestedRevisionCurrent=\(match(summary.attestedRevisionMatchesCurrent)) · available=\(flag(summary.historyAvailable)) · truncated=\(flag(summary.truncated))"
+        case .revisions(let revisions):
+            let ordered = revisions.map(\.locationRevision).sorted(by: >).map(String.init).joined(separator: " → ")
+            return "Location history revisions：\(ordered.isEmpty ? "未提供" : ordered) · rows=\(revisions.count) · path hashes hidden"
+        }
+    }
+
+    private static func flag(_ value: Bool?) -> String {
+        guard let value else { return "未知" }
+        return value ? "是" : "否"
+    }
+
+    private static func match(_ value: Bool?) -> String {
+        guard let value else { return "未知" }
+        return value ? "一致" : "不一致"
+    }
+
+    private static func number(_ value: Int?) -> String {
+        value.map { String($0) } ?? "未提供"
     }
 
     private func confirmGoalRepoBindingRepair() {

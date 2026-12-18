@@ -273,6 +273,7 @@ describe("Cloudflare managed transport provider", () => {
       const fetchImpl = vi.fn(async () => apiResponse({ error: "do-not-forward" }, status));
       const client = new CloudflareApiClient({ accountId: "account-1", zoneId: "zone-1", apiToken: "secret-api-token", apiBaseUrl: "https://api.example.test", fetch: fetchImpl });
       await expect(client.createTunnel({ name: "planloop-test", configSrc: "cloudflare" })).rejects.toSatisfy((error: Error) => !error.message.includes("secret-api-token") && !error.message.includes("do-not-forward"));
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
     }
     const malformed = new CloudflareApiClient({ accountId: "account-1", zoneId: "zone-1", apiToken: "secret-api-token", apiBaseUrl: "https://api.example.test", fetch: vi.fn(async () => new Response("not-json", { status: 200 })) });
     await expect(malformed.createTunnel({ name: "planloop-test", configSrc: "cloudflare" })).rejects.toMatchObject({ code: "CLOUDFLARE_RESPONSE_INVALID" });
@@ -282,6 +283,323 @@ describe("Cloudflare managed transport provider", () => {
     await expect(timeout.getTunnel(bindingA.deviceId)).rejects.toMatchObject({ code: "CLOUDFLARE_API_UNAVAILABLE" });
     const noContent = new CloudflareApiClient({ accountId: "account-1", zoneId: "zone-1", apiToken: "secret-api-token", apiBaseUrl: "https://api.example.test", fetch: vi.fn(async () => new Response(null, { status: 204 })) });
     await expect(noContent.deleteConnections(bindingA.deviceId)).resolves.toBeUndefined();
+  });
+
+  it("logs only safe Cloudflare operation diagnostics while preserving the generic provider error", async () => {
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const upstream = new CloudflareApiClient({
+        accountId: "account-1",
+        zoneId: "zone-1",
+        apiToken: "secret-api-token",
+        apiBaseUrl: "https://api.example.test",
+        fetch: vi.fn(async () => new Response(JSON.stringify({ success: false, errors: [{ code: 1016, message: "do-not-forward" }] }), {
+          status: 503,
+          headers: { "content-type": "application/json", "cf-ray": "abcdef1234567890-YYZ" },
+        })),
+      });
+      await expect(upstream.createTunnel({ name: "planloop-private-tunnel-name", configSrc: "cloudflare" }, { appRequestId: "app-request-abc-123" }))
+        .rejects.toMatchObject({ code: "CLOUDFLARE_API_UNAVAILABLE", httpStatus: 503 });
+
+      const upstreamLog = String(warning.mock.calls[0]?.[0]);
+      expect(JSON.parse(upstreamLog)).toEqual({
+        event: "cloudflare.api_attempt_unavailable",
+        operation: "tunnel.create",
+        failureKind: "upstream_http_5xx",
+        attempt: 1,
+        retrying: false,
+        upstreamStatus: 503,
+        cfRay: "abcdef1234567890-YYZ",
+        appRequestId: "app-request-abc-123",
+      });
+      expect(upstreamLog).not.toContain("secret-api-token");
+      expect(upstreamLog).not.toContain("account-1");
+      expect(upstreamLog).not.toContain("zone-1");
+      expect(upstreamLog).not.toContain("api.example.test");
+      expect(upstreamLog).not.toContain("planloop-private-tunnel-name");
+      expect(upstreamLog).not.toContain("do-not-forward");
+
+      const errorCodesLog = String(warning.mock.calls[1]?.[0]);
+      expect(JSON.parse(errorCodesLog)).toEqual({
+        event: "cloudflare.api_error_codes",
+        operation: "tunnel.create",
+        attempt: 1,
+        upstreamStatus: 503,
+        cfRay: "abcdef1234567890-YYZ",
+        errorCodes: [1016],
+        appRequestId: "app-request-abc-123",
+      });
+      expect(errorCodesLog).not.toContain("secret-api-token");
+      expect(errorCodesLog).not.toContain("account-1");
+      expect(errorCodesLog).not.toContain("zone-1");
+      expect(errorCodesLog).not.toContain("planloop-private-tunnel-name");
+      expect(errorCodesLog).not.toContain("do-not-forward");
+
+      const networkFetch = vi.fn(async () => { throw new Error("private network details"); });
+      const network = new CloudflareApiClient({
+        accountId: "account-1",
+        zoneId: "zone-1",
+        apiToken: "secret-api-token",
+        apiBaseUrl: "https://api.example.test",
+        fetch: networkFetch,
+      });
+      await expect(network.getTunnel(bindingA.deviceId)).rejects.toMatchObject({ code: "CLOUDFLARE_API_UNAVAILABLE", httpStatus: 503 });
+      const networkLog = String(warning.mock.calls[2]?.[0]);
+      expect(JSON.parse(networkLog)).toEqual({
+        event: "cloudflare.api_attempt_unavailable",
+        operation: "tunnel.read",
+        failureKind: "network_request",
+        attempt: 1,
+        retrying: true,
+      });
+      const secondNetworkLog = String(warning.mock.calls[3]?.[0]);
+      expect(JSON.parse(secondNetworkLog)).toEqual({
+        event: "cloudflare.api_attempt_unavailable",
+        operation: "tunnel.read",
+        failureKind: "network_request",
+        attempt: 2,
+        retrying: false,
+      });
+      expect(networkFetch).toHaveBeenCalledTimes(2);
+      expect(networkLog).not.toContain("secret-api-token");
+      expect(networkLog).not.toContain(bindingA.deviceId);
+      expect(networkLog).not.toContain("private network details");
+      expect(secondNetworkLog).not.toContain("secret-api-token");
+      expect(secondNetworkLog).not.toContain(bindingA.deviceId);
+      expect(secondNetworkLog).not.toContain("private network details");
+      expect(warning).toHaveBeenCalledTimes(4);
+    } finally {
+      warning.mockRestore();
+    }
+  });
+
+  it("correlates provider API diagnostics with scoped app and Railway request ids", async () => {
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const api = new CloudflareApiClient({
+        accountId: "account-1",
+        zoneId: "zone-1",
+        apiToken: "secret-api-token",
+        apiBaseUrl: "https://api.example.test",
+        fetch: vi.fn(async () => new Response(JSON.stringify({ success: false, errors: [{ code: 1016, message: "do-not-forward" }] }), {
+          status: 503,
+          headers: { "content-type": "application/json", "cf-ray": "abcdef1234567890-YYZ" },
+        })),
+      });
+      const provider = new CloudflareManagedTransportBootstrapProvider({
+        accountId: "account-1",
+        zoneId: "zone-1",
+        apiToken: "secret-api-token",
+        managedBaseDomain: "mcp.example.test",
+        api,
+        bindingStore: new InMemoryCloudflareManagedTransportBindingStore(),
+      });
+      await expect(provider.issue(bindingA, {
+        tunnelHostname: "ignored.example.test",
+        ttlSeconds: 90,
+        now: Date.parse("2026-12-15T00:00:00.000Z"),
+        appRequestId: "app-request-abc-123",
+        railwayRequestIdHeader: "DI0pIGptQ42JuIE7AQeqjw",
+      })).rejects.toMatchObject({ code: "CLOUDFLARE_API_UNAVAILABLE", httpStatus: 503 });
+
+      const events = warning.mock.calls.map(([line]) => JSON.parse(String(line)) as Record<string, unknown>);
+      expect(events).toHaveLength(3);
+      expect(events.every(event => event.appRequestId === "app-request-abc-123")).toBe(true);
+      expect(events.every(event => event.railwayRequestIdHeader === "DI0pIGptQ42JuIE7AQeqjw")).toBe(true);
+      expect(events[0]).toMatchObject({ event: "cloudflare.api_attempt_unavailable", operation: "dns.records.list", attempt: 1, retrying: true });
+      expect(events[1]).toMatchObject({ event: "cloudflare.api_attempt_unavailable", operation: "dns.records.list", attempt: 2, retrying: false });
+      expect(events[2]).toMatchObject({ event: "cloudflare.api_error_codes", operation: "dns.records.list", errorCodes: [1016] });
+      const encoded = JSON.stringify(events);
+      expect(encoded).not.toContain("secret-api-token");
+      expect(encoded).not.toContain("account-1");
+      expect(encoded).not.toContain(bindingA.deviceId);
+      expect(encoded).not.toContain(bindingA.sessionId);
+      expect(encoded).not.toContain("do-not-forward");
+    } finally {
+      warning.mockRestore();
+    }
+  });
+
+  it("omits unsafe Railway request-id headers from provider logs", async () => {
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const client = new CloudflareApiClient({
+        accountId: "account-1",
+        zoneId: "zone-1",
+        apiToken: "secret-api-token",
+        apiBaseUrl: "https://api.example.test",
+        fetch: vi.fn(async () => new Response(JSON.stringify({ success: false, errors: [] }), { status: 503 })),
+      });
+
+      await expect(client.createTunnel(
+        { name: "planloop-test", configSrc: "cloudflare" },
+        { railwayRequestIdHeader: "railway-id\nspoof" },
+      )).rejects.toMatchObject({ code: "CLOUDFLARE_API_UNAVAILABLE", httpStatus: 503 });
+
+      expect(warning).toHaveBeenCalledOnce();
+      const event = JSON.parse(String(warning.mock.calls[0]?.[0])) as Record<string, unknown>;
+      expect(event).not.toHaveProperty("railwayRequestIdHeader");
+      expect(JSON.stringify(event)).not.toContain("spoof");
+    } finally {
+      warning.mockRestore();
+    }
+  });
+
+  it("retries a single read-only Cloudflare GET after an upstream 5xx", async () => {
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const tunnelId = "00000000-0000-4000-8000-000000000477";
+      let readAttempt = 0;
+      const fetchImpl = vi.fn(async () => {
+        readAttempt += 1;
+        if (readAttempt === 1) {
+          return new Response(JSON.stringify({ success: false }), {
+            status: 503,
+            headers: { "content-type": "application/json", "cf-ray": "fedcba9876543210-LHR" },
+          });
+        }
+        return apiResponse({ id: tunnelId, name: "planloop-test", config_src: "cloudflare" });
+      });
+      const client = new CloudflareApiClient({
+        accountId: "account-1",
+        zoneId: "zone-1",
+        apiToken: "secret-api-token",
+        apiBaseUrl: "https://api.example.test",
+        fetch: fetchImpl,
+      });
+
+      await expect(client.getTunnel(tunnelId)).resolves.toMatchObject({ id: tunnelId, name: "planloop-test" });
+      expect(fetchImpl).toHaveBeenCalledTimes(2);
+      expect(warning).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(String(warning.mock.calls[0]?.[0]))).toEqual({
+        event: "cloudflare.api_attempt_unavailable",
+        operation: "tunnel.read",
+        failureKind: "upstream_http_5xx",
+        attempt: 1,
+        retrying: true,
+        upstreamStatus: 503,
+        cfRay: "fedcba9876543210-LHR",
+      });
+    } finally {
+      warning.mockRestore();
+    }
+  });
+
+  it("bounds Cloudflare API calls and never retries a timed-out mutation", async () => {
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const timeout = new Error("private timeout detail");
+      timeout.name = "TimeoutError";
+      const getSignals: AbortSignal[] = [];
+      let getAttempt = 0;
+      const getFetch = vi.fn(async (_input: string | URL, init?: RequestInit) => {
+        getAttempt += 1;
+        if (init?.signal instanceof AbortSignal) getSignals.push(init.signal);
+        if (getAttempt === 1) throw timeout;
+        return apiResponse({ id: bindingA.deviceId, name: "planloop-test", config_src: "cloudflare" });
+      });
+      const getClient = new CloudflareApiClient({
+        accountId: "account-1",
+        zoneId: "zone-1",
+        apiToken: "secret-api-token",
+        apiBaseUrl: "https://api.example.test",
+        fetch: getFetch,
+      });
+      await expect(getClient.getTunnel(bindingA.deviceId)).resolves.toMatchObject({ id: bindingA.deviceId });
+      expect(getFetch).toHaveBeenCalledTimes(2);
+      expect(getSignals).toHaveLength(2);
+      expect(getSignals[0]).not.toBe(getSignals[1]);
+      expect(JSON.parse(String(warning.mock.calls[0]?.[0]))).toMatchObject({
+        event: "cloudflare.api_attempt_unavailable",
+        operation: "tunnel.read",
+        failureKind: "request_timeout",
+        attempt: 1,
+        retrying: true,
+      });
+
+      const mutationFetch = vi.fn(async () => { throw timeout; });
+      const mutationClient = new CloudflareApiClient({
+        accountId: "account-1",
+        zoneId: "zone-1",
+        apiToken: "secret-api-token",
+        apiBaseUrl: "https://api.example.test",
+        fetch: mutationFetch,
+      });
+      await expect(mutationClient.createTunnel({ name: "planloop-test", configSrc: "cloudflare" }))
+        .rejects.toMatchObject({ code: "CLOUDFLARE_API_UNAVAILABLE" });
+      expect(mutationFetch).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(String(warning.mock.calls[1]?.[0]))).toMatchObject({
+        event: "cloudflare.api_attempt_unavailable",
+        operation: "tunnel.create",
+        failureKind: "request_timeout",
+        attempt: 1,
+        retrying: false,
+      });
+      expect(warning).toHaveBeenCalledTimes(2);
+    } finally {
+      warning.mockRestore();
+    }
+  });
+
+  it("retries a read-only GET after response-body timeout but never retries a mutation body", async () => {
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const timeout = new Error("private response-body timeout");
+      timeout.name = "TimeoutError";
+      const tunnelId = "00000000-0000-4000-8000-000000000477";
+      let getAttempts = 0;
+      const getFetch = vi.fn(async () => {
+        getAttempts += 1;
+        if (getAttempts === 1) {
+          return new Response(new ReadableStream({ start: controller => controller.error(timeout) }), { status: 200 });
+        }
+        return apiResponse({ id: tunnelId, name: "planloop-test", config_src: "cloudflare" });
+      });
+      const getClient = new CloudflareApiClient({
+        accountId: "account-1",
+        zoneId: "zone-1",
+        apiToken: "secret-api-token",
+        apiBaseUrl: "https://api.example.test",
+        fetch: getFetch,
+      });
+
+      await expect(getClient.getTunnel(tunnelId)).resolves.toMatchObject({ id: tunnelId });
+      expect(getFetch).toHaveBeenCalledTimes(2);
+      expect(JSON.parse(String(warning.mock.calls[0]?.[0]))).toMatchObject({
+        event: "cloudflare.api_attempt_unavailable",
+        operation: "tunnel.read",
+        failureKind: "request_timeout",
+        attempt: 1,
+        retrying: true,
+      });
+
+      const mutationFetch = vi.fn(async () => new Response(
+        new ReadableStream({ start: controller => controller.error(timeout) }),
+        { status: 200 },
+      ));
+      const mutationClient = new CloudflareApiClient({
+        accountId: "account-1",
+        zoneId: "zone-1",
+        apiToken: "secret-api-token",
+        apiBaseUrl: "https://api.example.test",
+        fetch: mutationFetch,
+      });
+      await expect(mutationClient.createTunnel({ name: "planloop-test", configSrc: "cloudflare" }))
+        .rejects.toMatchObject({ code: "CLOUDFLARE_API_UNAVAILABLE" });
+      expect(mutationFetch).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(String(warning.mock.calls[1]?.[0]))).toMatchObject({
+        event: "cloudflare.api_attempt_unavailable",
+        operation: "tunnel.create",
+        failureKind: "request_timeout",
+        attempt: 1,
+        retrying: false,
+      });
+      expect(warning).toHaveBeenCalledTimes(2);
+      expect(warning.mock.calls.flat().join("\n")).not.toContain("private response-body timeout");
+      expect(warning.mock.calls.flat().join("\n")).not.toContain("secret-api-token");
+    } finally {
+      warning.mockRestore();
+    }
   });
 
   it("uses the documented native-fetch API paths for tunnel, configuration, DNS, token, and connector readback", async () => {

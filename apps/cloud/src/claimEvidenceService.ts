@@ -78,7 +78,11 @@ function evidenceFromRow(row: any): EvidenceItem {
 
 function verificationFromRow(row: any): Verification {
   const { organizationId: _organizationId, workspaceId: _workspaceId, ...semantic } = row;
-  return parseVerification({ ...semantic, id: row.id, evaluatedAt: iso(row.evaluatedAt) });
+  const verification = parseVerification({ ...semantic, id: row.id, evaluatedAt: iso(row.evaluatedAt) });
+  // Verification has no Cloud-owned provenance field or producer for
+  // independent=true. Preserve the stored historical row, but never project
+  // its caller-asserted independence as attested evidence.
+  return verification.independent ? { ...verification, independent: false } : verification;
 }
 
 function edgeFromRow(row: any): ClaimEvidenceEdge {
@@ -220,6 +224,7 @@ export async function recordGoalVerification(prisma: PrismaClient, input: Record
     if (evidenceRows.length !== new Set(parsed.evidenceItemIds).size) throw domain("EVIDENCE_NOT_FOUND", "verification references evidence outside the Goal scope", 404);
     if (parsed.verifierId === CANDIDATE_INTEGRITY_VERIFIER_V1.verifierId) throw domain("CANDIDATE_INTEGRITY_VERIFICATION_CLOUD_OWNED", "the reserved candidate verifier tuple can only be issued by its validated producer", 409);
     if (evidenceRows.some((row: any) => row.evidenceClass === CANDIDATE_INTEGRITY_EVIDENCE_CLASS_V1)) throw domain("CANDIDATE_INTEGRITY_VERIFICATION_CLOUD_OWNED", "integrity verification is bound by the producer", 409);
+    if (parsed.independent) throw domain("VERIFICATION_INDEPENDENCE_NOT_ATTESTED", "generic verification writes cannot self-assert independent verifier provenance", 409);
     const now = Date.parse(parsed.evaluatedAt);
     const stale = evidenceRows.some((row: any) => row.freshnessExpiresAt && Date.parse(iso(row.freshnessExpiresAt)) <= now);
     const fresh = parsed.fresh && !stale;

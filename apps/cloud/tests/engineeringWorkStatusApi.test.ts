@@ -138,6 +138,9 @@ function persistence() {
         row.repositoryBindingId === where.repositoryBindingId && row.status === where.status,
       ) ?? null,
     },
+    workspaceCapabilityPolicy: {
+      findUnique: async () => state.workspaceCapabilityPolicy ?? null,
+    },
     authoritySnapshotNonce: {
       create: async ({ data }: any) => { state.authoritySnapshotNonces.push(data); return data; },
     },
@@ -284,6 +287,7 @@ function observationProofV2(input: Omit<EngineeringWorkStatusObservationV2ProofP
 describe("Engineering Work Status read-only API", () => {
   it("reads Cloud-authoritative work status through one bound MCP HTTP identity", async () => {
     const persistenceStore = persistence();
+    persistenceStore.state.workspaceCapabilityPolicy = { overrides: [{ effect: "ALLOW" }] };
     const payload = {
       ...draftPayload(),
       state: "INTENT_READY" as const,
@@ -736,7 +740,7 @@ describe("Engineering Work Status read-only API", () => {
           method: "tools/call",
           params: {
             name: "planloop_engineering_work_status_get",
-            arguments: { repository_alias: "planloop", intent_id: "intent-work-status-1" },
+            arguments: { repository_alias: "planloop", workspace_id: workspaceId, intent_id: "intent-work-status-1" },
           },
         }),
       });

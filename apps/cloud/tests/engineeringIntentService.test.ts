@@ -355,6 +355,45 @@ describe("Engineering Intent Cloud persistence", () => {
     await expect(linkEngineeringIntentGoal(prisma, actorUserId, { intentId: ready.intentId, organizationId, workspaceId, actorMembershipId, expectedCurrentRevision: 1, goalId: contradictoryGoalId })).rejects.toThrow(/different Goal/i);
   });
 
+  it("records a linked proposal without changing the pinned Goal or Job revision", async () => {
+    const prisma = store();
+    const ready = payload({ state: "INTENT_READY", revisionIdentity: { revisionId: "revision-ready", revisionNumber: 1, reason: "HUMAN_REQUIREMENT_CHANGED" } });
+    const digest = engineeringIntentDigest(ready);
+    await createEngineeringIntent(prisma, actorUserId, { organizationId, workspaceId, payload: ready, payloadDigest: digest });
+    const goalId = randomUUID();
+    prisma.state.goals.set(goalId, { id: goalId, organizationId, workspaceId });
+    const contract = engineeringIntentToGoalContractPayloadV2(ready);
+    const contractDigest = createHash("sha256").update(canonicalGoalVersionBytes(contract, GOAL_CONTRACT_SCHEMA_VERSION_V2)).digest("hex");
+    prisma.state.goalVersions.set("goal-version-pinned", {
+      id: "goal-version-pinned", goalId, organizationId, workspaceId, status: "ACTIVE", version: 1,
+      contractPayload: contract, contractDigest, contractSchemaVersion: GOAL_CONTRACT_SCHEMA_VERSION_V2,
+    });
+    seedExecutionTarget(prisma, ready.intentId, goalId, "goal-version-pinned");
+    await linkEngineeringIntentGoal(prisma, actorUserId, { intentId: ready.intentId, organizationId, workspaceId, actorMembershipId, expectedCurrentRevision: 1, goalId });
+    const job = structuredClone(prisma.state.executionJobs.get(ready.intentId));
+    const next = payload({ state: "INTENT_READY", revisionIdentity: { revisionId: "revision-proposed", revisionNumber: 2, reason: "VERIFICATION_GAP" } });
+    prisma.state.audits.push({ id: "linked-evidence", organizationId, resourceId: ready.intentId, action: "ENGINEERING_EVIDENCE_RECORDED" });
+    const decisionInput = {
+      baseRevision: 1, frozenScopeDigest: digest, incomingSemanticIdentityDigest: "e".repeat(64),
+      promotionBasis: "NEW_EVIDENCE" as const, evidenceReferences: ["linked-evidence"], materiality: "MATERIAL" as const,
+    };
+    const decision = await recordEngineeringProposalDecision(prisma, actorUserId, {
+      intentId: ready.intentId, organizationId, workspaceId, expectedCurrentRevision: 1,
+      proposalDigest: engineeringIntentDigest(next), proposalDecision: decisionInput,
+    });
+    expect(decision.disposition).toBe("PROMOTE_REQUIRED_CHANGE");
+    await expect(appendEngineeringIntentRevision(prisma, actorUserId, {
+      intentId: ready.intentId, organizationId, workspaceId, expectedCurrentRevision: 1,
+      payload: next, payloadDigest: engineeringIntentDigest(next), proposalDecision: decisionInput,
+    })).rejects.toMatchObject({ code: "INTENT_LINKED_REVISION_IMMUTABLE" });
+    const readback = await readEngineeringIntent(prisma, ready.intentId, organizationId, workspaceId);
+    expect(readback.intent).toMatchObject({ revision: 1, revisionId: "revision-ready", payloadDigest: digest, payload: ready });
+    expect(readback.goal.linkedGoalId).toBe(goalId);
+    expect(prisma.state.goalVersions.get("goal-version-pinned")).toMatchObject({ contractDigest, contractPayload: contract });
+    expect(prisma.state.executionJobs.get(ready.intentId)).toEqual(job);
+    expect(prisma.state.revisions.has(`${ready.intentId}:2`)).toBe(false);
+  });
+
   it("requires an exact active GoalVersion V2 for a new Intent-to-Goal linkage", async () => {
     const prisma = store();
     const ready = payload({ state: "INTENT_READY", revisionIdentity: { revisionId: "revision-ready-v1-only", revisionNumber: 1, reason: "HUMAN_REQUIREMENT_CHANGED" } });

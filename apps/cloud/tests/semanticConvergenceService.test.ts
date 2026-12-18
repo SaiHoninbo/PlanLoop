@@ -92,6 +92,14 @@ function makePrisma() {
   return { state, ...tx, $transaction: async (callback: (value: any) => unknown) => callback(tx) } as any;
 }
 
+function seedLegacySelfAssertedVerification(prisma: any, input: Record<string, any>): Promise<any> {
+  // Simulate a historical row written before generic independent=true was
+  // rejected. The persisted row is retained, but its independence is untrusted.
+  return prisma.verification.create({
+    data: { id: randomUUID(), ...input, evaluatedAt: new Date(input.evaluatedAt) },
+  });
+}
+
 function closeableGoalInput(extra: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     organizationId: ids.organizationId,
@@ -106,7 +114,7 @@ function closeableGoalInput(extra: Record<string, unknown> = {}): Record<string,
 }
 
 describe("semantic convergence Cloud persistence", () => {
-  it("persists V2 GoalVersion facts and closes the same Goal from a claim graph", async () => {
+  it("does not count a legacy independent=true row as independent Goal proof", async () => {
     const prisma = makePrisma();
     const version = await createGoalVersion(prisma, { goalId: ids.goalId, workspaceId: ids.workspaceId, actorUserId: ids.actorUserId, version: 1, contractSchemaVersion: 2, contractPayload });
     expect(version.contractSchemaVersion).toBe(2);
@@ -114,14 +122,18 @@ describe("semantic convergence Cloud persistence", () => {
 
     const claim = await createGoalClaim(prisma, { organizationId: ids.organizationId, workspaceId: ids.workspaceId, goalId: ids.goalId, claimKey: "claim-1", proposition: "The semantic chain is durably provable.", scope: { repository: "planloop" }, criticality: "CRITICAL", applicability: "APPLICABLE" });
     const evidence = await recordGoalEvidence(prisma, { organizationId: ids.organizationId, workspaceId: ids.workspaceId, goalId: ids.goalId, evidenceClass: "TEST", payloadDigest: createHash("sha256").update("semantic-chain").digest("hex"), observedAt: "2026-09-25T00:00:00.000Z", freshnessExpiresAt: "2026-09-26T00:00:00.000Z", provenance: { source: "vitest" }, scope: { repository: "planloop" }, sourceRef: "semantic-convergence-service-test", artifactRefs: [] });
-    await recordGoalVerification(prisma, { organizationId: ids.organizationId, workspaceId: ids.workspaceId, goalId: ids.goalId, claimId: claim.id, epistemicState: "SUPPORTED", classificationReason: "NONE", sourceV1State: null, evidenceItemIds: [evidence.id], evaluatedAt: "2026-09-25T00:00:00.000Z", verifierId: "test-verifier", verifierVersion: "1", independent: true, complete: true, fresh: true, obligationIds: ["obligation-1"] });
+    const legacyVerification = await seedLegacySelfAssertedVerification(prisma, { organizationId: ids.organizationId, workspaceId: ids.workspaceId, goalId: ids.goalId, claimId: claim.id, epistemicState: "SUPPORTED", classificationReason: "NONE", sourceV1State: null, evidenceItemIds: [evidence.id], evaluatedAt: "2026-09-25T00:00:00.000Z", verifierId: "test-verifier", verifierVersion: "1", independent: true, complete: true, fresh: true, obligationIds: ["obligation-1"] });
 
     const graphReadback = await readGoalClaimGraph(prisma, { ...ids, now: "2026-09-25T12:00:00.000Z" });
-    expect(graphReadback.goalClaimCoverage).toMatchObject({
-      state: "PROJECTED",
-      goalVersionId: version.id,
-      projection: { coverageRatio: 1, obligationCoverageRatio: 1, coverageState: "COMPLETE", closureCoverageState: "COMPLETE" },
+    expect(graphReadback.verifications.find(item => item.id === legacyVerification.id)).toMatchObject({
+      epistemicState: "SUPPORTED",
+      independent: false,
+      complete: true,
+      fresh: true,
     });
+    expect(prisma.state.verifications.get(legacyVerification.id)).toMatchObject({ independent: true, epistemicState: "SUPPORTED" });
+    expect(graphReadback.goalClaimCoverage.state).toBe("PROJECTED");
+    expect(graphReadback.goalClaimCoverage.projection?.closureCoverageState).not.toBe("COMPLETE");
     expect(graphReadback.goalGovernanceConvergence).toMatchObject({
       state: "PROJECTED",
       projection: {
@@ -142,10 +154,9 @@ describe("semantic convergence Cloud persistence", () => {
       freshRealityJoin: "MATCH",
       now: "2026-09-25T12:00:00.000Z",
     });
-    expect(closure.disposition).toBe("CLOSED_PASS");
-    expect(closure.closureAdmission).toMatchObject({ decision: "EXECUTABLE", executionAuthorized: true });
-    expect(prisma.state.goal.status).toBe("CLOSED_PASS");
-    expect(evaluateCanonicalAdmission({ goalState: prisma.state.goal.status, capabilityAvailable: true, authorityValid: true, policyAllows: true, freshRealityMatches: true, preconditionsHold: true, resourceEnvelopePermits: true })).toMatchObject({ decision: "DENIED", reasonCodes: ["GOAL_TERMINAL"] });
+    expect(closure.disposition).toBe("CLOSED_NOT_ACHIEVED");
+    expect(prisma.state.goal.status).toBe("ACTIVE");
+    expect(evaluateCanonicalAdmission({ goalState: prisma.state.goal.status, capabilityAvailable: true, authorityValid: true, policyAllows: true, freshRealityMatches: true, preconditionsHold: true, resourceEnvelopePermits: true })).toMatchObject({ decision: "EXECUTABLE" });
   });
 
   it("does not report complete Goal coverage when an accepted V2 claim is missing from the persisted graph", async () => {
@@ -265,7 +276,7 @@ describe("semantic convergence Cloud persistence", () => {
     const version = await createGoalVersion(prisma, { goalId: ids.goalId, workspaceId: ids.workspaceId, actorUserId: ids.actorUserId, version: 1, contractSchemaVersion: 2, contractPayload });
     const claim = await createGoalClaim(prisma, { organizationId: ids.organizationId, workspaceId: ids.workspaceId, goalId: ids.goalId, claimKey: "claim-1", proposition: "The semantic chain is durably provable.", scope: {}, criticality: "CRITICAL", applicability: "APPLICABLE" });
     const evidence = await recordGoalEvidence(prisma, { organizationId: ids.organizationId, workspaceId: ids.workspaceId, goalId: ids.goalId, evidenceClass: "TEST", payloadDigest: "a".repeat(64), observedAt: "2026-09-24T00:00:00.000Z", freshnessExpiresAt: "2026-09-25T00:00:00.000Z", provenance: {}, scope: {}, sourceRef: null, artifactRefs: [] });
-    await recordGoalVerification(prisma, { organizationId: ids.organizationId, workspaceId: ids.workspaceId, goalId: ids.goalId, claimId: claim.id, epistemicState: "SUPPORTED", classificationReason: "NONE", sourceV1State: null, evidenceItemIds: [evidence.id], evaluatedAt: "2026-09-24T00:00:00.000Z", verifierId: null, verifierVersion: null, independent: true, complete: true, fresh: true, obligationIds: ["obligation-1"] });
+    await seedLegacySelfAssertedVerification(prisma, { organizationId: ids.organizationId, workspaceId: ids.workspaceId, goalId: ids.goalId, claimId: claim.id, epistemicState: "SUPPORTED", classificationReason: "NONE", sourceV1State: null, evidenceItemIds: [evidence.id], evaluatedAt: "2026-09-24T00:00:00.000Z", verifierId: "test-verifier", verifierVersion: "1", independent: true, complete: true, fresh: true, obligationIds: ["obligation-1"] });
     const closure = await evaluateAndPersistGoalClosure(prisma, { organizationId: ids.organizationId, workspaceId: ids.workspaceId, goalId: ids.goalId, goalVersionId: version.id, actorUserId: ids.actorUserId, closureAuthority: { actorUserId: ids.actorUserId, requiredCapability: "goal.close" }, authoritySensitiveState: "RECONCILED", freshRealityJoin: "MATCH", now: "2026-09-25T12:00:00.000Z" });
     expect(closure.disposition).toBe("CLOSED_NOT_ACHIEVED");
     expect(prisma.state.goal.status).toBe("ACTIVE");
@@ -275,8 +286,8 @@ describe("semantic convergence Cloud persistence", () => {
     const prisma = makePrisma();
     const claim = await createGoalClaim(prisma, { organizationId: ids.organizationId, workspaceId: ids.workspaceId, goalId: ids.goalId, claimKey: "claim-history", proposition: "historical proof remains immutable", scope: {}, required: true, criticality: "OPTIONAL", applicability: "APPLICABLE" });
     const evidence = await recordGoalEvidence(prisma, { organizationId: ids.organizationId, workspaceId: ids.workspaceId, goalId: ids.goalId, evidenceClass: "TEST", payloadDigest: "b".repeat(64), observedAt: "2026-09-25T00:00:00.000Z", freshnessExpiresAt: "2026-09-25T02:00:00.000Z", provenance: {}, scope: {}, sourceRef: null, artifactRefs: [] });
-    const initial = await recordGoalVerification(prisma, { organizationId: ids.organizationId, workspaceId: ids.workspaceId, goalId: ids.goalId, claimId: claim.id, epistemicState: "SUPPORTED", classificationReason: "NONE", sourceV1State: null, evidenceItemIds: [evidence.id], evaluatedAt: "2026-09-25T01:00:00.000Z", verifierId: "v", verifierVersion: "1", independent: true, complete: true, fresh: true, obligationIds: [] });
-    const later = await recordGoalVerification(prisma, { organizationId: ids.organizationId, workspaceId: ids.workspaceId, goalId: ids.goalId, claimId: claim.id, epistemicState: "SUPPORTED", classificationReason: "NONE", sourceV1State: null, evidenceItemIds: [evidence.id], evaluatedAt: "2026-09-25T03:00:00.000Z", verifierId: "v", verifierVersion: "1", independent: true, complete: true, fresh: true, obligationIds: [] });
+    const initial = await recordGoalVerification(prisma, { organizationId: ids.organizationId, workspaceId: ids.workspaceId, goalId: ids.goalId, claimId: claim.id, epistemicState: "SUPPORTED", classificationReason: "NONE", sourceV1State: null, evidenceItemIds: [evidence.id], evaluatedAt: "2026-09-25T01:00:00.000Z", verifierId: "v", verifierVersion: "1", independent: false, complete: true, fresh: true, obligationIds: [] });
+    const later = await recordGoalVerification(prisma, { organizationId: ids.organizationId, workspaceId: ids.workspaceId, goalId: ids.goalId, claimId: claim.id, epistemicState: "SUPPORTED", classificationReason: "NONE", sourceV1State: null, evidenceItemIds: [evidence.id], evaluatedAt: "2026-09-25T03:00:00.000Z", verifierId: "v", verifierVersion: "1", independent: false, complete: true, fresh: true, obligationIds: [] });
     expect(initial.epistemicState).toBe("SUPPORTED");
     expect(later).toMatchObject({ epistemicState: "UNVERIFIED", classificationReason: "STALE_EVIDENCE", fresh: false });
     expect(prisma.state.verifications.get(initial.id)).toMatchObject({ epistemicState: "SUPPORTED", classificationReason: "NONE", fresh: true });

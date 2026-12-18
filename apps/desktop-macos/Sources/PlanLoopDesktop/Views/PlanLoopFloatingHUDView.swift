@@ -179,8 +179,14 @@ private struct PlanLoopHUDMenuAnchor<Content: View>: View {
 
 }
 
+enum PlanLoopHUDMotionPolicy {
+    static func shouldReduceMotion(systemPreference: Bool, appPreference: Bool) -> Bool {
+        systemPreference || appPreference
+    }
+}
+
 struct PlanLoopHUDContent: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
     @ObservedObject var controller: PlanLoopFloatingHUDController
     @ObservedObject var preferences: DesktopPreferences
     let snapshot: CodexUsageProjectionSnapshot
@@ -189,6 +195,12 @@ struct PlanLoopHUDContent: View {
 
     @State private var isExpanded = false
 
+    private var reduceMotion: Bool {
+        PlanLoopHUDMotionPolicy.shouldReduceMotion(
+            systemPreference: systemReduceMotion,
+            appPreference: preferences.reduceMotion,
+        )
+    }
     private var theme: PlanLoopHUDTheme { controller.theme }
     private var palette: PlanLoopHUDPalette { theme.palette }
     private var purple: Color { palette.border }
@@ -697,6 +709,7 @@ struct PlanLoopHUDContent: View {
                             isEnabled: isEnabled,
                             isOutlined: isPaste,
                             isHovered: hoveredComposerAction == action,
+                            reduceMotion: reduceMotion,
                         )
                     )
                     .disabled(!isEnabled)

@@ -104,6 +104,9 @@ enum DesktopExecutionOwnerProtocolV2 {
     static let operations: Set<String> = [
         "execution.runtime-context.read",
         "execution.authority.read",
+        "execution.candidate-integrity.readback",
+        "execution.candidate-integrity.verify",
+        "execution.pm-acceptance.readback",
         "execution.authority.terminal",
         "execution.authority.release",
     ]
@@ -171,6 +174,7 @@ enum DesktopExecutionOwnerProtocolV2 {
         let requestExpiresAt: String
         let identity: Identity
         let requestedPaths: [String]?
+        let jobId: String?
         let terminalProof: TerminalProof?
     }
 
@@ -189,6 +193,7 @@ enum DesktopExecutionOwnerProtocolV2 {
         switch operation {
         case "execution.runtime-context.read": expected = common.union(["requestedPaths"])
         case "execution.authority.read": expected = common
+        case "execution.candidate-integrity.readback", "execution.candidate-integrity.verify", "execution.pm-acceptance.readback": expected = common.union(["jobId"])
         default: expected = common.union(["terminalProof"])
         }
         guard Set(root.keys) == expected,
@@ -209,6 +214,13 @@ enum DesktopExecutionOwnerProtocolV2 {
             paths = values
         } else {
             paths = nil
+        }
+        let jobId: String?
+        if operation == "execution.candidate-integrity.readback" || operation == "execution.candidate-integrity.verify" || operation == "execution.pm-acceptance.readback" {
+            guard let parsed = root["jobId"] as? String, isUUID(parsed) else { throw ParseError.invalidRequest }
+            jobId = parsed.lowercased()
+        } else {
+            jobId = nil
         }
         let proof: TerminalProof?
         if operation == "execution.authority.terminal" || operation == "execution.authority.release" {
@@ -279,7 +291,7 @@ enum DesktopExecutionOwnerProtocolV2 {
         } else {
             proof = nil
         }
-        return Request(requestId: requestId.lowercased(), operation: operation, requestedAt: requestedAt, requestExpiresAt: requestExpiresAt, identity: identity, requestedPaths: paths, terminalProof: proof)
+        return Request(requestId: requestId.lowercased(), operation: operation, requestedAt: requestedAt, requestExpiresAt: requestExpiresAt, identity: identity, requestedPaths: paths, jobId: jobId, terminalProof: proof)
     }
 
     static func encodeSuccess(request: Request, payloadData: Data) -> Data {

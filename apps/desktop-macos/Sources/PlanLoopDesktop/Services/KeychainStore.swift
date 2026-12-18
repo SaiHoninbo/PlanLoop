@@ -192,6 +192,43 @@ final class KeychainStore: @unchecked Sendable {
         }
     }
 
+    /// Adds a new item without updating an existing identity item. Enrollment
+    /// promotes the prepared key, device ID and membership-bound idempotency
+    /// key only after Cloud acceptance, and must fail on a concurrent duplicate
+    /// instead of replacing another identity.
+    func addDataAsync(
+        _ data: Data,
+        service: String,
+        account: String,
+        localizedReason: String = KeychainStore.defaultLocalizedReason,
+    ) async throws {
+        try await executor.execute { [self] in
+            let authenticationContext = KeychainAuthenticationContext(localizedReason: localizedReason)
+            try addData(data, service: service, account: account, authenticationContext: authenticationContext)
+        }
+    }
+
+    func addData(_ data: Data, service: String, account: String) throws {
+        try addData(data, service: service, account: account, authenticationContext: nil)
+    }
+
+    private func addData(
+        _ data: Data,
+        service: String,
+        account: String,
+        authenticationContext: KeychainAuthenticationContext?,
+    ) throws {
+        let status = security.add(
+            data: data,
+            service: service,
+            account: account,
+            authenticationContext: authenticationContext,
+        )
+        guard status == errSecSuccess else {
+            throw operationError(.add, service: service, account: account, status: status)
+        }
+    }
+
     private func saveData(
         _ data: Data,
         service: String,

@@ -229,10 +229,10 @@ function uniqueBy<T>(values: readonly T[], identity: (value: T) => string): Map<
 function semanticStrategyIdentityV1(
   input: GoalContinuationDagCompileInputV1,
   lane: GoalDagLaneV1,
-  verification: GoalVerificationContract,
+  verification?: GoalVerificationContract,
 ): string {
   // semanticRevision is intentionally excluded: evidence writes advance it
-  // without changing the GoalVersion or the verifier strategy itself.
+  // without changing the GoalVersion or this exact compiled lane strategy.
   const identity = {
     contractVersion: 1,
     goalId: input.goalVersion.goalId,
@@ -249,12 +249,14 @@ function semanticStrategyIdentityV1(
     requiredCapabilities: [...(lane.requiredCapabilities ?? [])].sort(),
     repairable: lane.repairable ?? false,
     materialGate: lane.materialGate ?? false,
-    verifierId: verification.verifierId,
-    verifierVersion: verification.verifierVersion,
-    verifierPolicyVersion: verification.verifierPolicyVersion,
-    verificationParameters: verification.typedParameters,
-    expectedResult: verification.expectedResult,
-    freeFormCommand: verification.freeFormCommand,
+    verification: verification ? {
+      verifierId: verification.verifierId,
+      verifierVersion: verification.verifierVersion,
+      verifierPolicyVersion: verification.verifierPolicyVersion,
+      verificationParameters: verification.typedParameters,
+      expectedResult: verification.expectedResult,
+      freeFormCommand: verification.freeFormCommand,
+    } : null,
   };
   return `acc2-v1-${createHash("sha256").update(canonicalJson(identity), "utf8").digest("hex")}`;
 }
@@ -590,7 +592,12 @@ export function compileGoalToContinuationDag(input: GoalContinuationDagCompileIn
 
   for (const lane of lanes) {
     const verification = verifierByLane.get(lane.laneId);
-    if (verification && !observation) lane.semanticStrategyIdV1 = semanticStrategyIdentityV1(input, lane, verification);
+    // Compiler-issued strategy identity covers every governed executable/read
+    // lane. Verifier lanes still require an explicit Goal contract binding;
+    // never infer verifier identity from a generic TEST claim.
+    if (!observation && (lane.mode !== "VERIFIER" || verification)) {
+      lane.semanticStrategyIdV1 = semanticStrategyIdentityV1(input, lane, verification);
+    }
   }
   return emptyResult("COMPILED");
 }
