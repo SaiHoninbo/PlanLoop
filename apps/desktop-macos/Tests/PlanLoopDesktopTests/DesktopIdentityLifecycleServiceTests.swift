@@ -984,9 +984,6 @@ struct DesktopIdentityLifecycleServiceTests {
         ))
     }
 
-    @Test
-    func terminalResultPersistsWhileExactWriterLeaseRemainsActive() async throws {
-
     @Test(arguments: [0.0, 301.0, 302.0])
     func terminalResultPersistsOnlyWhileExactWriterLeaseRemainsActive(ownerAge: TimeInterval) async throws {
         let cloud = MockLifecycleCloudWithExecutionJobs()

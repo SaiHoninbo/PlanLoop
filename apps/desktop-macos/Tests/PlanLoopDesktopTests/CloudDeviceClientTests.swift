@@ -3925,7 +3925,6 @@ struct CloudDeviceClientTests {
         #expect(readback.noChangeClosure?.observationDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil)
     }
 
-    private func traceClient(collector: LockedTraceCollector) -> CloudDeviceClient {
     private func traceClient(
         collector: LockedTraceCollector,
         identity: any DeviceProofSigner = AsyncCloudIdentity(),
