@@ -21,22 +21,21 @@ FULL_ACCEPTANCE = NOT_PROVEN（未取得正式 terminal evidence）；原有非�
 
 | PR | exact head | 狀態 | GitHub workflow | 範圍／證據限制 |
 |---|---|---|---|---|
-| [#88](https://github.com/SaiHoninbo/PlanLoop/pull/88) | `e48c18980a44aa81348ba32d4991bc555cc4b711` | Draft | [failure](https://github.com/SaiHoninbo/PlanLoop/actions/runs/50513484460) | Desktop OAuth refresh／revocation；PR 報告 Desktop 219 tests / Cloud build / harness 4/4；正式登入、帳號隔離、睡眠與續期未證明 |
-| [#87](https://github.com/SaiHoninbo/PlanLoop/pull/87) | `7e971181ac2c09bcd73f8c87b4efd96f8a9439c3` | Draft | [failure](https://github.com/SaiHoninbo/PlanLoop/actions/runs/50499787031) | #83 + #86 整合；PR 報告 51 MCP tests；正式 recovery authority 未證明 |
-| [#86](https://github.com/SaiHoninbo/PlanLoop/pull/86) | `5192b3999a1e4042457052e3bb05b24230e8a420` | Draft | [success](https://github.com/SaiHoninbo/PlanLoop/actions/runs/50490248704) | Cloud-native readonly recovery readback；PR 報告 49 tests；不授權或完成原 Goal |
+| [#88](https://github.com/SaiHoninbo/PlanLoop/pull/88) | `4b806101eb567594c6239b48cd9a6797b3cda40d` | Draft | [觀測時六項成功，Desktop Swift 執行中](https://github.com/SaiHoninbo/PlanLoop/actions/runs/50519773971) | OAuth refresh、recovery 整合；須重讀結論與簽章證據 |
 | [#85](https://github.com/SaiHoninbo/PlanLoop/pull/85) | `2410b798163cb1dee6af613186c0a1c4969a9e0b` | Draft | [failure](https://github.com/SaiHoninbo/PlanLoop/actions/runs/50480901995) | 8787 trace 關聯／隱私硬化，疊於 #84；PR 報告 MCP 681 pass、1 skip；真實用量及效益未證明 |
 | [#84](https://github.com/SaiHoninbo/PlanLoop/pull/84) | `36b4fd684a73b76d7ba5a064f3a982df25ae029a` | Draft | [failure](https://github.com/SaiHoninbo/PlanLoop/actions/runs/50463850648) | 8787 compute 優化；PR 報告 MCP 679 pass、1 skip；SMB、增量索引、實際效益未證明 |
-| [#83](https://github.com/SaiHoninbo/PlanLoop/pull/83) | `0193a88b7be6217c248551c9cec01266c3de06e1` | Draft | [failure](https://github.com/SaiHoninbo/PlanLoop/actions/runs/50448029016) | M2-C recovery、Desktop dependency removal & Release candidate；PR 報告 Desktop 586 tests；未正式發布 |
 | [#82](https://github.com/SaiHoninbo/PlanLoop/pull/82) | `d07a6e588fe8abc33611a89d34cf1d600a440605` | Draft | [failure](https://github.com/SaiHoninbo/PlanLoop/actions/runs/50090997461) | 能力生命週期、analytics、部署身分候選；不等於已部署 |
 
-其他觀測 open PR：[#74](https://github.com/SaiHoninbo/PlanLoop/pull/74) native runtime dependencies、[#71](https://github.com/SaiHoninbo/PlanLoop/pull/71)、[#70](https://github.com/SaiHoninbo/PlanLoop/pull/70) PM bootstrap；是否已被後繼取代、整合、部署仍需核對，不在本文件 PR 處理。
+- [#89](https://github.com/SaiHoninbo/PlanLoop/pull/89) 是本交接文件分支。初版 0516b249 的 [CI](https://github.com/SaiHoninbo/PlanLoop/actions/runs/50519271816) 在取得 Desktop 私有依賴時失敗，Swift 測試尚未開始。按最新 head 重查，不沿用 #88 的結果。
+- [#74](https://github.com/SaiHoninbo/PlanLoop/pull/74) `bcc91074a6cc43e542df4d484f3b53383675f264` 保留待依賴審查。Dockerfile 與主線只差註解，#79 已整合多階段與 prune。Shared Contracts Vitest 5.1.2 尚未納入主線、#82 或 #88（均鎖定 3.2.7）。不整包合入任一線。
+- 已關閉且未以原 PR 合併：#70、#71 的對應成果已在主線或部署配置核對，#83、#86、#87 的成果由 #88 接續。保留歷史，不重開平行工程。
 
-#88 的 [CI run 50513484460](https://github.com/SaiHoninbo/PlanLoop/actions/runs/50513484460) 有七項成功：Cloud contracts and canonical migrations、Shared contracts、Desktop Swift contracts、Repository integrity、MCP semantic projection、Review skills contracts、Codex Companion。唯一失敗為 [Desktop Release candidate](https://github.com/SaiHoninbo/PlanLoop/actions/runs/50513484460/job/155868786127) 的 Build signed Release Desktop bundle；日誌明示 manifest 若宣告 Codex INCLUDED，必須提供 signed-binaries ZIP 和 signing report。整體 workflow = failure，不可寫成 PASS。#84 PR 描述的 CI 尚未執行已被本輪實際 run 結果取代。
+歷史候選 #88 `e48c18980a44aa81348ba32d4991bc555cc4b711` 的 [CI run 50513484460](https://github.com/SaiHoninbo/PlanLoop/actions/runs/50513484460) 有七項成功：Cloud contracts and canonical migrations、Shared contracts、Desktop Swift contracts、Repository integrity、MCP semantic projection、Review skills contracts、Codex Companion。唯一失敗為 [Desktop Release candidate](https://github.com/SaiHoninbo/PlanLoop/actions/runs/50513484460/job/155868786127) 的 Build signed Release Desktop bundle；日誌明示 manifest 若宣告 Codex INCLUDED，必須提供 signed-binaries ZIP 和 signing report。整體 workflow = failure，不可寫成 PASS。#84 PR 描述的 CI 尚未執行已被本輪實際 run 結果取代。
 
 ## 分線與下一步
 
 - **8787（獨立本機診斷／優化線）**：#84、#85 保留候選，不將其作 8888 正式 fallback。SMB 精確來源與安全增量、trace 隱私、實際加速／用量、真實執行和候選整合仍需該工程責任人依原 Goal 檢查；未取得本機未推送候選的直接觀測，不以遠端開放 PR 推論本機狀態。不得接管其工作樹、Supervisor 或 Tunnel。
-- **8888／M2-C（正式主線）**：#83、#86、#87、#88 需核對候選重疊與唯一成果、合法整合後取精確 candidate 作獨立驗證。Desktop / Web Plugin 真實 OAuth refresh、Codex 帳號切換隔離、Sleep/Wake、Restart、四分頁 Menu Bar + HUD / Usage / History、8888 managed tunnel、GoalRepoBinding、Attestation、Job/Run/Writer Lease、Web PM 派工／同 Goal 接續／證據回傳未取得本輪正式完整驗收；依原契約及適用產品設計分別驗證。
+- **8888／M2-C（正式主線）**：由 #88 接續 recovery 與 OAuth，#82 獨立核對能力生命週期及部署身分差異、合法整合後取精確 candidate 作獨立驗證。Desktop / Web Plugin 真實 OAuth refresh、Codex 帳號切換隔離、Sleep/Wake、Restart、四分頁 Menu Bar + HUD / Usage / History、8888 managed tunnel、GoalRepoBinding、Attestation、Job/Run/Writer Lease、Web PM 派工／同 Goal 接續／證據回傳未取得本輪正式完整驗收；依原契約及適用產品設計分別驗證。
 - **正式發行與內部驗收分離**：現階段為個人內部實用／驗收，外部 distribution 不應阻塞不依賴該產物的合法 READY lane。正式 Release 要求不降級，精確 Runtime 完整性、簽章與正式驗證所需產物不得偽造、略過或用無信任來源代替。若內部驗收也依賴該 Runtime，該 lane 仍受阻。產品需求與正式 closure 不得偷換；CI policy 的任何變更需獨立審查及授權。不將 DEFERRED_RELEASE 冒充 PASS。
 - **讀回界線**：未取得本輪 exact bound repository alias／managed session 的 work status、attestation、job/run/lease 或 Mac 工作樹，未重跑測試、啟動 App、更新 Tunnel、部署或改寫 Cloud。其他合法 READY 工作可獨立繼續；此文件只交接，不派工。先讀最新權威，採現行版本，不以舊報告為今日事實。
 
