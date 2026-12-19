@@ -109,6 +109,29 @@ describe("PlanLoop-native human auth state machine", () => {
     await expect(verifyNativeHumanChallenge(service, { transactionId: started.transactionId, state: started.state, email, code: messages[0].code })).rejects.toMatchObject({ code: "HUMAN_AUTH_CHALLENGE_REPLAY" });
   });
 
+  it("keeps legacy openid-only bearers on their existing Cloud membership-check path", async () => {
+    const issuerRuntime = runtime();
+    const started = await begin(issuerRuntime);
+    await requestNativeHumanVerificationCode(issuerRuntime, { transactionId: started.transactionId, state: started.state, email });
+    const verified = await verifyNativeHumanChallenge(issuerRuntime, { transactionId: started.transactionId, state: started.state, email, code: "123456" });
+    const issued = await completeNativeHumanToken(issuerRuntime, {
+      grantType: "authorization_code", clientId: "planloop-desktop", code: verified.code,
+      redirectUri: verified.redirectUri, codeVerifier: verifier, state: verified.state,
+    });
+    expect(issued.refresh_token).toBeUndefined();
+
+    const consumerRuntime = runtime({
+      identityStore: new InMemoryNativeHumanAuthIdentityStore([{
+        userId: "00000000-0000-4000-8000-000000000199",
+        membershipId: "00000000-0000-4000-8000-000000000198",
+        organizationId,
+        emailNormalized: "other@example.test",
+      }]),
+    });
+    await expect(validateNativePlanLoopHumanBearer(issued.access_token, consumerRuntime))
+      .resolves.toMatchObject({ claims: { pl_user: userId, pl_membership: membershipId } });
+  });
+
   it("uses existing native email principals and does not disclose an unknown account", async () => {
     const service = runtime({ identityStore: new InMemoryNativeHumanAuthIdentityStore() });
     const started = await begin(service);

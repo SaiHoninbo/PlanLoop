@@ -1331,9 +1331,9 @@ export async function refreshNativePmToken(
 /** Validates only PlanLoop-issued native bearer claims; upstream credentials never pass here. */
 export async function validateNativePlanLoopHumanBearer(token: string, runtime: NativeHumanAuthRuntime): Promise<ValidatedCloudIdentity> {
   const identity = await readNativeHumanBearer(token, runtime);
-  await resolveNativeHumanPrincipalFromValidatedBearer(runtime, identity);
   const claims = identity.claims as NativeHumanBearerClaims;
   if (claims.human_client_id !== undefined) {
+    await resolveNativeHumanPrincipalFromValidatedBearer(runtime, identity);
     await assertNativeHumanPasswordVersion(runtime, claims.pl_user as string, claims.human_password_changed_at ?? null);
     const revocations = runtime.humanTokenRevocations;
     if (!revocations) throw new CloudDomainError("RUNTIME_NOT_READY", "native token revocation status is not configured", 503);
