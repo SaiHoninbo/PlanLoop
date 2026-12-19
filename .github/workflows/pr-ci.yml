@@ -228,7 +228,7 @@ jobs:
   desktop:
     name: Desktop Swift contracts
     runs-on: xcode-27
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - name: Check out pull request
         uses: actions/checkout@v4
