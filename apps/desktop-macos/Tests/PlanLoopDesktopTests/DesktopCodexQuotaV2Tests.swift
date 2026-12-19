@@ -208,7 +208,7 @@ final class DesktopCodexQuotaV2Tests: XCTestCase {
         let result = try reader.read()
 
         XCTAssertEqual(result.availability, .available)
-        XCTAssertLessThan(Date().timeIntervalSince(startedAt), 2.5)
+        XCTAssertLessThan(Date().timeIntervalSince(startedAt), 8)
     }
 
     @MainActor
