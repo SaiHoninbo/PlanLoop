@@ -57,7 +57,7 @@ function app() {
       }),
     } as any,
     desktopConcurrencyStore: {
-      listDevices: async () => [{ deviceId: ids.deviceId, status: "ACTIVE", leaseActive: true }],
+      listDevices: async () => [{ deviceId: ids.deviceId, status: "ACTIVE", leaseActive: true, desktopLeaseExpiresAt: Date.now() + 60_000 }],
     } as any,
     engineeringIntentPrisma: {} as any,
     goalBindingPrisma: {} as any,

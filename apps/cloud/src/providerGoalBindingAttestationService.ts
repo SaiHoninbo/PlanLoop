@@ -16,7 +16,7 @@ import { CloudDomainError } from "./errors.js";
 type Db = PrismaClient & Record<string, any>;
 type Tx = Record<string, any>;
 
-const MAX_PROVIDER_OBSERVATION_AGE_MS = 5 * 60_000;
+export const MAX_PROVIDER_OBSERVATION_AGE_MS = 5 * 60_000;
 const DEVICE_PROOF_CLOCK_WINDOW_MS = 5 * 60_000;
 const PROOF_NONCE_RETENTION_MS = 15 * 60_000;
 const GOAL_AUTHORITY_ROLES = new Set(["workspace_owner", "workspace_admin"]);

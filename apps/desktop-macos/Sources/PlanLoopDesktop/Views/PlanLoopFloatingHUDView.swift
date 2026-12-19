@@ -1,13 +1,12 @@
 import AppKit
-import CodexUsageStatusCore
 import SwiftUI
 
 struct PlanLoopFloatingHUDView: View {
     // Keep the context-menu anchor stable while the live projection child
     // receives frequent Chat, token-ledger, quota, and freshness updates.
     let controller: PlanLoopFloatingHUDController
-    let usageProjection: CodexUsageProjectionProvider
-    let quotaSource: DesktopCodexQuotaBridgeClient
+    let usageProjection: PlanLoopCodexUsageProjectionProvider
+    let quotaSource: PlanLoopCodexAppServerClient
     let preferences: DesktopPreferences
 
     var body: some View {
@@ -28,8 +27,8 @@ struct PlanLoopFloatingHUDView: View {
 
 private struct PlanLoopHUDObservedContent: View {
     let controller: PlanLoopFloatingHUDController
-    @ObservedObject var usageProjection: CodexUsageProjectionProvider
-    @ObservedObject var quotaSource: DesktopCodexQuotaBridgeClient
+    @ObservedObject var usageProjection: PlanLoopCodexUsageProjectionProvider
+    @ObservedObject var quotaSource: PlanLoopCodexAppServerClient
     let preferences: DesktopPreferences
 
     var body: some View {
@@ -46,13 +45,13 @@ private struct PlanLoopHUDObservedContent: View {
 
 private struct PlanLoopHUDMenuAnchor<Content: View>: View {
     let controller: PlanLoopFloatingHUDController
-    let quotaSource: DesktopCodexQuotaBridgeClient
+    let quotaSource: PlanLoopCodexAppServerClient
     let preferences: DesktopPreferences
     let content: Content
 
     init(
         controller: PlanLoopFloatingHUDController,
-        quotaSource: DesktopCodexQuotaBridgeClient,
+        quotaSource: PlanLoopCodexAppServerClient,
         preferences: DesktopPreferences,
         @ViewBuilder content: () -> Content,
     ) {
@@ -179,16 +178,28 @@ private struct PlanLoopHUDMenuAnchor<Content: View>: View {
 
 }
 
+enum PlanLoopHUDMotionPolicy {
+    static func shouldReduceMotion(systemPreference: Bool, appPreference: Bool) -> Bool {
+        systemPreference || appPreference
+    }
+}
+
 struct PlanLoopHUDContent: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
     @ObservedObject var controller: PlanLoopFloatingHUDController
     @ObservedObject var preferences: DesktopPreferences
-    let snapshot: CodexUsageProjectionSnapshot
-    let quotaState: DesktopCodexQuotaBridgeClient.State
+    let snapshot: PlanLoopCodexUsageSnapshot
+    let quotaState: PlanLoopCodexAppServerClient.State
     let dismissChat: (String) -> Void
 
     @State private var isExpanded = false
 
+    private var reduceMotion: Bool {
+        PlanLoopHUDMotionPolicy.shouldReduceMotion(
+            systemPreference: systemReduceMotion,
+            appPreference: preferences.reduceMotion,
+        )
+    }
     private var theme: PlanLoopHUDTheme { controller.theme }
     private var palette: PlanLoopHUDPalette { theme.palette }
     private var purple: Color { palette.border }
@@ -453,11 +464,7 @@ struct PlanLoopHUDContent: View {
     }
 
     private func tokenSummary(_ usage: PlanLoopHUDUsageProjection) -> some View {
-        let lifetime = controller.ledgerTotal.flatMap { total in
-            total.lastObservedAt == snapshot.localTokenMetricsLastObservedAt
-                ? total.totalObservedTokens.formatted()
-                : nil
-        }
+        let lifetime = snapshot.localTokenMetrics?.first(where: { $0.label == "帳號累計 token" })?.value
         let dailyText = text(usage.dailyObservedTokens)
         return VStack(alignment: .leading, spacing: max(4, 6 * factor)) {
             HStack(spacing: max(5, 8 * factor)) {
@@ -500,7 +507,7 @@ struct PlanLoopHUDContent: View {
                     .font(font(8, .medium))
                     .foregroundStyle(palette.tokenHeroSecondaryText)
                 Spacer(minLength: 5)
-                Text("本機累計")
+                Text("帳號累計")
                     .font(font(8, .medium))
                     .foregroundStyle(palette.tokenHeroSecondaryText)
                 Text(lifetime ?? "—")
@@ -557,7 +564,7 @@ struct PlanLoopHUDContent: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                         .help(quota.account.value?.displayIdentity ?? quota.account.status.title)
-                    Text(quota.account.value == nil ? "CodexUsageStatus" : "CodexUsageStatus · 帳號未核對")
+                    Text(quota.account.value == nil ? "Codex App Server" : "Codex App Server · 帳號未核對")
                         .font(font(9))
                         .foregroundStyle(palette.secondaryText)
                         .lineLimit(1)
@@ -697,6 +704,7 @@ struct PlanLoopHUDContent: View {
                             isEnabled: isEnabled,
                             isOutlined: isPaste,
                             isHovered: hoveredComposerAction == action,
+                            reduceMotion: reduceMotion,
                         )
                     )
                     .disabled(!isEnabled)
@@ -746,7 +754,7 @@ struct PlanLoopHUDContent: View {
         }
     }
 
-    private func stateTint(_ session: PlanLoopHUDSessionCardProjection, source: CodexUsageProjectionAvailability) -> Color {
+    private func stateTint(_ session: PlanLoopHUDSessionCardProjection, source: PlanLoopCodexUsageAvailability) -> Color {
         guard source == .available else { return palette.secondaryText }
         let state = text(session.state).lowercased()
         if state.contains("失敗") || state.contains("error") || state.contains("fail") { return palette.error }

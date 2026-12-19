@@ -10,7 +10,7 @@ import {
 import { buildCloudApp } from "../src/app.js";
 import { createNativeApiTestRuntime, issueNativeApiTestBearer } from "./helpers/nativeApiAuthFixture.js";
 import { InMemoryProviderCandidateStore, type ProviderCandidate } from "../src/providerBinding.js";
-import { InMemoryWriterLeaseCustodyStore, recoverOrphanedWriter } from "../src/writerLeaseRecoveryService.js";
+import { InMemoryWriterLeaseCustodyStore, recordWriterLeaseTerminal, recoverOrphanedWriter } from "../src/writerLeaseRecoveryService.js";
 import {
   canonicalGoalVersionBytes,
   computeWriterLeaseDigest,
@@ -19,6 +19,7 @@ import {
   engineeringIntentDigest,
   engineeringIntentToGoalContractPayloadV2,
   goalContinuationSuccessorAuthorizationDigestV1,
+  parseEngineeringIntent,
   parseEngineeringIntentV3,
 } from "@planloop/shared-contracts";
 import { verifyGoalContinuationSuccessorJobLineageV1 } from "../src/engineeringExecutionJobService.js";
@@ -83,6 +84,12 @@ const scopeDigest = scopeDigestFor(paths);
 const head = "a".repeat(40);
 const statusDigest = "b".repeat(64);
 const requestDigest = "c".repeat(64);
+const originalRepositoryObservation = {
+  branch: "main",
+  head,
+  statusDigest,
+  worktreeIdentity: { pathDigest: "d".repeat(64), device: "12", inode: "345", locationRevision: 2 },
+};
 
 function makeLease(overrides: Record<string, unknown> = {}) {
   const now = Date.now();
@@ -105,7 +112,7 @@ function makeLease(overrides: Record<string, unknown> = {}) {
   };
 }
 
-async function makeFixture(options: { sessionId?: string; jobStatus?: string; leaseOverrides?: Record<string, unknown>; receiptSessionId?: string | null; projectRef?: string; successor?: boolean; transactionSessionDrift?: boolean; transactionJobDrift?: boolean; approvedPaths?: string[]; role?: string; hasRunEvidence?: boolean } = {}) {
+async function makeFixture(options: { sessionId?: string; jobStatus?: string; leaseOverrides?: Record<string, unknown>; receiptSessionId?: string | null; projectRef?: string; successor?: boolean; transactionSessionDrift?: boolean; transactionJobDrift?: boolean; approvedPaths?: string[]; role?: string; hasRunEvidence?: boolean; repositoryObservation?: typeof originalRepositoryObservation; observedLocationRevision?: number; intentDigestDrift?: boolean } = {}) {
   const currentSessionId = options.sessionId ?? sessionId;
   const approvedPaths = options.approvedPaths ?? paths;
   const approvedScopeDigest = scopeDigestFor(approvedPaths);
@@ -116,6 +123,7 @@ async function makeFixture(options: { sessionId?: string; jobStatus?: string; le
     scopeApprovalId,
     scopeDigest: approvedScopeDigest,
     ...(options.receiptSessionId === null ? {} : { sessionId: options.receiptSessionId ?? currentSessionId }),
+    ...(options.repositoryObservation ? { repositoryObservation: options.repositoryObservation } : {}),
   };
   const ledger = new InMemoryWriterLeaseCustodyStore();
   await ledger.appendEvent({
@@ -181,6 +189,27 @@ async function makeFixture(options: { sessionId?: string; jobStatus?: string; le
     persistedIntentRevision = { id: child.revisionIdentity.revisionId, intentId: child.intentId, revisionNumber: 1,
       payload: child as any, payloadDigest: engineeringIntentDigest(child) };
   }
+  if (options.repositoryObservation !== undefined || options.intentDigestDrift) {
+    const observationIntent = parseEngineeringIntent({
+      kind: "planloop.engineering-intent", version: 1, intentId, state: "INTENT_READY",
+      originalHumanIntentReference: "recovery-api-test", problem: "Restart can interrupt a run.",
+      desiredOutcome: "Preserve the original scope.", currentReality: "An admission is already recorded.",
+      targetCapability: "Read the original admission.", engineeringDelta: "Recover the original dispatch path selection.",
+      requestedPaths: [...approvedPaths, "docs/allowed-by-intent-only.md"], nonGoals: [],
+      acceptance: [{ criterionId: "original-run", description: "Read the same Run.", required: true, verification: {
+        verifierId: "fixture", verifierVersion: "1", verifierPolicyVersion: "1", typedParameters: {},
+        expectedResult: { status: "PASS" }, freeFormCommand: false,
+      } }],
+      assumptions: [], unresolvedMaterialDecisions: [], engineeringQuestions: [],
+      revisionIdentity: { revisionId: intentRevisionId, revisionNumber: 3, reason: "HUMAN_REQUIREMENT_CHANGED" },
+    });
+    persistedIntentId = intentId;
+    persistedIntentRevision = {
+      id: intentRevisionId, intentId, revisionNumber: 3,
+      payloadDigest: options.intentDigestDrift ? "d".repeat(64) : engineeringIntentDigest(observationIntent),
+      payload: JSON.parse(JSON.stringify(observationIntent)) as Prisma.JsonValue,
+    };
+  }
   const job = {
     id: jobId, organizationId, workspaceId, intentId: persistedIntentId, intentRevisionId: persistedIntentRevision.id, goalId, goalVersionId,
     repositoryBindingId, repositoryId, targetDeviceId: deviceId, executionRunId, status: options.jobStatus ?? "RUNNING",
@@ -201,6 +230,11 @@ async function makeFixture(options: { sessionId?: string; jobStatus?: string; le
     goalRepoBinding: { findUnique: async () => binding },
     engineeringIntent: { findUnique: async () => ({ id: persistedIntentId, organizationId, workspaceId, goalId,
       currentRevision: persistedIntentRevision.revisionNumber, currentState: "INTENT_READY" }) },
+    deviceRepositoryLocation: { findUnique: async () => ({
+      organizationId, workspaceId, deviceId, repositoryId, membershipId,
+      canonicalRepoPathHash: originalRepositoryObservation.worktreeIdentity.pathDigest,
+      locationRevision: options.observedLocationRevision ?? originalRepositoryObservation.worktreeIdentity.locationRevision,
+    }) },
     engineeringIntentRevision: { findUnique: async () => persistedIntentRevision },
     goal: { findUnique: async () => ({ id: goalId, organizationId, workspaceId, status: "ACTIVE" }) },
     goalVersion: { findUnique: async () => ({ id: goalVersionId, organizationId, workspaceId, goalId, version: 4, status: "ACTIVE",
@@ -224,7 +258,7 @@ async function makeFixture(options: { sessionId?: string; jobStatus?: string; le
     controlPlaneStore: { getSession: async (id: string) => id === currentSessionId ? session : null } as any,
     engineeringIntentPrisma: prisma as any,
     writerLeaseCustody: ledger,
-    desktopConcurrencyStore: { listDevices: async () => [{ deviceId, status: "ACTIVE", leaseActive: true }] } as any,
+    desktopConcurrencyStore: { listDevices: async () => [{ deviceId, status: "ACTIVE", leaseActive: true, desktopLeaseExpiresAt: Date.now() + 60_000 }] } as any,
     resolveMembership: async () => ({ membershipActive: true, membershipId, userId, role: options.role ?? "workspace_member" }),
   } as any);
   const token = await issueNativeApiTestBearer(organizationId, userId);
@@ -259,7 +293,68 @@ describe("original RUNNING execution recovery readback API", () => {
       noRunOrLeaseCreated: true,
     });
     expect(await fixture.ledger.listEvents({ organizationId, workspaceId, repositoryBindingId })).toEqual(before);
+    expect(response.json()).not.toHaveProperty("originalRepositoryObservation");
     await fixture.app.close();
+  });
+
+  it("reads the original signed repository observation without elevating recovery authority", async () => {
+    const fixture = await makeFixture({ repositoryObservation: originalRepositoryObservation });
+    try {
+      const url = `/v1/engineering-execution-jobs/${jobId}/recovery-readback?workspaceId=${workspaceId}&sessionId=${sessionId}&executionRunId=${executionRunId}`;
+      const response = await fixture.app.inject({ method: "GET", url, headers: { authorization: `Bearer ${fixture.token}` } });
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toMatchObject({ executionAuthority: false, automaticContinuation: false, noRunOrLeaseCreated: true });
+      expect(response.json().originalRepositoryObservation).toEqual(originalRepositoryObservation);
+      expect(response.json().originalRepositoryObservation.statusDigest).not.toBe(requestDigest);
+      expect(response.json().automaticDispatchPaths).toEqual(paths);
+    } finally { await fixture.app.close(); }
+  });
+
+  it("does not reconstruct dispatch paths from an Intent revision with an inconsistent digest", async () => {
+    const fixture = await makeFixture({ repositoryObservation: originalRepositoryObservation, intentDigestDrift: true });
+    try {
+      const url = `/v1/engineering-execution-jobs/${jobId}/recovery-readback?workspaceId=${workspaceId}&sessionId=${sessionId}&executionRunId=${executionRunId}`;
+      const response = await fixture.app.inject({ method: "GET", url, headers: { authorization: `Bearer ${fixture.token}` } });
+      expect(response.statusCode).toBe(409);
+      expect(response.json()).toEqual({ error: "RECOVERY_AUTOMATIC_DISPATCH_PATHS_UNPROVEN" });
+    } finally { await fixture.app.close(); }
+  });
+
+  it("rejects original observation branch drift against the exact persisted Job", async () => {
+    const fixture = await makeFixture({ repositoryObservation: { ...originalRepositoryObservation, branch: "other" } });
+    try {
+      const url = `/v1/engineering-execution-jobs/${jobId}/recovery-readback?workspaceId=${workspaceId}&sessionId=${sessionId}&executionRunId=${executionRunId}`;
+      const response = await fixture.app.inject({ method: "GET", url, headers: { authorization: `Bearer ${fixture.token}` } });
+      expect(response.statusCode).toBe(409);
+      expect(response.json()).toEqual({ error: "RECOVERY_ORIGINAL_REPOSITORY_OBSERVATION_MISMATCH" });
+    } finally { await fixture.app.close(); }
+  });
+
+  it("rejects continuation from an original observation when the registered location revision advanced", async () => {
+    const fixture = await makeFixture({ repositoryObservation: originalRepositoryObservation, observedLocationRevision: 3 });
+    try {
+      const url = `/v1/engineering-execution-jobs/${jobId}/recovery-readback?workspaceId=${workspaceId}&sessionId=${sessionId}&executionRunId=${executionRunId}`;
+      const response = await fixture.app.inject({ method: "GET", url, headers: { authorization: `Bearer ${fixture.token}` } });
+      expect(response.statusCode).toBe(409);
+      expect(response.json()).toEqual({ error: "RECOVERY_ORIGINAL_REPOSITORY_LOCATION_STALE" });
+    } finally { await fixture.app.close(); }
+  });
+
+  it("will not project a recoverable Run after the Writer terminal evidence has reached the ledger", async () => {
+    const fixture = await makeFixture({ repositoryObservation: originalRepositoryObservation });
+    try {
+      await recordWriterLeaseTerminal(fixture.ledger, {
+        organizationId, workspaceId, repositoryBindingId, leaseId,
+        expectedEpoch: fixture.lease.epoch, expectedFencingToken: fixture.lease.fencingToken,
+        expectedLeaseDigest: computeWriterLeaseDigest(fixture.lease),
+        terminalProofDigest: "e".repeat(64), changedPathsDigest: "f".repeat(64),
+        candidateContentDigest: "1".repeat(64), canonicalHead: head, executionStatus: "completed",
+      });
+      const url = `/v1/engineering-execution-jobs/${jobId}/recovery-readback?workspaceId=${workspaceId}&sessionId=${sessionId}&executionRunId=${executionRunId}`;
+      const response = await fixture.app.inject({ method: "GET", url, headers: { authorization: `Bearer ${fixture.token}` } });
+      expect(response.statusCode).toBe(409);
+      expect(response.json()).toEqual({ error: "RECOVERY_RUN_ALREADY_TERMINAL" });
+    } finally { await fixture.app.close(); }
   });
 
   it("fails closed for an old receipt missing Session identity", async () => {

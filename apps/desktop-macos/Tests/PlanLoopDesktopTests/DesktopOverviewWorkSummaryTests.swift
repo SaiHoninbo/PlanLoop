@@ -1,19 +1,18 @@
-import CodexUsageStatusCore
 import Foundation
 import Testing
 @testable import PlanLoopDesktop
 
 @Suite
 struct DesktopOverviewWorkSummaryTests {
-    private func snapshot(_ availability: CodexUsageProjectionAvailability, _ sessions: [CodexUsageSessionProjection] = []) -> CodexUsageProjectionSnapshot {
-        CodexUsageProjectionSnapshot(
+    private func snapshot(_ availability: PlanLoopCodexUsageAvailability, _ sessions: [PlanLoopCodexSessionProjection] = []) -> PlanLoopCodexUsageSnapshot {
+        PlanLoopCodexUsageSnapshot(
             availability: availability, trackedSessions: sessions,
             lastObservedAt: nil, tokenRateRetentionSeconds: 180,
         )
     }
 
-    private func session(_ state: String, completed: Bool = false) -> CodexUsageSessionProjection {
-        CodexUsageSessionProjection(
+    private func session(_ state: String, completed: Bool = false) -> PlanLoopCodexSessionProjection {
+        PlanLoopCodexSessionProjection(
             displayName: nil, workspaceName: nil, state: state, model: nil,
             startedAt: Date(timeIntervalSince1970: 1),
             completedAt: completed ? Date(timeIntervalSince1970: 2) : nil,

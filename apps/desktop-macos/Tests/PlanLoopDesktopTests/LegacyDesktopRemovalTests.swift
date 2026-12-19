@@ -25,7 +25,7 @@ struct LegacyDesktopRemovalTests {
         #expect(appSource.contains("NSApp.setActivationPolicy(.accessory)"))
         #expect(appSource.contains("MenuBarExtra {"))
         #expect(appSource.contains(".menuBarExtraStyle(.window)"))
-        #expect(appSource.contains("CodexUsageProjectionProvider"))
+        #expect(appSource.contains("PlanLoopCodexUsageProjectionProvider"))
         #expect(!appSource.contains("WindowGroup"))
         #expect(!appSource.contains("ContentView("))
         #expect(!productSource.contains("WindowGroup"))
@@ -36,26 +36,35 @@ struct LegacyDesktopRemovalTests {
     }
 
     @Test
-    func codexUsageStatusUsesTheResolvedRemoteRevision() throws {
+    func codexQuotaUsesOnlyPlanLoopOwnedSourcesAndTheBundledAppServer() throws {
         let packageRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
         let packageManifest = try String(contentsOf: packageRoot.appendingPathComponent("Package.swift"), encoding: .utf8)
-        let resolvedData = try Data(contentsOf: packageRoot.appendingPathComponent("Package.resolved"))
-        let resolved = try #require(JSONSerialization.jsonObject(with: resolvedData) as? [String: Any])
-        let pins = try #require(resolved["pins"] as? [[String: Any]])
-        let pin = try #require(pins.first { $0["identity"] as? String == "codexusagestatus" })
-        let state = try #require(pin["state"] as? [String: Any])
-        let revision = try #require(state["revision"] as? String)
-        let location = "https://github.com/SaiHoninbo/CodexUsageStatus.git"
+        let buildScript = try String(contentsOf: packageRoot.appendingPathComponent("script/build_and_run.sh"), encoding: .utf8)
+        let resolvedURL = packageRoot.appendingPathComponent("Package.resolved")
+        let pins: [[String: Any]]
+        if FileManager.default.fileExists(atPath: resolvedURL.path) {
+            let resolvedData = try Data(contentsOf: resolvedURL)
+            let resolved = try #require(JSONSerialization.jsonObject(with: resolvedData) as? [String: Any])
+            pins = try #require(resolved["pins"] as? [[String: Any]])
+        } else {
+            pins = []
+        }
+        let quotaSource = try String(
+            contentsOf: packageRoot.appendingPathComponent("Sources/PlanLoopDesktop/Services/DesktopCodexQuotaV2.swift"),
+            encoding: .utf8,
+        )
 
-        #expect(pin["kind"] as? String == "remoteSourceControl")
-        #expect(pin["location"] as? String == location)
-        #expect(revision.wholeMatch(of: /[0-9a-f]{40}/) != nil)
-        #expect(packageManifest.contains("url: \"\(location)\""))
-        #expect(packageManifest.contains("revision: \"\(revision)\""))
-        #expect(!packageManifest.contains(".package(path:"))
+        #expect(pins.isEmpty)
+        #expect(!packageManifest.contains("CodexUsageStatusCore"))
+        #expect(!packageManifest.contains("CodexUsageStatus.git"))
+        #expect(!buildScript.contains("CodexUsageStatus"))
+        #expect(!buildScript.contains("SWIFTPM_HANDOFF_RECEIPT"))
+        #expect(quotaSource.contains("account/rateLimits/read"))
+        #expect(quotaSource.contains("account/usage/read"))
+        #expect(quotaSource.contains("BundleRuntimeLocator(bundle: .main).codexBinaryURL"))
     }
 
     @Test

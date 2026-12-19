@@ -37,6 +37,11 @@ final class ManagedCompanionWorkspaceRoot {
             .appendingPathComponent("candidate-bytes-v1", isDirectory: true)
     }
 
+    var continuationCheckpointURL: URL? {
+        managedCompanionDirectoryURL?
+            .appendingPathComponent("continuation-checkpoints-v1", isDirectory: true)
+    }
+
     private var managedCompanionDirectoryURL: URL? {
         applicationSupportDirectory?
             .appendingPathComponent("PlanLoop Desktop", isDirectory: true)
@@ -75,6 +80,17 @@ final class ManagedCompanionWorkspaceRoot {
         }
         _ = try preparePrivateDirectory(managedCompanionDirectoryURL)
         return try preparePrivateDirectory(candidateBytesURL)
+    }
+
+    /// Persistent private cursor storage for same-Job/Run closeout resume.
+    /// Checkpoints are separate from Codex credentials and candidate bytes.
+    @discardableResult
+    func prepareContinuationCheckpointRoot() throws -> URL {
+        guard let managedCompanionDirectoryURL else {
+            throw ManagedCompanionWorkspaceRootError.applicationSupportDirectoryUnavailable
+        }
+        _ = try preparePrivateDirectory(managedCompanionDirectoryURL)
+        return try preparePrivateDirectory(continuationCheckpointURL)
     }
 
     /// Reconciliation reads existing records from all three managed roots.

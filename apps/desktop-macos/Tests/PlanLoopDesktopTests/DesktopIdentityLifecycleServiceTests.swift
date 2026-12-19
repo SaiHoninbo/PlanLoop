@@ -330,7 +330,251 @@ struct DesktopIdentityLifecycleServiceTests {
     }
 
     @Test
-    func terminalContextBuilderRequiresCompletedProofAndExactExpectedHead() async throws {
+    func writerLeaseRenewalRefreshesBoundProviderAttestationBeforeCloudRenewal() async throws {
+        let cloud = MockLifecycleCloudWithProviderAdoption()
+        let rootURL = try temporaryRepositoryDirectory()
+        defer { try? FileManager.default.removeItem(at: rootURL) }
+        let remote = "https://github.com/example/planloop"
+        let repositoryId = "10000000-0000-4000-8000-000000000027"
+        let goalId = "10000000-0000-4000-8000-000000000021"
+        let goalVersionId = "10000000-0000-4000-8000-000000000022"
+        let expectedProviderGoalId = "10000000-0000-4000-8000-000000000023"
+        let bindingId = "10000000-0000-4000-8000-000000000024"
+        let authorityRevision = 5
+        let configuration = Self.configuration(roots: [RepoRoot(
+            alias: "planloop", path: rootURL.path, normalizedRemoteIdentity: remote, defaultBranch: "main",
+            filesystemDeviceId: "1", filesystemInode: "2",
+        )])
+        let statusDigest = String(repeating: "b", count: 64)
+        let inheritedHead = String(repeating: "c", count: 40)
+        cloud.fixtureDeviceId = configuration.enrolledDeviceId
+        cloud.fixtureSessionId = configuration.activeSessionId
+        cloud.fixtureMembershipId = configuration.membershipId
+        cloud.sessionRepositoryId = repositoryId
+        cloud.sessionActiveGoalRef = expectedProviderGoalId
+        cloud.sessionAuthorityRevision = authorityRevision
+        cloud.repositoryRegistryRevision = 8
+        cloud.repositoryDiscoveryEntries = [MockLifecycleCloud.discoveryEntry(
+            repositoryId: repositoryId, alias: "planloop", remote: remote,
+            pathHash: repositoryPathHash(rootURL), locationRevision: 2,
+            workspaceId: configuration.workspaceId, deviceId: configuration.enrolledDeviceId,
+        )]
+        cloud.sessionAdoptedGoalBinding = AdoptedGoalBindingReadback(
+            organizationId: configuration.organizationId, workspaceId: configuration.workspaceId,
+            sessionId: configuration.activeSessionId, repositoryId: repositoryId,
+            authorityRevision: authorityRevision, codexGoalId: expectedProviderGoalId,
+            goalId: goalId, goalVersionId: goalVersionId, goalRepoBindingId: bindingId,
+        )
+        cloud.currentGoalRepoBindingReadback = CurrentGoalRepoBindingReadback(
+            bindingId: bindingId, workspaceId: configuration.workspaceId,
+            sessionId: configuration.activeSessionId, goalId: goalId, goalVersionId: goalVersionId,
+            goalVersion: 1, legacyActiveGoalRef: expectedProviderGoalId, repositoryId: repositoryId,
+            canonicalRemoteIdentity: remote, branch: "main", inheritedHead: inheritedHead,
+            inheritedStatusDigest: statusDigest, authorityRevision: authorityRevision,
+            boundAt: "2026-12-10T00:00:00.000Z", boundByUserId: configuration.membershipId,
+        )
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(id: configuration.enrolledDeviceId),
+            tokenStore: try Self.boundTokenStore(organizationId: configuration.organizationId),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            heartbeatIntervalNanoseconds: 30_000_000_000,
+        )
+        defer { service.stop() }
+        service.start(configuration: configuration)
+        try await waitUntil { service.snapshot.state == .active }
+        let authority = try #require(service.currentAuthority)
+        let repository = try #require(authority.repositoryBindings.first)
+        let providerGoalId = try #require(authority.activeGoalRef)
+        #expect(providerGoalId == expectedProviderGoalId)
+        let providerThreadId = "10000000-0000-4000-8000-000000000061"
+        let now = Date()
+        let formatter = ISO8601DateFormatter()
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let jobId = "10000000-0000-4000-8000-000000000062"
+        let readback = try DesktopExecutionAdmissionBindingTests.admissionReadback(
+            now: now,
+            leaseRepositoryBindingId: try #require(authority.goalRepoBindingId),
+            leaseOwnerId: authority.deviceId,
+            engineeringExecutionJobId: jobId,
+            allowedRelativePaths: ["Sources/PlanLoopDesktop.swift"],
+            expectedHead: String(repeating: "c", count: 40),
+        )
+        let timestamp = formatter.string(from: now)
+        let job = EngineeringExecutionJobClaim(
+            jobId: jobId,
+            intentId: try #require(authority.projectRef),
+            intentRevisionId: "revision-2",
+            goalId: try #require(authority.goalId),
+            goalVersionId: try #require(authority.goalVersionId),
+            repositoryId: repository.repositoryId,
+            repositoryBindingId: try #require(authority.goalRepoBindingId),
+            deviceId: authority.deviceId,
+            executionRunId: readback.executionRunId,
+            requestedPaths: ["Sources/PlanLoopDesktop.swift"],
+            status: "RUNNING",
+            createdAt: timestamp,
+            claimedAt: timestamp,
+            successorRootIntentId: nil,
+            unstartedRecoveryLeaseId: "10000000-0000-4000-8000-000000000063",
+        )
+        let ownerBinding = try #require(DesktopCompanionOwnerBinding(
+            authority: authority,
+            admitted: readback,
+            job: job,
+            now: now,
+        ))
+        let filesystemDevice = try #require(repository.root.filesystemDeviceId)
+        let filesystemInode = try #require(repository.root.filesystemInode)
+        let repositoryObservation = DesktopExecutionAdmissionRepositoryObservation(
+            branch: "main",
+            head: readback.writerLease.expectedHead,
+            statusDigest: String(repeating: "b", count: 64),
+            worktreeIdentity: ExecutionAdmissionObservationV1WorktreeIdentity(
+                pathDigest: repository.canonicalRepoPathHash,
+                device: filesystemDevice,
+                inode: filesystemInode,
+                locationRevision: repository.locationRevision,
+            ),
+        )
+        let admission = try #require(DesktopExecutionAdmissionBinding(
+            ownerBinding: ownerBinding,
+            readback: readback,
+            repositoryObservation: repositoryObservation,
+            intentId: authority.projectRef,
+            now: now,
+        ))
+
+        let renewedExpiry = formatter.string(from: now.addingTimeInterval(900))
+        let renewedBy = formatter.string(from: now.addingTimeInterval(720))
+        let lease = admission.writerLease
+        cloud.writerLeaseRenewalReadback = try JSONDecoder().decode(
+            DesktopWriterLeaseCustodyReadback.self,
+            from: JSONSerialization.data(withJSONObject: [
+                "contractVersion": 1,
+                "messageType": "writer.lease.custody.readback",
+                "repositoryBindingId": ownerBinding.goalRepoBindingId,
+                "resolutionStatus": "ACTIVE",
+                "lease": [
+                    "contractVersion": 1, "messageType": "writer.lease",
+                    "leaseId": lease.leaseId, "ownerId": lease.ownerId,
+                    "repositoryBindingId": lease.repositoryBindingId,
+                    "executionRunId": lease.executionRunId, "scopeDigest": lease.scopeDigest,
+                    "expectedHead": lease.expectedHead, "allowedRelativePaths": lease.allowedRelativePaths,
+                    "issuedAt": lease.issuedAt, "expiresAt": renewedExpiry, "renewBy": renewedBy,
+                    "epoch": lease.epoch, "fencingToken": lease.fencingToken,
+                ],
+                "writerAuthority": "ACTIVE", "authorityScope": "CUSTODY_LEDGER_ONLY",
+                "reason": "LEASE_ACTIVE", "currentEpoch": lease.epoch,
+                "currentFencingToken": lease.fencingToken, "renewalAfterRenewByObserved": false,
+                "predecessor": ["completion": "NOT_CLAIMED", "pmPass": "NOT_CLAIMED", "disposition": "INTERRUPTED_ORPHANED"],
+                "nextGoalAdmission": "HOLD", "recovery": NSNull(),
+            ]),
+        )
+        cloud.renewedAttestation = try JSONDecoder().decode(
+            ProviderGoalBindingAttestationWire.self,
+            from: JSONSerialization.data(withJSONObject: [
+                "attestationId": "10000000-0000-4000-8000-000000000064",
+                "organizationId": authority.organizationId, "workspaceId": authority.workspaceId,
+                "goalId": authority.goalId!, "goalRepoBindingId": authority.goalRepoBindingId!,
+                "providerThreadBindingId": "10000000-0000-4000-8000-000000000065",
+                "sessionId": authority.sessionId, "deviceId": authority.deviceId,
+                "membershipId": authority.membershipId, "repositoryId": repository.repositoryId,
+                "goalVersionId": authority.goalVersionId!, "goalVersion": 1,
+                "goalContractDigest": String(repeating: "d", count: 64),
+                "providerGoalId": providerGoalId, "providerThreadId": providerThreadId,
+                "objective": "M2-C writer renewal attestation refresh", "observedState": "ACTIVE",
+                "observedAt": timestamp, "expiresAt": formatter.string(from: now.addingTimeInterval(3600)),
+                "providerEvidenceDigest": String(repeating: "e", count: 64),
+                "canonicalRemoteIdentity": repository.root.normalizedRemoteIdentity!, "branch": "main",
+                "inheritedHead": String(repeating: "c", count: 40),
+                "inheritedStatusDigest": String(repeating: "b", count: 64),
+                "authorityRevision": authority.authorityRevision,
+                "deviceRepositoryLocationId": repository.deviceRepositoryLocationId,
+                "deviceRepositoryLocationRevision": repository.locationRevision,
+                "deviceRepositoryPathDigest": repository.canonicalRepoPathHash,
+                "deviceRepositoryObservedAt": repository.deviceRepositoryObservedAt,
+                "provenanceKind": "DEVICE_ATTESTED_PROVIDER_OBSERVATION",
+                "proofRequestId": "10000000-0000-4000-8000-000000000066",
+                "proofIssuedAt": timestamp, "deviceProofDigest": String(repeating: "f", count: 64),
+                "attestedByUserId": authority.membershipId, "createdAt": timestamp,
+            ]),
+        )
+        var providerGoalReadCount = 0
+        service.readBoundProviderGoal = { requestedGoalId, requestedProviderGoalId in
+            providerGoalReadCount += 1
+            #expect(requestedGoalId == authority.goalId)
+            #expect(requestedProviderGoalId == providerGoalId)
+            return DesktopCodexGoalReadback(
+                providerGoalId: providerGoalId,
+                providerThreadId: providerThreadId,
+                objective: "M2-C writer renewal attestation refresh",
+                observedState: "ACTIVE",
+                observedAt: timestamp,
+                providerEvidenceDigest: String(repeating: "e", count: 64),
+            )
+        }
+
+        #expect(admission.matches(ownerBinding: ownerBinding))
+        #expect(admission.repositoryObservation?.isValid == true)
+        #expect(admission.engineeringExecutionJobId == jobId)
+        #expect(UUID(uuidString: authority.goalId ?? "") != nil)
+        #expect(authority.projectRef != authority.activeGoalRef)
+
+        // A failed renewal followed by an unchanged, still-live custody
+        // readback must stay a failure. The old expiry alone cannot prove the
+        // Cloud accepted this renewal request.
+        cloud.writerLeaseCustodyReadback = try JSONDecoder().decode(
+            DesktopWriterLeaseCustodyReadback.self,
+            from: JSONSerialization.data(withJSONObject: [
+                "contractVersion": 1,
+                "messageType": "writer.lease.custody.readback",
+                "repositoryBindingId": ownerBinding.goalRepoBindingId,
+                "resolutionStatus": "ACTIVE",
+                "lease": [
+                    "contractVersion": 1, "messageType": "writer.lease",
+                    "leaseId": lease.leaseId, "ownerId": lease.ownerId,
+                    "repositoryBindingId": lease.repositoryBindingId,
+                    "executionRunId": lease.executionRunId, "scopeDigest": lease.scopeDigest,
+                    "expectedHead": lease.expectedHead, "allowedRelativePaths": lease.allowedRelativePaths,
+                    "issuedAt": lease.issuedAt, "expiresAt": lease.expiresAt, "renewBy": lease.renewBy,
+                    "epoch": lease.epoch, "fencingToken": lease.fencingToken,
+                ],
+                "writerAuthority": "ACTIVE", "authorityScope": "CUSTODY_LEDGER_ONLY",
+                "reason": "LEASE_ACTIVE", "currentEpoch": lease.epoch,
+                "currentFencingToken": lease.fencingToken, "renewalAfterRenewByObserved": false,
+                "predecessor": ["completion": "NOT_CLAIMED", "pmPass": "NOT_CLAIMED", "disposition": "INTERRUPTED_ORPHANED"],
+                "nextGoalAdmission": "HOLD", "recovery": NSNull(),
+            ]),
+        )
+        cloud.writerLeaseRenewalError = CloudDeviceClientError.invalidResponse
+        var staleLeaseWasReturned = false
+        do {
+            _ = try await service.renewWriterLease(for: ownerBinding, admission: admission, now: now)
+            staleLeaseWasReturned = true
+        } catch {
+            #expect(error is CloudDeviceClientError)
+        }
+        #expect(!staleLeaseWasReturned)
+        #expect(cloud.writerLeaseReadbackRequestCount == 1)
+        cloud.writerLeaseRenewalError = nil
+
+        let renewed = try await service.renewWriterLease(for: ownerBinding, admission: admission, now: now)
+        #expect(renewed.writerLease.leaseId == lease.leaseId)
+        #expect(renewed.writerLease.executionRunId == lease.executionRunId)
+        #expect(renewed.writerLease.expiresAt == renewedExpiry)
+        #expect(providerGoalReadCount == 2)
+        #expect(cloud.renewalCount == 2)
+        #expect(cloud.writerLeaseRenewalCallCount == 2)
+        #expect(cloud.writerLeaseReadbackRequestCount == 1)
+        #expect(cloud.writerLeaseRenewalRequest?.locationRevision == repository.locationRevision)
+        #expect(cloud.writerLeaseRenewalRequest?.locationPathDigest == repository.canonicalRepoPathHash)
+        #expect(cloud.renewalOperationOrder == ["attestation", "writerLeaseRenewal", "attestation", "writerLeaseRenewal"])
+    }
+
+    @Test
+    func terminalContextBuilderRequiresCloudBoundPlanVersionAndExactExpectedHead() async throws {
         let cloud = MockLifecycleCloud()
         let (service, rootURL) = try await startGenesisAuthorizedLifecycle(cloud: cloud)
         defer {
@@ -386,10 +630,9 @@ struct DesktopIdentityLifecycleServiceTests {
             terminalProof: proof,
             now: now,
         )
-        #expect(context?.terminalStatus == "COMPLETED")
-        #expect(context?.engineeringExecutionJobId == jobId)
-        #expect(context?.executionRunId == runId)
-        #expect(context?.candidateContentDigest == String(repeating: "f", count: 64))
+        // No Cloud-verified trusted V2 intent/planVersion was resolved in this
+        // fixture, so a terminal receipt must remain unconstructable.
+        #expect(context == nil)
 
         let incompleteProof = DesktopExecutionOwnerProtocolV2.TerminalProof(
             threadId: proof.threadId,
@@ -741,8 +984,8 @@ struct DesktopIdentityLifecycleServiceTests {
         ))
     }
 
-    @Test
-    func terminalResultPersistsWhileExactWriterLeaseRemainsActive() async throws {
+    @Test(arguments: [0.0, 301.0, 302.0])
+    func terminalResultPersistsOnlyWhileExactWriterLeaseRemainsActive(ownerAge: TimeInterval) async throws {
         let cloud = MockLifecycleCloudWithExecutionJobs()
         let configuration = Self.configuration()
         let service = DesktopIdentityLifecycleService(
@@ -760,17 +1003,26 @@ struct DesktopIdentityLifecycleServiceTests {
         statusDateFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let now = try #require(statusDateFormatter.date(from: statusDateFormatter.string(from: Date())))
         let authority = try #require(service.currentAuthority)
-        let owner = try makeOwnerBinding(authority: authority, now: now)
-        let workStatus = makeEngineeringWorkStatusReadback(
+        let admittedAt = now.addingTimeInterval(-ownerAge)
+        let boundIntent = ownerAge == 302 ? "approved-successor" : configuration.projectRef
+        let owner = try makeOwnerBinding(authority: authority, now: admittedAt)
+        var workStatus = makeEngineeringWorkStatusReadback(
             authority: authority,
             now: now,
+            intentId: boundIntent,
             writerLeaseId: owner.writerLeaseId,
             writerEpoch: owner.writerEpoch,
             writerFencingToken: owner.writerFencingToken,
         )
-        cloud.engineeringWorkStatusReadback = workStatus
         let jobId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
         let runId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+        workStatus.executionJob = .init(
+            jobId: jobId, status: "RUNNING", executionRunId: runId, deviceId: owner.deviceId,
+            repositoryId: owner.repositoryId, repositoryBindingId: owner.goalRepoBindingId,
+            repositoryObservation: .init(head: owner.expectedHead, branch: "main"),
+            writerLeaseId: owner.writerLeaseId, terminalAt: nil,
+        )
+        cloud.engineeringWorkStatusReadback = workStatus
         let scopeDigest = String(repeating: "a", count: 64)
         let leaseId = owner.writerLeaseId
         let admissionReadback = try makeTerminalContextAdmission(
@@ -779,13 +1031,13 @@ struct DesktopIdentityLifecycleServiceTests {
             runId: runId,
             leaseId: leaseId,
             scopeDigest: scopeDigest,
-            now: now,
+            now: admittedAt,
         )
         let admission = try #require(DesktopExecutionAdmissionBinding(
             ownerBinding: owner,
             readback: admissionReadback,
-            intentId: configuration.projectRef,
-            now: now,
+            intentId: boundIntent,
+            now: admittedAt,
         ))
         cloud.writerLeaseCustodyReadback = try makeWriterLeaseReadback(
             for: owner,
@@ -827,13 +1079,52 @@ struct DesktopIdentityLifecycleServiceTests {
             candidateContentDigest: String(repeating: "f", count: 64),
         )
 
-        let activeReadback = try await service.fetchWriterLeaseCustodyReadback(
-            for: owner,
-            localObservation: localObservation,
-            now: now,
-        )
-        #expect(activeReadback.resolutionStatus == .active)
-        #expect(activeReadback.writerAuthority == .active)
+        if ownerAge > 300 {
+            #expect(owner.expiresAt < now)
+            await #expect(throws: DesktopIdentityLifecycleError.authoritativeReadbackUnavailable) {
+                _ = try await service.fetchWriterLeaseCustodyReadback(
+                    for: owner, localObservation: localObservation, now: now,
+                )
+            }
+            var rotated = makeEngineeringWorkStatusReadback(
+                authority: authority, now: now, intentId: boundIntent, writerLeaseId: leaseId,
+                writerEpoch: owner.writerEpoch + 1, writerFencingToken: owner.writerFencingToken,
+            )
+            rotated.executionJob = workStatus.executionJob
+            cloud.engineeringWorkStatusReadback = rotated
+            await #expect(throws: DesktopIdentityLifecycleError.authoritativeReadbackUnavailable) {
+                _ = try await service.recordVerifiedTerminalResultWhileLeaseActive(
+                    for: owner, admission: admission, localObservation: localObservation, terminalProof: proof, now: now,
+                )
+            }
+            var otherRun = workStatus
+            otherRun.executionJob = .init(
+                jobId: jobId, status: "RUNNING", executionRunId: UUID().uuidString, deviceId: owner.deviceId,
+                repositoryId: owner.repositoryId, repositoryBindingId: owner.goalRepoBindingId,
+                repositoryObservation: .init(head: owner.expectedHead, branch: "main"),
+                writerLeaseId: leaseId, terminalAt: nil,
+            )
+            cloud.engineeringWorkStatusReadback = otherRun
+            await #expect(throws: DesktopIdentityLifecycleError.authoritativeReadbackUnavailable) {
+                _ = try await service.fetchWriterLeaseCustodyReadback(
+                    for: owner, localObservation: localObservation, admittedRun: admission, now: now,
+                )
+            }
+            cloud.engineeringWorkStatusReadback = workStatus
+            await #expect(throws: DesktopIdentityLifecycleError.authoritativeReadbackUnavailable) {
+                _ = try await service.fetchWriterLeaseCustodyReadback(
+                    for: owner, localObservation: localObservation, admittedRun: admission,
+                    now: admittedAt.addingTimeInterval(600),
+                )
+            }
+            #expect(cloud.writerLeaseTerminalRecordCount == 0)
+        } else {
+            let activeReadback = try await service.fetchWriterLeaseCustodyReadback(
+                for: owner, localObservation: localObservation, now: now,
+            )
+            #expect(activeReadback.resolutionStatus == .active)
+            #expect(activeReadback.writerAuthority == .active)
+        }
 
         let recorded = try await service.recordVerifiedTerminalResultWhileLeaseActive(
             for: owner,
@@ -846,6 +1137,7 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(recorded.resolutionStatus == .active)
         #expect(recorded.writerAuthority == .active)
         #expect(recorded.lease?.leaseId == leaseId)
+        #expect(cloud.lastEngineeringWorkStatusIntentId == boundIntent)
         #expect(cloud.terminalOperationOrder == ["writerLease.recordTerminal", "engineeringExecutionJob.persistResult"])
         #expect(cloud.writerLeaseTerminalRecordCount == 1)
         #expect(cloud.writerLeaseTerminalCandidateContentDigest == String(repeating: "f", count: 64))
@@ -900,6 +1192,206 @@ struct DesktopIdentityLifecycleServiceTests {
     }
 
     @Test
+    func candidateVerifierCanRetrySameTerminalAfterPreflightFailureOnLaterReadiness() async throws {
+        let configurationURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopCandidateVerifierRetry-\(UUID().uuidString).json")
+        let store = DesktopStore(configurationURL: configurationURL)
+        defer {
+            store.stopEverything()
+            try? FileManager.default.removeItem(at: configurationURL)
+        }
+        let context = makeTerminalContext(candidateContentDigest: String(repeating: "c", count: 64))
+        #expect(context.isValid)
+        #expect(store.scheduleCandidateBoundVerification(context))
+
+        try await waitUntil {
+            store.candidateVerifierStatus.contains("當前權威／契約／bytes 讀回未通過")
+        }
+
+        var retryScheduled = false
+        for _ in 0..<100 {
+            if store.scheduleCandidateBoundVerification(context) {
+                retryScheduled = true
+                break
+            }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        #expect(retryScheduled, "a later readiness trigger may retry the exact context after preflight failure")
+        try await Task.sleep(nanoseconds: 50_000_000)
+    }
+
+    @Test
+    func closeoutReadbackFingerprintRequiresExactCompletedRunAndReadonlyDag() async throws {
+        let cloud = MockLifecycleCandidateVerifierCloud()
+        let (service, repositoryURL) = try await startGenesisAuthorizedLifecycle(cloud: cloud, integrityIdentity: true)
+        defer { service.stop(); try? FileManager.default.removeItem(at: repositoryURL) }
+        let authority = try #require(service.currentAuthority)
+        let repository = try #require(authority.repositoryBindings.first?.root)
+        let context = makeTerminalContext(authority: authority, candidateContentDigest: String(repeating: "c", count: 64))
+        try cloud.setCandidateReadback(context: context, repository: repository, integrity: true)
+        try cloud.setCloseoutSemanticRevision(7, readbackAt: "2026-12-12T01:00:00.000Z")
+        let complete = try #require(cloud.candidateReadback)
+        #expect(complete.matches(context, repository: repository))
+        let initialFingerprint = try #require(DesktopStore.closeoutReadbackFingerprint(from: complete, context: context))
+        #expect(DesktopStore.closeoutReadbackFingerprint(from: complete, context: context) == initialFingerprint)
+
+        try cloud.setCloseoutSemanticRevision(7, readbackAt: "2026-12-12T01:05:00.000Z")
+        let timestampOnlyRefresh = try #require(cloud.candidateReadback)
+        #expect(DesktopStore.closeoutReadbackFingerprint(from: timestampOnlyRefresh, context: context) == initialFingerprint,
+                "readback timestamps alone do not cause a closeout retry")
+
+        let mismatchedRun = makeTerminalContext(authority: authority, jobId: UUID().uuidString.lowercased(), candidateContentDigest: String(repeating: "c", count: 64))
+        #expect(DesktopStore.closeoutReadbackFingerprint(from: complete, context: mismatchedRun) == nil)
+
+        try cloud.setCloseoutSemanticRevision(8, readbackAt: "2026-12-12T01:10:00.000Z")
+        let progressed = try #require(cloud.candidateReadback)
+        let progressedFingerprint = try #require(DesktopStore.closeoutReadbackFingerprint(from: progressed, context: context))
+        #expect(progressedFingerprint != initialFingerprint, "a changed Cloud DAG semantic revision permits a new closeout readback")
+        try cloud.setCloseoutSemanticRevision(8, runState: "NOT_PROVEN")
+        let unprovenTerminal = try #require(cloud.candidateReadback)
+        #expect(DesktopStore.closeoutReadbackFingerprint(from: unprovenTerminal, context: context) == nil)
+
+        try cloud.setCloseoutSemanticRevision(9, executionAuthority: "WRITER")
+        let executableDag = try #require(cloud.candidateReadback)
+        #expect(DesktopStore.closeoutReadbackFingerprint(from: executableDag, context: context) == nil)
+    }
+
+    @Test
+    func expiredRetainedProductAfterDefiniteRejectionCanRecover() async throws {
+        let cloud = MockLifecycleCandidateVerifierCloud()
+        let (service, repositoryURL) = try await startGenesisAuthorizedLifecycle(cloud: cloud, integrityIdentity: true)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("PlanLoopIntegrityExpiry-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { service.stop(); try? FileManager.default.removeItem(at: repositoryURL); try? FileManager.default.removeItem(at: directory) }
+        let authority = try #require(service.currentAuthority)
+        let repository = try #require(authority.repositoryBindings.first?.root)
+        let context = makeTerminalContext(authority: authority, candidateContentDigest: String(repeating: "c", count: 64))
+        try cloud.setCandidateReadback(context: context, repository: repository, integrity: true)
+        let result = makeIntegrityProductResult(authority: try #require(cloud.candidateReadback), now: Date().addingTimeInterval(-270))
+        try JSONEncoder().encode([DesktopPendingGoalGitCustodyReadback(terminalContext: context)])
+            .write(to: directory.appendingPathComponent("pending-goal-git-custody-readbacks-v1.json"))
+        var registryAttempts = 0
+        let product = CandidateBoundVerifierProductV1(execution: CandidateBoundVerifierExecutionV1(
+            runner: QemuReadonlyVerifierRunnerV1(runtimeRegistry: {
+                registryAttempts += 1
+                throw ProductVerifierRuntimeRegistryV1Error.artifactAuthorityUnavailable
+            }),
+        ))
+        let store = DesktopStore(identityLifecycleService: service, configurationURL: directory.appendingPathComponent("configuration.json"), candidateBoundVerifierProduct: product)
+        defer { store.stopEverything() }
+        cloud.nextProofError = .rejectedWithCode(401, "STALE_DEVICE_PROOF")
+        #expect(await store.publishCandidateIntegrityResults([result], context: context, repository: repository) == false)
+        #expect(cloud.proofSubmitBodies.count == 1)
+        let completedAt = try #require(CandidateIntegrityEvidenceFactsV1.date(result.result.completedAt))
+        let remainingFreshness = completedAt.addingTimeInterval(300).timeIntervalSinceNow
+        if remainingFreshness > 0 {
+            try await Task.sleep(nanoseconds: UInt64((remainingFreshness + 0.05) * 1_000_000_000))
+        }
+        await store.refreshCandidateIntegrityEvidence()
+        try await waitUntil { registryAttempts > 0 }
+        #expect(cloud.proofSubmitBodies.count == 1)
+    }
+
+    @Test
+    func restartedCandidateRetriesVerificationOnlyAfterDefiniteNonadmission() async throws {
+        let cloud = MockLifecycleCandidateVerifierCloud()
+        let (service, repositoryURL) = try await startGenesisAuthorizedLifecycle(cloud: cloud, integrityIdentity: true)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("PlanLoopIntegrityStale-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { service.stop(); try? FileManager.default.removeItem(at: repositoryURL); try? FileManager.default.removeItem(at: directory) }
+        let authority = try #require(service.currentAuthority)
+        let repository = try #require(authority.repositoryBindings.first?.root)
+        let context = makeTerminalContext(authority: authority, candidateContentDigest: String(repeating: "c", count: 64))
+        try cloud.setCandidateReadback(context: context, repository: repository, integrity: true)
+        let result = makeIntegrityProductResult(authority: try #require(cloud.candidateReadback))
+        try JSONEncoder().encode([DesktopPendingGoalGitCustodyReadback(terminalContext: context)])
+            .write(to: directory.appendingPathComponent("pending-goal-git-custody-readbacks-v1.json"))
+        let configuration = directory.appendingPathComponent("configuration.json")
+        let first = DesktopStore(identityLifecycleService: service, configurationURL: configuration)
+        cloud.failFirstProofPost = true
+        #expect(await first.publishCandidateIntegrityResults([result], context: context, repository: repository) == false)
+        var registryAttempts = 0
+        let product = CandidateBoundVerifierProductV1(execution: CandidateBoundVerifierExecutionV1(
+            runner: QemuReadonlyVerifierRunnerV1(runtimeRegistry: {
+                registryAttempts += 1
+                throw ProductVerifierRuntimeRegistryV1Error.artifactAuthorityUnavailable
+            }),
+        ))
+        let recovered = DesktopStore(identityLifecycleService: service, configurationURL: configuration, candidateBoundVerifierProduct: product)
+        cloud.nextProofError = .rejected(503)
+        await recovered.refreshCandidateIntegrityEvidence()
+        #expect(registryAttempts == 0, "an ambiguous POST must retain the signed request")
+        cloud.nextProofError = .rejectedWithCode(401, "STALE_DEVICE_PROOF")
+        await recovered.refreshCandidateIntegrityEvidence()
+        try await waitUntil { registryAttempts > 0 }
+        #expect(cloud.proofSubmitBodies.count == 3)
+        #expect(Set(cloud.proofSubmitBodies).count == 1)
+        first.stopEverything()
+        recovered.stopEverything()
+    }
+
+    @Test
+    func candidateIntegrityRestartReplaysTheSameSignedRequest() async throws {
+        let cloud = MockLifecycleCandidateVerifierCloud()
+        let (service, repositoryURL) = try await startGenesisAuthorizedLifecycle(cloud: cloud, integrityIdentity: true)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("PlanLoopIntegrityRestart-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { service.stop(); try? FileManager.default.removeItem(at: repositoryURL); try? FileManager.default.removeItem(at: directory) }
+        let authority = try #require(service.currentAuthority)
+        let repository = try #require(authority.repositoryBindings.first?.root)
+        let context = makeTerminalContext(authority: authority, candidateContentDigest: String(repeating: "c", count: 64))
+        try cloud.setCandidateReadback(context: context, repository: repository, integrity: true)
+        let result = makeIntegrityProductResult(authority: try #require(cloud.candidateReadback))
+        try JSONEncoder().encode([DesktopPendingGoalGitCustodyReadback(terminalContext: context)])
+            .write(to: directory.appendingPathComponent("pending-goal-git-custody-readbacks-v1.json"))
+        let configuration = directory.appendingPathComponent("configuration.json")
+        let first = DesktopStore(identityLifecycleService: service, configurationURL: configuration)
+        cloud.failFirstProofPost = true
+        #expect(await first.publishCandidateIntegrityResults([result], context: context, repository: repository) == false)
+        #expect(cloud.proofSubmitBodies.count == 1)
+        let recovered = DesktopStore(identityLifecycleService: service, configurationURL: configuration)
+        await recovered.refreshCandidateIntegrityEvidence()
+        #expect(cloud.proofPrepareCount == 1)
+        #expect(cloud.proofSubmitBodies.count == 2)
+        #expect(cloud.proofSubmitBodies.first == cloud.proofSubmitBodies.last)
+        #expect(recovered.candidateIntegrityEvidenceReceipts.count == 1)
+        first.stopEverything()
+        recovered.stopEverything()
+    }
+
+    @Test
+    func candidateIntegrityPreparationFailureRetriesExactResultWithoutRerunningVerifier() async throws {
+        let cloud = MockLifecycleCandidateVerifierCloud()
+        let (service, repositoryURL) = try await startGenesisAuthorizedLifecycle(cloud: cloud, integrityIdentity: true)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("PlanLoopIntegrityRetry-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { service.stop(); try? FileManager.default.removeItem(at: repositoryURL); try? FileManager.default.removeItem(at: directory) }
+        let authority = try #require(service.currentAuthority)
+        let repository = try #require(authority.repositoryBindings.first?.root)
+        let context = makeTerminalContext(authority: authority, candidateContentDigest: String(repeating: "c", count: 64))
+        try cloud.setCandidateReadback(context: context, repository: repository, integrity: true)
+        let result = makeIntegrityProductResult(authority: try #require(cloud.candidateReadback))
+        try JSONEncoder().encode([DesktopPendingGoalGitCustodyReadback(terminalContext: context)])
+            .write(to: directory.appendingPathComponent("pending-goal-git-custody-readbacks-v1.json"))
+        let store = DesktopStore(identityLifecycleService: service, configurationURL: directory.appendingPathComponent("configuration.json"))
+        defer { store.stopEverything() }
+        cloud.failFirstProofPrepare = true
+        #expect(await store.publishCandidateIntegrityResults([result], context: context, repository: repository) == false)
+        #expect(cloud.proofPrepareCount == 1 && cloud.proofSubmitBodies.isEmpty)
+        // A later readiness refresh uses the retained output without QEMU.
+        await store.refreshCandidateIntegrityEvidence()
+        #expect(cloud.proofPrepareCount == 2)
+        #expect(cloud.proofSubmitBodies.count == 1)
+        let facts = try #require(cloud.preparedCandidateIntegrityFacts.last)
+        #expect(facts.jobId == context.engineeringExecutionJobId)
+        #expect(facts.executionRunId == context.executionRunId)
+        #expect(facts.completedAt == result.result.completedAt)
+        #expect(store.candidateIntegrityEvidenceReceipts.count == 1)
+        await store.refreshCandidateIntegrityEvidence()
+        #expect(cloud.proofPrepareCount == 2 && cloud.proofSubmitBodies.count == 1)
+    }
+
+    @Test
     func candidateIntegrityProductCallerIsolatesRejectedResultAndHeartbeatRetriesExactBody() async throws {
         let cloud = MockLifecycleCandidateVerifierCloud()
         let (service, repositoryURL) = try await startGenesisAuthorizedLifecycle(cloud: cloud, integrityIdentity: true)
@@ -929,10 +1421,13 @@ struct DesktopIdentityLifecycleServiceTests {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("PlanLoopIntegrityStore-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
+        try JSONEncoder().encode([DesktopPendingGoalGitCustodyReadback(terminalContext: context)])
+            .write(to: directory.appendingPathComponent("pending-goal-git-custody-readbacks-v1.json"))
         let store = DesktopStore(identityLifecycleService: service, configurationURL: directory.appendingPathComponent("configuration.json"))
         defer { store.stopEverything() }
         cloud.failFirstProofPost = true
-        await store.publishCandidateIntegrityResults([stale, valid], context: context, repository: repository)
+        let firstReceiptAccepted = await store.publishCandidateIntegrityResults([stale, valid], context: context, repository: repository)
+        #expect(!firstReceiptAccepted, "closeout continuation must wait for a matching Cloud evidence receipt")
         #expect(cloud.proofPrepareCount == 1)
         #expect(cloud.proofSubmitBodies.count == 1)
         #expect(store.candidateIntegrityEvidenceReceipts.isEmpty)
@@ -965,10 +1460,478 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(service.currentAuthority == nil)
     }
 
+    @Test
+    func candidateIntegrityEvidencePreparationAcceptsFreshReadOnlyAuthorityProjection() async throws {
+        let cloud = MockLifecycleCandidateVerifierCloud()
+        let (service, repositoryURL) = try await startGenesisAuthorizedLifecycle(cloud: cloud, integrityIdentity: true)
+        defer { service.stop(); try? FileManager.default.removeItem(at: repositoryURL) }
+        let authority = try #require(service.currentAuthority), repository = try #require(authority.repositoryBindings.first?.root)
+        let context = makeTerminalContext(authority: authority, candidateContentDigest: String(repeating: "c", count: 64))
+        try cloud.setCandidateReadback(context: context, repository: repository, integrity: true)
+        let originalProjection = try #require(cloud.candidateReadback)
+        let product = makeIntegrityProductResult(authority: originalProjection)
+        cloud.refreshPostWriteDagReadbackOnCandidateReadNumber = 1
+
+        let prepared = try await service.prepareCandidateIntegrityEvidence(result: product, context: context, repository: repository)
+        #expect(prepared.isValid())
+        let refreshedProjection = try #require(cloud.candidateReadback)
+        #expect(refreshedProjection != originalProjection)
+        #expect(refreshedProjection.hasSameExecutionAuthority(as: originalProjection))
+        #expect(cloud.proofPrepareCount == 1)
+    }
+
+    @Test
+    func candidateIntegrityEvidencePrepareAllowsRefreshedReadOnlyProjection() async throws {
+        let cloud = MockLifecycleCandidateVerifierCloud()
+        let (service, repositoryURL) = try await startGenesisAuthorizedLifecycle(cloud: cloud, integrityIdentity: true)
+        defer { service.stop(); try? FileManager.default.removeItem(at: repositoryURL) }
+        let authority = try #require(service.currentAuthority), repository = try #require(authority.repositoryBindings.first?.root)
+        let context = makeTerminalContext(authority: authority, candidateContentDigest: String(repeating: "c", count: 64))
+        try cloud.setCandidateReadback(context: context, repository: repository, integrity: true)
+        let initialReadback = try #require(cloud.candidateReadback)
+        let product = makeIntegrityProductResult(authority: initialReadback)
+
+        cloud.refreshReusableEvidenceAfterProofPrepare = true
+        let prepared = try await service.prepareCandidateIntegrityEvidence(result: product, context: context, repository: repository)
+        #expect(prepared.isValid())
+        let refreshedReadback = try #require(cloud.candidateReadback)
+        #expect(refreshedReadback != initialReadback)
+        #expect(refreshedReadback.hasSameExecutionAuthority(as: initialReadback))
+        #expect(refreshedReadback.reusableCandidateIntegrityEvidence?.count == 1)
+        #expect(refreshedReadback.candidateIntegrityRunEvidenceReadbackV1 != nil)
+    }
+
+    @Test
+    func candidateIntegrityEvidenceSubmitAllowsRefreshedReadOnlyProjectionButRejectsAuthorityDrift() async throws {
+        let cloud = MockLifecycleCandidateVerifierCloud()
+        let (service, repositoryURL) = try await startGenesisAuthorizedLifecycle(cloud: cloud, integrityIdentity: true)
+        defer { service.stop(); try? FileManager.default.removeItem(at: repositoryURL) }
+        let authority = try #require(service.currentAuthority), repository = try #require(authority.repositoryBindings.first?.root)
+        let context = makeTerminalContext(authority: authority, candidateContentDigest: String(repeating: "c", count: 64))
+        try cloud.setCandidateReadback(context: context, repository: repository, integrity: true)
+        let initialReadback = try #require(cloud.candidateReadback)
+        let product = makeIntegrityProductResult(authority: initialReadback)
+        let prepared = try await service.prepareCandidateIntegrityEvidence(result: product, context: context, repository: repository)
+
+        cloud.refreshReusableEvidenceAfterProofSubmit = true
+        let receipt = try await service.submitCandidateIntegrityEvidence(request: prepared, context: context, repository: repository)
+        #expect(receipt.evidenceId == "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        let refreshedReadback = try #require(cloud.candidateReadback)
+        #expect(refreshedReadback != initialReadback)
+        #expect(refreshedReadback.hasSameExecutionAuthority(as: initialReadback))
+        #expect(refreshedReadback.reusableCandidateIntegrityEvidence?.count == 1)
+        #expect(refreshedReadback.candidateIntegrityRunEvidenceReadbackV1 != nil)
+
+        let secondProduct = makeIntegrityProductResult(authority: refreshedReadback)
+        let secondPrepared = try await service.prepareCandidateIntegrityEvidence(result: secondProduct, context: context, repository: repository)
+        cloud.changeAuthorityRevisionAfterProofSubmit = true
+        do {
+            _ = try await service.submitCandidateIntegrityEvidence(request: secondPrepared, context: context, repository: repository)
+            Issue.record("Changed execution authority must reject evidence submission")
+        } catch DesktopIdentityLifecycleError.responseBindingMismatch {}
+    }
+
+    @Test
+    func acceptedCandidateIntegrityReceiptContinuesTheSameRunWithoutWriterAdmission() async throws {
+        let cloud = MockLifecycleCandidateVerifierCloud()
+        let (service, repositoryURL) = try await startGenesisAuthorizedLifecycle(cloud: cloud, integrityIdentity: true)
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopReceiptCloseout-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let configurationURL = directory.appendingPathComponent("configuration.json")
+        let journalURL = directory.appendingPathComponent("pending-goal-git-custody-readbacks-v1.json")
+        let authority = try #require(service.currentAuthority)
+        let repository = try #require(authority.repositoryBindings.first?.root)
+        let context = makeTerminalContext(authority: authority, candidateContentDigest: String(repeating: "c", count: 64))
+        try JSONEncoder().encode([DesktopPendingGoalGitCustodyReadback(terminalContext: context)]).write(to: journalURL)
+
+        let store = DesktopStore(identityLifecycleService: service, configurationURL: configurationURL)
+        defer {
+            store.stopEverything()
+            try? FileManager.default.removeItem(at: directory)
+            try? FileManager.default.removeItem(at: repositoryURL)
+        }
+        try cloud.setCandidateReadback(context: context, repository: repository, integrity: true)
+        cloud.refreshReusableEvidenceAfterProofSubmit = true
+        cloud.failFirstProofPost = true
+        let initial = try #require(cloud.candidateReadback)
+        let result = makeIntegrityProductResult(authority: initial)
+        #expect(!store.hasLiveAcceptedExecutionAdmission)
+        #expect(!store.runtimeService.isCompanionRunning)
+        #expect(await store.publishCandidateIntegrityResults([result], context: context, repository: repository) == false)
+        #expect(store.candidateIntegrityEvidenceReceipts.isEmpty)
+        #expect(DesktopStore.loadPendingGoalGitCustodyReadbacks(from: journalURL).first?.closeoutReadbackCheckpoint == nil)
+
+        try cloud.setCloseoutSemanticRevision(7)
+        await store.refreshCandidateIntegrityEvidence()
+        let receipt = try #require(store.candidateIntegrityEvidenceReceipts.first)
+        let facts = try #require(cloud.preparedCandidateIntegrityFacts.last)
+        #expect(receipt.matches(facts))
+        #expect(cloud.proofSubmitBodies.count == 2)
+        #expect(Set(cloud.proofSubmitBodies).count == 1)
+
+        let receiptIdentity = "\(receipt.requestId):\(receipt.requestDigest):\(receipt.evidenceId)"
+        let evidenceDigest = SHA256.hash(data: Data(receiptIdentity.utf8)).map { String(format: "%02x", $0) }.joined()
+        let checkpoint = try #require(DesktopStore.loadPendingGoalGitCustodyReadbacks(from: journalURL).first?.closeoutReadbackCheckpoint)
+        #expect(checkpoint.evidenceDigest == evidenceDigest)
+        let initialReadback = try #require(cloud.candidateReadback)
+        let initialFingerprint = try #require(DesktopStore.closeoutReadbackFingerprint(from: initialReadback, context: context))
+        #expect(checkpoint.readbackFingerprint == initialFingerprint)
+        #expect(store.candidateVerifierStatus.contains("Cloud 已重評此候選"))
+
+        let reads = cloud.candidateReadCount
+        await store.refreshPendingCloseoutReevaluations()
+        #expect(cloud.candidateReadCount == reads, "the immediate heartbeat should not repeat the just-completed read")
+
+        // A production Cloud DAG signs its readback timestamp into the snapshot
+        // digest. A timestamp/digest-only refresh must not rewrite the journal.
+        let oldJournal = try Data(contentsOf: journalURL)
+        try cloud.setCloseoutSemanticRevision(7, readbackAt: "2026-12-12T01:10:00.000Z", dagDigest: String(repeating: "e", count: 64))
+        let nextHeartbeat = Date().addingTimeInterval(61)
+        await store.refreshPendingCloseoutReevaluations(now: nextHeartbeat)
+        #expect(cloud.candidateReadCount == reads + 1)
+        #expect(try Data(contentsOf: journalURL) == oldJournal)
+
+        try cloud.setCloseoutSemanticRevision(8)
+        await store.refreshPendingCloseoutReevaluations(now: nextHeartbeat.addingTimeInterval(61))
+        let updated = try #require(DesktopStore.loadPendingGoalGitCustodyReadbacks(from: journalURL).first)
+        #expect(updated.terminalContext == context)
+        #expect(updated.closeoutReadbackCheckpoint?.evidenceDigest == evidenceDigest)
+        #expect(updated.closeoutReadbackCheckpoint?.readbackFingerprint != initialFingerprint)
+        #expect(!store.hasLiveAcceptedExecutionAdmission)
+        #expect(cloud.trustedIntentRequestIds.isEmpty)
+        #expect(cloud.preparedAdmissionIntentIds.isEmpty)
+    }
+
+    @Test(.enabled(
+        if: ProcessInfo.processInfo.environment["PLANLOOP_VERIFIER_RUNTIME_TEST_BUNDLE"] != nil
+            && ProcessInfo.processInfo.environment["PLANLOOP_COMPANION_RUNTIME_TEST_BUNDLE"] != nil,
+        "Requires isolated verifier and Companion runtime bundles",
+    ))
+    func desktopStoreServesBoundVerifierReadbackForExactRunOverOwnerSocketWithCompanionActive() async throws {
+        let runtimeBundlePath = try #require(ProcessInfo.processInfo.environment["PLANLOOP_VERIFIER_RUNTIME_TEST_BUNDLE"])
+        let runtimeBundle = try #require(Bundle(url: URL(fileURLWithPath: runtimeBundlePath)))
+        let companionBundlePath = try #require(ProcessInfo.processInfo.environment["PLANLOOP_COMPANION_RUNTIME_TEST_BUNDLE"])
+        let companionBundle = try #require(Bundle(url: URL(fileURLWithPath: companionBundlePath)))
+        let runtimeManifestURL = try #require(runtimeBundle.resourceURL)
+            .appendingPathComponent("Runtime", isDirectory: true)
+            .appendingPathComponent(ProductVerifierRuntimeRegistryV1.manifestRelativePath)
+        let runtimeManifest = try #require(
+            JSONSerialization.jsonObject(with: Data(contentsOf: runtimeManifestURL)) as? [String: Any],
+        )
+        let expectedQemuExecutableSha256 = try #require(runtimeManifest["qemuExecutableSha256"] as? String)
+        let cloud = MockLifecycleCandidateVerifierCloud()
+        let (service, repositoryURL) = try await startGenesisAuthorizedLifecycle(
+            cloud: cloud,
+            integrityIdentity: true,
+            lifecycleWaitMessage: "genesis authority for Companion owner-socket integration",
+        )
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopBoundVerifierOwnerSocket-\(UUID().uuidString)", isDirectory: true)
+        let supportURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopBoundVerifierOwnerSocketWorkspace-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: supportURL, withIntermediateDirectories: true)
+        let configurationURL = directory.appendingPathComponent("configuration.json")
+        let journalURL = directory.appendingPathComponent("pending-goal-git-custody-readbacks-v1.json")
+        let authoritySocketPath = try temporaryOwnerCapabilitySocketPath(name: "candidate-verifier-authority")
+        let ownerSocketPath = try temporaryOwnerCapabilitySocketPath(name: "candidate-verifier-owner")
+        let authorityBroker = AuthorityBrokerService(
+            snapshotFetcher: UnusedOwnerCapabilityAuthorityFetcher(),
+            socketPath: authoritySocketPath,
+        )
+        let companionRoot = ManagedCompanionWorkspaceRoot(applicationSupportDirectory: supportURL)
+        let runtimeService = PlanLoopRuntimeService(bundle: companionBundle, companionWorkspaceRoot: companionRoot)
+        defer {
+            runtimeService.stop()
+            service.stop()
+            authorityBroker.stop()
+            try? FileManager.default.removeItem(at: directory)
+            try? FileManager.default.removeItem(at: supportURL)
+            try? FileManager.default.removeItem(at: authoritySocketPath.deletingLastPathComponent())
+            try? FileManager.default.removeItem(at: ownerSocketPath.deletingLastPathComponent())
+            try? FileManager.default.removeItem(at: repositoryURL)
+        }
+
+        let authority = try #require(service.currentAuthority)
+        let repository = try #require(authority.repositoryBindings.first?.root)
+        let candidateRoot = try companionRoot.prepareCandidateBytesRoot()
+        let filePath = "README.md"
+        let fileBytes = Data("let boundCandidateIntegrity = true\n".utf8)
+        let gitFixture = try makeExpectedTreeGitFixture(
+            registeredRepository: repository,
+            managedWorkspacesRoot: companionRoot.prepare(),
+            filePath: filePath,
+            candidateBytes: fileBytes,
+        )
+        let candidateDigest = try ProviderContractV11.candidateContentIdentityV1Digest(
+            baselineCommit: gitFixture.baselineCommit,
+            binaryPatch: gitFixture.patch,
+            files: [(path: filePath, bytes: fileBytes)],
+        )
+        let changedPathsDigest = try AcceptedCandidateEscrowLocalReadbackV1.changedPathsPayloadDigest([filePath])
+        let bindingNow = Date()
+        let ownerReadback = makeEngineeringWorkStatusReadback(
+            authority: authority,
+            now: bindingNow,
+            writerLeaseId: "writer-lease-owner-socket",
+            writerEpoch: 2,
+            writerFencingToken: 3,
+            currentHead: gitFixture.baselineCommit,
+            canonicalRemoteIdentity: repository.normalizedRemoteIdentity!,
+        )
+        let ownerBinding = try #require(DesktopCompanionOwnerBinding(
+            authority: authority,
+            readback: ownerReadback,
+            now: bindingNow,
+        ))
+        let context = makeTerminalContext(
+            authority: authority,
+            writerLeaseId: ownerBinding.writerLeaseId,
+            writerEpoch: ownerBinding.writerEpoch,
+            writerFencingToken: ownerBinding.writerFencingToken,
+            ownerBindingId: ownerBinding.bindingId,
+            admissionRequestId: UUID().uuidString.lowercased(),
+            planVersionId: UUID().uuidString.lowercased(),
+            scopeDigest: String(repeating: "f", count: 64),
+            expectedHead: gitFixture.baselineCommit,
+            workspaceObservation: gitFixture.workspaceObservation,
+            changedPathsDigest: changedPathsDigest,
+            candidateContentDigest: candidateDigest,
+        )
+        _ = try writeAcceptedCandidateE1Fixture(
+            rootURL: candidateRoot,
+            context: context,
+            patch: gitFixture.patch,
+            filePath: filePath,
+            fileBytes: fileBytes,
+        )
+        try cloud.setCandidateReadback(
+            context: context,
+            repository: repository,
+            integrity: true,
+            verifierTimeoutMs: 60_000,
+        )
+        cloud.failFirstProofPost = true
+        cloud.refreshReusableEvidenceAfterProofSubmit = true
+        let desktopConfiguration = Self.configuration(roots: [repository])
+        try JSONEncoder().encode(desktopConfiguration)
+            .write(to: configurationURL, options: .atomic)
+
+        let runner = QemuReadonlyVerifierRunnerV1(runtimeRegistry: {
+            try ProductVerifierRuntimeRegistryV1.load(bundle: runtimeBundle)
+        })
+        let verifierProduct = CandidateBoundVerifierProductV1(
+            execution: CandidateBoundVerifierExecutionV1(runner: runner),
+        )
+        let store = DesktopStore(
+            runtimeService: runtimeService,
+            authorityBrokerService: authorityBroker,
+            identityLifecycleService: service,
+            configurationURL: configurationURL,
+            ownerCapabilitySocketPath: ownerSocketPath,
+            managedCompanionWorkspaceRoot: companionRoot,
+            candidateBoundVerifierProduct: verifierProduct,
+        )
+        defer { store.stopEverything() }
+
+        authorityBroker.startForHuman(configuration: desktopConfiguration)
+        try #require(
+            authorityBroker.snapshot.state == .ready,
+            Comment(rawValue: "authority broker did not start: \(authorityBroker.snapshot.state.title) — \(authorityBroker.snapshot.message)"),
+        )
+        try await waitUntil(message: "readonly capability refresh after genesis") {
+            service.currentReadonlyCapabilityGrant() != nil
+        }
+        let companionStarted = runtimeService.startCompanion(
+            canonicalRepositoryPath: repository.path,
+            ownerCapabilitySocketPath: ownerSocketPath,
+            onMessage: { data in store.handleCompanionRuntimeMessage(data) },
+        )
+        #expect(companionStarted)
+        try await waitUntil(message: "Companion construction-only hello before owner binding") {
+            runtimeService.isWaitingForCompanionAdmission
+        }
+        let ownerBindingDelivered = runtimeService.bindCompanionOwner(ownerBinding)
+        #expect(ownerBindingDelivered)
+        store.recordCompanionOwnerBindingDelivery(ownerBinding, succeeded: ownerBindingDelivered)
+        try await waitUntil(message: "Desktop owner socket after binding delivery") {
+            store.activeCompanionOwnerBinding == ownerBinding
+                && FileManager.default.fileExists(atPath: ownerSocketPath.path)
+        }
+
+        store.retainVerifiedTerminalExecutionContext(context)
+        var verifierFinished = false
+        for _ in 0..<1_200 {
+            if store.candidateVerifierResults.count == 1 && cloud.proofSubmitBodies.count == 1 {
+                verifierFinished = true
+                break
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        #expect(verifierFinished, "the bound verifier must run and submit the first exact proof body")
+        let productResult = try #require(store.candidateVerifierResults.first)
+        #expect(productResult.jobId == context.engineeringExecutionJobId)
+        #expect(productResult.executionRunId == context.executionRunId)
+        #expect(productResult.result.executionResult == .passed)
+        #expect(productResult.result.candidateContentDigest == candidateDigest)
+        #expect(productResult.result.runtimeIdentity.qemuExecutableSha256 == expectedQemuExecutableSha256)
+        #expect(productResult.result.runtimeIdentity.candidateMountMode == "ro")
+        #expect(!store.hasLiveAcceptedExecutionAdmission)
+        #expect(store.runtimeService.isCompanionRunning)
+        #expect(store.candidateIntegrityEvidenceReceipts.isEmpty)
+
+        try cloud.setCloseoutSemanticRevision(7)
+        await store.refreshCandidateIntegrityEvidence()
+        var receiptAndCloseoutReady = false
+        for _ in 0..<200 {
+            let record = DesktopStore.loadPendingGoalGitCustodyReadbacks(from: journalURL).first
+            if store.candidateIntegrityEvidenceReceipts.count == 1,
+               record?.terminalContext == context,
+               record?.closeoutReadbackCheckpoint?.evidenceDigest != nil,
+               record?.closeoutReadbackCheckpoint?.readbackFingerprint != nil {
+                receiptAndCloseoutReady = true
+                break
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        #expect(receiptAndCloseoutReady, "the accepted fixture receipt must close the same Job/Run readback")
+        let receipt = try #require(store.candidateIntegrityEvidenceReceipts.first)
+        let facts = try #require(cloud.preparedCandidateIntegrityFacts.last)
+        #expect(receipt.matches(facts))
+        #expect(cloud.proofSubmitBodies.count == 2)
+        #expect(Set(cloud.proofSubmitBodies).count == 1)
+        #expect(cloud.trustedIntentRequestIds.isEmpty)
+        #expect(cloud.preparedAdmissionIntentIds.isEmpty)
+
+        // The real Companion process remains owner-bound while this test client
+        // exercises Desktop's strict V2 socket endpoint for the same exact Run.
+        let requestNow = Date()
+        let requestId = UUID().uuidString.lowercased()
+        let requestFormatter = ISO8601DateFormatter()
+        requestFormatter.timeZone = TimeZone(secondsFromGMT: 0)
+        requestFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let ownerReadbackRequest: [String: Any] = [
+            "protocolVersion": 2,
+            "requestId": requestId,
+            "operation": "execution.candidate-integrity.readback",
+            "requestedAt": requestFormatter.string(from: requestNow),
+            "requestExpiresAt": requestFormatter.string(from: requestNow.addingTimeInterval(20)),
+            "identity": [
+                "bindingId": try #require(context.ownerBindingId),
+                "admissionRequestId": try #require(context.admissionRequestId),
+                "workspaceId": context.workspaceId,
+                "sessionId": context.sessionId,
+                "deviceId": context.deviceId,
+                "repositoryId": context.repositoryId,
+                "goalId": context.goalId,
+                "authorityRevision": context.authorityRevision,
+                "executionRunId": context.executionRunId,
+                "goalVersionId": context.goalVersionId,
+                "planVersionId": try #require(context.planVersionId),
+                "repositoryBindingId": context.repositoryBindingId,
+                "leaseId": context.writerLeaseId,
+                "scopeDigest": try #require(context.scopeDigest),
+                "expectedHead": context.expectedHead,
+                "epoch": context.writerEpoch,
+                "fencingToken": context.writerFencingToken,
+            ],
+            "jobId": context.engineeringExecutionJobId,
+        ]
+        var framedRequest = try JSONSerialization.data(withJSONObject: ownerReadbackRequest, options: [.sortedKeys])
+        framedRequest.append(0x0A)
+        let framedResponse = try await Task.detached(priority: .userInitiated) {
+            try AuthorityBrokerUnixSocketTestClient.roundTrip(framedRequest, to: ownerSocketPath)
+        }.value
+        #expect(framedResponse.last == 0x0A)
+        let response = try #require(
+            JSONSerialization.jsonObject(with: Data(framedResponse.dropLast())) as? [String: Any],
+        )
+        #expect(response["protocolVersion"] as? Int == 2)
+        #expect(response["requestId"] as? String == requestId)
+        #expect(response["operation"] as? String == "execution.candidate-integrity.readback")
+        #expect(response["result"] as? String == "OK")
+        let payload = try #require(response["payload"] as? [String: Any])
+        #expect(payload["state"] as? String == "RECORDED")
+        let runEvidence = try #require(payload["candidateIntegrityRunEvidenceReadbackV1"] as? [String: Any])
+        #expect(runEvidence["state"] as? String == "PROVEN_COMPLETE")
+        let runScope = try #require(runEvidence["scope"] as? [String: Any])
+        #expect(runScope["jobId"] as? String == context.engineeringExecutionJobId)
+        #expect(runScope["executionRunId"] as? String == context.executionRunId)
+        let goalDag = try #require(payload["postWriteGoalDagReevaluationV1"] as? [String: Any])
+        let dagScope = try #require(goalDag["scope"] as? [String: Any])
+        #expect(dagScope["jobId"] as? String == context.engineeringExecutionJobId)
+        #expect(dagScope["executionRunId"] as? String == context.executionRunId)
+
+        // A verify request for this retained Run returns the existing exact
+        // receipt and must not enqueue another execution or evidence submission.
+        var verifyRequest = ownerReadbackRequest
+        verifyRequest["requestId"] = UUID().uuidString.lowercased()
+        verifyRequest["operation"] = "execution.candidate-integrity.verify"
+        var verifyFrame = try JSONSerialization.data(withJSONObject: verifyRequest, options: [.sortedKeys])
+        verifyFrame.append(0x0A)
+        let verifyResponse = try await Task.detached(priority: .userInitiated) {
+            try AuthorityBrokerUnixSocketTestClient.roundTrip(verifyFrame, to: ownerSocketPath)
+        }.value
+        let verified = try #require(JSONSerialization.jsonObject(with: Data(verifyResponse.dropLast())) as? [String: Any])
+        #expect(verified["operation"] as? String == "execution.candidate-integrity.verify")
+        #expect(verified["result"] as? String == "OK")
+        let verifiedPayload = try #require(verified["payload"] as? [String: Any])
+        #expect(verifiedPayload["state"] as? String == "RECORDED")
+        let verifiedEvidence = try #require(verifiedPayload["candidateIntegrityRunEvidenceReadbackV1"] as? [String: Any])
+        let verifiedScope = try #require(verifiedEvidence["scope"] as? [String: Any])
+        #expect(verifiedScope["jobId"] as? String == context.engineeringExecutionJobId)
+        #expect(verifiedScope["executionRunId"] as? String == context.executionRunId)
+        #expect(cloud.proofSubmitBodies.count == 2)
+    }
+
     private func makeIntegrityProductResult(authority: CandidateVerifierCloudAuthorityV1, now: Date = Date()) -> CandidateBoundVerifierProductResultV1 {
         let runtime = VerifierRuntimeIdentityV1(qemuExecutablePath: "/host-path-canary", qemuExecutableSha256: String(repeating: "1", count: 64), guestKernelSha256: String(repeating: "3", count: 64), guestInitrdSha256: String(repeating: "4", count: 64), qemuDependencyManifestSha256: String(repeating: "2", count: 64), verificationInputDigest: String(repeating: "5", count: 64), candidateTreeSha256: String(repeating: "6", count: 64), candidateMountMode: "ro", scratchMountMode: "rw")
         let result = VerifierResultV1(schemaVersion: 1, candidateContentDigest: authority.candidateContentDigest, verifierId: RegisteredVerifierV1.qemuReadonlyCandidateId, verifierVersion: RegisteredVerifierV1.version, verifierPolicyVersion: RegisteredVerifierV1.policyVersion, executionResult: .passed, runtimeIdentity: runtime, startedAt: CandidateIntegrityEvidenceFactsV1.timestamp(now.addingTimeInterval(-2)), completedAt: CandidateIntegrityEvidenceFactsV1.timestamp(now.addingTimeInterval(-1)), exitStatus: 0, boundedReferences: ["reference-canary"])
         return CandidateBoundVerifierProductResultV1(authority: authority, jobId: authority.jobId, executionRunId: authority.executionRunId, goalVersionId: authority.goalVersionId, repositoryBindingId: authority.repositoryBindingId, contractDigest: authority.contractDigest, criterionId: "candidate-obligation", claimId: "candidate-claim", result: result)
+    }
+
+    @Test
+    func restoredCandidateVerifierContextsRequireExactCurrentAuthorityAndUnambiguousJobRun() async throws {
+        let cloud = MockLifecycleCloud()
+        let (service, repositoryURL) = try await startGenesisAuthorizedLifecycle(cloud: cloud)
+        defer { service.stop(); try? FileManager.default.removeItem(at: repositoryURL) }
+        let authority = try #require(service.currentAuthority)
+        let candidateDigest = String(repeating: "c", count: 64)
+        let exact = makeTerminalContext(authority: authority, candidateContentDigest: candidateDigest)
+        let differentGoal = makeTerminalContext(candidateContentDigest: candidateDigest)
+        let withoutCandidate = makeTerminalContext(authority: authority)
+        let staleRevision = makeTerminalContext(
+            authority: authority,
+            authorityRevision: authority.authorityRevision + 1,
+            candidateContentDigest: candidateDigest,
+        )
+
+        let selected = DesktopStore.candidateVerifierRecoveryContexts(
+            authority: authority,
+            records: [
+                DesktopPendingGoalGitCustodyReadback(terminalContext: exact),
+                DesktopPendingGoalGitCustodyReadback(terminalContext: differentGoal),
+                DesktopPendingGoalGitCustodyReadback(terminalContext: withoutCandidate),
+                DesktopPendingGoalGitCustodyReadback(terminalContext: staleRevision),
+            ],
+        )
+        #expect(selected == [exact])
+
+        let conflictingFacts = makeTerminalContext(
+            authority: authority,
+            jobId: exact.engineeringExecutionJobId,
+            runId: exact.executionRunId,
+            terminalProofDigest: String(repeating: "f", count: 64),
+            candidateContentDigest: candidateDigest,
+        )
+        #expect(DesktopStore.candidateVerifierRecoveryContexts(
+            authority: authority,
+            records: [
+                DesktopPendingGoalGitCustodyReadback(terminalContext: exact),
+                DesktopPendingGoalGitCustodyReadback(terminalContext: conflictingFacts),
+            ],
+        ).isEmpty)
     }
 
     @Test
@@ -1021,6 +1984,52 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(try Data(contentsOf: queueURL) == fullQueue)
         #expect(store.custodyObservationStatus.contains("上限"))
         #expect(try JSONDecoder().decode([DesktopPendingGoalGitCustodyReadback].self, from: fullQueue).count == 32)
+    }
+
+    @Test
+    func closeoutReadbackCheckpointSurvivesRestartAndInvalidCheckpointDoesNotDropContext() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopCloseoutCheckpoint-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let fileURL = directory.appendingPathComponent("pending.json")
+        let context = makeTerminalContext(candidateContentDigest: String(repeating: "c", count: 64))
+        let pendingCheckpoint = DesktopCloseoutReadbackCheckpointV1(
+            evidenceDigest: String(repeating: "e", count: 64),
+            readbackFingerprint: nil,
+        )
+        try JSONEncoder().encode([
+            DesktopPendingGoalGitCustodyReadback(terminalContext: context, closeoutReadbackCheckpoint: pendingCheckpoint),
+        ]).write(to: fileURL)
+        let pending = try #require(DesktopStore.loadPendingGoalGitCustodyReadbacks(from: fileURL).first)
+        #expect(pending.terminalContext == context)
+        #expect(pending.closeoutReadbackCheckpoint == pendingCheckpoint)
+
+        let checkpoint = DesktopCloseoutReadbackCheckpointV1(
+            evidenceDigest: String(repeating: "e", count: 64),
+            readbackFingerprint: String(repeating: "f", count: 64),
+        )
+        try JSONEncoder().encode([
+            DesktopPendingGoalGitCustodyReadback(
+                terminalContext: context,
+                closeoutReadbackCheckpoint: checkpoint,
+            ),
+        ]).write(to: fileURL)
+        let restored = DesktopStore.loadPendingGoalGitCustodyReadbacks(from: fileURL)
+        #expect(restored.count == 1)
+        #expect(restored.first?.terminalContext == context)
+        #expect(restored.first?.closeoutReadbackCheckpoint == checkpoint)
+
+        let malformed = DesktopCloseoutReadbackCheckpointV1(evidenceDigest: "invalid", readbackFingerprint: "invalid")
+        try JSONEncoder().encode([
+            DesktopPendingGoalGitCustodyReadback(
+                terminalContext: context,
+                closeoutReadbackCheckpoint: malformed,
+            ),
+        ]).write(to: fileURL)
+        let sanitized = DesktopStore.loadPendingGoalGitCustodyReadbacks(from: fileURL)
+        #expect(sanitized.count == 1, "untrusted retry metadata cannot discard the durable terminal context")
+        #expect(sanitized.first?.closeoutReadbackCheckpoint == nil)
     }
 
     @Test
@@ -1788,6 +2797,45 @@ struct DesktopIdentityLifecycleServiceTests {
     }
 
     @Test
+    func staleAttestationStopsCapabilityRetriesUntilAuthorityRecheckAndKeepsHeartbeatAlive() async throws {
+        let cloud = MockLifecycleCloud()
+        cloud.readonlyCapabilityIssueFailures = [1]
+        cloud.readonlyCapabilityIssueError = .rejectedWithCode(409, "ATTESTATION_STALE")
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: try Self.boundTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            heartbeatIntervalNanoseconds: 10_000_000,
+        )
+        defer { service.stop() }
+
+        service.start(configuration: Self.configuration())
+        try await waitUntil {
+            service.snapshot.state == .active
+                && cloud.heartbeatCount >= 3
+                && cloud.readonlyCapabilityIssueCount == 1
+        }
+
+        #expect(cloud.readonlyCapabilityIssueCount == 1)
+        #expect(cloud.heartbeatCount >= 3)
+        #expect(service.snapshot.message.contains("ATTESTATION_STALE"))
+
+        // A fresh explicit lifecycle recheck advances the authority generation
+        // and permits one new capability request after the external binding is
+        // repaired; the stale generation never retries on every heartbeat.
+        service.start(configuration: Self.configuration())
+        try await waitUntil {
+            service.snapshot.state == .active
+                && cloud.readonlyCapabilityIssueCount == 2
+                && service.currentReadonlyCapabilityGrant() != nil
+        }
+
+        #expect(cloud.readonlyCapabilityIssueCount == 2)
+        #expect(service.currentReadonlyCapabilityGrant()?.scope == .readonlyFilesystem)
+    }
+
+    @Test
     func readonlyCapabilityRenewalRetainsCurrentGrantWhileReplacementIsPending() async throws {
         let cloud = MockLifecycleCloud()
         let now = Date()
@@ -1957,6 +3005,161 @@ struct DesktopIdentityLifecycleServiceTests {
     }
 
     @Test
+    func autoStartResumesOnlyTheCompleteSavedSession() async throws {
+        let configuration = Self.configuration()
+        let configurationURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopAutoStartResume-\(UUID().uuidString).json")
+        try JSONEncoder().encode(configuration).write(to: configurationURL)
+        defer { try? FileManager.default.removeItem(at: configurationURL) }
+
+        let cloud = MockLifecycleCloud()
+        let oauth = MockLifecycleOAuth()
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: try Self.boundTokenStore(organizationId: configuration.organizationId),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in oauth },
+            heartbeatIntervalNanoseconds: 30_000_000_000,
+        )
+        let authoritySocketPath = try temporaryOwnerCapabilitySocketPath(name: "auto-start-authority")
+        let ownerSocketPath = try temporaryOwnerCapabilitySocketPath(name: "auto-start-owner")
+        let authorityBroker = AuthorityBrokerService(
+            snapshotFetcher: UnusedOwnerCapabilityAuthorityFetcher(),
+            socketPath: authoritySocketPath,
+        )
+        let store = DesktopStore(
+            authorityBrokerService: authorityBroker,
+            identityLifecycleService: service,
+            configurationURL: configurationURL,
+            ownerCapabilitySocketPath: ownerSocketPath,
+        )
+        defer {
+            store.stopEverything()
+            try? FileManager.default.removeItem(at: authoritySocketPath.deletingLastPathComponent())
+            try? FileManager.default.removeItem(at: ownerSocketPath.deletingLastPathComponent())
+        }
+
+        store.autoStartIfConfigured()
+        try await waitUntil { service.snapshot.state == .active }
+
+        #expect(service.currentAuthority?.sessionId == configuration.activeSessionId)
+        #expect(cloud.controlSessionResumeRequestCount == 1)
+        #expect(cloud.expectedControlSessionIds == [configuration.activeSessionId])
+        #expect(cloud.freshSessionRequestCount == 0)
+        #expect(oauth.authorizeCount == 0)
+        #expect(oauth.refreshCount == 0)
+    }
+
+    @Test
+    func autoStartSkipsCleanInstallAndNoWriterValidationMode() throws {
+        let cleanCloud = MockLifecycleCloud()
+        let cleanURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopAutoStartClean-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: cleanURL) }
+        let cleanService = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: BoundMemoryOAuthTokenStore(),
+            cloudFactory: { _, _ in cleanCloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            runtimeLaunchMode: .standard,
+        )
+        let cleanStore = DesktopStore(identityLifecycleService: cleanService, configurationURL: cleanURL)
+        cleanStore.autoStartIfConfigured()
+        #expect(cleanService.snapshot.state == .notConfigured)
+        #expect(cleanCloud.createdSessionCount == 0)
+
+        let validationConfiguration = Self.configuration()
+        let validationURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopAutoStartValidation-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: validationURL) }
+        try JSONEncoder().encode(validationConfiguration).write(to: validationURL)
+        let validationCloud = MockLifecycleCloud()
+        let validationService = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: BoundMemoryOAuthTokenStore(),
+            cloudFactory: { _, _ in validationCloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            runtimeLaunchMode: .m2cIdentityValidationNoWriter,
+        )
+        let validationStore = DesktopStore(
+            identityLifecycleService: validationService,
+            configurationURL: validationURL,
+            runtimeLaunchMode: .m2cIdentityValidationNoWriter,
+        )
+        validationStore.autoStartIfConfigured()
+        #expect(validationService.snapshot.state == .notConfigured)
+        #expect(validationCloud.createdSessionCount == 0)
+    }
+
+    @Test(arguments: [false, true])
+    func autoStartNeverOpensBrowserWhenBoundCredentialIsMissingOrRefreshFails(hasExpiredCredential: Bool) async throws {
+        let configuration = Self.configuration()
+        let configurationURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopAutoStartCredential-\(UUID().uuidString).json")
+        try JSONEncoder().encode(configuration).write(to: configurationURL)
+        defer { try? FileManager.default.removeItem(at: configurationURL) }
+
+        let tokenStore = BoundMemoryOAuthTokenStore()
+        if hasExpiredCredential {
+            tokenStore.boundValue = try StoredOAuthCredential(
+                tokens: OAuthTokens(
+                    accessToken: "expired-owner-access-token",
+                    tokenType: "Bearer",
+                    expiresIn: 3_600,
+                    refreshToken: "stored-owner-refresh-token",
+                ),
+                savedAt: Date().addingTimeInterval(-7_200),
+                providerBindingId: "provider-binding-01",
+                normalizedIssuer: "https://idp.example",
+                canonicalAudience: "https://api.planloop.example",
+                clientId: "desktop-client",
+                redirectURI: "com.planloop.desktop://oauth/callback",
+                organizationId: configuration.organizationId,
+            )
+        }
+
+        let cloud = MockLifecycleCloud()
+        let oauth = MockLifecycleOAuth()
+        if hasExpiredCredential {
+            oauth.refreshError = CloudDeviceClientError.rejectedWithCode(503, "TOKEN_REFRESH_UNAVAILABLE")
+        }
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: tokenStore,
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in oauth },
+            runtimeLaunchMode: .standard,
+        )
+        let authoritySocketPath = try temporaryOwnerCapabilitySocketPath(name: "auto-start-credential-authority")
+        let ownerSocketPath = try temporaryOwnerCapabilitySocketPath(name: "auto-start-credential-owner")
+        let authorityBroker = AuthorityBrokerService(
+            snapshotFetcher: UnusedOwnerCapabilityAuthorityFetcher(),
+            socketPath: authoritySocketPath,
+        )
+        let store = DesktopStore(
+            authorityBrokerService: authorityBroker,
+            identityLifecycleService: service,
+            configurationURL: configurationURL,
+            ownerCapabilitySocketPath: ownerSocketPath,
+        )
+        defer {
+            store.stopEverything()
+            try? FileManager.default.removeItem(at: authoritySocketPath.deletingLastPathComponent())
+            try? FileManager.default.removeItem(at: ownerSocketPath.deletingLastPathComponent())
+        }
+
+        store.autoStartIfConfigured()
+        try await waitUntil { service.snapshot.state == .failed }
+
+        #expect(oauth.authorizeCount == 0)
+        #expect(oauth.refreshCount == (hasExpiredCredential ? 1 : 0))
+        #expect(cloud.createdSessionCount == 0)
+        #expect(cloud.controlSessionResumeRequestCount == 0)
+        #expect(cloud.endpointRegistrationCount == 0)
+        #expect(cloud.managedTransportBootstrapRequestCount == 0)
+    }
+
+    @Test
     func activeCloudResponseCreatesSessionBindsAuthorityAndStartsHeartbeat() async throws {
         let cloud = MockLifecycleCloud()
         let oauth = MockLifecycleOAuth()
@@ -2011,6 +3214,7 @@ struct DesktopIdentityLifecycleServiceTests {
         service.signOut()
         try await waitUntil { cloud.leaseReleaseCount == 1 }
         #expect(service.snapshot.state == .stopped)
+        #expect(!service.snapshot.isAccountSignedIn)
         #expect(cloud.leaseReleaseCount == 1)
         #expect((authorities.last ?? nil) == nil)
         #expect(tokenStore.boundValue == nil)
@@ -2115,11 +3319,12 @@ struct DesktopIdentityLifecycleServiceTests {
     func controlAuthorityCloudRejectionIsStageTracedAndFailsClosed() async throws {
         let cloud = MockLifecycleCloud()
         cloud.controlSessionError = CloudDeviceClientError.rejectedWithCode(403, "CONTROL_SESSION_REJECTED")
+        let tokenStore = BoundMemoryOAuthTokenStore()
         let trace = try makeFreshSessionTraceChannel()
         defer { try? FileManager.default.removeItem(at: trace.directory) }
         let service = DesktopIdentityLifecycleService(
             identity: FixedLifecycleIdentity(),
-            tokenStore: BoundMemoryOAuthTokenStore(),
+            tokenStore: tokenStore,
             cloudFactory: { _, _ in cloud },
             oauthFactory: { _ in MockLifecycleOAuth() },
             lifecycleTraceFileChannel: trace.channel,
@@ -2132,6 +3337,10 @@ struct DesktopIdentityLifecycleServiceTests {
             "controlAuthority.establish.started",
             "controlAuthority.establish.rejected",
         ])
+        #expect(service.snapshot.isAccountSignedIn)
+        #expect(!service.snapshot.isAccountConnectionReady)
+        #expect(service.snapshot.accountStatusLabel == "登入憑證保留，Cloud 狀態需核對")
+        #expect(tokenStore.boundValue != nil)
         #expect(service.currentAuthority == nil)
     }
 
@@ -2480,6 +3689,118 @@ struct DesktopIdentityLifecycleServiceTests {
     }
 
     @Test
+    func firstWorkSessionRetainsInMemoryCredentialAndResumesAfterTransientCloudFailure() async throws {
+        let cloud = MockLifecycleCloud()
+        cloud.freshSessionReadback = try Self.bootstrapFreshSessionReadback(hasIntent: false)
+        let tokenStore = BoundMemoryOAuthTokenStore()
+        let configuration = DesktopConfiguration.cleanInstallBootstrap()
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: tokenStore,
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            lifecycleTraceFileChannel: nil,
+        )
+        defer { service.stop() }
+
+        service.start(configuration: configuration)
+        try await waitUntil { service.snapshot.state == .awaitingFirstWork }
+        #expect(tokenStore.boundValue == nil)
+
+        cloud.humanAuthDiscoveryError = URLError(.networkConnectionLost)
+        service.refreshFirstWork(configuration: configuration)
+        try await waitUntil { service.snapshot.state == .connectionInterrupted }
+        #expect(service.snapshot.isAccountSignedIn)
+        #expect(service.snapshot.accountStatusLabel == "登入憑證保留，Cloud 連線中斷")
+        #expect(tokenStore.boundValue == nil)
+
+        cloud.humanAuthDiscoveryError = nil
+        service.handleConnectivityRecoverySignal()
+        try await waitUntil { service.snapshot.state == .awaitingFirstWork }
+
+        cloud.freshSessionError = URLError(.networkConnectionLost)
+        service.refreshFirstWork(configuration: configuration)
+        try await waitUntil { service.snapshot.state == .connectionInterrupted }
+        #expect(service.snapshot.isAccountSignedIn)
+        #expect(tokenStore.boundValue == nil)
+
+        cloud.freshSessionError = nil
+        service.handleConnectivityRecoverySignal()
+        try await waitUntil { service.snapshot.state == .awaitingFirstWork }
+        #expect(service.snapshot.isAccountSignedIn)
+        #expect(cloud.freshSessionRequestCount >= 4)
+        #expect(tokenStore.boundValue == nil)
+
+        cloud.freshSessionError = CloudDeviceClientError.invalidResponse
+        service.refreshFirstWork(configuration: configuration)
+        try await waitUntil { service.snapshot.state == .failed }
+        #expect(!service.snapshot.isAccountSignedIn)
+        #expect(tokenStore.boundValue == nil)
+    }
+
+    @Test
+    func stoppingUnpersistedFirstWorkSessionClearsRetainedLoginState() async throws {
+        let cloud = MockLifecycleCloud()
+        cloud.freshSessionReadback = try Self.bootstrapFreshSessionReadback(hasIntent: false)
+        let tokenStore = BoundMemoryOAuthTokenStore()
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: tokenStore,
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            lifecycleTraceFileChannel: nil,
+        )
+
+        service.start(configuration: DesktopConfiguration.cleanInstallBootstrap())
+        try await waitUntil { service.snapshot.state == .awaitingFirstWork }
+        #expect(service.snapshot.isAccountSignedIn)
+        #expect(tokenStore.boundValue == nil)
+
+        service.stop()
+
+        #expect(service.snapshot.state == .stopped)
+        #expect(!service.snapshot.isAccountSignedIn)
+        #expect(service.snapshot.accountStatusLabel == "尚未登入")
+    }
+
+    @Test
+    func cancelledConnectivityRecoveryCannotReplaceANewerLifecycle() async throws {
+        let cloud = MockLifecycleCloud()
+        let tokenStore = BoundMemoryOAuthTokenStore()
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: tokenStore,
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            heartbeatIntervalNanoseconds: 1_000_000,
+        )
+        defer { service.stop() }
+
+        service.start(configuration: Self.configuration())
+        try await waitUntil { service.snapshot.state == .active }
+        cloud.heartbeatError = URLError(.notConnectedToInternet)
+        try await waitUntil { service.snapshot.state == .connectionInterrupted }
+
+        let readGate = LifecycleResponseGate()
+        tokenStore.gateNextAsyncRead(readGate)
+        service.handleConnectivityRecoverySignal()
+        try await waitUntil { readGate.isWaiting }
+
+        cloud.heartbeatError = nil
+        service.start(configuration: Self.configuration())
+        try await waitUntil { service.snapshot.state == .active }
+        #expect(service.startInvocationCount == 2)
+
+        cloud.heartbeatError = URLError(.notConnectedToInternet)
+        try await waitUntil { service.snapshot.state == .connectionInterrupted }
+        readGate.release()
+        try await Task.sleep(nanoseconds: 1_000_000_000)
+
+        #expect(service.startInvocationCount == 2)
+        #expect(service.snapshot.state == .connectionInterrupted)
+    }
+
+    @Test
     func cleanInstallBootstrapPersistsBoundedFreshSessionFailureStage() async throws {
         let cloudStagePrefixes = [
             [
@@ -2509,6 +3830,7 @@ struct DesktopIdentityLifecycleServiceTests {
 
             service.start(configuration: DesktopConfiguration.cleanInstallBootstrap())
             try await waitUntil { service.snapshot.state == .failed }
+            #expect(!service.snapshot.isAccountSignedIn)
 
             let persisted = try persistedStages(from: trace.channel)
             let requestIndex = try #require(persisted.firstIndex(of: "freshSessionWorkContext.request.started"))
@@ -2642,6 +3964,12 @@ struct DesktopIdentityLifecycleServiceTests {
     func expiredBoundCredentialRefreshesAndRebindsBeforeCloudUse() async throws {
         let cloud = MockLifecycleCloud()
         let oauth = MockLifecycleOAuth()
+        oauth.refreshResponse = OAuthTokens(
+            accessToken: "refreshed-access-token",
+            tokenType: "Bearer",
+            expiresIn: 3600,
+            refreshToken: "rotated-refresh-token",
+        )
         let tokenStore = BoundMemoryOAuthTokenStore()
         tokenStore.boundValue = try StoredOAuthCredential(
             tokens: OAuthTokens(accessToken: "expired-token", tokenType: "Bearer", expiresIn: 60, refreshToken: "refresh-token"),
@@ -2668,6 +3996,95 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(oauth.refreshCount == 1)
         #expect(cloud.lastAccessToken == "refreshed-access-token")
         #expect(tokenStore.boundValue?.tokens.accessToken == "refreshed-access-token")
+        #expect(tokenStore.boundValue?.tokens.refreshToken == "rotated-refresh-token")
+    }
+
+    @Test
+    func repeatedRefreshWithoutRotatedTokenPreservesBoundTokenAcrossRestart() async throws {
+        let cloud = MockLifecycleCloud()
+        let oauth = MockLifecycleOAuth()
+        oauth.refreshResponse = OAuthTokens(
+            accessToken: "refreshed-access-token-without-rotation",
+            tokenType: "Bearer",
+            expiresIn: 60,
+            refreshToken: nil,
+        )
+        let tokenStore = BoundMemoryOAuthTokenStore()
+        let credentialIdentity = (
+            providerBindingId: "provider-binding-01",
+            normalizedIssuer: "https://idp.example",
+            canonicalAudience: "https://api.planloop.example",
+            clientId: "desktop-client",
+            redirectURI: "com.planloop.desktop://oauth/callback",
+            organizationId: Self.configuration().organizationId,
+        )
+        tokenStore.boundValue = try StoredOAuthCredential(
+            tokens: OAuthTokens(
+                accessToken: "expired-token",
+                tokenType: "Bearer",
+                expiresIn: 60,
+                refreshToken: "original-bound-refresh-token",
+            ),
+            savedAt: Date().addingTimeInterval(-120),
+            providerBindingId: credentialIdentity.providerBindingId,
+            normalizedIssuer: credentialIdentity.normalizedIssuer,
+            canonicalAudience: credentialIdentity.canonicalAudience,
+            clientId: credentialIdentity.clientId,
+            redirectURI: credentialIdentity.redirectURI,
+            organizationId: credentialIdentity.organizationId,
+        )
+        let firstService = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: tokenStore,
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in oauth },
+            heartbeatIntervalNanoseconds: 30_000_000_000,
+        )
+        defer { firstService.stop() }
+
+        firstService.start(configuration: Self.configuration())
+        try await waitUntil { firstService.snapshot.state == .active }
+
+        #expect(oauth.authorizeCount == 0)
+        #expect(oauth.refreshCount == 1)
+        #expect(cloud.lastAccessToken == "refreshed-access-token-without-rotation")
+        #expect(tokenStore.boundValue?.tokens.accessToken == "refreshed-access-token-without-rotation")
+        #expect(tokenStore.boundValue?.tokens.refreshToken == "original-bound-refresh-token")
+
+        let refreshedCredential = try #require(tokenStore.boundValue)
+        firstService.stop()
+        tokenStore.boundValue = try StoredOAuthCredential(
+            tokens: refreshedCredential.tokens,
+            savedAt: Date().addingTimeInterval(-120),
+            providerBindingId: credentialIdentity.providerBindingId,
+            normalizedIssuer: credentialIdentity.normalizedIssuer,
+            canonicalAudience: credentialIdentity.canonicalAudience,
+            clientId: credentialIdentity.clientId,
+            redirectURI: credentialIdentity.redirectURI,
+            organizationId: credentialIdentity.organizationId,
+        )
+        oauth.refreshResponse = OAuthTokens(
+            accessToken: "second-refreshed-access-token",
+            tokenType: "Bearer",
+            expiresIn: 3600,
+            refreshToken: nil,
+        )
+        let secondService = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: tokenStore,
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in oauth },
+            heartbeatIntervalNanoseconds: 30_000_000_000,
+        )
+        defer { secondService.stop() }
+        secondService.start(configuration: Self.configuration())
+        try await waitUntil { secondService.snapshot.state == .active }
+
+        #expect(oauth.authorizeCount == 0)
+        #expect(oauth.refreshCount == 2)
+        #expect(oauth.refreshedTokenInputs == ["original-bound-refresh-token", "original-bound-refresh-token"])
+        #expect(cloud.lastAccessToken == "second-refreshed-access-token")
+        #expect(tokenStore.boundValue?.tokens.refreshToken == "original-bound-refresh-token")
     }
 
     @Test
@@ -2731,6 +4148,374 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(cloud.lastAccessToken == "access-token")
         #expect(cloud.lastAccessToken != "expired-token")
         #expect(tokenStore.boundValue?.tokens.accessToken == "access-token")
+    }
+
+    @Test
+    func inPlaceBoundCredentialRefreshPreservesActiveAuthoritySessionAndLease() async throws {
+        let cloud = MockLifecycleCloud()
+        let oauth = MockLifecycleOAuth()
+        oauth.refreshResponse = OAuthTokens(
+            accessToken: "refreshed-in-place-access-token",
+            tokenType: "Bearer",
+            expiresIn: 3_600,
+            refreshToken: "rotated-in-place-refresh-token",
+        )
+        let tokenStore = try Self.boundTokenStore()
+        let originalCredential = try #require(tokenStore.boundValue)
+        let originalRefreshToken = try #require(originalCredential.tokens.refreshToken)
+        var treatActiveCredentialAsExpired = false
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: tokenStore,
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in oauth },
+            heartbeatIntervalNanoseconds: 30_000_000_000,
+            credentialNow: { Date().addingTimeInterval(treatActiveCredentialAsExpired ? 7_200 : 0) },
+        )
+        defer { service.stop() }
+
+        service.start(configuration: Self.configuration())
+        try await waitUntil { service.snapshot.state == .active }
+
+        let authorityBeforeRefresh = try #require(service.currentAuthority)
+        let sessionIdBeforeRefresh = service.snapshot.sessionId
+        let createdSessionCountBeforeRefresh = cloud.createdSessionCount
+        let resumedSessionCountBeforeRefresh = cloud.controlSessionResumeRequestCount
+        let endpointRegistrationCountBeforeRefresh = cloud.endpointRegistrationCount
+        let managedBootstrapCountBeforeRefresh = cloud.managedTransportBootstrapRequestCount
+        let desktopLeaseAcquiresBeforeRefresh = cloud.leaseAcquireCount
+        let desktopLeaseReleasesBeforeRefresh = cloud.leaseReleaseCount
+        let credentialSavesBeforeRefresh = tokenStore.asyncBoundSaveCount
+
+        #expect(service.activeCredentialReusable == true)
+        #expect(service.snapshot.credentialReusable == true)
+        #expect(oauth.authorizeCount == 0)
+        #expect(oauth.refreshCount == 0)
+
+        treatActiveCredentialAsExpired = true
+        #expect(service.activeCredentialReusable == false)
+        let result = await service.refreshBoundCredentialInPlace(force: true)
+        treatActiveCredentialAsExpired = false
+
+        #expect(result == .refreshed)
+        #expect(oauth.authorizeCount == 0)
+        #expect(oauth.refreshCount == 1)
+        #expect(oauth.refreshedTokenInputs == [originalRefreshToken])
+        #expect(tokenStore.boundValue?.tokens.accessToken == "refreshed-in-place-access-token")
+        #expect(tokenStore.boundValue?.tokens.refreshToken == "rotated-in-place-refresh-token")
+        #expect(tokenStore.boundValue?.providerBindingId == originalCredential.providerBindingId)
+        #expect(tokenStore.asyncBoundSaveCount == credentialSavesBeforeRefresh + 1)
+
+        #expect(service.snapshot.state == .active)
+        #expect(service.snapshot.credentialReusable == true)
+        #expect(service.activeCredentialReusable == true)
+        #expect(service.snapshot.sessionId == sessionIdBeforeRefresh)
+        #expect(service.currentAuthority == authorityBeforeRefresh)
+        #expect(cloud.lastAccessToken == originalCredential.tokens.accessToken)
+        #expect(cloud.createdSessionCount == createdSessionCountBeforeRefresh)
+        #expect(cloud.controlSessionResumeRequestCount == resumedSessionCountBeforeRefresh)
+        #expect(cloud.endpointRegistrationCount == endpointRegistrationCountBeforeRefresh)
+        #expect(cloud.managedTransportBootstrapRequestCount == managedBootstrapCountBeforeRefresh)
+        #expect(cloud.leaseAcquireCount == desktopLeaseAcquiresBeforeRefresh)
+        #expect(cloud.leaseReleaseCount == desktopLeaseReleasesBeforeRefresh)
+
+        service.stop()
+        try await waitUntil { cloud.leaseReleaseCount == desktopLeaseReleasesBeforeRefresh + 1 }
+        #expect(cloud.lastLeaseReleaseAccessToken == "refreshed-in-place-access-token")
+    }
+
+    @Test
+    func inPlaceBoundCredentialRefreshWithoutRefreshTokenRetainsActiveCredentialAndSession() async throws {
+        let cloud = MockLifecycleCloud()
+        let oauth = MockLifecycleOAuth()
+        let configuration = Self.configuration()
+        let tokenStore = BoundMemoryOAuthTokenStore()
+        let originalCredential = try StoredOAuthCredential(
+            tokens: OAuthTokens(
+                accessToken: "active-access-token-without-refresh-token",
+                tokenType: "Bearer",
+                expiresIn: 3_600,
+                refreshToken: nil,
+            ),
+            savedAt: Date(),
+            providerBindingId: "provider-binding-01",
+            normalizedIssuer: "https://idp.example",
+            canonicalAudience: "https://api.planloop.example",
+            clientId: "desktop-client",
+            redirectURI: "com.planloop.desktop://oauth/callback",
+            organizationId: configuration.organizationId,
+        )
+        tokenStore.boundValue = originalCredential
+        var treatActiveCredentialAsExpired = false
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: tokenStore,
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in oauth },
+            heartbeatIntervalNanoseconds: 30_000_000_000,
+            credentialNow: { Date().addingTimeInterval(treatActiveCredentialAsExpired ? 7_200 : 0) },
+        )
+        defer { service.stop() }
+
+        service.start(configuration: configuration)
+        try await waitUntil { service.snapshot.state == .active }
+
+        let authorityBeforeRefresh = try #require(service.currentAuthority)
+        let sessionIdBeforeRefresh = service.snapshot.sessionId
+        let createdSessionCountBeforeRefresh = cloud.createdSessionCount
+        let resumedSessionCountBeforeRefresh = cloud.controlSessionResumeRequestCount
+        let endpointRegistrationCountBeforeRefresh = cloud.endpointRegistrationCount
+        let managedBootstrapCountBeforeRefresh = cloud.managedTransportBootstrapRequestCount
+        let desktopLeaseAcquiresBeforeRefresh = cloud.leaseAcquireCount
+        let desktopLeaseReleasesBeforeRefresh = cloud.leaseReleaseCount
+        let synchronousSavesBeforeRefresh = tokenStore.syncBoundSaveCount
+        let asynchronousSavesBeforeRefresh = tokenStore.asyncBoundSaveCount
+
+        #expect(service.activeCredentialReusable == true)
+        #expect(service.snapshot.credentialReusable == true)
+
+        treatActiveCredentialAsExpired = true
+        let result = await service.refreshBoundCredentialInPlace(force: true)
+
+        #expect(result == .reauthorizationRequired)
+        #expect(oauth.authorizeCount == 0)
+        #expect(oauth.refreshCount == 0)
+        #expect(tokenStore.boundValue?.tokens.accessToken == originalCredential.tokens.accessToken)
+        #expect(tokenStore.boundValue?.tokens.refreshToken == nil)
+        #expect(tokenStore.boundValue?.savedAt == originalCredential.savedAt)
+        #expect(tokenStore.syncBoundSaveCount == synchronousSavesBeforeRefresh)
+        #expect(tokenStore.asyncBoundSaveCount == asynchronousSavesBeforeRefresh)
+
+        #expect(service.snapshot.state == .active)
+        #expect(service.snapshot.credentialReusable == false)
+        #expect(service.activeCredentialReusable == false)
+        #expect(service.snapshot.sessionId == sessionIdBeforeRefresh)
+        #expect(service.currentAuthority == authorityBeforeRefresh)
+        #expect(cloud.createdSessionCount == createdSessionCountBeforeRefresh)
+        #expect(cloud.controlSessionResumeRequestCount == resumedSessionCountBeforeRefresh)
+        #expect(cloud.endpointRegistrationCount == endpointRegistrationCountBeforeRefresh)
+        #expect(cloud.managedTransportBootstrapRequestCount == managedBootstrapCountBeforeRefresh)
+        #expect(cloud.leaseAcquireCount == desktopLeaseAcquiresBeforeRefresh)
+        #expect(cloud.leaseReleaseCount == desktopLeaseReleasesBeforeRefresh)
+    }
+
+    @Test
+    func inPlaceBoundCredentialRefreshFailureRetainsCredentialAndActiveAuthority() async throws {
+        let cloud = MockLifecycleCloud()
+        let oauth = MockLifecycleOAuth()
+        oauth.refreshError = OAuthPKCEError.tokenExchangeFailed
+        let tokenStore = try Self.boundTokenStore()
+        let originalCredential = try #require(tokenStore.boundValue)
+        let originalRefreshToken = try #require(originalCredential.tokens.refreshToken)
+        var treatActiveCredentialAsExpired = false
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: tokenStore,
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in oauth },
+            heartbeatIntervalNanoseconds: 30_000_000_000,
+            credentialNow: { Date().addingTimeInterval(treatActiveCredentialAsExpired ? 7_200 : 0) },
+        )
+        defer { service.stop() }
+
+        service.start(configuration: Self.configuration())
+        try await waitUntil { service.snapshot.state == .active }
+
+        let authorityBeforeRefresh = try #require(service.currentAuthority)
+        let sessionIdBeforeRefresh = service.snapshot.sessionId
+        let createdSessionCountBeforeRefresh = cloud.createdSessionCount
+        let resumedSessionCountBeforeRefresh = cloud.controlSessionResumeRequestCount
+        let endpointRegistrationCountBeforeRefresh = cloud.endpointRegistrationCount
+        let managedBootstrapCountBeforeRefresh = cloud.managedTransportBootstrapRequestCount
+        let desktopLeaseAcquiresBeforeRefresh = cloud.leaseAcquireCount
+        let desktopLeaseReleasesBeforeRefresh = cloud.leaseReleaseCount
+        let synchronousSavesBeforeRefresh = tokenStore.syncBoundSaveCount
+        let asynchronousSavesBeforeRefresh = tokenStore.asyncBoundSaveCount
+
+        #expect(service.activeCredentialReusable == true)
+        #expect(service.snapshot.credentialReusable == true)
+
+        treatActiveCredentialAsExpired = true
+        let result = await service.refreshBoundCredentialInPlace(force: true)
+
+        #expect(result == .failed)
+        #expect(oauth.authorizeCount == 0)
+        #expect(oauth.refreshCount == 1)
+        #expect(oauth.refreshedTokenInputs == [originalRefreshToken])
+        #expect(tokenStore.boundValue?.tokens.accessToken == originalCredential.tokens.accessToken)
+        #expect(tokenStore.boundValue?.tokens.refreshToken == originalCredential.tokens.refreshToken)
+        #expect(tokenStore.boundValue?.savedAt == originalCredential.savedAt)
+        #expect(tokenStore.syncBoundSaveCount == synchronousSavesBeforeRefresh)
+        #expect(tokenStore.asyncBoundSaveCount == asynchronousSavesBeforeRefresh)
+
+        #expect(service.snapshot.state == .active)
+        #expect(service.snapshot.credentialReusable == false)
+        #expect(service.activeCredentialReusable == false)
+        #expect(service.snapshot.sessionId == sessionIdBeforeRefresh)
+        #expect(service.currentAuthority == authorityBeforeRefresh)
+        #expect(cloud.lastAccessToken == originalCredential.tokens.accessToken)
+        #expect(cloud.createdSessionCount == createdSessionCountBeforeRefresh)
+        #expect(cloud.controlSessionResumeRequestCount == resumedSessionCountBeforeRefresh)
+        #expect(cloud.endpointRegistrationCount == endpointRegistrationCountBeforeRefresh)
+        #expect(cloud.managedTransportBootstrapRequestCount == managedBootstrapCountBeforeRefresh)
+        #expect(cloud.leaseAcquireCount == desktopLeaseAcquiresBeforeRefresh)
+        #expect(cloud.leaseReleaseCount == desktopLeaseReleasesBeforeRefresh)
+
+        let repeatedManualRetry = await service.refreshBoundCredentialInPlace(force: true)
+        #expect(repeatedManualRetry == .reauthorizationRequired)
+        #expect(oauth.refreshCount == 1)
+    }
+
+    @Test
+    func concurrentBoundCredentialRefreshDoesNotSubmitTwice() async throws {
+        let cloud = MockLifecycleCloud()
+        let oauth = MockLifecycleOAuth()
+        let gate = LifecycleResponseGate()
+        oauth.refreshGate = gate
+        var expired = false
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: try Self.boundTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in oauth },
+            credentialNow: { Date().addingTimeInterval(expired ? 7_200 : 0) },
+        )
+        defer { gate.release(); service.stop() }
+        service.start(configuration: Self.configuration())
+        try await waitUntil { service.snapshot.state == .active }
+        let authority = try #require(service.currentAuthority)
+        let releases = cloud.leaseReleaseCount
+        let acquisitions = cloud.leaseAcquireCount
+
+        expired = true
+        let first = Task { await service.refreshBoundCredentialInPlace() }
+        try await waitUntil { gate.isWaiting }
+        let concurrent = await service.refreshBoundCredentialInPlace(force: true)
+        #expect(concurrent == .unavailable)
+        #expect(oauth.refreshCount == 1)
+        gate.release()
+        let result = await first.value
+        expired = false
+        #expect(result == .refreshed)
+        #expect(service.currentAuthority == authority)
+        #expect(cloud.leaseReleaseCount == releases)
+        #expect(cloud.leaseAcquireCount == acquisitions)
+    }
+
+    @Test
+    func stoppedLifecycleDiscardsPendingCredentialRefreshResults() async throws {
+        for shouldFail in [false, true] {
+            let cloud = MockLifecycleCloud()
+            let oauth = MockLifecycleOAuth()
+            let gate = LifecycleResponseGate()
+            oauth.refreshGate = gate
+            if shouldFail { oauth.refreshError = OAuthPKCEError.tokenExchangeFailed }
+            let tokenStore = try Self.boundTokenStore()
+            let original = try #require(tokenStore.boundValue)
+            var expired = false
+            let service = DesktopIdentityLifecycleService(
+                identity: FixedLifecycleIdentity(),
+                tokenStore: tokenStore,
+                cloudFactory: { _, _ in cloud },
+                oauthFactory: { _ in oauth },
+                credentialNow: { Date().addingTimeInterval(expired ? 7_200 : 0) },
+            )
+            defer { gate.release(); service.stop() }
+            service.start(configuration: Self.configuration())
+            try await waitUntil { service.snapshot.state == .active }
+
+            expired = true
+            let pending = Task { await service.refreshBoundCredentialInPlace() }
+            try await waitUntil { gate.isWaiting }
+            service.stop()
+            let stoppedMessage = service.snapshot.message
+            gate.release()
+            let result = await pending.value
+
+            #expect(result == .unavailable)
+            #expect(service.snapshot.state == .stopped)
+            #expect(service.snapshot.message == stoppedMessage)
+            #expect(service.currentAuthority == nil)
+            #expect(tokenStore.boundValue?.tokens.accessToken == original.tokens.accessToken)
+            #expect(tokenStore.boundValue?.tokens.refreshToken == original.tokens.refreshToken)
+        }
+    }
+
+    @Test
+    func expiredDesktopLeaseRejectsPendingCredentialRefresh() async throws {
+        let cloud = MockLifecycleCloud()
+        let oauth = MockLifecycleOAuth()
+        let gate = LifecycleResponseGate()
+        oauth.refreshGate = gate
+        let tokenStore = try Self.boundTokenStore()
+        let original = try #require(tokenStore.boundValue)
+        var expired = false
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: tokenStore,
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in oauth },
+            heartbeatIntervalNanoseconds: 1_000_000,
+            credentialNow: { Date().addingTimeInterval(expired ? 7_200 : 0) },
+        )
+        defer { gate.release(); service.stop() }
+        service.start(configuration: Self.configuration())
+        try await waitUntil { service.snapshot.state == .active }
+
+        expired = true
+        let pending = Task { await service.refreshBoundCredentialInPlace() }
+        try await waitUntil { gate.isWaiting }
+        cloud.heartbeatError = CloudDeviceClientError.rejectedWithCode(409, "DESKTOP_LEASE_EXPIRED")
+        try await waitUntil { service.snapshot.state == .failed }
+        let failureMessage = service.snapshot.message
+        gate.release()
+        let result = await pending.value
+
+        #expect(result == .unavailable)
+        #expect(service.currentAuthority == nil)
+        #expect(service.snapshot.state == .failed)
+        #expect(service.snapshot.message == failureMessage)
+        #expect(service.snapshot.isAccountSignedIn)
+        #expect(tokenStore.boundValue?.tokens.accessToken == original.tokens.accessToken)
+        #expect(tokenStore.boundValue?.tokens.refreshToken == original.tokens.refreshToken)
+    }
+
+    @Test
+    func failedBoundCredentialRefreshCanRecoverOnExplicitRetry() async throws {
+        let cloud = MockLifecycleCloud()
+        let oauth = MockLifecycleOAuth()
+        oauth.refreshError = OAuthPKCEError.tokenExchangeFailed
+        let tokenStore = try Self.boundTokenStore()
+        let original = try #require(tokenStore.boundValue)
+        var expired = false
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: tokenStore,
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in oauth },
+            credentialNow: { Date().addingTimeInterval(expired ? 7_200 : 0) },
+        )
+        defer { service.stop() }
+        service.start(configuration: Self.configuration())
+        try await waitUntil { service.snapshot.state == .active }
+        let authority = try #require(service.currentAuthority)
+        let releases = cloud.leaseReleaseCount
+        expired = true
+        let failed = await service.refreshBoundCredentialInPlace()
+        #expect(failed == .failed)
+        #expect(tokenStore.boundValue?.tokens.accessToken == original.tokens.accessToken)
+        let automaticRetry = await service.refreshBoundCredentialInPlace()
+        #expect(automaticRetry == .reauthorizationRequired)
+        #expect(oauth.refreshCount == 1)
+
+        oauth.refreshError = nil
+        let recovered = await service.refreshBoundCredentialInPlace(force: true)
+        expired = false
+        #expect(recovered == .refreshed)
+        #expect(oauth.refreshCount == 2)
+        #expect(tokenStore.boundValue?.tokens.accessToken == "refreshed-access-token")
+        #expect(service.currentAuthority == authority)
+        #expect(cloud.leaseReleaseCount == releases)
     }
 
     @Test
@@ -2855,11 +4640,12 @@ struct DesktopIdentityLifecycleServiceTests {
     }
 
     @Test
-    func heartbeatBindingFailureStopsAuthorityAndFailsClosed() async throws {
+    func heartbeatUnclassifiedRejectionStopsAuthorityWithoutProjectingLogout() async throws {
         let cloud = MockLifecycleCloud()
+        let tokenStore = BoundMemoryOAuthTokenStore()
         let service = DesktopIdentityLifecycleService(
             identity: FixedLifecycleIdentity(),
-            tokenStore: BoundMemoryOAuthTokenStore(),
+            tokenStore: tokenStore,
             cloudFactory: { _, _ in cloud },
             oauthFactory: { _ in MockLifecycleOAuth() },
             lifecycleTraceFileChannel: nil,
@@ -2868,9 +4654,15 @@ struct DesktopIdentityLifecycleServiceTests {
 
         service.start(configuration: Self.configuration())
         try await waitUntil { service.snapshot.state == .active }
+        let persistedCredentialBeforeHeartbeatFailure = try #require(tokenStore.boundValue)
         cloud.heartbeatError = CloudDeviceClientError.rejected(403)
-        try await waitUntil { service.snapshot.state == .revoked }
+        try await waitUntil { service.snapshot.state == .failed }
 
+        #expect(service.snapshot.isAccountSignedIn)
+        #expect(!service.snapshot.isAccountConnectionReady)
+        #expect(!service.snapshot.isCloudAuthorityActive)
+        #expect(service.snapshot.accountStatusLabel == "登入憑證保留，Cloud 狀態需核對")
+        #expect(service.currentAuthority == nil)
         #expect(service.snapshot.deviceId.isEmpty)
         #expect(service.snapshot.sessionId.isEmpty)
         #expect(cloud.heartbeatCount > 0)
@@ -2878,6 +4670,75 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(cloud.bindingCount == 0)
         try await waitUntil { cloud.leaseReleaseCount == 1 }
         #expect(cloud.leaseReleaseCount == 1)
+        #expect(tokenStore.boundValue?.tokens.accessToken == persistedCredentialBeforeHeartbeatFailure.tokens.accessToken)
+        #expect(tokenStore.boundValue?.tokens.refreshToken == persistedCredentialBeforeHeartbeatFailure.tokens.refreshToken)
+    }
+
+    @Test
+    func heartbeatTransportFailureRetainsLoginAndRecoversAfterConnectivityReturns() async throws {
+        let cloud = MockLifecycleCloud()
+        let tokenStore = BoundMemoryOAuthTokenStore()
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: tokenStore,
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            lifecycleTraceFileChannel: nil,
+            heartbeatIntervalNanoseconds: 1_000_000,
+        )
+        defer { service.stop() }
+
+        service.start(configuration: Self.configuration())
+        try await waitUntil { service.snapshot.state == .active }
+        let persistedCredential = try #require(tokenStore.boundValue)
+        cloud.heartbeatError = URLError(.notConnectedToInternet)
+        try await waitUntil { service.snapshot.state == .connectionInterrupted }
+
+        #expect(service.snapshot.isAccountSignedIn)
+        #expect(!service.snapshot.isCloudAuthorityActive)
+        #expect(service.currentAuthority == nil)
+        #expect(tokenStore.boundValue?.tokens.accessToken == persistedCredential.tokens.accessToken)
+        #expect(tokenStore.boundValue?.tokens.refreshToken == persistedCredential.tokens.refreshToken)
+
+        cloud.heartbeatError = nil
+        service.handleConnectivityRecoverySignal()
+        try await waitUntil { service.snapshot.state == .active }
+        #expect(service.snapshot.isAccountSignedIn)
+        #expect(service.snapshot.isAccountConnectionReady)
+        #expect(service.snapshot.isCloudAuthorityActive)
+        try await waitUntil { cloud.heartbeatCount >= 2 }
+        #expect(cloud.heartbeatCount >= 2)
+        #expect(service.startInvocationCount == 2)
+    }
+
+    @Test
+    func explicitHeartbeatDeviceRevocationStopsAuthorityButKeepsEnterpriseLogin() async throws {
+        let cloud = MockLifecycleCloud()
+        let tokenStore = BoundMemoryOAuthTokenStore()
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: tokenStore,
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            heartbeatIntervalNanoseconds: 1_000_000,
+        )
+        defer { service.stop() }
+
+        service.start(configuration: Self.configuration())
+        try await waitUntil { service.snapshot.state == .active }
+        cloud.heartbeatError = CloudDeviceClientError.rejectedWithCode(403, "DEVICE_NOT_ACTIVE")
+        try await waitUntil { service.snapshot.state == .revoked }
+
+        #expect(service.snapshot.isAccountSignedIn)
+        #expect(!service.snapshot.isCloudAuthorityActive)
+        #expect(service.snapshot.accountStatusLabel == "登入憑證保留，裝置授權已撤銷")
+        #expect(service.currentAuthority == nil)
+        #expect(tokenStore.boundValue != nil)
+
+        let startCountAfterRevocation = service.startInvocationCount
+        service.handleConnectivityRecoverySignal()
+        try await Task.sleep(nanoseconds: 2_000_000)
+        #expect(service.startInvocationCount == startCountAfterRevocation)
     }
 
     @Test
@@ -3243,10 +5104,600 @@ struct DesktopIdentityLifecycleServiceTests {
         defer { service.stop() }
 
         service.start(configuration: Self.configuration())
-        try await waitUntil { service.snapshot.state == .failed }
+        try await waitUntil { service.snapshot.state == .connectionInterrupted }
 
         #expect(cloud.endpointRegistrationCount == 1)
         #expect(cloud.managedTransportBootstrapRequestCount == 1)
+        #expect(service.snapshot.isAccountSignedIn)
+    }
+
+    @Test
+    func standardIdentityLifecycleDoesNotBlindlyResumeAfterCloudflareBootstrapUnavailable() async throws {
+        let cloud = MockLifecycleCloudWithManagedTransportBootstrap()
+        cloud.freshSessionReadback = try Self.bootstrapFreshSessionReadback()
+        cloud.sessionRepositoryId = "repository-1"
+        cloud.managedTransportBootstrapError = CloudDeviceClientError.rejectedWithCode(503, "CLOUDFLARE_API_UNAVAILABLE")
+        let oauth = MockLifecycleOAuth()
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: BoundMemoryOAuthTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in oauth },
+            managedRuntimeStore: MockManagedRuntimeStore(),
+            runtimeLaunchMode: .standard,
+            heartbeatIntervalNanoseconds: 1_000_000,
+        )
+        defer { service.stop() }
+
+        service.start(configuration: DesktopConfiguration.cleanInstallBootstrap())
+        try await waitUntil { service.snapshot.state == .failed }
+
+        #expect(service.snapshot.isAccountSignedIn)
+        #expect(oauth.authorizeCount == 1)
+        #expect(cloud.freshSessionRequestCount == 1)
+        #expect(cloud.createdSessionCount == 1)
+        #expect(cloud.endpointRegistrationCount == 1)
+        #expect(cloud.managedTransportBootstrapRequestCount == 1)
+        #expect(cloud.controlSessionResumeRequestCount == 0)
+
+        // Provider-side 503 is an HTTP response, not evidence that the
+        // desktop network recovered. A path/wake signal must not replay it.
+        service.handleConnectivityRecoverySignal()
+        #expect(service.snapshot.state == .failed)
+        #expect(oauth.authorizeCount == 1)
+        #expect(cloud.freshSessionRequestCount == 1)
+        #expect(cloud.createdSessionCount == 1)
+        #expect(cloud.endpointRegistrationCount == 1)
+        #expect(cloud.managedTransportBootstrapRequestCount == 1)
+        #expect(cloud.controlSessionResumeRequestCount == 0)
+        #expect(service.currentAuthority == nil)
+    }
+
+    @Test
+    func cloudflareBootstrapFailurePersistsRestoreLocatorWithoutPublishingAuthority() async throws {
+        let configurationURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopDesktopRecoverableSession-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: configurationURL) }
+
+        let cloud = MockLifecycleCloudWithManagedTransportBootstrap()
+        cloud.freshSessionReadback = try Self.bootstrapFreshSessionReadback()
+        let repositoryId = "90000000-0000-4000-8000-000000000009"
+        cloud.sessionRepositoryId = repositoryId
+        cloud.sessionActiveGoalRef = "intent-1"
+        cloud.sessionAuthorityRevision = 5
+        cloud.managedTransportBootstrapError = CloudDeviceClientError.rejectedWithCode(503, "CLOUDFLARE_API_UNAVAILABLE")
+        cloud.currentGoalRepoBindingReadback = CurrentGoalRepoBindingReadback(
+            bindingId: "60000000-0000-4000-8000-000000000006",
+            workspaceId: "00000000-0000-0000-0000-000000000002",
+            sessionId: cloud.fixtureSessionId,
+            goalId: "70000000-0000-4000-8000-000000000007",
+            goalVersionId: "80000000-0000-4000-8000-000000000008",
+            goalVersion: 1,
+            legacyActiveGoalRef: "intent-1",
+            repositoryId: repositoryId,
+            canonicalRemoteIdentity: "https://github.com/example/planloop",
+            branch: "main",
+            inheritedHead: String(repeating: "a", count: 40),
+            inheritedStatusDigest: String(repeating: "b", count: 64),
+            authorityRevision: 4,
+            boundAt: "2026-12-14T00:00:00.000Z",
+            boundByUserId: "00000000-0000-0000-0000-000000000003",
+        )
+        let oauth = MockLifecycleOAuth()
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: BoundMemoryOAuthTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in oauth },
+            managedRuntimeStore: MockManagedRuntimeStore(),
+            runtimeLaunchMode: .standard,
+            heartbeatIntervalNanoseconds: 1_000_000,
+        )
+        let store = DesktopStore(
+            identityLifecycleService: service,
+            configurationURL: configurationURL,
+        )
+        defer { store.stopEverything() }
+
+        store.startIdentityLifecycle()
+        try await waitUntil { service.snapshot.state == .failed }
+
+        #expect(service.currentAuthority == nil)
+        #expect(store.configuration.enrolledDeviceId == cloud.fixtureDeviceId)
+        #expect(store.configuration.activeSessionId == cloud.fixtureSessionId)
+        #expect(store.authorityBrokerService.snapshot.state != .ready)
+        #expect(store.runtimeService.snapshot.state != .running)
+        #expect(store.tunnelService.snapshot.state != .connected)
+
+        let persisted = try JSONDecoder().decode(DesktopConfiguration.self, from: Data(contentsOf: configurationURL))
+        #expect(persisted.enrolledDeviceId == cloud.fixtureDeviceId)
+        #expect(persisted.activeSessionId == cloud.fixtureSessionId)
+        #expect(persisted.workspaceId == "00000000-0000-0000-0000-000000000002")
+        #expect(persisted.projectRef == "intent-1")
+
+        let desktopLeaseAcquiresBeforeReadonlyReadbacks = cloud.leaseAcquireCount
+        let bindingReadback = try await service.readRecoverableGoalRepoBinding(configuration: store.configuration)
+        #expect(bindingReadback.sessionId == cloud.fixtureSessionId)
+        #expect(bindingReadback.workspaceId == store.configuration.workspaceId)
+        #expect(bindingReadback.binding == cloud.currentGoalRepoBindingReadback)
+        #expect(service.currentAuthority == nil)
+        #expect(cloud.createdSessionCount == 1)
+        #expect(cloud.endpointRegistrationCount == 1)
+        #expect(cloud.managedTransportBootstrapRequestCount == 1)
+        #expect(oauth.authorizeCount == 1)
+        #expect(oauth.refreshCount == 0)
+
+        let authorityDiagnosticsPayload: [String: Any] = [
+            "readback": [
+                "authority": "NOT_PROVEN",
+                "source": "cloud_control_plane",
+                "scope": "STORED_CURRENT_BINDING_PROJECTION",
+                "executionAuthority": false,
+                "bindingAuthority": "NOT_EVALUATED",
+                "organizationId": "00000000-0000-0000-0000-000000000001",
+                "workspaceId": "00000000-0000-0000-0000-000000000002",
+                "reason": "REPOSITORY_BINDING_MISMATCH",
+                "session": [
+                    "sessionId": cloud.fixtureSessionId,
+                    "status": "ACTIVE",
+                    "authorityRevision": 5,
+                    "activeGoalRef": "intent-1",
+                ],
+                "binding": [
+                    "bindingId": "60000000-0000-4000-8000-000000000006",
+                    "workspaceId": "00000000-0000-0000-0000-000000000002",
+                    "sessionId": cloud.fixtureSessionId,
+                    "goalId": "70000000-0000-4000-8000-000000000007",
+                    "goalVersionId": "80000000-0000-4000-8000-000000000008",
+                    "goalVersion": 1,
+                "repositoryId": repositoryId,
+                    "authorityRevision": 4,
+                ],
+                "diagnostics": [
+                    "sessionBinding": [
+                        "bindingPresent": true,
+                        "bindingIdMatches": true,
+                        "bindingOrganizationIdMatches": true,
+                        "bindingWorkspaceIdMatches": true,
+                        "sessionIdMatches": true,
+                        "repositoryIdMatches": true,
+                        "activeGoalRefMatches": true,
+                        "authorityRevisionMatches": false,
+                    ],
+                    "goalVersion": [
+                        "present": true,
+                        "active": false,
+                        "goalIdMatches": true,
+                        "versionMatches": true,
+                        "contractDigestMatches": true,
+                    ],
+                    "attestation": [
+                        "status": "STALE",
+                        "observedActive": true,
+                        "expiryValid": false,
+                        "observationFresh": false,
+                        "proofTimeValid": true,
+                        "bindingMatches": false,
+                        "sessionMatches": true,
+                        "deviceMatches": true,
+                        "repositoryMatches": true,
+                        "goalVersionMatches": true,
+                        "contractDigestMatches": true,
+                        "providerThreadMatches": true,
+                        "locationRevisionMatches": false,
+                        "pathDigestMatches": false,
+                        "provenanceMatches": true,
+                    ],
+                    "locationHistory": [
+                        "currentRevision": 3,
+                        "previousRevision": 2,
+                        "changedSincePrevious": true,
+                        "pathChangedSinceAttestation": true,
+                        "attestedRevisionMatchesCurrent": false,
+                        "historyAvailable": true,
+                        "truncated": false,
+                    ],
+                ],
+            ],
+        ]
+        var authorityDiagnosticsEnvelopePayload = authorityDiagnosticsPayload
+        let authorityReadbackPayload = authorityDiagnosticsEnvelopePayload["readback"] as! [String: Any]
+        authorityDiagnosticsEnvelopePayload["staleBindingDiagnostics"] = authorityReadbackPayload["diagnostics"]
+        cloud.workspaceAdminGoalAuthorityReadback = try JSONDecoder().decode(
+            GoalAuthorityLocationHistoryEnvelope.self,
+            from: JSONSerialization.data(withJSONObject: authorityDiagnosticsEnvelopePayload),
+        )
+        let authorityDiagnostics = try await service.readRecoverableGoalAuthorityDiagnostics(
+            configuration: store.configuration,
+        )
+        #expect(authorityDiagnostics.readback.authority == "NOT_PROVEN")
+        #expect(authorityDiagnostics.readback.reason == "REPOSITORY_BINDING_MISMATCH")
+        #expect(authorityDiagnostics.readback.diagnostics?.sessionBinding?.authorityRevisionMatches == false)
+        #expect(authorityDiagnostics.readback.diagnostics?.goalVersion?.active == false)
+        #expect(authorityDiagnostics.readback.diagnostics?.attestation?.status == "STALE")
+        #expect(authorityDiagnostics.readback.diagnostics?.attestation?.observationFresh == false)
+        #expect(authorityDiagnostics.readback.diagnostics?.attestation?.proofTimeValid == true)
+        if case .some(.summary(let history)) = authorityDiagnostics.readback.diagnostics?.locationHistory {
+            #expect(history.changedSincePrevious == true)
+            #expect(history.pathChangedSinceAttestation == true)
+        } else {
+            Issue.record("Admin authority readback must preserve location-history diagnostics.")
+        }
+        #expect(cloud.workspaceAdminGoalAuthorityReadbackRequestCount == 1)
+        #expect(service.snapshot.state == .failed)
+        #expect(service.currentAuthority == nil)
+        #expect(cloud.createdSessionCount == 1)
+        #expect(cloud.endpointRegistrationCount == 1)
+        #expect(cloud.managedTransportBootstrapRequestCount == 1)
+        #expect(cloud.goalRepoBindingSuccessorCallCount == 0)
+        #expect(cloud.readonlyCapabilityIssueCount == 0)
+        #expect(cloud.leaseAcquireCount == desktopLeaseAcquiresBeforeReadonlyReadbacks)
+        #expect(oauth.authorizeCount == 1)
+        #expect(oauth.refreshCount == 0)
+
+        cloud.currentGoalRepoBindingReadbackError = CloudDeviceClientError.rejectedWithCode(404, "GOAL_REPO_BINDING_NOT_FOUND")
+        let missingBindingReadback = try await service.readRecoverableGoalRepoBinding(configuration: store.configuration)
+        #expect(missingBindingReadback.binding == nil)
+        #expect(cloud.createdSessionCount == 1)
+        #expect(cloud.endpointRegistrationCount == 1)
+        #expect(cloud.managedTransportBootstrapRequestCount == 1)
+        cloud.currentGoalRepoBindingReadbackError = nil
+    }
+
+    @Test
+    func mismatchedExpectedSessionFailsClosedWithoutCreatingReplacementSession() async throws {
+        let configurationURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopDesktopMismatchedSession-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: configurationURL) }
+
+        var initialConfiguration = Self.configuration()
+        initialConfiguration.activeSessionId = "60000000-0000-4000-8000-000000000006"
+        try JSONEncoder().encode(initialConfiguration).write(to: configurationURL)
+
+        let cloud = MockLifecycleCloudWithManagedTransportBootstrap()
+        cloud.sessionRepositoryId = "repository-1"
+        cloud.fixtureSessionId = "70000000-0000-4000-8000-000000000007"
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(id: initialConfiguration.enrolledDeviceId),
+            tokenStore: try Self.boundTokenStore(organizationId: initialConfiguration.organizationId),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            managedRuntimeStore: MockManagedRuntimeStore(),
+            runtimeLaunchMode: .standard,
+            heartbeatIntervalNanoseconds: 1_000_000,
+        )
+        let store = DesktopStore(
+            identityLifecycleService: service,
+            configurationURL: configurationURL,
+        )
+        defer { store.stopEverything() }
+
+        store.startIdentityLifecycle()
+        try await waitUntil { service.snapshot.state == .failed }
+
+        #expect(service.currentAuthority == nil)
+        #expect(service.snapshot.isAccountSignedIn)
+        #expect(cloud.controlSessionResumeRequestCount == 1)
+        #expect(cloud.expectedControlSessionIds == [initialConfiguration.activeSessionId])
+        #expect(cloud.createdSessionCount == 0)
+        #expect(cloud.endpointRegistrationCount == 0)
+        #expect(cloud.managedTransportBootstrapRequestCount == 0)
+        let persisted = try JSONDecoder().decode(DesktopConfiguration.self, from: Data(contentsOf: configurationURL))
+        #expect(persisted.enrolledDeviceId == initialConfiguration.enrolledDeviceId)
+        #expect(persisted.activeSessionId == initialConfiguration.activeSessionId)
+        #expect(store.authorityBrokerService.snapshot.state != .ready)
+        #expect(store.runtimeService.snapshot.state != .running)
+
+        let adminReadbackPayload: [String: Any] = [
+            "readback": [
+                "authority": "NOT_PROVEN",
+                "source": "cloud_control_plane",
+                "scope": "STORED_CURRENT_BINDING_PROJECTION",
+                "executionAuthority": false,
+                "bindingAuthority": "NOT_EVALUATED",
+                "organizationId": initialConfiguration.organizationId,
+                "workspaceId": initialConfiguration.workspaceId,
+                "reason": "REPOSITORY_BINDING_MISMATCH",
+                "session": [
+                    "sessionId": initialConfiguration.activeSessionId,
+                    "status": "ACTIVE",
+                    "authorityRevision": 1,
+                    "activeGoalRef": NSNull(),
+                ],
+                "binding": NSNull(),
+            ],
+        ]
+        cloud.workspaceAdminGoalAuthorityReadback = try JSONDecoder().decode(
+            GoalAuthorityLocationHistoryEnvelope.self,
+            from: JSONSerialization.data(withJSONObject: adminReadbackPayload),
+        )
+        let adminReadback = try await service.readRecoverableGoalAuthorityDiagnostics(
+            configuration: store.configuration,
+        )
+        #expect(adminReadback.readback.authority == "NOT_PROVEN")
+        #expect(adminReadback.readback.reason == "REPOSITORY_BINDING_MISMATCH")
+        #expect(service.currentAuthority == nil)
+        #expect(service.snapshot.state == .failed)
+        #expect(cloud.workspaceAdminGoalAuthorityReadbackRequestCount == 1)
+        #expect(cloud.createdSessionCount == 0)
+        #expect(cloud.endpointRegistrationCount == 0)
+        #expect(cloud.managedTransportBootstrapRequestCount == 0)
+    }
+
+    @Test
+    func ownerAdminDiagnosticsReadsExactActiveSessionWithoutChangingAuthority() async throws {
+        let cloud = MockLifecycleCloud()
+        let (service, rootURL) = try await startGenesisAuthorizedLifecycle(
+            cloud: cloud,
+            integrityIdentity: true,
+            includeFilesystemIdentity: true,
+        )
+        defer {
+            service.stop()
+            try? FileManager.default.removeItem(at: rootURL)
+        }
+
+        let authority = try #require(service.currentAuthority)
+        var configuration = Self.configuration()
+        configuration.organizationId = authority.organizationId
+        configuration.workspaceId = authority.workspaceId
+        configuration.membershipId = authority.membershipId
+        configuration.projectRef = authority.projectRef ?? authority.activeGoalRef ?? "m2c-active-readback"
+        configuration.enrolledDeviceId = authority.deviceId
+        configuration.activeSessionId = authority.sessionId
+
+        let detailedDiagnostics: [String: Any] = [
+            "authority": "NOT_PROVEN",
+            "source": "cloud_control_plane",
+            "scope": "WORKSPACE_ADMIN_STALE_BINDING_DIAGNOSTICS",
+            "executionAuthority": false,
+            "session": [
+                "id": authority.sessionId,
+                "deviceId": authority.deviceId,
+                "membershipId": authority.membershipId,
+                "repositoryId": authority.repositoryId ?? "00000000-0000-4000-8000-000000000021",
+                "status": "ACTIVE",
+                "authorityRevision": authority.authorityRevision,
+                "activeGoalRef": authority.activeGoalRef as Any? ?? NSNull(),
+            ],
+            "coverage": [
+                "bindingHistoryTruncated": false,
+                "locationHistoryTruncated": false,
+                "auditTruncated": false,
+                "jobsTruncated": false,
+                "writerScope": "SESSION",
+                "causeAndRepairEligibility": "NOT_ELIGIBLE",
+            ],
+            "historicalRunRecovery": [
+                "authority": "NOT_PROVEN",
+                "executionAuthority": false,
+                "automaticContinuation": false,
+                "processTermination": "NOT_PROVEN",
+                "disposition": "NOT_EVALUATED",
+                "runs": [[
+                    "authority": "NOT_PROVEN",
+                    "executionAuthority": false,
+                    "automaticContinuation": false,
+                    "processTermination": "NOT_PROVEN",
+                    "disposition": "NOT_EVALUATED",
+                    "job": [
+                        "id": "m2c-running-job",
+                        "executionRunId": "m2c-running-run",
+                        "writerLeaseId": "m2c-expired-lease",
+                        "status": "RUNNING",
+                    ],
+                    "terminalResultPresent": false,
+                    "admission": [
+                        "matchingRequestCount": 1,
+                        "recordMatchesOriginalJob": true,
+                    ],
+                    "custody": [
+                        "resolutionStatus": "EXPIRED",
+                        "writerAuthority": "UNPROVEN",
+                        "reason": "LEASE_EXPIRED_REQUIRES_FENCING",
+                        "matchesJob": true,
+                        "matchesOriginalAdmission": true,
+                    ],
+                    "evidence": [
+                        "dispatchedRunEvidenceClear": false,
+                        "competingRunningJobId": NSNull(),
+                        "terminalLedgerEventCount": 0,
+                        "terminalEventsTruncated": false,
+                    ],
+                ]],
+                "coverage": [
+                    "runningJobsTruncated": false,
+                    "bindingScope": "RETURNED_SESSION_REPOSITORY_BINDINGS_ONLY",
+                ],
+            ],
+        ]
+        let adminReadbackPayload: [String: Any] = [
+            "readback": [
+                "authority": "NOT_PROVEN",
+                "source": "cloud_control_plane",
+                "scope": "WORKSPACE_ADMIN_STALE_BINDING_DIAGNOSTICS",
+                "executionAuthority": false,
+                "organizationId": authority.organizationId,
+                "workspaceId": authority.workspaceId,
+                "reason": "ATTESTATION_STALE",
+                "session": [
+                    "sessionId": authority.sessionId,
+                    "status": "ACTIVE",
+                    "authorityRevision": authority.authorityRevision,
+                    "activeGoalRef": authority.activeGoalRef as Any? ?? NSNull(),
+                ],
+                "binding": NSNull(),
+                "staleBindingDiagnostics": detailedDiagnostics,
+            ],
+            "staleBindingDiagnostics": detailedDiagnostics,
+        ]
+        cloud.workspaceAdminGoalAuthorityReadback = try JSONDecoder().decode(
+            GoalAuthorityLocationHistoryEnvelope.self,
+            from: JSONSerialization.data(withJSONObject: adminReadbackPayload),
+        )
+
+        let sessionCount = cloud.createdSessionCount
+        let leaseCount = cloud.leaseAcquireCount
+        let endpointCount = cloud.endpointRegistrationCount
+        let bootstrapCount = cloud.managedTransportBootstrapRequestCount
+        let capabilityCount = cloud.readonlyCapabilityIssueCount
+        let successorCount = cloud.goalRepoBindingSuccessorCallCount
+        let result = try await service.readRecoverableGoalAuthorityDiagnostics(configuration: configuration)
+
+        #expect(result.readback.reason == "ATTESTATION_STALE")
+        #expect(result.readback.staleBindingDiagnostics?.session?.id == authority.sessionId)
+        #expect(result.staleBindingDiagnostics?.session?.id == authority.sessionId)
+        #expect(result.staleBindingDiagnostics?.coverage?.causeAndRepairEligibility == "NOT_ELIGIBLE")
+        let runRecovery = try #require(result.readback.staleBindingDiagnostics?.historicalRunRecovery)
+        #expect(runRecovery.executionAuthority == false)
+        #expect(runRecovery.automaticContinuation == false)
+        #expect(runRecovery.processTermination == "NOT_PROVEN")
+        let run = try #require(runRecovery.runs?.first)
+        #expect(run.job?.status == "RUNNING")
+        #expect(run.job?.writerLeaseId == "m2c-expired-lease")
+        #expect(run.custody?.resolutionStatus == "EXPIRED")
+        #expect(run.custody?.writerAuthority == "UNPROVEN")
+        #expect(run.custody?.reason == "LEASE_EXPIRED_REQUIRES_FENCING")
+        #expect(run.evidence?.dispatchedRunEvidenceClear == false)
+        #expect(runRecovery.coverage?.runningJobsTruncated == false)
+        #expect(service.currentAuthority == authority)
+        #expect(service.snapshot.state == .active)
+        #expect(cloud.workspaceAdminGoalAuthorityReadbackRequestCount == 1)
+        #expect(cloud.createdSessionCount == sessionCount)
+        #expect(cloud.leaseAcquireCount == leaseCount)
+        #expect(cloud.endpointRegistrationCount == endpointCount)
+        #expect(cloud.managedTransportBootstrapRequestCount == bootstrapCount)
+        #expect(cloud.readonlyCapabilityIssueCount == capabilityCount)
+        #expect(cloud.goalRepoBindingSuccessorCallCount == successorCount)
+    }
+
+    @Test
+    func staleBindingDiagnosticsRequireClosedWriterCustodyBeforeSuccessorRepair() throws {
+        let bindingId = "10000000-0000-4000-8000-000000000101"
+        let jobId = "10000000-0000-4000-8000-000000000102"
+        let runId = "10000000-0000-4000-8000-000000000103"
+        let leaseId = "10000000-0000-4000-8000-000000000104"
+
+        func decodeDiagnostics(
+            custody: [String: Any],
+            evidence: [String: Any],
+            jobsTruncated: Bool = false,
+            runningJobsTruncated: Bool = false,
+        ) throws -> GoalAuthorityLocationHistoryEnvelope.StaleBindingDiagnostics {
+            let object: [String: Any] = [
+                "authority": "NOT_PROVEN",
+                "source": "cloud_control_plane",
+                "scope": "STALE_BINDING_DIAGNOSTICS",
+                "executionAuthority": false,
+                "currentBinding": [
+                    "id": bindingId,
+                    "goalId": "10000000-0000-4000-8000-000000000105",
+                    "goalVersionId": "10000000-0000-4000-8000-000000000106",
+                    "goalVersion": 1,
+                    "authorityRevision": 4,
+                    "boundAt": "2026-11-21T00:00:00.000Z",
+                    "inheritedHead": String(repeating: "a", count: 40),
+                    "inheritedStatusDigest": String(repeating: "b", count: 64),
+                ],
+                "jobs": [[
+                    "id": jobId,
+                    "repositoryBindingId": bindingId,
+                    "executionRunId": runId,
+                    "writerLeaseId": leaseId,
+                    "status": "RUNNING",
+                ]],
+                "coverage": [
+                    "jobsTruncated": jobsTruncated,
+                    "writerScope": "RETURNED_SESSION_REPOSITORY_BINDINGS_ONLY",
+                ],
+                "historicalRunRecovery": [
+                    "authority": "NOT_PROVEN",
+                    "executionAuthority": false,
+                    "automaticContinuation": false,
+                    "runs": [[
+                        "authority": "NOT_PROVEN",
+                        "executionAuthority": false,
+                        "automaticContinuation": false,
+                        "job": [
+                            "id": jobId,
+                            "repositoryBindingId": bindingId,
+                            "executionRunId": runId,
+                            "writerLeaseId": leaseId,
+                            "status": "RUNNING",
+                        ],
+                        "terminalResultPresent": false,
+                        "admission": [
+                            "matchingRequestCount": 1,
+                            "recordMatchesOriginalJob": true,
+                        ],
+                        "custody": custody,
+                        "evidence": evidence,
+                    ]],
+                    "coverage": [
+                        "runningJobsTruncated": runningJobsTruncated,
+                        "bindingScope": "RETURNED_SESSION_REPOSITORY_BINDINGS_ONLY",
+                    ],
+                ],
+            ]
+            return try JSONDecoder().decode(
+                GoalAuthorityLocationHistoryEnvelope.StaleBindingDiagnostics.self,
+                from: JSONSerialization.data(withJSONObject: object),
+            )
+        }
+
+        let unfencedCustody: [String: Any] = [
+            "resolutionStatus": "EXPIRED",
+            "writerAuthority": "UNPROVEN",
+            "reason": "LEASE_EXPIRED_REQUIRES_FENCING",
+            "matchesJob": true,
+            "matchesOriginalAdmission": true,
+            "currentEpoch": 5,
+            "currentFencingToken": 3,
+            "lease": [
+                "leaseId": leaseId,
+                "executionRunId": runId,
+                "epoch": 5,
+                "fencingToken": 3,
+            ],
+        ]
+        let unfencedEvidence: [String: Any] = [
+            "dispatchedRunEvidenceClear": false,
+            "competingRunningJobId": NSNull(),
+            "terminalLedgerEventCount": 0,
+            "terminalEventsTruncated": false,
+        ]
+        let unfenced = try decodeDiagnostics(custody: unfencedCustody, evidence: unfencedEvidence)
+        #expect(unfenced.permitsGoalRepoBindingSuccessorRepair == false)
+        let truncatedJobs = try decodeDiagnostics(custody: unfencedCustody, evidence: unfencedEvidence, jobsTruncated: true)
+        #expect(truncatedJobs.permitsGoalRepoBindingSuccessorRepair == nil)
+        let truncatedRecovery = try decodeDiagnostics(custody: unfencedCustody, evidence: unfencedEvidence, runningJobsTruncated: true)
+        #expect(truncatedRecovery.permitsGoalRepoBindingSuccessorRepair == nil)
+
+        let fenced = try decodeDiagnostics(
+            custody: [
+                "resolutionStatus": "FENCED",
+                "writerAuthority": "RELEASED",
+                "reason": "LEASE_EXPIRED_AND_FENCED",
+                "recoveryId": "10000000-0000-4000-8000-000000000107",
+                "matchesJob": true,
+                "matchesOriginalAdmission": true,
+                "currentEpoch": 6,
+                "currentFencingToken": 4,
+                "lease": [
+                    "leaseId": leaseId,
+                    "executionRunId": runId,
+                    "epoch": 5,
+                    "fencingToken": 3,
+                ],
+            ],
+            evidence: [
+                "dispatchedRunEvidenceClear": true,
+                "competingRunningJobId": NSNull(),
+                "terminalLedgerEventCount": 0,
+                "terminalEventsTruncated": false,
+            ],
+        )
+        #expect(fenced.permitsGoalRepoBindingSuccessorRepair == true)
     }
 
     @Test(arguments: [true, false])
@@ -3760,12 +6211,13 @@ struct DesktopIdentityLifecycleServiceTests {
             )]),
             repositoryOperation: .declareOrRebindConfiguredRepositories,
         )
-        try await waitUntil { service.snapshot.state == .failed }
+        try await waitUntil { service.snapshot.state == .connectionInterrupted }
 
         #expect(confirmedRepositoryLocation?.canonicalRepoPathHash == repositoryPathHash(root))
         #expect(confirmedRepositoryLocation?.locationRevision == 5)
         #expect(cloud.createdSessionCount == 1)
         #expect(service.currentAuthority == nil)
+        #expect(service.snapshot.isAccountSignedIn)
         try await waitUntil { cloud.leaseReleaseCount == 1 }
         service.stop()
     }
@@ -3817,7 +6269,7 @@ struct DesktopIdentityLifecycleServiceTests {
         )
         let target = try #require(store.prepareRepositoryRebindConfirmationTarget(at: targetRepository.path))
         store.explicitlyRebindConfiguredRepositories(expectedPlanloopRoot: target)
-        try await waitUntil { service.snapshot.state == .failed }
+        try await waitUntil { service.snapshot.state == .connectionInterrupted }
 
         let persisted = try JSONDecoder().decode(DesktopConfiguration.self, from: Data(contentsOf: configurationURL))
         let expectedPath = try #require(BundleRuntimeLocator.canonicalFilesystemPath(targetRepository.path))
@@ -3829,6 +6281,7 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(cloud.declarationCalls.count == 1)
         #expect(cloud.createdSessionCount == 1)
         #expect(service.currentAuthority == nil)
+        #expect(service.snapshot.isAccountSignedIn)
         #expect(store.runtimeService.snapshot.state != .running)
         service.stop()
     }
@@ -4166,6 +6619,41 @@ struct DesktopIdentityLifecycleServiceTests {
     }
 
     @Test
+    func goalRepoBindingPreflightSurfacesRedactedMissingAuthorityConditionsWithoutCloudCalls() async throws {
+        let cloud = MockLifecycleCloud()
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(),
+            tokenStore: try Self.boundTokenStore(),
+            cloudFactory: { _, _ in cloud },
+            oauthFactory: { _ in MockLifecycleOAuth() },
+            managedRuntimeStore: MockManagedRuntimeStore(),
+            runtimeLaunchMode: .m2cIdentityValidationNoWriter,
+        )
+        defer { service.stop() }
+
+        let root = RepoRoot(
+            alias: "planloop",
+            path: "/private/tmp/preflight-root-not-read",
+            normalizedRemoteIdentity: "https://github.com/example/planloop",
+            defaultBranch: "main",
+        )
+        let expectedDiagnostics = GoalRepoBindingRepairPreflightDiagnostics(
+            passedConditions: [.selectedRootAliasIsPlanloop],
+        )
+        let expectedDetail = "active-cloud-authority-or-lease; \(expectedDiagnostics.redactedSummary)"
+        await #expect(throws: DesktopIdentityLifecycleError.goalRepoBindingRepairPreflightDiagnostic(expectedDetail)) {
+            _ = try await service.prepareGoalRepoSessionBindingRepair(root: root)
+        }
+
+        let localized = DesktopIdentityLifecycleError.goalRepoBindingRepairPreflightDiagnostic(expectedDetail).errorDescription ?? ""
+        #expect(localized.contains("authorityPresent=false"))
+        #expect(localized.contains("credentialReusable=false"))
+        #expect(!localized.contains(root.path))
+        #expect(!localized.contains(MockLifecycleCloud.session))
+        #expect(cloud.goalRepoBindingSuccessorCallCount == 0)
+    }
+
+    @Test
     func existingGoalRepoBindingRepairRequiresExactRevisionGapAndReissuesReadonlyCapability() async throws {
         let root = try temporaryRepositoryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -4262,6 +6750,66 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(service.currentAuthority?.authorityRevision == 5)
         #expect(service.currentAuthority?.goalRepoBindingId == nil)
 
+        let bindingReadback = try await service.readCurrentGoalRepoBindingForActiveSession()
+        #expect(bindingReadback == cloud.currentGoalRepoBindingReadback)
+        #expect(cloud.goalRepoBindingSuccessorCallCount == 0)
+        cloud.currentGoalRepoBindingReadbackError = CloudDeviceClientError.rejectedWithCode(404, "GOAL_REPO_BINDING_NOT_FOUND")
+        let missingBindingReadback = try await service.readCurrentGoalRepoBindingForActiveSession()
+        #expect(missingBindingReadback == nil)
+        #expect(cloud.goalRepoBindingSuccessorCallCount == 0)
+        cloud.currentGoalRepoBindingReadbackError = nil
+
+        cloud.goalRepoBindingLocationHistoryReadbackError = CloudDeviceClientError.goalRepoBindingReadbackProjectionRejected("cloud-repository-binding-mismatch")
+        await #expect(throws: DesktopIdentityLifecycleError.goalRepoBindingRepairPreflightDiagnostic("location-history-cloud-repository-binding-mismatch")) {
+            _ = try await service.prepareGoalRepoSessionBindingRepair(root: configuration.roots[0])
+        }
+        #expect(cloud.goalRepoBindingSuccessorCallCount == 0)
+        cloud.goalRepoBindingLocationHistoryReadbackError = nil
+
+        cloud.goalRepoBindingLocationHistoryReadback = GoalRepoSessionBindingLocationHistoryReadback(
+            sessionId: MockLifecycleCloud.session,
+            workspaceId: configuration.workspaceId,
+            bindingId: previousBindingId,
+            repositoryId: repositoryId,
+            currentRevision: 2,
+            previousRevision: 1,
+            changedSincePrevious: false,
+            historyAvailable: true,
+        )
+        await #expect(throws: DesktopIdentityLifecycleError.goalRepoBindingRepairPreflightDiagnostic("immediate-location-path-change-not-proven")) {
+            _ = try await service.prepareGoalRepoSessionBindingRepair(root: configuration.roots[0])
+        }
+        #expect(DesktopIdentityLifecycleError.goalRepoBindingRepairPreflightDiagnostic("immediate-location-path-change-not-proven").errorDescription?.contains("immediate-location-path-change-not-proven") == true)
+        #expect(cloud.goalRepoBindingSuccessorCallCount == 0)
+
+        cloud.goalRepoBindingLocationHistoryReadback = GoalRepoSessionBindingLocationHistoryReadback(
+            sessionId: MockLifecycleCloud.session,
+            workspaceId: configuration.workspaceId,
+            bindingId: previousBindingId,
+            repositoryId: repositoryId,
+            currentRevision: 2,
+            previousRevision: 1,
+            changedSincePrevious: true,
+            historyAvailable: true,
+        )
+
+        await #expect(throws: DesktopIdentityLifecycleError.goalRepoBindingRepairPreflightDiagnostic("successor-run-writer-custody-not-closed")) {
+            _ = try await service.prepareGoalRepoSessionBindingRepair(root: configuration.roots[0])
+        }
+        #expect(cloud.goalRepoBindingSuccessorCallCount == 0)
+
+        cloud.goalRepoBindingLocationHistoryReadback = GoalRepoSessionBindingLocationHistoryReadback(
+            sessionId: MockLifecycleCloud.session,
+            workspaceId: configuration.workspaceId,
+            bindingId: previousBindingId,
+            repositoryId: repositoryId,
+            currentRevision: 2,
+            previousRevision: 1,
+            changedSincePrevious: true,
+            historyAvailable: true,
+            successorRunCustodySafe: true,
+        )
+
         let preview = try await service.prepareGoalRepoSessionBindingRepair(root: configuration.roots[0])
         #expect(preview.currentBinding.bindingId == previousBindingId)
         #expect(preview.sessionAuthorityRevision == 5)
@@ -4324,6 +6872,9 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(cloud.createdSessionCount == 2)
         #expect(cloud.renewalCount == 1)
         #expect(cloud.readonlyCapabilityIssueCount == firstPostRepairCapabilityAttempt + 1)
+        // Includes the rejected projection, same-path rejection, unresolved
+        // Run-custody rejection, preview, and fresh confirmation recheck.
+        #expect(cloud.goalRepoBindingLocationHistoryReadbackCount == 5)
         #expect(service.currentAuthority?.goalId == goalId)
         #expect(service.currentAuthority?.goalVersionId == goalVersionId)
         #expect(service.currentAuthority?.goalRepoBindingId == successorBindingId)
@@ -4412,6 +6963,17 @@ struct DesktopIdentityLifecycleServiceTests {
         service.start(configuration: configuration)
         try await waitUntil { service.snapshot.state == .active }
 
+        cloud.goalRepoBindingLocationHistoryReadback = GoalRepoSessionBindingLocationHistoryReadback(
+            sessionId: MockLifecycleCloud.session,
+            workspaceId: configuration.workspaceId,
+            bindingId: previousBindingId,
+            repositoryId: repositoryId,
+            currentRevision: 2,
+            previousRevision: 1,
+            changedSincePrevious: true,
+            historyAvailable: true,
+            successorRunCustodySafe: true,
+        )
         let stalePreview = try await service.prepareGoalRepoSessionBindingRepair(root: configuration.roots[0])
         cloud.currentGoalRepoBindingReadback = CurrentGoalRepoBindingReadback(
             bindingId: previousBindingId,
@@ -4431,7 +6993,7 @@ struct DesktopIdentityLifecycleServiceTests {
             boundByUserId: configuration.membershipId,
         )
 
-        await #expect(throws: DesktopIdentityLifecycleError.goalRepoBindingRepairPreflightMismatch) {
+        await #expect(throws: DesktopIdentityLifecycleError.goalRepoBindingRepairPreflightDiagnostic("current-binding-revision")) {
             _ = try await service.confirmGoalRepoSessionBindingRepair(preview: stalePreview)
         }
         #expect(cloud.goalRepoBindingSuccessorCallCount == 0)
@@ -4801,6 +7363,8 @@ struct DesktopIdentityLifecycleServiceTests {
     func confirmedFirstWorkRetriesExactRequestsAndAdoptsOnlyOneCodexGoal(reopenAfterGenesis: Bool) async throws {
         let cloud = MockLifecycleCloudWithProviderAdoption()
         let configuration = Self.configuration()
+        let tokenStore = try Self.boundTokenStore()
+        let oauth = MockLifecycleOAuth()
         let rootURL = try temporaryRepositoryDirectory()
         defer { try? FileManager.default.removeItem(at: rootURL) }
         let root = RepoRoot(
@@ -4813,8 +7377,8 @@ struct DesktopIdentityLifecycleServiceTests {
             remote: root.normalizedRemoteIdentity!, pathHash: repositoryPathHash(rootURL), locationRevision: 1,
         )]
         let service = DesktopIdentityLifecycleService(
-            identity: FixedLifecycleIdentity(), tokenStore: try Self.boundTokenStore(),
-            cloudFactory: { _, _ in cloud }, oauthFactory: { _ in MockLifecycleOAuth() },
+            identity: FixedLifecycleIdentity(), tokenStore: tokenStore,
+            cloudFactory: { _, _ in cloud }, oauthFactory: { _ in oauth },
             heartbeatIntervalNanoseconds: 1_000_000,
         )
         defer { service.stop() }
@@ -4920,6 +7484,16 @@ struct DesktopIdentityLifecycleServiceTests {
             goalRepoBindingId: adopted.goalRepoBindingId,
         )
         service.stop()
+        tokenStore.boundValue = try StoredOAuthCredential(
+            tokens: OAuthTokens(accessToken: "expired-before-goal-resume", tokenType: "Bearer", expiresIn: 60, refreshToken: "refresh-token"),
+            savedAt: Date().addingTimeInterval(-120),
+            providerBindingId: "provider-binding-01",
+            normalizedIssuer: "https://idp.example",
+            canonicalAudience: "https://api.planloop.example",
+            clientId: "desktop-client",
+            redirectURI: "com.planloop.desktop://oauth/callback",
+            organizationId: configuration.organizationId,
+        )
         let priorIssueCount = cloud.readonlyCapabilityIssueCount
         cloud.readonlyCapabilityIssueFailures = [priorIssueCount + 1]
         cloud.readonlyCapabilityIssueError = .rejectedWithCode(409, "FRESH_PROVIDER_ACTIVE_READBACK_REQUIRED")
@@ -4939,11 +7513,18 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(service.currentAuthority?.goalId == adopted.goalId)
         #expect(service.currentAuthority?.goalVersionId == adopted.goalVersionId)
         #expect(service.currentAuthority?.goalRepoBindingId == adopted.goalRepoBindingId)
+        #expect(service.currentAuthority?.repositoryId == originalProof.repositoryId)
+        #expect(service.currentAuthority?.activeGoalRef == adopted.providerGoalId)
+        #expect(service.currentAuthority?.authorityRevision == adopted.authorityRevision)
         #expect(service.approvedFirstWorkGoalID == nil)
         #expect(cloud.adoptionInputs.count == 2)
-        #expect(cloud.renewalCount == 1)
-        #expect(cloud.readonlyCapabilityIssueCount == priorIssueCount + 2)
-        #expect(service.currentReadonlyCapabilityGrant()?.sessionId == current.sessionId)
+        #expect(oauth.refreshCount == 1)
+        #expect(oauth.authorizeCount == 0)
+        #expect(tokenStore.boundValue?.tokens.accessToken == "refreshed-access-token")
+        #expect(cloud.lastAccessToken == "refreshed-access-token")
+        #expect(cloud.renewalCount == 0)
+        #expect(cloud.readonlyCapabilityIssueCount == priorIssueCount + 1)
+        #expect(service.currentReadonlyCapabilityGrant() == nil)
     }
 
     @Test
@@ -5399,16 +7980,25 @@ struct DesktopIdentityLifecycleServiceTests {
         cloud: MockLifecycleCloud,
         integrityIdentity: Bool = false,
         includeFilesystemIdentity: Bool = false,
+        actualFilesystemIdentity: Bool = false,
+        initializeLocalRepository: Bool = false,
+        lifecycleWaitMessage: String = "Timed out waiting for lifecycle state",
     ) async throws -> (DesktopIdentityLifecycleService, URL) {
         let rootURL = try temporaryRepositoryDirectory()
+        if initializeLocalRepository {
+            try initializeRebindRepository(at: rootURL, remote: "https://github.com/example/planloop")
+        }
+        let rootAttributes = try FileManager.default.attributesOfItem(atPath: rootURL.path)
+        let filesystemDeviceId = (rootAttributes[.systemNumber] as? NSNumber)?.stringValue ?? "1"
+        let filesystemInode = (rootAttributes[.systemFileNumber] as? NSNumber)?.stringValue ?? "2"
         let repositoryId = "00000000-0000-4000-8000-000000000021"
         let root = RepoRoot(
             alias: "planloop",
             path: rootURL.path,
             normalizedRemoteIdentity: "https://github.com/example/planloop",
             defaultBranch: "main",
-            filesystemDeviceId: includeFilesystemIdentity ? "1" : nil,
-            filesystemInode: includeFilesystemIdentity ? "2" : nil,
+            filesystemDeviceId: includeFilesystemIdentity ? (actualFilesystemIdentity ? filesystemDeviceId : "1") : nil,
+            filesystemInode: includeFilesystemIdentity ? (actualFilesystemIdentity ? filesystemInode : "2") : nil,
         )
         var configuration = Self.configuration(roots: [root])
         if integrityIdentity {
@@ -5444,7 +8034,7 @@ struct DesktopIdentityLifecycleServiceTests {
         )
         service.start(configuration: configuration)
         do {
-            try await waitUntil { service.snapshot.state == .active }
+            try await waitUntil(message: lifecycleWaitMessage) { service.snapshot.state == .active }
             let freshRoot = RepoRoot(
                 id: root.id,
                 alias: root.alias,
@@ -5486,6 +8076,13 @@ struct DesktopIdentityLifecycleServiceTests {
         jobId: String = UUID().uuidString.lowercased(),
         runId: String = UUID().uuidString.lowercased(),
         authorityRevision: Int? = nil,
+        writerLeaseId: String = "writer-lease-01",
+        writerEpoch: Int = 2,
+        writerFencingToken: Int = 3,
+        ownerBindingId: String? = nil,
+        admissionRequestId: String? = nil,
+        planVersionId: String? = nil,
+        scopeDigest: String? = nil,
         expectedHead: String? = nil,
         workspaceObservation: DesktopExecutionOwnerProtocolV2.WorkspaceObservation? = nil,
         terminalProofDigest: String = String(repeating: "d", count: 64),
@@ -5511,9 +8108,9 @@ struct DesktopIdentityLifecycleServiceTests {
             authorityRevision: authorityRevision ?? authority?.authorityRevision ?? 1,
             engineeringExecutionJobId: jobId,
             executionRunId: runId,
-            writerLeaseId: "writer-lease-01",
-            writerEpoch: 2,
-            writerFencingToken: 3,
+            writerLeaseId: writerLeaseId,
+            writerEpoch: writerEpoch,
+            writerFencingToken: writerFencingToken,
             expectedHead: head,
             terminalProofDigest: terminalProofDigest,
             terminalStatus: "COMPLETED",
@@ -5521,6 +8118,10 @@ struct DesktopIdentityLifecycleServiceTests {
             changedPathsDigest: changedPathsDigest,
             candidateContentDigest: candidateContentDigest,
             retainedAt: formatter.string(from: retainedAt),
+            ownerBindingId: ownerBindingId,
+            admissionRequestId: admissionRequestId,
+            planVersionId: planVersionId,
+            scopeDigest: scopeDigest,
         )
         context.repositoryObservation = DesktopExecutionAdmissionRepositoryObservation(
             branch: "main",
@@ -5673,9 +8274,13 @@ struct DesktopIdentityLifecycleServiceTests {
                 changedPathsDigest: changedPathsDigest ?? context.changedPathsDigest,
             ),
             decision: "ACCEPTED",
+            acceptedClaimCeiling: "VERIFIED_EVIDENCE",
             decisionDigest: digest,
             auditEventId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
             decidedAt: formatter.string(from: Date()),
+            verifierId: "planloop.test.readonly.v1",
+            verifierVersion: "1.0.0",
+            evidenceDigest: digest,
         )
     }
 
@@ -5710,9 +8315,13 @@ struct DesktopIdentityLifecycleServiceTests {
                 changedPathsDigest: changedPathsDigest,
             ),
             decision: "ACCEPTED",
+            acceptedClaimCeiling: "FRESH_REPO_EVIDENCE",
             decisionDigest: String(repeating: "9", count: 64),
             auditEventId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
             decidedAt: formatter.string(from: Date()),
+            verifierId: "planloop.test.readonly.v1",
+            verifierVersion: "1.0.0",
+            evidenceDigest: String(repeating: "9", count: 64),
         )
     }
 
@@ -5928,15 +8537,19 @@ struct DesktopIdentityLifecycleServiceTests {
     private func makeEngineeringWorkStatusReadback(
         authority: DesktopIdentityAuthority,
         now: Date,
+        intentId: String? = nil,
         writerLeaseId: String = "writer-lease-1",
         writerEpoch: Int = 1,
         writerFencingToken: Int = 1,
         writer: EngineeringWorkStatusCloudWriter? = nil,
+        currentHead: String = String(repeating: "b", count: 40),
+        currentStatusDigest: String = String(repeating: "a", count: 64),
+        canonicalRemoteIdentity: String = "https://example.test/repo",
     ) -> EngineeringWorkStatusCloudReadback {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let digest = String(repeating: "a", count: 64)
-        let head = String(repeating: "b", count: 40)
+        let digest = currentStatusDigest
+        let head = currentHead
         return EngineeringWorkStatusCloudReadback(
             contractVersion: 1,
             authority: "CLOUD_AUTHORITATIVE",
@@ -5957,7 +8570,7 @@ struct DesktopIdentityLifecycleServiceTests {
                 goalRef: authority.activeGoalRef ?? "active-goal-ref",
                 goalVersionId: authority.goalVersionId ?? "goal-version-1",
                 goalVersion: 1,
-                intentId: authority.projectRef ?? "intent-1",
+                intentId: intentId ?? authority.projectRef ?? "intent-1",
                 intentRevision: 1,
                 intentRevisionId: "intent-revision-1",
                 intentState: "INTENT_READY",
@@ -5967,7 +8580,7 @@ struct DesktopIdentityLifecycleServiceTests {
             repository: EngineeringWorkStatusCloudRepository(
                 repositoryId: authority.repositoryId ?? "repo-1",
                 repositoryBindingId: authority.goalRepoBindingId ?? "goal-repo-binding-1",
-                canonicalRemoteIdentity: "https://example.test/repo",
+                canonicalRemoteIdentity: canonicalRemoteIdentity,
                 branch: "main",
                 inheritedHead: head,
                 inheritedStatusDigest: digest,
@@ -6013,6 +8626,7 @@ struct DesktopIdentityLifecycleServiceTests {
         ownerId: String = "owner-01",
         executionRunId: String = "execution-run-01",
         scopeDigest: String = String(repeating: "a", count: 64),
+        allowedRelativePaths: [String] = ["Sources/PlanLoopDesktop.swift"],
         resolutionStatus: String = "ACTIVE",
         writerAuthority: String = "ACTIVE",
         currentEpoch: Int? = nil,
@@ -6031,7 +8645,7 @@ struct DesktopIdentityLifecycleServiceTests {
             "executionRunId": executionRunId,
             "scopeDigest": scopeDigest,
             "expectedHead": ownerBinding.expectedHead,
-            "allowedRelativePaths": ["Sources/PlanLoopDesktop.swift"],
+            "allowedRelativePaths": allowedRelativePaths,
             "issuedAt": formatter.string(from: now.addingTimeInterval(-60)),
             "expiresAt": formatter.string(from: now.addingTimeInterval(expiresAfter)),
             "renewBy": formatter.string(from: now.addingTimeInterval(min(300, expiresAfter - 1))),
@@ -6093,6 +8707,7 @@ struct DesktopIdentityLifecycleServiceTests {
     }
 
     private func waitUntil(
+        message: String = "Timed out waiting for lifecycle state",
         _ predicate: @escaping @MainActor () -> Bool,
     ) async throws {
         // Lifecycle bootstrap crosses several bounded async authority seams
@@ -6105,7 +8720,7 @@ struct DesktopIdentityLifecycleServiceTests {
             if predicate() { return }
             try await Task.sleep(nanoseconds: 5_000_000)
         }
-        try #require(predicate(), "Timed out waiting for lifecycle state")
+        try #require(predicate(), Comment(rawValue: message))
     }
 }
 
@@ -6146,7 +8761,7 @@ private final class UnusedOwnerCapabilityAuthorityFetcher: AuthoritySnapshotFetc
     }
 }
 
-private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI, DesktopRepoDiscoveryCloudAPI, DesktopRepositoryDeclarationCloudAPI, DesktopInitialRepositoryLocationCloudAPI, DesktopRepositoryBindingCloudAPI, DesktopGoalRepoSessionBindingCloudAPI, DesktopGenesisAdmissionCloudAPI, DesktopFreshSessionWorkContextDiscoveryCloudAPI, DesktopReadonlyCapabilityIssuanceCloudAPI, DesktopMaterialAuthorizationCloudAPI, DesktopAuthoritativeEngineeringWorkStatusCloudAPI, DesktopWriterLeaseAuthorityCloudAPI, CloudDeviceClientTraceConfigurable, @unchecked Sendable {
+private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopControlSessionResumeCloudAPI, DesktopLeaseCloudAPI, DesktopRepoDiscoveryCloudAPI, DesktopRepositoryDeclarationCloudAPI, DesktopInitialRepositoryLocationCloudAPI, DesktopRepositoryBindingCloudAPI, DesktopGoalRepoSessionBindingCloudAPI, DesktopWorkspaceAdminGoalAuthorityReadbackCloudAPI, DesktopGenesisAdmissionCloudAPI, DesktopFreshSessionWorkContextDiscoveryCloudAPI, DesktopReadonlyCapabilityIssuanceCloudAPI, DesktopMaterialAuthorizationCloudAPI, DesktopAuthoritativeEngineeringWorkStatusCloudAPI, DesktopWriterLeaseAuthorityCloudAPI, CloudDeviceClientTraceConfigurable, @unchecked Sendable {
     struct DeclarationCall: Equatable {
         let repositoryId: String?
         let canonicalAlias: String
@@ -6159,12 +8774,16 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
     static let session = "00000000-0000-0000-0000-000000000004"
     var fixtureDeviceId = device
     var fixtureSessionId = session
+    var fixtureOrganizationId = "00000000-0000-0000-0000-000000000001"
     var fixtureMembershipId = "00000000-0000-0000-0000-000000000003"
 
     var requestedMembershipId = ""
     var requestedIdempotencyKey = ""
     var createdSessionDeviceId: String?
     var createdSessionCount = 0
+    var controlSessionResumeRequestCount = 0
+    var managedTransportBootstrapRequestCount = 0
+    var expectedControlSessionIds: [String] = []
     var declarationCallCountAtSessionCreation = -1
     var challengeRequestCount = 0
     var enrollmentRequestCount = 0
@@ -6178,8 +8797,10 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
     var providerIssuer = "https://idp.example"
     var providerAudience = "https://api.planloop.example"
     var lastAccessToken: String?
+    var humanAuthDiscoveryError: Error?
     var freshSessionRequestCount = 0
     var freshSessionReadback: FreshSessionWorkContextDiscoveryCloudReadback?
+    var freshSessionError: Error?
     var freshSessionTraceStagesToEmit: [String] = []
     private var traceHandler: (@Sendable (CloudDeviceClientTraceEvent) -> Void)?
     var approvalCount = 0
@@ -6195,12 +8816,20 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
     var sessionPendingProviderGenesis: PendingProviderGenesisReadback?
     var sessionAdoptedGoalBinding: AdoptedGoalBindingReadback?
     var currentGoalRepoBindingReadback: CurrentGoalRepoBindingReadback?
+    var currentGoalRepoBindingReadbackError: Error?
+    var workspaceAdminGoalAuthorityReadback: GoalAuthorityLocationHistoryEnvelope?
+    var workspaceAdminGoalAuthorityReadbackError: Error?
+    var workspaceAdminGoalAuthorityReadbackRequestCount = 0
+    var goalRepoBindingLocationHistoryReadback: GoalRepoSessionBindingLocationHistoryReadback?
+    var goalRepoBindingLocationHistoryReadbackError: Error?
+    var goalRepoBindingLocationHistoryReadbackCount = 0
     var successorGoalRepoBindingReadback: CurrentGoalRepoBindingReadback?
     var goalRepoBindingSuccessorCallCount = 0
     var lastGoalRepoBindingSuccessorRequest: GoalRepoBindingSuccessorRequest?
     var genesisReceiptForResume: GenesisAdmissionResponse?
     var leaseAcquireCount = 0
     var leaseReleaseCount = 0
+    var lastLeaseReleaseAccessToken: String?
     var leaseReleaseDelayNanoseconds: UInt64 = 0
     var leaseError: Error?
     var productionRuntimeBuildIdentityRequestCount = 0
@@ -6252,6 +8881,7 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
     var engineeringWorkStatusReadbackGate: LifecycleResponseGate?
     var requireCompleteEngineeringWorkStatusObservation = false
     var lastEngineeringWorkStatusBranch: String?
+    var lastEngineeringWorkStatusIntentId: String?
     var lastEngineeringWorkStatusHead: String?
     var lastEngineeringWorkStatusDigest: String?
     var writerLeaseCustodyReadback: DesktopWriterLeaseCustodyReadback?
@@ -6259,6 +8889,11 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
     var writerLeaseReadbackAccessToken: String?
     var writerLeaseReadbackWorkspaceId: String?
     var writerLeaseReadbackRepositoryBindingId: String?
+    var writerLeaseRenewalReadback: DesktopWriterLeaseCustodyReadback?
+    var writerLeaseRenewalCallCount = 0
+    var writerLeaseRenewalRequest: DesktopWriterLeaseRenewalRequest?
+    var writerLeaseRenewalError: Error?
+    var renewalOperationOrder: [String] = []
     var writerLeaseTerminalRecordCount = 0
     var writerLeaseTerminalCandidateContentDigest: String?
     var noChangeClosureRequestCount = 0
@@ -6293,7 +8928,8 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
     }
 
     func discoverPlanLoopHumanAuth() async throws -> OAuthProviderMetadata {
-        OAuthProviderMetadata(
+        if let humanAuthDiscoveryError { throw humanAuthDiscoveryError }
+        return OAuthProviderMetadata(
             providerBindingId: "provider-binding-01",
             authorizationIssuer: providerIssuer,
             canonicalAudience: providerAudience,
@@ -6359,6 +8995,7 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
         v2Context: EngineeringWorkStatusV2Context?,
     ) async throws -> EngineeringWorkStatusCloudReadback {
         lastEngineeringWorkStatusBranch = currentBranch
+        lastEngineeringWorkStatusIntentId = intentId
         lastEngineeringWorkStatusHead = currentHead
         lastEngineeringWorkStatusDigest = currentStatusDigest
         if requireCompleteEngineeringWorkStatusObservation,
@@ -6395,6 +9032,19 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
         lastNoChangeClosureFacts = facts
         guard let writerLeaseCustodyReadback else { throw CloudDeviceClientError.invalidResponse }
         return writerLeaseCustodyReadback
+    }
+
+
+    func renewWriterLease(
+        accessToken: String,
+        request: DesktopWriterLeaseRenewalRequest,
+    ) async throws -> DesktopWriterLeaseCustodyReadback {
+        writerLeaseRenewalCallCount += 1
+        writerLeaseRenewalRequest = request
+        renewalOperationOrder.append("writerLeaseRenewal")
+        if let writerLeaseRenewalError { throw writerLeaseRenewalError }
+        guard let writerLeaseRenewalReadback else { throw CloudDeviceClientError.invalidResponse }
+        return writerLeaseRenewalReadback
     }
 
     func recordWriterLeaseTerminal(
@@ -6472,6 +9122,7 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
         for stage in freshSessionTraceStagesToEmit {
             traceHandler?(CloudDeviceClientTraceEvent(stage: stage, detail: "TRACE_DETAIL_MUST_NOT_PERSIST"))
         }
+        if let freshSessionError { throw freshSessionError }
         guard let freshSessionReadback else {
             throw CloudDeviceClientError.invalidResponse
         }
@@ -6521,6 +9172,26 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
         )
     }
 
+    func resumeControlSession(
+        accessToken: String,
+        deviceId: String,
+        workspaceId: String,
+        projectRef: String,
+        expectedSessionId: String,
+    ) async throws -> ControlSessionResponse {
+        controlSessionResumeRequestCount += 1
+        expectedControlSessionIds.append(expectedSessionId)
+        guard expectedSessionId.caseInsensitiveCompare(fixtureSessionId) == .orderedSame else {
+            throw CloudDeviceClientError.rejectedWithCode(409, "CONTROL_SESSION_EXPECTED_MISMATCH")
+        }
+        return try await createControlSession(
+            accessToken: accessToken,
+            deviceId: deviceId,
+            workspaceId: workspaceId,
+            projectRef: projectRef,
+        )
+    }
+
     func createControlSession(accessToken: String, deviceId: String, workspaceId: String, projectRef: String) async throws -> ControlSessionResponse {
         createdSessionCount += 1
         declarationCallCountAtSessionCreation = declarationCalls.count
@@ -6540,10 +9211,62 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
     }
 
     func fetchCurrentGoalRepoBinding(accessToken: String, sessionId: String) async throws -> CurrentGoalRepoBindingReadback {
+        if let currentGoalRepoBindingReadbackError { throw currentGoalRepoBindingReadbackError }
         guard sessionId == fixtureSessionId, let readback = currentGoalRepoBindingReadback else {
             throw CloudDeviceClientError.invalidResponse
         }
         return readback
+    }
+
+    func fetchWorkspaceAdminGoalAuthorityReadback(
+        accessToken: String,
+        sessionId: String,
+        workspaceId: String,
+    ) async throws -> GoalAuthorityLocationHistoryEnvelope {
+        workspaceAdminGoalAuthorityReadbackRequestCount += 1
+        if let workspaceAdminGoalAuthorityReadbackError { throw workspaceAdminGoalAuthorityReadbackError }
+        guard let readback = workspaceAdminGoalAuthorityReadback,
+              readback.readback.source == "cloud_control_plane",
+              (readback.readback.binding?.sessionId ?? readback.readback.session?.sessionId) == sessionId,
+              (readback.readback.binding?.workspaceId ?? readback.readback.workspaceId) == workspaceId else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        return readback
+    }
+
+    func fetchGoalRepoBindingLocationHistory(
+        accessToken: String,
+        expectation: GoalRepoSessionBindingLocationHistoryExpectation,
+    ) async throws -> GoalRepoSessionBindingLocationHistoryReadback {
+        goalRepoBindingLocationHistoryReadbackCount += 1
+        if let goalRepoBindingLocationHistoryReadbackError { throw goalRepoBindingLocationHistoryReadbackError }
+        guard expectation.isValid,
+              expectation.sessionId == fixtureSessionId,
+              expectation.organizationId == fixtureOrganizationId,
+              expectation.deviceId == fixtureDeviceId,
+              expectation.membershipId == fixtureMembershipId,
+              let binding = currentGoalRepoBindingReadback,
+              binding == expectation.currentBinding,
+              binding.workspaceId == expectation.workspaceId,
+              binding.repositoryId == expectation.repositoryId,
+              let repository = repositoryDiscoveryEntries.first(where: { $0.logicalRepositoryId == expectation.repositoryId }),
+              repository.location.deviceRepositoryLocationId == expectation.deviceRepositoryLocationId,
+              repository.location.locationRevision == expectation.locationRevision,
+              repository.location.canonicalRepoPathHash == expectation.canonicalRepoPathHash else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        if let goalRepoBindingLocationHistoryReadback { return goalRepoBindingLocationHistoryReadback }
+        let revision = repository.location.locationRevision
+        return GoalRepoSessionBindingLocationHistoryReadback(
+            sessionId: expectation.sessionId,
+            workspaceId: expectation.workspaceId,
+            bindingId: binding.bindingId,
+            repositoryId: expectation.repositoryId,
+            currentRevision: revision,
+            previousRevision: revision > 1 ? revision - 1 : nil,
+            changedSincePrevious: false,
+            historyAvailable: revision > 1,
+        )
     }
 
     func createGoalRepoBindingSuccessor(
@@ -6602,6 +9325,7 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
     }
 
     func releaseDesktopLease(accessToken: String, deviceId: String, organizationId: String, workspaceId: String, membershipId: String) async throws {
+        lastLeaseReleaseAccessToken = accessToken
         leaseReleaseCount += 1
         if leaseReleaseDelayNanoseconds > 0 {
             try await Task.sleep(nanoseconds: leaseReleaseDelayNanoseconds)
@@ -6806,12 +9530,19 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI,
     func closeControlSession(accessToken: String, sessionId: String) async throws {}
 }
 
-private final class MockLifecycleCandidateVerifierCloud: MockLifecycleCloud, DesktopCandidateVerifierCloudAPI, DesktopCandidateIntegrityEvidenceCloudAPI, @unchecked Sendable {
+private final class MockLifecycleCandidateVerifierCloud: MockLifecycleCloudWithExecutionJobs, DesktopCandidateVerifierCloudAPI, DesktopCandidateIntegrityEvidenceCloudAPI, @unchecked Sendable {
     var candidateReadCount = 0
     var candidateReadback: CandidateVerifierCloudAuthorityV1?
+    private var candidateReadbackObject: [String: Any]?
+    var refreshPostWriteDagReadbackOnCandidateReadNumber: Int?
     var onCandidateRead: (@MainActor @Sendable () -> Void)?
 
-    func setCandidateReadback(context: DesktopVerifiedTerminalExecutionContext, repository: RepoRoot, integrity: Bool = false) throws {
+    func setCandidateReadback(
+        context: DesktopVerifiedTerminalExecutionContext,
+        repository: RepoRoot,
+        integrity: Bool = false,
+        verifierTimeoutMs: Int = 2_000,
+    ) throws {
         var object: [String: Any] = ["schemaVersion": 1, "organizationId": context.organizationId, "workspaceId": context.workspaceId,
             "sessionId": context.sessionId, "membershipId": context.membershipId, "deviceId": context.deviceId,
             "goalId": context.goalId, "goalVersionId": context.goalVersionId, "repositoryId": context.repositoryId, "repositoryBindingId": context.repositoryBindingId,
@@ -6820,37 +9551,196 @@ private final class MockLifecycleCandidateVerifierCloud: MockLifecycleCloud, Des
             "writerLeaseId": context.writerLeaseId, "writerEpoch": context.writerEpoch, "writerFencingToken": context.writerFencingToken,
             "allowedRelativePaths": ["README.md"],
             "terminalProofDigest": context.terminalProofDigest, "changedPathsDigest": context.changedPathsDigest,
-            "candidateContentDigest": context.candidateContentDigest!, "contractDigest": String(repeating: "d", count: 64), "contractSchemaVersion": 1, "verificationCriteria": []]
+            "candidateContentDigest": context.candidateContentDigest!, "contractDigest": String(repeating: "d", count: 64), "contractSchemaVersion": 1, "verificationCriteria": [],
+            "candidateIntegrityRunEvidenceReadbackV1": [
+                "schemaVersion": 1, "state": "NOT_PROVEN",
+                "scope": ["organizationId": context.organizationId, "workspaceId": context.workspaceId, "sessionId": context.sessionId,
+                    "goalId": context.goalId, "goalVersionId": context.goalVersionId, "repositoryId": context.repositoryId,
+                    "repositoryBindingId": context.repositoryBindingId, "authorityRevision": context.authorityRevision,
+                    "jobId": context.engineeringExecutionJobId, "executionRunId": context.executionRunId],
+                "readbackAt": "2026-09-05T00:00:00.000Z", "sourceSnapshotDigest": NSNull(),
+                "candidateIntegrityEvidenceCount": NSNull(), "matchingRunEvidenceCount": NSNull(),
+                "producerCompletion": "NOT_PROVEN", "attemptAttribution": "NOT_PROVEN", "evidence": [],
+            ],
+            "postWriteGoalDagReevaluationV1": [
+                "schemaVersion": 1, "state": "NOT_PROVEN", "executionAuthority": "NONE",
+                "scope": ["organizationId": context.organizationId, "workspaceId": context.workspaceId, "sessionId": context.sessionId,
+                    "membershipId": context.membershipId, "deviceId": context.deviceId, "goalId": context.goalId,
+                    "goalVersionId": context.goalVersionId, "repositoryId": context.repositoryId,
+                    "repositoryBindingId": context.repositoryBindingId, "authorityRevision": context.authorityRevision,
+                    "jobId": context.engineeringExecutionJobId, "executionRunId": context.executionRunId,
+                    "writerLeaseId": context.writerLeaseId, "writerEpoch": context.writerEpoch,
+                    "writerFencingToken": context.writerFencingToken, "terminalProofDigest": context.terminalProofDigest,
+                    "candidateContentDigest": context.candidateContentDigest!],
+                "goalVersionDigest": String(repeating: "e", count: 64), "semanticRevision": NSNull(),
+                "readbackAt": "2026-09-05T00:00:00.000Z", "sourceGraphDigest": NSNull(),
+                "evidenceFreshUntil": NSNull(), "sourceSnapshotDigest": NSNull(), "disposition": "NOT_PROVEN",
+                "lanes": [], "laneBlockers": [String: [String]](), "blockers": [], "evidenceReuseEliminations": [],
+            ],
+        ]
         if integrity {
             object["contractSchemaVersion"] = 2
             object["proofObligationBindings"] = [["obligationId": "candidate-obligation", "claimId": "candidate-claim", "semanticScope": "CANDIDATE_INTEGRITY_V1"]]
-            object["verificationCriteria"] = [["criterionId": "candidate-obligation", "description": "candidate integrity only", "required": true, "verification": ["verifierId": RegisteredVerifierV1.qemuReadonlyCandidateId, "verifierVersion": RegisteredVerifierV1.version, "verifierPolicyVersion": RegisteredVerifierV1.policyVersion, "typedParameters": ["timeoutMs": 2_000], "expectedResult": ["status": "PASS"], "freeFormCommand": false]]]
+            object["verificationCriteria"] = [["criterionId": "candidate-obligation", "description": "candidate integrity only", "required": true, "verification": ["verifierId": RegisteredVerifierV1.qemuReadonlyCandidateId, "verifierVersion": RegisteredVerifierV1.version, "verifierPolicyVersion": RegisteredVerifierV1.policyVersion, "typedParameters": ["timeoutMs": verifierTimeoutMs], "expectedResult": ["status": "PASS"], "freeFormCommand": false]]]
         }
+        candidateReadbackObject = object
+        candidateReadback = try JSONDecoder().decode(CandidateVerifierCloudAuthorityV1.self, from: JSONSerialization.data(withJSONObject: object))
+    }
+
+    func setCloseoutSemanticRevision(
+        _ semanticRevision: Int,
+        runState: String = "PROVEN_COMPLETE",
+        executionAuthority: String = "NONE",
+        readbackAt: String? = nil,
+        dagDigest: String = String(repeating: "b", count: 64),
+    ) throws {
+        guard var object = candidateReadbackObject,
+              var runEvidence = object["candidateIntegrityRunEvidenceReadbackV1"] as? [String: Any],
+              var goalDag = object["postWriteGoalDagReevaluationV1"] as? [String: Any] else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        runEvidence["state"] = runState
+        if runState == "PROVEN_COMPLETE", runEvidence["sourceSnapshotDigest"] is NSNull {
+            runEvidence["sourceSnapshotDigest"] = String(repeating: "c", count: 64)
+            runEvidence["candidateIntegrityEvidenceCount"] = 0
+            runEvidence["matchingRunEvidenceCount"] = 0
+        }
+        if let readbackAt { runEvidence["readbackAt"] = readbackAt }
+        goalDag["state"] = "COMPILED"
+        goalDag["executionAuthority"] = executionAuthority
+        goalDag["goalVersionDigest"] = object["contractDigest"]
+        goalDag["semanticRevision"] = semanticRevision
+        goalDag["sourceGraphDigest"] = String(repeating: "a", count: 64)
+        goalDag["sourceSnapshotDigest"] = dagDigest
+        goalDag["disposition"] = "ACCEPTANCE_PENDING"
+        goalDag["lanes"] = [["laneId": "writer:goal", "mode": "WRITER", "status": "PASS", "dependencies": [] as [String]]]
+        if let readbackAt { goalDag["readbackAt"] = readbackAt }
+        object["candidateIntegrityRunEvidenceReadbackV1"] = runEvidence
+        object["postWriteGoalDagReevaluationV1"] = goalDag
+        candidateReadbackObject = object
         candidateReadback = try JSONDecoder().decode(CandidateVerifierCloudAuthorityV1.self, from: JSONSerialization.data(withJSONObject: object))
     }
 
     var proofPrepareCount = 0
+    var preparedCandidateIntegrityFacts: [CandidateIntegrityEvidenceFactsV1] = []
     var proofSubmitBodies: [Data] = []
     var failFirstProofPost = false
+    var nextProofError: CloudDeviceClientError?
+    var failFirstProofPrepare = false
+    var refreshReusableEvidenceAfterProofPrepare = false
+    var refreshReusableEvidenceAfterProofSubmit = false
+    var changeAuthorityRevisionAfterProofSubmit = false
     var onProofPrepared: (@MainActor @Sendable () -> Void)?
     func prepareCandidateIntegrityEvidence(facts: CandidateIntegrityEvidenceFactsV1) async throws -> PreparedCandidateIntegrityEvidenceRequestV1 {
         proofPrepareCount += 1
+        preparedCandidateIntegrityFacts.append(facts)
+        if failFirstProofPrepare && proofPrepareCount == 1 { throw CloudDeviceClientError.rejected(503) }
         let signature = Data(repeating: 0, count: 64).base64EncodedString().replacingOccurrences(of: "=", with: "")
         let envelope = CandidateIntegrityEvidenceEnvelopeV1(schemaVersion: 1, purpose: CandidateIntegrityEvidenceFactsV1.purpose, facts: facts, signature: signature)
         let request = PreparedCandidateIntegrityEvidenceRequestV1(envelope: envelope, encodedBody: try JSONEncoder().encode(envelope))
+        if refreshReusableEvidenceAfterProofPrepare { try refreshReusableEvidenceProjection(facts: facts) }
         await onProofPrepared?()
         return request
     }
     func submitCandidateIntegrityEvidence(request: PreparedCandidateIntegrityEvidenceRequestV1) async throws -> CandidateIntegrityEvidenceCloudReceiptV1 {
         proofSubmitBodies.append(request.encodedBody)
+        if let error = nextProofError { nextProofError = nil; throw error }
         if failFirstProofPost && proofSubmitBodies.count == 1 { throw CloudDeviceClientError.rejected(503) }
         let facts = request.envelope.facts
         let object: [String: Any] = ["schemaVersion": 1, "purpose": CandidateIntegrityEvidenceFactsV1.purpose, "evidenceClass": "CANDIDATE_INTEGRITY", "producerId": "planloop.cloud.candidate-integrity.v1", "requestId": facts.requestId, "requestDigest": facts.requestDigest!, "evidenceId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "verificationId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "graphClaimId": "cccccccc-cccc-4ccc-8ccc-cccccccccccc", "obligationId": facts.obligationId, "claimId": facts.claimId, "candidateContentDigest": facts.candidateContentDigest, "approvalDigest": String(repeating: "7", count: 64), "observedAt": facts.issuedAt, "freshnessExpiresAt": CandidateIntegrityEvidenceFactsV1.timestamp(CandidateIntegrityEvidenceFactsV1.date(facts.completedAt)!.addingTimeInterval(300))]
-        return try JSONDecoder().decode(CandidateIntegrityEvidenceCloudReceiptV1.self, from: JSONSerialization.data(withJSONObject: object))
+        let receipt = try JSONDecoder().decode(CandidateIntegrityEvidenceCloudReceiptV1.self, from: JSONSerialization.data(withJSONObject: object))
+        if refreshReusableEvidenceAfterProofSubmit { try refreshReusableEvidenceProjection(facts: facts) }
+        if changeAuthorityRevisionAfterProofSubmit { try changeReadbackAuthorityRevision() }
+        return receipt
+    }
+
+    private func refreshReusableEvidenceProjection(facts: CandidateIntegrityEvidenceFactsV1) throws {
+        guard var object = candidateReadbackObject else { throw CloudDeviceClientError.invalidResponse }
+        let encoder = JSONEncoder()
+        object["reusableCandidateIntegrityEvidence"] = [[
+            "schemaVersion": 1,
+            "evidenceId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            "obligationId": facts.obligationId,
+            "claimId": facts.claimId,
+            "candidateContentDigest": facts.candidateContentDigest,
+            "contractDigest": facts.contractDigest,
+            "verifierId": facts.verifierId,
+            "verifierVersion": facts.verifierVersion,
+            "verifierPolicyVersion": facts.verifierPolicyVersion,
+            "runtimeIdentity": try JSONSerialization.jsonObject(with: encoder.encode(facts.runtimeIdentity)),
+            "completedAt": facts.completedAt,
+            "freshnessExpiresAt": CandidateIntegrityEvidenceFactsV1.timestamp(CandidateIntegrityEvidenceFactsV1.date(facts.completedAt)!.addingTimeInterval(300)),
+            "applicabilityDigest": String(repeating: "a", count: 64),
+        ]]
+        object["candidateIntegrityRunEvidenceReadbackV1"] = [
+            "schemaVersion": 1,
+            "state": "PROVEN_COMPLETE",
+            "scope": ["organizationId": facts.organizationId, "workspaceId": facts.workspaceId, "sessionId": facts.sessionId,
+                "goalId": facts.goalId, "goalVersionId": facts.goalVersionId, "repositoryId": facts.repositoryId,
+                "repositoryBindingId": facts.repositoryBindingId, "authorityRevision": facts.authorityRevision,
+                "jobId": facts.jobId, "executionRunId": facts.executionRunId],
+            "readbackAt": facts.issuedAt,
+            "sourceSnapshotDigest": String(repeating: "b", count: 64),
+            "candidateIntegrityEvidenceCount": 1,
+            "matchingRunEvidenceCount": 1,
+            "producerCompletion": "NOT_PROVEN",
+            "attemptAttribution": "NOT_PROVEN",
+            "evidence": [[
+                "evidenceId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                "requestId": facts.requestId,
+                "laneId": "verifier:\(facts.obligationId)",
+                "obligationId": facts.obligationId,
+                "claimId": facts.claimId,
+                "verifierId": facts.verifierId,
+                "verifierVersion": facts.verifierVersion,
+                "verifierPolicyVersion": facts.verifierPolicyVersion,
+                "candidateContentDigest": facts.candidateContentDigest,
+                "payloadDigest": facts.requestDigest!,
+                "eventStartedAt": facts.startedAt,
+                "eventCompletedAt": facts.completedAt,
+                "cloudAcceptedAt": facts.issuedAt,
+                "readbackAt": facts.issuedAt,
+                "sourceRef": "candidate-integrity-evidence:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                "freshnessExpiresAt": CandidateIntegrityEvidenceFactsV1.timestamp(CandidateIntegrityEvidenceFactsV1.date(facts.completedAt)!.addingTimeInterval(300)),
+                "applicability": "REUSABLE",
+                "applicabilityReasons": [],
+                "applicabilityDigest": String(repeating: "c", count: 64),
+                "attemptAttribution": "NOT_PROVEN",
+            ]],
+        ]
+        if var goalDag = object["postWriteGoalDagReevaluationV1"] as? [String: Any] {
+            goalDag["readbackAt"] = facts.issuedAt
+            object["postWriteGoalDagReevaluationV1"] = goalDag
+        }
+        candidateReadbackObject = object
+        candidateReadback = try JSONDecoder().decode(CandidateVerifierCloudAuthorityV1.self, from: JSONSerialization.data(withJSONObject: object))
+    }
+
+    private func changeReadbackAuthorityRevision() throws {
+        guard var object = candidateReadbackObject, let currentRevision = object["authorityRevision"] as? Int else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        object["authorityRevision"] = currentRevision + 1
+        candidateReadbackObject = object
+        candidateReadback = try JSONDecoder().decode(CandidateVerifierCloudAuthorityV1.self, from: JSONSerialization.data(withJSONObject: object))
+    }
+
+    private func refreshPostWriteDagReadbackTimestamp() throws {
+        guard var object = candidateReadbackObject,
+              var dag = object["postWriteGoalDagReevaluationV1"] as? [String: Any] else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        dag["readbackAt"] = "2026-09-05T00:00:03.000Z"
+        object["postWriteGoalDagReevaluationV1"] = dag
+        candidateReadbackObject = object
+        candidateReadback = try JSONDecoder().decode(CandidateVerifierCloudAuthorityV1.self, from: JSONSerialization.data(withJSONObject: object))
     }
 
     func fetchCandidateVerifierAuthority(capability: DesktopReadonlyCapabilityGrant, jobId: String, executionRunId: String) async throws -> CandidateVerifierCloudAuthorityV1 {
         candidateReadCount += 1
+        if candidateReadCount == refreshPostWriteDagReadbackOnCandidateReadNumber {
+            try refreshPostWriteDagReadbackTimestamp()
+        }
         await onCandidateRead?()
         guard let candidateReadback, candidateReadback.sessionId == capability.sessionId,
               candidateReadback.jobId == jobId, candidateReadback.executionRunId == executionRunId else { throw CloudDeviceClientError.invalidResponse }
@@ -6867,6 +9757,7 @@ private final class MockLifecycleCloudWithProviderAdoption: MockLifecycleCloud, 
     func attestBoundProviderGoal(accessToken: String, workspaceId: String, sessionId: String, deviceId: String,
                                  readback: DesktopCodexGoalReadback) async throws -> ProviderGoalBindingAttestationWire {
         renewalCount += 1
+        renewalOperationOrder.append("attestation")
         let attestation = try #require(renewedAttestation)
         #expect(attestation.workspaceId == workspaceId)
         #expect(attestation.sessionId == sessionId)
@@ -6911,7 +9802,6 @@ private final class MockLifecycleCloudWithProviderAdoption: MockLifecycleCloud, 
 }
 
 private final class MockLifecycleCloudWithManagedTransportBootstrap: MockLifecycleCloud, DesktopManagedTransportBootstrapCloudAPI, @unchecked Sendable {
-    var managedTransportBootstrapRequestCount = 0
     var managedTransportBootstrapError: Error?
 
     func requestManagedTransportBootstrap(
@@ -6954,7 +9844,7 @@ private final class MockLifecycleCloudWithManagedTransportBootstrap: MockLifecyc
 
 private enum MockAdmissionError: Error { case stoppedBeforeSubmit }
 
-private final class MockLifecycleCloudWithExecutionJobs: MockLifecycleCloud, DesktopEngineeringExecutionJobCloudAPI, DesktopExecutionAdmissionCloudAPI, DesktopTrustedExecutionIntentCloudAPI, DesktopDispatchedRunReconciliationCloudAPI, @unchecked Sendable {
+private class MockLifecycleCloudWithExecutionJobs: MockLifecycleCloud, DesktopEngineeringExecutionJobCloudAPI, DesktopExecutionAdmissionCloudAPI, DesktopTrustedExecutionIntentCloudAPI, DesktopDispatchedRunReconciliationCloudAPI, @unchecked Sendable {
     var dispatchedRunReadback: DesktopDispatchedRunReconciliationReadback?
     var dispatchedRunRequestCount = 0
 
@@ -6968,12 +9858,14 @@ private final class MockLifecycleCloudWithExecutionJobs: MockLifecycleCloud, Des
 
     var engineeringJobClaimRequestCount = 0
     var engineeringJobClaim: EngineeringExecutionJobClaim?
+    var consumeEngineeringJobClaimOnRead = false
     var preparedAdmissionIntentIds: [String] = []
     var allowAdmissionPrepare = false
     var submittedAdmissionBodies: [Data] = []
     var submittedAdmissionReadback: ExecutionAdmissionCloudReadback?
     var trustedIntentRequestIds: [String] = []
     var trustedIntentRequestedPaths: [[String]] = []
+    var trustedIntentReadback: DesktopTrustedExecutionIntentReadback?
     var writerLeaseReleaseReadback: DesktopWriterLeaseCustodyReadback?
     var writerLeaseReleaseError: Error?
     var writerLeaseReleaseGoalId: String?
@@ -7056,7 +9948,9 @@ private final class MockLifecycleCloudWithExecutionJobs: MockLifecycleCloud, Des
         deviceId: String,
     ) async throws -> EngineeringExecutionJobClaim? {
         engineeringJobClaimRequestCount += 1
-        return engineeringJobClaim
+        let claimed = engineeringJobClaim
+        if consumeEngineeringJobClaimOnRead { engineeringJobClaim = nil }
+        return claimed
     }
 
     func prepareExecutionAdmission(
@@ -7096,7 +9990,11 @@ private final class MockLifecycleCloudWithExecutionJobs: MockLifecycleCloud, Des
     ) async throws -> DesktopTrustedExecutionIntentReadback {
         trustedIntentRequestIds.append(requestId)
         trustedIntentRequestedPaths.append(requestedPaths)
-        throw CloudDeviceClientError.invalidResponse
+        guard let trustedIntentReadback, trustedIntentReadback.requestId == requestId,
+              trustedIntentReadback.directiveIntent.requestedPaths == requestedPaths else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        return trustedIntentReadback
     }
 
     func persistEngineeringExecutionJobResult(
@@ -7238,7 +10136,7 @@ private final class MockLifecycleCloudWithExecutionJobs: MockLifecycleCloud, Des
     }
 }
 
-private final class MockLifecycleCloudWithoutDesktopLease: DesktopIdentityCloudAPI, @unchecked Sendable {
+private final class MockLifecycleCloudWithoutDesktopLease: DesktopIdentityCloudAPI, DesktopControlSessionResumeCloudAPI, @unchecked Sendable {
     private let base = MockLifecycleCloud()
 
     func discoverPlanLoopHumanAuth() async throws -> OAuthProviderMetadata {
@@ -7307,6 +10205,22 @@ private final class MockLifecycleCloudWithoutDesktopLease: DesktopIdentityCloudA
         )
     }
 
+    func resumeControlSession(
+        accessToken: String,
+        deviceId: String,
+        workspaceId: String,
+        projectRef: String,
+        expectedSessionId: String,
+    ) async throws -> ControlSessionResponse {
+        try await base.resumeControlSession(
+            accessToken: accessToken,
+            deviceId: deviceId,
+            workspaceId: workspaceId,
+            projectRef: projectRef,
+            expectedSessionId: expectedSessionId,
+        )
+    }
+
     func registerEndpoint(
         accessToken: String,
         deviceId: String,
@@ -7342,7 +10256,7 @@ private final class MockLifecycleCloudWithoutDesktopLease: DesktopIdentityCloudA
     }
 }
 
-private final class MockLifecycleCloudWithoutRepositoryDiscovery: DesktopIdentityCloudAPI, DesktopLeaseCloudAPI, @unchecked Sendable {
+private final class MockLifecycleCloudWithoutRepositoryDiscovery: DesktopIdentityCloudAPI, DesktopControlSessionResumeCloudAPI, DesktopLeaseCloudAPI, @unchecked Sendable {
     private let base = MockLifecycleCloud()
 
     var leaseAcquireCount: Int { base.leaseAcquireCount }
@@ -7414,6 +10328,22 @@ private final class MockLifecycleCloudWithoutRepositoryDiscovery: DesktopIdentit
             deviceId: deviceId,
             workspaceId: workspaceId,
             projectRef: projectRef,
+        )
+    }
+
+    func resumeControlSession(
+        accessToken: String,
+        deviceId: String,
+        workspaceId: String,
+        projectRef: String,
+        expectedSessionId: String,
+    ) async throws -> ControlSessionResponse {
+        try await base.resumeControlSession(
+            accessToken: accessToken,
+            deviceId: deviceId,
+            workspaceId: workspaceId,
+            projectRef: projectRef,
+            expectedSessionId: expectedSessionId,
         )
     }
 
@@ -7547,7 +10477,10 @@ private final class LockedAuthorityCollector: @unchecked Sendable {
 private final class MockLifecycleOAuth: DesktopOAuthAPI, @unchecked Sendable {
     var authorizeCount = 0
     var refreshCount = 0
+    var refreshedTokenInputs: [String] = []
     var refreshError: Error?
+    var refreshResponse: OAuthTokens?
+    var refreshGate: LifecycleResponseGate?
 
     func authorize(state: String) async throws -> (code: String, verifier: String) {
         authorizeCount += 1
@@ -7560,7 +10493,10 @@ private final class MockLifecycleOAuth: DesktopOAuthAPI, @unchecked Sendable {
 
     func refreshAccessToken(_ refreshToken: String) async throws -> OAuthTokens {
         refreshCount += 1
+        refreshedTokenInputs.append(refreshToken)
+        await refreshGate?.wait()
         if let refreshError { throw refreshError }
+        if let refreshResponse { return refreshResponse }
         return OAuthTokens(accessToken: "refreshed-access-token", tokenType: "Bearer", expiresIn: 3600, refreshToken: refreshToken)
     }
 }
@@ -7691,6 +10627,8 @@ private final class LifecycleCustodyURLProtocol: URLProtocol {
 }
 
 private final class BoundMemoryOAuthTokenStore: AsyncDesktopBoundOAuthCredentialPersistence, @unchecked Sendable {
+    private let readGateLock = NSLock()
+    private var nextAsyncReadGate: LifecycleResponseGate?
     var boundValue: StoredOAuthCredential?
     var syncBoundSaveCount = 0
     var asyncBoundSaveCount = 0
@@ -7708,7 +10646,18 @@ private final class BoundMemoryOAuthTokenStore: AsyncDesktopBoundOAuthCredential
         boundValue = credential
     }
 
-    func readBoundAsync() async throws -> StoredOAuthCredential? { boundValue }
+    func readBoundAsync() async throws -> StoredOAuthCredential? {
+        let gate = readGateLock.withLock {
+            defer { nextAsyncReadGate = nil }
+            return nextAsyncReadGate
+        }
+        await gate?.wait()
+        return boundValue
+    }
+
+    func gateNextAsyncRead(_ gate: LifecycleResponseGate) {
+        readGateLock.withLock { nextAsyncReadGate = gate }
+    }
 }
 
 private struct FixedV4LifecycleIdentity: DesktopDeviceIdentity {

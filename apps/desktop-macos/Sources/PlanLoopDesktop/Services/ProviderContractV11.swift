@@ -81,6 +81,40 @@ enum ProviderContractV11 {
         ])
     }
 
+
+    /// Canonical Ed25519 proof for the exact same-Run WriterLease renewal
+    /// contract shared with Cloud. Keep field order and endpoint binding in
+    /// sync with `writerLeaseRenewalV1.ts`.
+    static func writerLeaseRenewalProofV1Bytes(
+        facts: DesktopWriterLeaseRenewalProofFactsV1,
+    ) -> Data {
+        canonicalBytes(domain: "WRITER_LEASE_RENEWAL_PROOF", fields: [
+            ("purpose", "PLANLOOP_WRITER_LEASE_RENEWAL_V1"),
+            ("http_method", "POST"),
+            ("request_path", "/v1/writer-leases/renew"),
+            ("organization_id", facts.organizationId),
+            ("workspace_id", facts.workspaceId),
+            ("session_id", facts.sessionId),
+            ("device_id", facts.deviceId),
+            ("goal_id", facts.goalId),
+            ("goal_version_id", facts.goalVersionId),
+            ("repository_id", facts.repositoryId),
+            ("repository_binding_id", facts.repositoryBindingId),
+            ("job_id", facts.jobId),
+            ("execution_run_id", facts.executionRunId),
+            ("lease_id", facts.leaseId),
+            ("expected_epoch", String(facts.expectedEpoch)),
+            ("expected_fencing_token", String(facts.expectedFencingToken)),
+            ("expected_expires_at", facts.expectedExpiresAt),
+            ("expected_renew_by", facts.expectedRenewBy),
+            ("request_id", facts.requestId),
+            ("nonce", facts.nonce),
+            ("issued_at", facts.issuedAt),
+            ("location_revision", String(facts.locationRevision)),
+            ("location_path_digest", facts.locationPathDigest),
+        ])
+    }
+
     static func deviceProofBytes(
         organizationId: String,
         workspaceId: String,

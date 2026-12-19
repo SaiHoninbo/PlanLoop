@@ -134,6 +134,42 @@ struct DesktopRawEngineeringWorkStatusCloudReadback: Sendable {
     let rawBody: Data
 }
 
+/// Read-only Goal claim-graph response returned by the existing Cloud route.
+/// The authenticated Desktop owner validates the exact scope and forwards a
+/// bounded semantic projection to Companion; raw provenance never crosses
+/// the stdio bridge.
+struct DesktopRawGoalClaimGraphCloudReadback: Sendable {
+    let goalId: String
+    let rawBody: Data
+}
+
+protocol DesktopGoalClaimGraphCloudAPI: Sendable {
+    func fetchGoalClaimGraphWithRawBody(
+        accessToken: String,
+        workspaceId: String,
+        sessionId: String,
+        goalId: String,
+        jobId: String,
+        executionRunId: String,
+    ) async throws -> DesktopRawGoalClaimGraphCloudReadback
+}
+
+protocol DesktopAcc2ShadowAttemptCloudAPI: Sendable {
+    func submitAcc2ShadowAttemptReport(
+        accessToken: String,
+        membershipId: String,
+        envelope: DesktopAcc2ShadowAttemptReportEnvelopeV1,
+    ) async throws -> DesktopAcc2ShadowAttemptReportReceiptV1
+
+    func readAcc2ShadowAttemptReports(
+        accessToken: String,
+        workspaceId: String,
+        sessionId: String,
+        goalId: String,
+        beforeSequence: Int?,
+    ) async throws -> DesktopAcc2ShadowAttemptReportReadbackV1
+}
+
 /// The complete, already-authorized context needed to emit a CURRENT
 /// worktree observation.  This is intentionally optional at the caller
 /// boundary: a missing or incomplete projection must keep the request on the

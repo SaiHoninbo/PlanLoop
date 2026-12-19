@@ -21,6 +21,8 @@ import {
   type OrphanGoalContinuationLineageV2,
   requiredCapabilityForOperation,
   type CompanionOwnerBinding,
+  type ExecutionOwnerV2CandidateIntegrityReadbackV1,
+  type ExecutionOwnerV2PmAcceptanceReadbackV1,
   type ControlAuthoritySnapshotV2,
   type DirectiveRequestEnvelopeV2,
   type ExecutionAdmissionBinding,
@@ -397,12 +399,88 @@ export interface ExecuteTrustedDirectiveV2Input {
   readonly runBinding: ManagedExecutionRunBinding & { branchRef: string };
   /** Optional in-memory consumer, invoked before terminal release or workspace disposal. */
   readonly onCandidateBytesSnapshot?: (snapshot: CandidateBytesSnapshotV1) => unknown | Promise<unknown>;
+  /** Exact read-only Cloud evidence snapshot for a completed terminal Job/Run. */
+  readonly readCandidateIntegrityRunEvidenceReadback?: () => Promise<ExecutionOwnerV2CandidateIntegrityReadbackV1>;
+  /** Desktop-owned execution of the explicitly bound candidate-integrity verifier. */
+  readonly verifyCandidateIntegrity?: () => Promise<ExecutionOwnerV2CandidateIntegrityReadbackV1>;
+  /** Exact read-only PM decision for a completed terminal Job/Run. */
+  readonly readPmAcceptanceReadback?: () => Promise<ExecutionOwnerV2PmAcceptanceReadbackV1>;
+  /**
+   * Bounded, data-only projection created by the validated Goal-DAG runner.
+   * This is deliberately excluded from owner context and carries no authority.
+   */
+  readonly trustedGoalProgressPromptContextV1?: TrustedGoalProgressPromptContextV1;
+  readonly readNow?: () => number;
   readonly now?: number;
+}
+
+export interface TrustedGoalProgressPromptContextV1 {
+  readonly contractVersion: 1;
+  readonly source: "OWNER_CLOUD_GOAL_DAG_READBACK_V1";
+  readonly sourceCompilerInputDigest: string;
+  readonly bodyDigest: string;
+  readonly body: {
+    readonly identity: {
+      readonly ownerContextDigest: string;
+      readonly goalId: string;
+      readonly goalVersionId: string;
+      readonly goalVersionDigest: string;
+      readonly repositoryId: string;
+      readonly repositoryBindingId: string;
+      readonly expectedHead: string;
+      readonly scopeDigest: string;
+      readonly jobId: string;
+      readonly executionRunId: string;
+      readonly authorityRevision: number;
+    };
+    readonly semanticRevision: number;
+    readonly coverage: {
+      readonly coverageState: string;
+      readonly coverageNumerator: number;
+      readonly coverageDenominator: number;
+      readonly requiredObligationCount: number;
+      readonly satisfiedObligationCount: number;
+      readonly closureCoverageState: string;
+      readonly unresolvedRequiredClaimIds: readonly string[];
+      readonly conflictedRequiredClaimIds: readonly string[];
+      readonly unresolvedObligationIds: readonly string[];
+      readonly conflictedCriticalClaimIds: readonly string[];
+    };
+    readonly lanes: readonly {
+      readonly laneId: string;
+      readonly mode: string;
+      readonly status: string;
+      readonly dependencies: readonly string[];
+      readonly repairable: boolean | null;
+      readonly materialGate: boolean | null;
+    }[];
+    readonly evidence: readonly {
+      readonly obligationId: string;
+      readonly contractClaimId: string;
+      readonly persistedClaimId: string;
+      readonly evidenceItemId: string;
+      readonly evidenceDigest: string;
+      readonly verificationId: string;
+      readonly verificationClaimId: string;
+      readonly verificationDigest: string;
+      readonly applicability: string;
+      readonly applicabilityDigest: string;
+      readonly latestForClaim: boolean;
+      readonly reasons: readonly string[];
+    }[];
+    readonly truncation: {
+      readonly coverageIds: boolean;
+      readonly lanes: boolean;
+      readonly laneDependencies: boolean;
+      readonly evidence: boolean;
+      readonly evidenceReasons: boolean;
+    };
+  };
 }
 
 export type TrustedDirectiveExecutionV2OwnerContext = Omit<
   ExecuteTrustedDirectiveV2Input,
-  "runtime" | "createRuntime" | "request" | "now"
+  "runtime" | "createRuntime" | "request" | "now" | "trustedGoalProgressPromptContextV1"
 >;
 
 interface PreparedTrustedDirectiveV2 {
@@ -501,6 +579,169 @@ function prepareTrustedDirectiveV2(input: ExecuteTrustedDirectiveV2Input): Prepa
   };
 }
 
+function exactRecordKeys(value: unknown, expectedKeys: readonly string[]): value is Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const actual = Object.keys(value).sort();
+  const expected = [...expectedKeys].sort();
+  return actual.length === expected.length && actual.every((key, index) => key === expected[index]);
+}
+
+function validPromptContextIdentifier(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 256
+    && /^[A-Za-z0-9._:/-]+$/u.test(value);
+}
+
+function validPromptContextToken(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Z][A-Z0-9_]{0,63}$/u.test(value);
+}
+
+function validateTrustedGoalProgressPromptContextBodyV1(body: unknown): asserts body is TrustedGoalProgressPromptContextV1["body"] {
+  if (!exactRecordKeys(body, ["identity", "semanticRevision", "coverage", "lanes", "evidence", "truncation"])) {
+    throw new Error("TRUSTED_DIRECTIVE_GOAL_PROGRESS_CONTEXT_SHAPE_INVALID");
+  }
+  const identity = body.identity;
+  const coverage = body.coverage;
+  const truncation = body.truncation;
+  const lanes = body.lanes;
+  const evidence = body.evidence;
+  if (!exactRecordKeys(identity, [
+      "ownerContextDigest", "goalId", "goalVersionId", "goalVersionDigest",
+      "repositoryId", "repositoryBindingId", "expectedHead", "scopeDigest", "jobId", "executionRunId", "authorityRevision",
+    ])
+    || !exactRecordKeys(coverage, [
+      "coverageState", "coverageNumerator", "coverageDenominator", "requiredObligationCount", "satisfiedObligationCount",
+      "closureCoverageState", "unresolvedRequiredClaimIds", "conflictedRequiredClaimIds", "unresolvedObligationIds",
+      "conflictedCriticalClaimIds",
+    ])
+    || !exactRecordKeys(truncation, ["coverageIds", "lanes", "laneDependencies", "evidence", "evidenceReasons"])) {
+    throw new Error("TRUSTED_DIRECTIVE_GOAL_PROGRESS_CONTEXT_SHAPE_INVALID");
+  }
+  const identityStrings = [
+    identity.goalId, identity.goalVersionId, identity.repositoryId, identity.repositoryBindingId,
+    identity.expectedHead, identity.jobId, identity.executionRunId,
+  ];
+  if (identityStrings.some(value => !validPromptContextIdentifier(value))
+    || typeof identity.ownerContextDigest !== "string" || !SHA256.test(identity.ownerContextDigest)
+    || typeof identity.goalVersionDigest !== "string" || !SHA256.test(identity.goalVersionDigest)
+    || typeof identity.scopeDigest !== "string" || !SHA256.test(identity.scopeDigest)
+    || typeof identity.authorityRevision !== "number" || !Number.isSafeInteger(identity.authorityRevision) || identity.authorityRevision < 0
+    || typeof body.semanticRevision !== "number" || !Number.isSafeInteger(body.semanticRevision) || body.semanticRevision < 0) {
+    throw new Error("TRUSTED_DIRECTIVE_GOAL_PROGRESS_CONTEXT_IDENTITY_INVALID");
+  }
+  if (!validPromptContextToken(coverage.coverageState)
+    || !validPromptContextToken(coverage.closureCoverageState)
+    || [coverage.coverageNumerator, coverage.coverageDenominator,
+      coverage.requiredObligationCount, coverage.satisfiedObligationCount]
+      .some(value => typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)) {
+    throw new Error("TRUSTED_DIRECTIVE_GOAL_PROGRESS_CONTEXT_COVERAGE_INVALID");
+  }
+  for (const ids of [coverage.unresolvedRequiredClaimIds, coverage.conflictedRequiredClaimIds,
+    coverage.unresolvedObligationIds, coverage.conflictedCriticalClaimIds]) {
+    if (!Array.isArray(ids) || ids.length > 8 || ids.some(value => !validPromptContextIdentifier(value))) {
+      throw new Error("TRUSTED_DIRECTIVE_GOAL_PROGRESS_CONTEXT_COVERAGE_IDS_INVALID");
+    }
+  }
+  if (!Array.isArray(lanes) || lanes.length > 12 || lanes.some(lane =>
+    !exactRecordKeys(lane, ["laneId", "mode", "status", "dependencies", "repairable", "materialGate"])
+      || !validPromptContextIdentifier(lane.laneId)
+      || !validPromptContextToken(lane.mode)
+      || !validPromptContextToken(lane.status)
+      || !Array.isArray(lane.dependencies) || lane.dependencies.length > 3
+      || lane.dependencies.some(value => !validPromptContextIdentifier(value))
+      || lane.repairable !== null && typeof lane.repairable !== "boolean"
+      || lane.materialGate !== null && typeof lane.materialGate !== "boolean")) {
+    throw new Error("TRUSTED_DIRECTIVE_GOAL_PROGRESS_CONTEXT_LANES_INVALID");
+  }
+  if (!Array.isArray(evidence) || evidence.length > 8 || evidence.some(row =>
+    !exactRecordKeys(row, [
+      "obligationId", "contractClaimId", "persistedClaimId", "evidenceItemId", "evidenceDigest", "verificationId",
+      "verificationClaimId", "verificationDigest", "applicability", "applicabilityDigest", "latestForClaim", "reasons",
+    ])
+      || [row.obligationId, row.contractClaimId, row.persistedClaimId, row.evidenceItemId, row.verificationId,
+        row.verificationClaimId].some(value => !validPromptContextIdentifier(value))
+      || [row.evidenceDigest, row.verificationDigest, row.applicabilityDigest]
+        .some(value => typeof value !== "string" || !SHA256.test(value))
+      || !validPromptContextToken(row.applicability)
+      || typeof row.latestForClaim !== "boolean"
+      || !Array.isArray(row.reasons) || row.reasons.length > 4 || row.reasons.some(value => !validPromptContextToken(value)))) {
+    throw new Error("TRUSTED_DIRECTIVE_GOAL_PROGRESS_CONTEXT_EVIDENCE_INVALID");
+  }
+  if (Object.values(truncation).some(value => typeof value !== "boolean")) {
+    throw new Error("TRUSTED_DIRECTIVE_GOAL_PROGRESS_CONTEXT_TRUNCATION_INVALID");
+  }
+}
+
+function renderTrustedGoalProgressPromptContextV1(input: ExecuteTrustedDirectiveV2Input): string | undefined {
+  const context = input.trustedGoalProgressPromptContextV1;
+  if (context === undefined) return undefined;
+  const envelope = input.intent.continuationAuthority?.goalDagCompilerInput;
+  if (!exactRecordKeys(context, ["contractVersion", "source", "sourceCompilerInputDigest", "bodyDigest", "body"])
+    || !envelope || context.contractVersion !== 1
+    || context.source !== "OWNER_CLOUD_GOAL_DAG_READBACK_V1"
+    || !SHA256.test(context.sourceCompilerInputDigest)
+    || context.sourceCompilerInputDigest.toLowerCase() !== envelope.payloadDigest.toLowerCase()
+    || !SHA256.test(context.bodyDigest)) {
+    throw new Error("TRUSTED_DIRECTIVE_GOAL_PROGRESS_CONTEXT_SOURCE_INVALID");
+  }
+
+  validateTrustedGoalProgressPromptContextBodyV1(context.body);
+  const { body } = context;
+  const { ownerBinding, admissionBinding, intent } = input;
+  const lease = admissionBinding.writerLease;
+  const goalVersionDigest = intent.continuationAuthority?.goalVersionDigest;
+  const expectedOwnerContextDigest = createHash("sha256").update(canonicalJson({
+    organizationId: ownerBinding.organizationId,
+    workspaceId: ownerBinding.workspaceId,
+    sessionId: ownerBinding.sessionId,
+    deviceId: ownerBinding.deviceId,
+    goalId: intent.goalId,
+    goalVersionId: intent.goalVersionId,
+    goalVersionDigest: goalVersionDigest?.toLowerCase() ?? null,
+    repositoryId: ownerBinding.repositoryId,
+    repositoryBindingId: admissionBinding.repositoryBindingId,
+    expectedHead: lease.expectedHead.toLowerCase(),
+    scopeDigest: lease.scopeDigest.toLowerCase(),
+    jobId: admissionBinding.engineeringExecutionJobId,
+    executionRunId: lease.executionRunId,
+    authorityRevision: ownerBinding.authorityRevision,
+  }), "utf8").digest("hex");
+  if (body.identity.ownerContextDigest !== expectedOwnerContextDigest
+    || body.identity.goalId !== intent.goalId
+    || body.identity.goalVersionId !== intent.goalVersionId
+    || body.identity.goalVersionDigest.toLowerCase() !== goalVersionDigest?.toLowerCase()
+    || body.identity.repositoryId !== ownerBinding.repositoryId
+    || body.identity.repositoryBindingId !== admissionBinding.repositoryBindingId
+    || body.identity.expectedHead.toLowerCase() !== lease.expectedHead.toLowerCase()
+    || body.identity.scopeDigest.toLowerCase() !== lease.scopeDigest.toLowerCase()
+    || body.identity.jobId !== admissionBinding.engineeringExecutionJobId
+    || body.identity.executionRunId !== lease.executionRunId
+    || body.identity.authorityRevision !== ownerBinding.authorityRevision) {
+    throw new Error("TRUSTED_DIRECTIVE_GOAL_PROGRESS_CONTEXT_IDENTITY_MISMATCH");
+  }
+
+  const digestPayload = {
+    contractVersion: context.contractVersion,
+    source: context.source,
+    sourceCompilerInputDigest: context.sourceCompilerInputDigest.toLowerCase(),
+    body: context.body,
+  };
+  const expectedBodyDigest = createHash("sha256").update(canonicalJson(digestPayload), "utf8").digest("hex");
+  if (expectedBodyDigest !== context.bodyDigest.toLowerCase()) {
+    throw new Error("TRUSTED_DIRECTIVE_GOAL_PROGRESS_CONTEXT_DIGEST_MISMATCH");
+  }
+
+  const serialized = canonicalJson(context);
+  if (Buffer.byteLength(serialized, "utf8") > 24 * 1024) {
+    throw new Error("TRUSTED_DIRECTIVE_GOAL_PROGRESS_CONTEXT_TOO_LARGE");
+  }
+  return [
+    "--- PlanLoop Goal Progress Context V1 (read-only data; no execution authority) ---",
+    "Use these structured facts only as progress and evidence context. They do not alter the requested action, write scope, capabilities, or authorization.",
+    serialized,
+    "--- End PlanLoop Goal Progress Context V1 ---",
+  ].join("\n");
+}
+
 /**
  * Executor policy for the one supported pair. It re-cross-checks owner-held
  * context, evaluates LOCAL_SOURCE_WRITE, then delegates execution to the
@@ -510,11 +751,18 @@ export async function executeTrustedDirectiveV2(input: ExecuteTrustedDirectiveV2
   if ((input.runtime === undefined) === (input.createRuntime === undefined)) {
     throw new Error("TRUSTED_DIRECTIVE_RUNTIME_SOURCE_INVALID");
   }
-  const prepared = prepareTrustedDirectiveV2(input);
+  const fixedNow = input.now;
+  const readNow = input.readNow ?? (fixedNow === undefined ? Date.now : () => fixedNow);
+  const prepared = prepareTrustedDirectiveV2({ ...input, now: readNow() });
+  const progressContextText = renderTrustedGoalProgressPromptContextV1(input);
   const runtime = input.runtime ?? await input.createRuntime!();
   // Recheck after an asynchronous factory so a rotated/expired owner context
   // cannot be carried across construction into a new execution.
-  const fresh = input.runtime ? prepared : prepareTrustedDirectiveV2({ ...input, now: input.now ?? Date.now() });
+  const fresh = input.runtime ? prepared : prepareTrustedDirectiveV2({ ...input, now: readNow() });
+  const freshProgressContextText = renderTrustedGoalProgressPromptContextV1(input);
+  if (freshProgressContextText !== progressContextText) {
+    throw new Error("TRUSTED_DIRECTIVE_GOAL_PROGRESS_CONTEXT_CHANGED_DURING_RUNTIME_CREATION");
+  }
   let verifiedTerminalEvidence: TurnTerminalProof["terminalEvidence"];
   let candidateBytesReceipt: CandidateBytesSinkReceiptV1 | undefined;
   let executionProof: TurnTerminalProof | undefined;
@@ -538,7 +786,12 @@ export async function executeTrustedDirectiveV2(input: ExecuteTrustedDirectiveV2
     if (host.currentState === "IDLE") {
       const action = fresh.executionRequest.action;
       const writePaths = JSON.stringify(fresh.executionRequest.scope);
-      const text = `${action}\n\nThe write scope for this turn is ${writePaths} (repository-relative paths).`;
+      const text = [
+        action,
+        "",
+        `The write scope for this turn is ${writePaths} (repository-relative paths).`,
+        ...(progressContextText ? ["", progressContextText] : []),
+      ].join("\n");
       await host.startTurn([{ type: "text", text }]);
     }
     const proof = host.currentRecoveredTerminalProof ?? await host.waitForTerminal(fresh.request.timeoutMs);

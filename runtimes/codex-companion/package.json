@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "PlanLoop-owned Codex app-server execution host.",
+  "description": "PlanLoop execution coordination with an optional legacy Codex App Server adapter.",
   "engines": { "node": ">=20" },
   "dependencies": {
     "@planloop/shared-contracts": "file:../../packages/shared-contracts"

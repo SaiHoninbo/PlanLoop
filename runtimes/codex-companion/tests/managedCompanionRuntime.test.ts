@@ -25,7 +25,7 @@ import {
   type IsolatedWorkspaceProvider,
   type JsonRpcMessage,
 } from "../src/index.js";
-import { createAuthoritySatisfactionRecord, type ContinuationAccelerationNormalPathV1, type ContinuationLane, type FileContinuationCheckpointStore } from "../src/continuationEngine.js";
+import { createAuthoritySatisfactionRecord, type ContinuationAccelerationNormalPathV1, type ContinuationCheckpoint, type ContinuationLane, type FileContinuationCheckpointStore } from "../src/continuationEngine.js";
 import type { ManagedCompanionContinuationInput } from "../src/managedCompanionRuntime.js";
 import { impactScopedVerificationFixtureV1 } from "./impactScopedVerificationFixtureV1.js";
 
@@ -398,7 +398,7 @@ test("production construction rejects non-absolute provider paths", () => {
   );
 });
 
-test("production Codex source fails closed when the bundle manifest has no packaged product binary", () => {
+test("production Companion and source-mutation services start without Codex and fail before workspace admission", async () => {
   const { input } = ownerInput();
   const { provider: _fixtureProvider, createTransport: _fixtureTransport, ...owner } = input;
   void _fixtureProvider;
@@ -408,19 +408,60 @@ test("production Codex source fails closed when the bundle manifest has no packa
     manifest_version: 1,
     codex_runtime: { status: "NOT_INCLUDED" },
   }));
+  let gitCalls = 0;
   try {
-    assert.throws(
-      () => createProductionManagedCompanionRuntime({
-        ...owner,
-        canonicalRepositoryPath: "/private/tmp/planloop-companion-canonical",
-        isolatedWorkspaceRoot: "/private/tmp",
-        codexHomePath: "/private/tmp/PlanLoop Desktop/Managed Companion/codex-home",
-        runtimeDirectory: root,
-      }),
-      error => error instanceof Error
-        && error.name === "ProductionManagedCompanionRuntimeConstructionError"
-        && (error as Error & { code?: string }).code === "CODEX_BINARY_PROVENANCE_REQUIRED",
-    );
+    const production = {
+      ...owner,
+      canonicalRepositoryPath: "/private/tmp/planloop-companion-canonical",
+      isolatedWorkspaceRoot: "/private/tmp",
+      codexHomePath: "/private/tmp/PlanLoop Desktop/Managed Companion/codex-home",
+      runtimeDirectory: root,
+      gitCommandRunner: async () => {
+        gitCalls += 1;
+        throw new Error("Git must not run before executor readiness is proven");
+      },
+    };
+    const companion = createProductionManagedCompanionRuntime(production);
+    const sourceMutation = createProductionManagedSourceMutationRuntime(production);
+    assert.equal(typeof companion.ingress.run, "function");
+    assert.equal(typeof sourceMutation.ingress.run, "function");
+
+    const branchRef = "planloop/no-codex-executor";
+    const executionBinding = {
+      goalVersionId: "goal-no-codex-v1",
+      repositoryBindingId: "repo-no-codex-v1",
+      expectedBranch: branchRef,
+      branchRef,
+      execution: {
+        goalVersionId: "goal-no-codex-v1",
+        repositoryBindingId: "repo-no-codex-v1",
+        executionRunId: "run-no-codex-v1",
+        expectedHead: "a".repeat(40),
+        leaseId: "lease-no-codex-v1",
+        epoch: 1,
+        fencingToken: 1,
+      },
+    };
+    const executionRequest = {
+      goal: "PLANLOOP_MANAGED_EXECUTION_INGRESS_V1",
+      action: "Run the admitted Codex turn",
+      scope: ["runtimes/codex-companion"],
+      source: "PM_DIRECTIVE",
+      authority: { kind: "PM_DIRECTIVE", verified: true, authorityRef: "pm-directive-no-codex-v1" },
+      directiveText: "NEXT_EXECUTION_DIRECTIVE: GO",
+      materialGate: "NONE",
+    };
+    for (const ingress of [companion.ingress, sourceMutation.ingress]) {
+      let callbackCalled = false;
+      await assert.rejects(
+        () => ingress.run(executionBinding, executionRequest, async () => { callbackCalled = true; return undefined; }),
+        error => error instanceof Error
+          && error.name === "ProductionManagedCompanionRuntimeConstructionError"
+          && (error as Error & { code?: string }).code === "CODEX_BINARY_PROVENANCE_REQUIRED",
+      );
+      assert.equal(callbackCalled, false);
+    }
+    assert.equal(gitCalls, 0, "executor failure must be detected before creating or touching an isolated workspace");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -563,6 +604,307 @@ test("the production Companion owner drains dependency-ready lanes in one runUnt
   assert.equal(result.turns, 1);
   assert.deepEqual(executed, [first.laneId, second.laneId]);
   assert.equal(result.after.outcome, "WAIT_FOR_DEPENDENCY");
+});
+
+function checkpointForManagedResume(overrides: Partial<ContinuationCheckpoint> = {}): ContinuationCheckpoint {
+  const updatedAt = "2099-01-01T00:00:00.000Z";
+  return {
+    checkpointVersion: 1,
+    goalId: "goal-checkpoint-resume-v1",
+    repositoryId: "repository-checkpoint-resume-v1",
+    authorityRecordId: "authority-checkpoint-resume-v1",
+    lanes: [{ laneId: "readonly:resume", mode: "READONLY", status: "BLOCKED", dependencies: [], scope: ["runtimes/codex-companion"], requiredCapabilities: ["LOCAL_REPO_READONLY"] }],
+    criteria: [{ criterionId: "resume-criterion", status: "PENDING", required: true }],
+    lastOutcome: "WAIT_FOR_DEPENDENCY",
+    updatedAt,
+    executionResilience: {
+      contractVersion: 1,
+      goalId: "goal-checkpoint-resume-v1",
+      repositoryId: "repository-checkpoint-resume-v1",
+      executionRunId: "run-checkpoint-resume-v1",
+      executorId: "executor-checkpoint-resume-v1",
+      authorityRevision: 5,
+      status: "PAUSED",
+      reason: "EXTERNAL_DEPENDENCY",
+      retryAfterMs: null,
+      resetAt: null,
+      lastMeaningfulProgressAt: updatedAt,
+      lastEventAt: updatedAt,
+      heartbeatTimeoutMs: 30_000,
+      recoveryAttempts: 0,
+      maxRecoveryAttempts: 2,
+      updatedAt,
+    },
+    ...overrides,
+  };
+}
+
+test("managed Companion resumes a persisted checkpoint only after matching the fresh same-Run authority", async () => {
+  const { input } = ownerInput();
+  const checkpoint = checkpointForManagedResume();
+  let reads = 0;
+  let writes = 0;
+  const executed: string[] = [];
+  const authority = createAuthoritySatisfactionRecord({
+    recordId: "authority-checkpoint-resume-v1",
+    goalId: checkpoint.goalId,
+    workspaceId: "workspace-companion-entrypoint-v1",
+    repositoryId: checkpoint.repositoryId,
+    approvedScope: ["runtimes/codex-companion"],
+    allowedCapabilities: ["LOCAL_REPO_READONLY", "TEST_BUILD"],
+    authorityRevision: 5,
+    approvedBy: "human-checkpoint-resume-v1",
+    approvalEvidenceRef: "approval-checkpoint-resume-v1",
+    approvedAt: "2098-01-01T00:00:00.000Z",
+    validUntil: "2099-01-02T00:00:00.000Z",
+    executionContextId: "run-checkpoint-resume-v1",
+  });
+  const currentRunState = {
+    ...checkpoint.executionResilience!,
+    status: "RUNNING" as const,
+    reason: "NONE" as const,
+    lastEventAt: "2099-01-01T00:01:00.000Z",
+    updatedAt: "2099-01-01T00:01:00.000Z",
+  };
+  const continuationInput = {
+    authority,
+    request: {
+      goalId: authority.goalId,
+      workspaceId: authority.workspaceId,
+      repositoryId: authority.repositoryId,
+      scope: authority.approvedScope,
+      capabilities: authority.allowedCapabilities,
+      authorityRevision: authority.authorityRevision,
+    },
+    lanes: checkpoint.lanes.map(lane => ({ ...lane, status: "READY" as const })),
+    criteria: checkpoint.criteria,
+    operation: "TEST" as const,
+    executionResilience: currentRunState,
+  };
+  let freshInputReads = 0;
+  const companion = createManagedCompanionRuntime({
+    ...input,
+    continuation: {
+      input: continuationInput,
+      readCurrentInput: async () => { freshInputReads += 1; return continuationInput; },
+      runner: async lane => { executed.push(lane.laneId); return { laneId: lane.laneId, status: "PASS" }; },
+      checkpointStore: {
+        read: async () => { reads += 1; return checkpoint; },
+        write: async () => { writes += 1; },
+      } as unknown as FileContinuationCheckpointStore,
+      now: () => new Date("2099-01-01T00:01:00.000Z"),
+    },
+  });
+
+  const result = await companion.continueUntilStop!();
+  assert.equal(reads, 1);
+  assert.equal(freshInputReads, 1, "resume must fetch the current owner-composed input before using the saved cursor");
+  assert.deepEqual(executed, ["readonly:resume"]);
+  assert.equal(result.results[0]?.status, "PASS");
+  assert.ok(writes > 0, "the resumed turn persists its updated checkpoint");
+});
+
+test("managed Companion observes fresh ACC-2 evidence after checkpoint resume without persisting it", async () => {
+  const { input } = ownerInput();
+  const checkpoint = checkpointForManagedResume();
+  const strategyId = `acc2-v1-${"b".repeat(64)}`;
+  let runnerCompleted = false;
+  let checkpointWritten = false;
+  let providerReads = 0;
+  const persisted: ContinuationCheckpoint[] = [];
+  const authority = createAuthoritySatisfactionRecord({
+    recordId: "authority-checkpoint-resume-v1",
+    goalId: checkpoint.goalId,
+    workspaceId: "workspace-companion-entrypoint-v1",
+    repositoryId: checkpoint.repositoryId,
+    approvedScope: ["runtimes/codex-companion"],
+    allowedCapabilities: ["LOCAL_REPO_READONLY", "TEST_BUILD"],
+    authorityRevision: 5,
+    approvedBy: "human-checkpoint-resume-v1",
+    approvalEvidenceRef: "approval-checkpoint-resume-v1",
+    approvedAt: "2098-01-01T00:00:00.000Z",
+    validUntil: "2099-01-02T00:00:00.000Z",
+    executionContextId: "run-checkpoint-resume-v1",
+  });
+  const currentRunState = {
+    ...checkpoint.executionResilience!,
+    status: "RUNNING" as const,
+    reason: "NONE" as const,
+    lastEventAt: "2099-01-01T00:01:00.000Z",
+    updatedAt: "2099-01-01T00:01:00.000Z",
+  };
+  const freshLane: ContinuationLane = {
+    ...checkpoint.lanes[0]!,
+    status: "READY",
+    semanticStrategyIdV1: strategyId,
+  };
+  const continuationInput = {
+    authority,
+    request: {
+      goalId: authority.goalId,
+      workspaceId: authority.workspaceId,
+      repositoryId: authority.repositoryId,
+      scope: authority.approvedScope,
+      capabilities: authority.allowedCapabilities,
+      authorityRevision: authority.authorityRevision,
+    },
+    lanes: [freshLane],
+    criteria: checkpoint.criteria,
+    operation: "TEST" as const,
+    executionResilience: currentRunState,
+  };
+  const continuation: ManagedCompanionContinuationInput = {
+    input: continuationInput,
+    readCurrentInput: async () => continuationInput,
+    runner: async lane => {
+      runnerCompleted = true;
+      return { laneId: lane.laneId, status: "PASS" };
+    },
+    checkpointStore: {
+      read: async () => checkpoint,
+      write: async (value: ContinuationCheckpoint) => { checkpointWritten = true; persisted.push(structuredClone(value)); },
+    } as unknown as FileContinuationCheckpointStore,
+    now: () => new Date("2099-01-01T00:01:00.000Z"),
+  };
+  Object.defineProperty(continuation, "semanticProgressProvider", {
+    get: () => {
+      assert.equal(runnerCompleted, true, "ACC-2 must not read the owner provider before Normal execution");
+      assert.equal(checkpointWritten, true, "ACC-2 must read the owner provider after the resumed checkpoint write");
+      providerReads += 1;
+      return {
+        mode: "SHADOW" as const,
+        readProgressObservation: (attempt: InformationGainObservationV1["attempt"]) => ({
+          contractVersion: 1,
+          attempt,
+          gains: Object.fromEntries(INFORMATION_GAIN_KEYS_V1.map(key => [key, {
+            value: false,
+            sourceRefs: [`fresh-resume:${key}`],
+            observedAt: new Date().toISOString(),
+          }])),
+        }),
+      };
+    },
+  });
+
+  const result = await createManagedCompanionRuntime({ ...input, continuation }).continueUntilStop!();
+  assert.equal(providerReads, 1);
+  assert.equal(result.accelerationNoNewEvidenceV1?.observations[0]?.informationGain, "NONE");
+  assert.equal(result.accelerationNoNewEvidenceV1?.observations[0]?.attempt.strategyId, strategyId);
+  assert.equal(result.accelerationNoNewEvidenceV1?.observations[0]?.attempt.executionRunId, "run-checkpoint-resume-v1");
+  assert.equal(result.accelerationNoNewEvidenceV1?.enforcement, "DISABLED");
+  assert.equal(result.accelerationNoNewEvidenceV1?.executionControl, "NONE");
+  assert.equal(result.results[0]?.status, "PASS");
+  assert.ok(persisted.length > 0);
+  for (const saved of persisted) {
+    assert.equal(Object.hasOwn(saved, "accelerationNoNewEvidenceV1"), false);
+    assert.ok(saved.lanes.every(lane => !Object.hasOwn(lane, "semanticStrategyIdV1")));
+    assert.equal(JSON.stringify(saved).includes("attemptOrdinal"), false);
+  }
+});
+
+test("managed Companion rejects checkpoints whose run or authority revision differs before lane execution", async () => {
+  const { input } = ownerInput();
+  const checkpoint = checkpointForManagedResume({
+    executionResilience: {
+      ...checkpointForManagedResume().executionResilience!,
+      authorityRevision: 4,
+    },
+  });
+  const authority = createAuthoritySatisfactionRecord({
+    recordId: "authority-checkpoint-resume-v1",
+    goalId: checkpoint.goalId,
+    workspaceId: "workspace-companion-entrypoint-v1",
+    repositoryId: checkpoint.repositoryId,
+    approvedScope: ["runtimes/codex-companion"],
+    allowedCapabilities: ["LOCAL_REPO_READONLY", "TEST_BUILD"],
+    authorityRevision: 5,
+    approvedBy: "human-checkpoint-resume-v1",
+    approvalEvidenceRef: "approval-checkpoint-resume-v1",
+    approvedAt: "2098-01-01T00:00:00.000Z",
+    validUntil: "2099-01-02T00:00:00.000Z",
+    executionContextId: "run-checkpoint-resume-v1",
+  });
+  const currentRunState = {
+    ...checkpointForManagedResume().executionResilience!,
+    status: "RUNNING" as const,
+    reason: "NONE" as const,
+    lastEventAt: "2099-01-01T00:01:00.000Z",
+    updatedAt: "2099-01-01T00:01:00.000Z",
+  };
+  const continuationInput = {
+    authority,
+    request: {
+      goalId: authority.goalId,
+      workspaceId: authority.workspaceId,
+      repositoryId: authority.repositoryId,
+      scope: authority.approvedScope,
+      capabilities: authority.allowedCapabilities,
+      authorityRevision: authority.authorityRevision,
+    },
+    lanes: checkpoint.lanes,
+    criteria: checkpoint.criteria,
+    operation: "TEST" as const,
+    executionResilience: currentRunState,
+  };
+  let runnerCalls = 0;
+  const companion = createManagedCompanionRuntime({
+    ...input,
+    continuation: {
+      input: continuationInput,
+      readCurrentInput: async () => continuationInput,
+      runner: async lane => { runnerCalls += 1; return { laneId: lane.laneId, status: "PASS" }; },
+      checkpointStore: { read: async () => checkpoint } as unknown as FileContinuationCheckpointStore,
+      now: () => new Date("2099-01-01T00:01:00.000Z"),
+    },
+  });
+
+  await assert.rejects(companion.continueUntilStop!(), /CONTINUATION_CHECKPOINT_RUN_BINDING_MISMATCH/u);
+  assert.equal(runnerCalls, 0);
+});
+
+test("managed Companion does not resume a persisted checkpoint from cached input without fresh authority", async () => {
+  const { input } = ownerInput();
+  const checkpoint = checkpointForManagedResume();
+  const authority = createAuthoritySatisfactionRecord({
+    recordId: "authority-checkpoint-resume-v1",
+    goalId: checkpoint.goalId,
+    workspaceId: "workspace-companion-entrypoint-v1",
+    repositoryId: checkpoint.repositoryId,
+    approvedScope: ["runtimes/codex-companion"],
+    allowedCapabilities: ["LOCAL_REPO_READONLY", "TEST_BUILD"],
+    authorityRevision: 5,
+    approvedBy: "human-checkpoint-resume-v1",
+    approvalEvidenceRef: "approval-checkpoint-resume-v1",
+    approvedAt: "2098-01-01T00:00:00.000Z",
+    validUntil: "2099-01-02T00:00:00.000Z",
+    executionContextId: "run-checkpoint-resume-v1",
+  });
+  let runnerCalls = 0;
+  const companion = createManagedCompanionRuntime({
+    ...input,
+    continuation: {
+      input: {
+        authority,
+        request: {
+          goalId: authority.goalId,
+          workspaceId: authority.workspaceId,
+          repositoryId: authority.repositoryId,
+          scope: authority.approvedScope,
+          capabilities: authority.allowedCapabilities,
+          authorityRevision: authority.authorityRevision,
+        },
+        lanes: checkpoint.lanes,
+        criteria: checkpoint.criteria,
+        operation: "TEST",
+      },
+      runner: async lane => { runnerCalls += 1; return { laneId: lane.laneId, status: "PASS" }; },
+      checkpointStore: { read: async () => checkpoint } as unknown as FileContinuationCheckpointStore,
+      now: () => new Date("2099-01-01T00:01:00.000Z"),
+    },
+  });
+
+  await assert.rejects(companion.continueUntilStop!(), /CONTINUATION_CHECKPOINT_FRESH_INPUT_REQUIRED/u);
+  assert.equal(runnerCalls, 0);
 });
 
 test("managed Companion injects a fresh ACC-1 projection provider after Normal completion", async () => {
@@ -880,7 +1222,7 @@ test("managed ACC-3 owner provider emits only a Shadow plan after every Normal v
   const at = new Date().toISOString();
   const continuation: ManagedCompanionContinuationInput = {
     ...base,
-    checkpointStore: { write: async () => undefined } as unknown as FileContinuationCheckpointStore,
+    checkpointStore: { read: async () => null, write: async () => undefined } as unknown as FileContinuationCheckpointStore,
     input: {
       ...base.input,
       lanes: ["a", "b"].map(obligationId => ({ laneId: `verifier:${obligationId}`, mode: "VERIFIER", status: "READY", scope: base.input.request.scope, dependencies: [] })),

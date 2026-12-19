@@ -48,6 +48,8 @@ export interface LiveManagedCodexExecutionIngressOptions {
   provider: IsolatedWorkspaceProvider;
   reader: AuthoritativeWorkContextReader;
   delegate: CodexExecutionAdmission;
+  /** Optional per-request preflight for a selected executor; never runs at construction. */
+  assertExecutorAvailable?: () => void | Promise<void>;
   createTransport: (context: ManagedExecutionWorkspaceContext) => CodexAppServerTransport | Promise<CodexAppServerTransport>;
   /** Optional authenticated Cloud trusted-operator channels owned by the same live runtime. */
   trustedOperatorRuntime?: AuthenticatedCloudTrustedOperatorRuntimeCompositionOwnerInput;
@@ -107,6 +109,7 @@ function activeLease(
     leaseId: writer.leaseId,
     epoch: writer.epoch,
     fencingToken: writer.fencingToken,
+    expiresAt: writer.expiresAt,
   };
 }
 
@@ -222,6 +225,7 @@ export function createLiveManagedCodexExecutionIngress(options: LiveManagedCodex
   });
   const ingress = new ManagedCodexExecutionIngress({
     lifecycle,
+      ...(options.assertExecutorAvailable ? { assertExecutorAvailable: options.assertExecutorAvailable } : {}),
     createTransport: options.createTransport,
     createAdmission: () => live.admission,
     ...(options.createExecutorEvidenceCapture ? { createExecutorEvidenceCapture: options.createExecutorEvidenceCapture } : {}),

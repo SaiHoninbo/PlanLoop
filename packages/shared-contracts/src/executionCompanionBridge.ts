@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { canonicalContractBytes } from "./canonical.js";
+import { isRelativePathWithinAllowedPath } from "./relativePathScope.js";
 
 export const EXECUTION_COMPANION_BRIDGE_CONTRACT_VERSION = 1 as const;
 /** Capability hello V1 can advertise the independently versioned directive V2 envelope. */
@@ -28,9 +29,14 @@ export const BRIDGE_FEATURES = [
   "event.sequence",
   "evidence.collection",
   "lease.fencing",
-  "thread.resume",
+  "semantic.progress.read",
+  "semantic.progress.attempt.report",
 ] as const;
-export type BridgeFeature = typeof BRIDGE_FEATURES[number];
+/** Deprecated wire token accepted from old optional peer hellos but never advertised or negotiated locally. */
+const DEPRECATED_BRIDGE_FEATURES = ["thread.resume"] as const;
+type DeprecatedBridgeFeature = typeof DEPRECATED_BRIDGE_FEATURES[number];
+export type BridgeFeature = typeof BRIDGE_FEATURES[number] | DeprecatedBridgeFeature;
+const PARSEABLE_BRIDGE_FEATURES: readonly string[] = [...BRIDGE_FEATURES, ...DEPRECATED_BRIDGE_FEATURES];
 
 export const SAFE_ERROR_CODES = [
   "INVALID_REQUEST",
@@ -286,6 +292,10 @@ export interface ExecutionAdmissionBinding {
   scopeApprovalId: string;
   /** Cloud-claimed EngineeringExecutionJob identity, when this admission is job-backed. */
   engineeringExecutionJobId?: string;
+  /** Requires this Job/Run to match an existing, positively observed local recovery journal. */
+  recoveryRequired?: true;
+  /** Cloud-projected dispatch scope that must match that journal exactly. */
+  recoveryRequestedPaths?: readonly string[];
   writerLease: WriterLease;
 }
 
@@ -417,7 +427,7 @@ function parsePaths(value: unknown, field: string): readonly string[] {
 function parseFeatures(value: unknown, field: string): readonly BridgeFeature[] {
   if (!Array.isArray(value)) throw new Error(`Invalid bridge features: ${field}`);
   const features = value.map((item) => {
-    if (typeof item !== "string" || !(BRIDGE_FEATURES as readonly string[]).includes(item)) throw new Error(`Unsupported bridge feature: ${field}`);
+    if (typeof item !== "string" || !PARSEABLE_BRIDGE_FEATURES.includes(item)) throw new Error(`Unsupported bridge feature: ${field}`);
     return item as BridgeFeature;
   });
   if (new Set(features).size !== features.length) throw new Error(`Duplicate bridge feature: ${field}`);
@@ -654,7 +664,7 @@ export function parseWriterLease(input: unknown): WriterLease {
 const EXECUTION_ADMISSION_BINDING_KEYS = new Set([
   "contractVersion", "messageType", "requestId", "ownerBindingId", "organizationId", "workspaceId",
   "sessionId", "deviceId", "repositoryId", "goalId", "goalVersionId", "repositoryBindingId",
-  "authorityRevision", "scopeApprovalId", "engineeringExecutionJobId", "writerLease",
+  "authorityRevision", "scopeApprovalId", "engineeringExecutionJobId", "recoveryRequired", "recoveryRequestedPaths", "writerLease",
 ]);
 
 /** Strictly parses the separate execution authority handoff from Desktop. */
@@ -663,6 +673,19 @@ export function parseExecutionAdmissionBinding(input: unknown, now = Date.now())
   assertKnownKeys(input, EXECUTION_ADMISSION_BINDING_KEYS, "Invalid execution admission binding");
   if (input.contractVersion !== EXECUTION_COMPANION_BRIDGE_CONTRACT_VERSION || input.messageType !== "execution.admission.binding") {
     throw new Error("Unsupported execution admission binding version or type");
+  }
+  const recoveryRequired = input.recoveryRequired === true;
+  if (input.recoveryRequired !== undefined && input.recoveryRequired !== true) {
+    throw new Error("Invalid execution admission recovery flag");
+  }
+  if (recoveryRequired !== (input.recoveryRequestedPaths !== undefined)
+    || (recoveryRequired && input.engineeringExecutionJobId === undefined)) {
+    throw new Error("Execution admission recovery scope is incomplete");
+  }
+  const recoveryRequestedPaths = recoveryRequired ? parsePaths(input.recoveryRequestedPaths, "recoveryRequestedPaths") : undefined;
+  if (recoveryRequestedPaths && (recoveryRequestedPaths.length === 0
+    || JSON.stringify(recoveryRequestedPaths) !== JSON.stringify([...recoveryRequestedPaths].sort()))) {
+    throw new Error("Execution admission recovery paths are empty or unordered");
   }
   const writerLease = parseWriterLease(input.writerLease);
   const binding: ExecutionAdmissionBinding = {
@@ -683,11 +706,15 @@ export function parseExecutionAdmissionBinding(input: unknown, now = Date.now())
     ...(input.engineeringExecutionJobId === undefined
       ? {}
       : { engineeringExecutionJobId: requiredIdentifier(input.engineeringExecutionJobId, "engineeringExecutionJobId") }),
+    ...(recoveryRequired ? { recoveryRequired: true as const, recoveryRequestedPaths } : {}),
     writerLease,
   };
   if (writerLease.ownerId !== binding.deviceId
     || writerLease.repositoryBindingId !== binding.repositoryBindingId) {
     throw new Error("Execution admission binding does not match its active WriterLease");
+  }
+  if (recoveryRequestedPaths?.some(requested => !writerLease.allowedRelativePaths.some(allowed => isRelativePathWithinAllowedPath(requested, allowed)))) {
+    throw new Error("Execution admission recovery scope exceeds its WriterLease");
   }
   if (Date.parse(writerLease.expiresAt) <= now) throw new Error("Execution admission binding WriterLease expired");
   assertLeaseUsable(writerLease, now);

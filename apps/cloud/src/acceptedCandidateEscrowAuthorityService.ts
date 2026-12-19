@@ -326,6 +326,11 @@ async function composeInTransaction(input: {
   const verification = await tx.verification.findUnique({ where: { id: acceptance.verificationId }, include: { claim: true } });
   const now = (request.now ?? new Date()).getTime();
   const evaluatedAt = verification?.evaluatedAt instanceof Date ? verification.evaluatedAt.getTime() : Number.NaN;
+  // There is no Cloud-owned provenance field for Verification.independent.
+  // A persisted true value is legacy caller assertion, not verifier authority.
+  if (verification?.independent === true) {
+    reject("ACCEPTED_ESCROW_VERIFICATION_INVALID", "persisted independent=true has no Cloud-owned verifier provenance", 409);
+  }
   if (!verification || verification.organizationId !== job.organizationId || verification.workspaceId !== job.workspaceId
     || verification.goalId !== job.goalId || verification.epistemicState !== "SUPPORTED"
     || verification.classificationReason !== "NONE" || !verification.independent || !verification.complete || !verification.fresh
@@ -490,5 +495,14 @@ export async function readAcceptedCandidateEscrowAuthority(
   const row = await (prisma as Db).acceptedCandidateEscrowAuthority.findFirst({
     where: { organizationId: input.organizationId, workspaceId: input.workspaceId, jobId: input.jobId, executionRunId: input.executionRunId },
   });
+  if (row) {
+    const acceptance = await (prisma as Db).engineeringExecutionPmAcceptance.findUnique({ where: { id: row.pmAcceptanceId } });
+    if (acceptance && (acceptance.decision === "ACCEPTED" || acceptance.decision === "ACCEPTED_WITH_DECLARED_LIMITS")) {
+      const verification = await (prisma as Db).verification.findUnique({ where: { id: acceptance.verificationId } });
+      if (verification?.independent === true) {
+        reject("ACCEPTED_ESCROW_VERIFICATION_INVALID", "persisted independent=true has no Cloud-owned verifier provenance", 409);
+      }
+    }
+  }
   return row ? readback(row) : null;
 }

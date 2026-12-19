@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import CryptoKit
 import Testing
 @testable import PlanLoopDesktop
 
@@ -23,6 +24,256 @@ struct CloudDeviceClientTests {
         func sign(_ data: Data) throws -> String {
             try key.signature(for: data).base64URL
         }
+    }
+
+    @Test
+    func semanticProgressReadUsesExactReadOnlyClaimGraphScope() async throws {
+        let goalId = "33333333-3333-4333-8333-333333333333"
+        let workspaceId = "22222222-2222-4222-8222-222222222222"
+        let sessionId = "11111111-1111-4111-8111-111111111111"
+        let jobId = "44444444-4444-4444-8444-444444444444"
+        let runId = "55555555-5555-4555-8555-555555555555"
+        let payload = try JSONSerialization.data(withJSONObject: [
+            "goalId": goalId,
+            "claims": [],
+            "evidenceItems": [],
+            "verifications": [],
+            "edges": [],
+            "goalClaimCoverage": ["state": "PROJECTED", "goalVersionId": "66666666-6666-4666-8666-666666666666", "goalVersionDigest": String(repeating: "a", count: 64), "semanticRevision": 7],
+            "contradictionSearch": ["sourceSnapshot": ["digest": String(repeating: "b", count: 64)]],
+            "goalGovernanceConvergence": ["state": "PROJECTED"],
+            "evidenceDependencyApplicability": [],
+            "claimEvidenceApplicability": [],
+        ])
+        TraceURLProtocol.reset(statusCode: 200, payload: payload)
+        let client = traceClient(collector: LockedTraceCollector())
+
+        let readback = try await client.fetchGoalClaimGraphWithRawBody(
+            accessToken: "SEMANTIC_PROGRESS_READ_TOKEN",
+            workspaceId: workspaceId,
+            sessionId: sessionId,
+            goalId: goalId,
+            jobId: jobId,
+            executionRunId: runId,
+        )
+
+        #expect(readback.goalId == goalId)
+        #expect(readback.rawBody == payload)
+        #expect(TraceURLProtocol.requestCount == 1)
+        let request = try #require(TraceURLProtocol.lastRequest)
+        #expect(request.httpMethod == "GET")
+        #expect(request.url?.path == "/v1/goals/\(goalId)/claim-graph")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer SEMANTIC_PROGRESS_READ_TOKEN")
+        let query = URLComponents(url: try #require(request.url), resolvingAgainstBaseURL: false)?.queryItems ?? []
+        #expect(Dictionary(uniqueKeysWithValues: query.compactMap { item in item.value.map { (item.name, $0) } }) == [
+            "workspaceId": workspaceId,
+            "sessionId": sessionId,
+            "jobId": jobId,
+            "executionRunId": runId,
+        ])
+    }
+
+    @Test
+    func createControlSessionOmitsTheFenceAndResumeSendsTheExactExpectedSession() async throws {
+        let sessionId = "11111111-1111-4111-8111-111111111111"
+        let workspaceId = "22222222-2222-4222-8222-222222222222"
+        let deviceId = "33333333-3333-4333-8333-333333333333"
+        let payload = try JSONSerialization.data(withJSONObject: [
+            "sessionId": sessionId,
+            "workspaceId": workspaceId,
+            "deviceId": deviceId,
+            "projectRef": "m2c-internal-acceptance-20261119",
+            "authorityRevision": 5,
+            "status": "ACTIVE",
+        ])
+        TraceURLProtocol.reset(statusCode: 200, payload: payload)
+        let client = traceClient(collector: LockedTraceCollector())
+
+        let created = try await client.createControlSession(
+            accessToken: "PLANLOOP_OWNER_ACCESS_TOKEN",
+            deviceId: deviceId,
+            workspaceId: workspaceId,
+            projectRef: "m2c-internal-acceptance-20261119",
+        )
+        #expect(created.sessionId == sessionId)
+        let createBody = try #require(TraceURLProtocol.lastRequestBody)
+        let createObject = try #require(JSONSerialization.jsonObject(with: createBody) as? [String: Any])
+        #expect(Set(createObject.keys) == Set(["deviceId", "workspaceId", "projectRef"]))
+
+        TraceURLProtocol.reset(statusCode: 200, payload: payload)
+
+        let response = try await client.resumeControlSession(
+            accessToken: "PLANLOOP_OWNER_ACCESS_TOKEN",
+            deviceId: deviceId,
+            workspaceId: workspaceId,
+            projectRef: "m2c-internal-acceptance-20261119",
+            expectedSessionId: sessionId,
+        )
+
+        #expect(response.sessionId == sessionId)
+        #expect(TraceURLProtocol.requestCount == 1)
+        let request = try #require(TraceURLProtocol.lastRequest)
+        #expect(request.httpMethod == "POST")
+        #expect(request.url?.path == "/v1/control-sessions")
+        let body = try #require(TraceURLProtocol.lastRequestBody)
+        let object = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        #expect(Set(object.keys) == Set(["deviceId", "workspaceId", "projectRef", "expectedSessionId"]))
+        #expect(object["expectedSessionId"] as? String == sessionId)
+        #expect(object["deviceId"] as? String == deviceId)
+        #expect(object["workspaceId"] as? String == workspaceId)
+        #expect(object["projectRef"] as? String == "m2c-internal-acceptance-20261119")
+    }
+
+    @Test
+    func acc2ShadowAttemptReportPOSTUsesTheSignedReportRouteAndValidatesReceipt() async throws {
+        let signature = String(repeating: "A", count: 86)
+        let strategyId = "acc2-v1-" + String(repeating: "f", count: 64)
+        let attempt = DesktopSemanticProgressAttemptV1(
+            goalId: "11111111-1111-4111-8111-111111111111",
+            repositoryId: "33333333-3333-4333-8333-333333333333",
+            executionRunId: "66666666-6666-4666-8666-666666666666",
+            authorityRevision: 7,
+            laneId: "writer:goal",
+            strategyId: strategyId,
+            turn: 2,
+            attemptOrdinal: 3,
+            completionOrdinal: 4,
+            startedAt: "2026-12-12T11:59:58.000Z",
+            completedAt: "2026-12-12T12:00:00.000Z",
+        )
+        let facts = DesktopAcc2ShadowAttemptReportFactsV1(
+            requestId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            nonce: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+            issuedAt: "2026-12-12T12:00:00.000Z",
+            organizationId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+            workspaceId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+            sessionId: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+            deviceId: "ffffffff-ffff-4fff-8fff-ffffffffffff",
+            goalId: attempt.goalId,
+            goalVersionId: "22222222-2222-4222-8222-222222222222",
+            goalVersionDigest: String(repeating: "1", count: 64),
+            repositoryId: attempt.repositoryId,
+            repositoryBindingId: "44444444-4444-4444-8444-444444444444",
+            authorityRevision: 7,
+            jobId: "55555555-5555-4555-8555-555555555555",
+            executionRunId: attempt.executionRunId,
+            baselineSemanticRevision: 10,
+            attempt: attempt,
+        )
+        let canonicalDigest = SHA256.hash(data: facts.canonicalBytes()).map { String(format: "%02x", $0) }.joined()
+        let reportDigest = SHA256.hash(data: Data("\(canonicalDigest):\(signature)".utf8)).map { String(format: "%02x", $0) }.joined()
+        let acceptedAt = facts.attempt.completedAt
+        let gains = Dictionary(uniqueKeysWithValues: ["NEW_EVIDENCE", "NEW_STATE", "NEW_CLAIM", "NEW_ARTIFACT", "NEW_FAILURE_CLASS", "NEW_DEPENDENCY"].map { key in
+            (key, ["value": "NOT_PROVEN", "sourceRefs": [String](), "observedAt": acceptedAt] as [String: Any])
+        })
+        let receipt: [String: Any] = [
+            "state": "RECORDED",
+            "reportId": "77777777-7777-4777-8777-777777777777",
+            "sequence": 1,
+            "requestId": facts.requestId,
+            "reportDigest": reportDigest,
+            "acceptedAt": acceptedAt,
+            "scope": [
+                "organizationId": facts.organizationId, "workspaceId": facts.workspaceId,
+                "sessionId": facts.sessionId, "membershipId": "88888888-8888-4888-8888-888888888888",
+                "deviceId": facts.deviceId, "goalId": facts.goalId,
+                "goalVersionId": facts.goalVersionId, "goalVersionDigest": facts.goalVersionDigest,
+                "repositoryId": facts.repositoryId, "repositoryBindingId": facts.repositoryBindingId,
+                "authorityRevision": facts.authorityRevision, "jobId": facts.jobId,
+                "executionRunId": facts.executionRunId,
+            ],
+            "attempt": try JSONSerialization.jsonObject(with: JSONEncoder().encode(attempt)),
+            "source": "DEVICE_SIGNED_REPORT",
+            "attemptAttribution": "NOT_PROVEN",
+            "gains": gains,
+            "executionControl": "NONE",
+            "enforcement": "DISABLED",
+        ] as [String: Any]
+        TraceURLProtocol.reset(statusCode: 201, payload: try JSONSerialization.data(withJSONObject: receipt))
+        let client = traceClient(collector: LockedTraceCollector())
+        let response = try await client.submitAcc2ShadowAttemptReport(
+            accessToken: "ACC2_SHADOW_OWNER_TOKEN",
+            membershipId: "88888888-8888-4888-8888-888888888888",
+            envelope: DesktopAcc2ShadowAttemptReportEnvelopeV1(facts: facts, deviceKeySignature: signature),
+        )
+        #expect(response.reportId == receipt["reportId"] as? String)
+        #expect(response.attemptAttribution == "NOT_PROVEN")
+        #expect(TraceURLProtocol.requestCount == 1)
+        let request = try #require(TraceURLProtocol.lastRequest)
+        #expect(request.httpMethod == "POST")
+        #expect(request.url?.path == "/v1/goals/\(facts.goalId)/acc2-shadow-attempt-reports")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer ACC2_SHADOW_OWNER_TOKEN")
+        #expect(request.value(forHTTPHeaderField: "Cache-Control") == "no-store")
+        let requestBody = try #require(TraceURLProtocol.lastRequestBody)
+        let decoded = try #require(JSONSerialization.jsonObject(with: requestBody) as? [String: Any])
+        #expect(Set(decoded.keys) == ["contractVersion", "messageType", "facts", "deviceKeySignature"])
+        #expect(decoded["deviceKeySignature"] as? String == signature)
+    }
+
+    @Test
+    func acc2ShadowAttemptReportReadbackUsesBoundedPagedCurrentAuthorityRoute() async throws {
+        let goalId = "11111111-1111-4111-8111-111111111111"
+        let workspaceId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+        let sessionId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+        let runId = "66666666-6666-4666-8666-666666666666"
+        let scope: [String: Any] = [
+            "organizationId": "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+            "workspaceId": workspaceId,
+            "sessionId": sessionId,
+            "membershipId": "88888888-8888-4888-8888-888888888888",
+            "deviceId": "ffffffff-ffff-4fff-8fff-ffffffffffff",
+            "goalId": goalId,
+            "goalVersionId": "22222222-2222-4222-8222-222222222222",
+            "goalVersionDigest": String(repeating: "1", count: 64),
+            "repositoryId": "33333333-3333-4333-8333-333333333333",
+            "repositoryBindingId": "44444444-4444-4444-8444-444444444444",
+            "authorityRevision": 7,
+        ]
+        var reportScope = scope
+        reportScope["jobId"] = "55555555-5555-4555-8555-555555555555"
+        reportScope["executionRunId"] = runId
+        let attempt: [String: Any] = [
+            "goalId": goalId, "repositoryId": "33333333-3333-4333-8333-333333333333",
+            "executionRunId": runId, "authorityRevision": 7, "laneId": "writer:goal",
+            "strategyId": "acc2-v1-\(String(repeating: "f", count: 64))", "turn": 2,
+            "attemptOrdinal": 3, "completionOrdinal": 4,
+            "startedAt": "2026-12-12T11:59:58.000Z", "completedAt": "2026-12-12T12:00:00.000Z",
+        ]
+        let acceptedAt = "2026-12-12T12:00:00.000Z"
+        let gains = Dictionary(uniqueKeysWithValues: ["NEW_EVIDENCE", "NEW_STATE", "NEW_CLAIM", "NEW_ARTIFACT", "NEW_FAILURE_CLASS", "NEW_DEPENDENCY"].map { key in
+            (key, ["value": "NOT_PROVEN", "sourceRefs": [String](), "observedAt": acceptedAt] as [String: Any])
+        })
+        let payload: [String: Any] = [
+            "schemaVersion": 1, "state": "PROJECTED", "scope": scope,
+            "observedThrough": "2026-12-12T12:00:01.000Z",
+            "reports": [[
+                "reportId": "77777777-7777-4777-8777-777777777777", "sequence": 4,
+                "requestId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "reportDigest": String(repeating: "d", count: 64),
+                "acceptedAt": acceptedAt, "source": "DEVICE_SIGNED_REPORT", "attemptAttribution": "NOT_PROVEN",
+                "scope": reportScope, "attempt": attempt, "gains": gains, "executionControl": "NONE", "enforcement": "DISABLED",
+            ]],
+            "nextBeforeSequence": 4, "hasMore": true, "truncated": true,
+            "executionControl": "NONE", "enforcement": "DISABLED",
+        ]
+        TraceURLProtocol.reset(statusCode: 200, payload: try JSONSerialization.data(withJSONObject: payload))
+        let client = traceClient(collector: LockedTraceCollector())
+        let readback = try await client.readAcc2ShadowAttemptReports(
+            accessToken: "ACC2_SHADOW_OWNER_TOKEN",
+            workspaceId: workspaceId,
+            sessionId: sessionId,
+            goalId: goalId,
+            beforeSequence: nil,
+        )
+        #expect(readback.reports.count == 1)
+        #expect(readback.reports[0].attempt.executionRunId == runId)
+        #expect(readback.reports[0].attemptAttribution == "NOT_PROVEN")
+        let request = try #require(TraceURLProtocol.lastRequest)
+        #expect(request.httpMethod == "GET")
+        #expect(request.url?.path == "/v1/goals/\(goalId)/acc2-shadow-attempt-reports")
+        let queryItems = URLComponents(url: try #require(request.url), resolvingAgainstBaseURL: false)?.queryItems ?? []
+        #expect(Dictionary(uniqueKeysWithValues: queryItems.compactMap { item in item.value.map { (item.name, $0) } }) == [
+            "workspaceId": workspaceId, "sessionId": sessionId, "limit": "64",
+        ])
     }
 
     @Test
@@ -221,6 +472,100 @@ struct CloudDeviceClientTests {
         #expect(identity.asyncSignCount == 2)
         #expect(identity.syncPublicKeyCount == 0)
         #expect(identity.syncSignCount == 0)
+    }
+
+    @Test
+    func enrollmentUsesPreparedIdentitySignerInsteadOfCanonicalStoreSigner() async throws {
+        let deviceId = "00000000-0000-0000-0000-000000000001"
+        let accepted = try JSONSerialization.data(withJSONObject: [
+            "requestId": "00000000-0000-0000-0000-000000000006",
+            "deviceId": deviceId,
+            "status": "APPROVED",
+        ])
+        TraceURLProtocol.reset(statusCode: 202, payload: accepted)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [TraceURLProtocol.self]
+        let canonicalIdentity = AsyncCloudIdentity()
+        let preparedIdentity = AsyncCloudIdentity()
+        let client = CloudDeviceClient(
+            baseURL: URL(string: "https://cloud.example")!,
+            session: URLSession(configuration: configuration),
+            identity: canonicalIdentity,
+        )
+
+        let response = try await client.enroll(
+            accessToken: "access-token",
+            deviceId: deviceId,
+            organizationId: "00000000-0000-0000-0000-000000000002",
+            workspaceId: "00000000-0000-0000-0000-000000000003",
+            membershipId: "00000000-0000-0000-0000-000000000004",
+            idempotencyKey: "idempotency-key",
+            challengeId: "00000000-0000-0000-0000-000000000005",
+            nonce: "nonce-12345678",
+            issuedAt: "2026-12-08T00:00:00Z",
+            proofSigner: preparedIdentity,
+        )
+
+        #expect(response.deviceId == deviceId)
+        #expect(canonicalIdentity.asyncPublicKeyCount == 0)
+        #expect(canonicalIdentity.asyncSignCount == 0)
+        #expect(preparedIdentity.asyncPublicKeyCount == 1)
+        #expect(preparedIdentity.asyncSignCount == 1)
+        let request = try #require(TraceURLProtocol.lastRequest)
+        #expect(request.url?.path == "/v1/devices/enrollment")
+        #expect(request.httpMethod == "POST")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer access-token")
+        let body = try #require(TraceURLProtocol.lastRequestBody)
+        let payload = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        #expect(payload["publicKeyPem"] as? String == "async-public-key")
+        #expect(payload["deviceKeySignature"] as? String == "async-signature")
+    }
+
+    @Test
+    func enrollmentUsesPreparedIdentitySignerWithoutPromotingItFirst() async throws {
+        let deviceId = "00000000-0000-0000-0000-000000000001"
+        let accepted = try JSONSerialization.data(withJSONObject: [
+            "requestId": "00000000-0000-0000-0000-000000000006",
+            "deviceId": deviceId,
+            "status": "APPROVED",
+        ])
+        TraceURLProtocol.reset(statusCode: 202, payload: accepted)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [TraceURLProtocol.self]
+        let canonicalIdentity = AsyncCloudIdentity()
+        let preparedIdentity = AsyncCloudIdentity()
+        let client = CloudDeviceClient(
+            baseURL: URL(string: "https://cloud.example")!,
+            session: URLSession(configuration: configuration),
+            identity: canonicalIdentity,
+        )
+
+        let result = try await client.enroll(
+            accessToken: "access-token",
+            deviceId: deviceId,
+            organizationId: "00000000-0000-0000-0000-000000000002",
+            workspaceId: "00000000-0000-0000-0000-000000000003",
+            membershipId: "00000000-0000-0000-0000-000000000004",
+            idempotencyKey: "idempotency-key",
+            challengeId: "00000000-0000-0000-0000-000000000005",
+            nonce: "nonce-12345678",
+            issuedAt: "2026-12-08T00:00:00Z",
+            proofSigner: preparedIdentity,
+        )
+
+        #expect(result.deviceId == deviceId)
+        #expect(canonicalIdentity.asyncPublicKeyCount == 0)
+        #expect(canonicalIdentity.asyncSignCount == 0)
+        #expect(preparedIdentity.asyncPublicKeyCount == 1)
+        #expect(preparedIdentity.asyncSignCount == 1)
+        let request = try #require(TraceURLProtocol.lastRequest)
+        #expect(request.url?.path == "/v1/devices/enrollment")
+        #expect(request.httpMethod == "POST")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer access-token")
+        let body = try #require(TraceURLProtocol.lastRequestBody)
+        let payload = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        #expect(payload["publicKeyPem"] as? String == "async-public-key")
+        #expect(payload["deviceKeySignature"] as? String == "async-signature")
     }
 
     @Test
@@ -556,6 +901,125 @@ struct CloudDeviceClientTests {
     }
 
     @Test
+    func writerLeaseRenewalPostsTheExactRunIdentityAndCurrentRenewalWindow() async throws {
+        let accessToken = "WRITER_RENEWAL_BEARER_CANARY_0123456789"
+        let organizationId = "00000000-0000-0000-0000-000000000001"
+        let workspaceId = "00000000-0000-0000-0000-000000000002"
+        let sessionId = "00000000-0000-0000-0000-000000000003"
+        let deviceId = "00000000-0000-0000-0000-000000000004"
+        let goalId = "00000000-0000-0000-0000-000000000005"
+        let goalVersionId = "00000000-0000-0000-0000-000000000006"
+        let repositoryId = "00000000-0000-0000-0000-000000000007"
+        let repositoryBindingId = "00000000-0000-0000-0000-00000000000a"
+        let jobId = "00000000-0000-0000-0000-000000000008"
+        let executionRunId = "00000000-0000-0000-0000-000000000009"
+        let expectedExpiresAt = "2026-12-09T13:50:00.000Z"
+        let expectedRenewBy = "2026-12-09T13:42:00.000Z"
+        let locationPathDigest = String(repeating: "d", count: 64)
+        let renewal = DesktopWriterLeaseRenewalRequest(
+            organizationId: organizationId,
+            workspaceId: workspaceId,
+            sessionId: sessionId,
+            deviceId: deviceId,
+            goalId: goalId,
+            goalVersionId: goalVersionId,
+            repositoryId: repositoryId,
+            repositoryBindingId: repositoryBindingId,
+            jobId: jobId,
+            executionRunId: executionRunId,
+            leaseId: "writer-lease-01",
+            expectedEpoch: 4,
+            expectedFencingToken: 7,
+            expectedExpiresAt: expectedExpiresAt,
+            expectedRenewBy: expectedRenewBy,
+            locationRevision: 9,
+            locationPathDigest: locationPathDigest,
+        )
+        var response = Self.writerLeaseAuthorityObject(leaseId: renewal.leaseId)
+        response["repositoryBindingId"] = repositoryBindingId
+        response["currentEpoch"] = renewal.expectedEpoch
+        response["currentFencingToken"] = renewal.expectedFencingToken
+        if var lease = response["lease"] as? [String: Any] {
+            lease["repositoryBindingId"] = repositoryBindingId
+            lease["ownerId"] = deviceId
+            lease["executionRunId"] = executionRunId
+            lease["epoch"] = renewal.expectedEpoch
+            lease["fencingToken"] = renewal.expectedFencingToken
+            response["lease"] = lease
+        }
+        TraceURLProtocol.reset(statusCode: 200, payload: try JSONSerialization.data(withJSONObject: response))
+        let collector = LockedTraceCollector()
+        let signer = AdmissionRecordingIdentity()
+        let client = traceClient(collector: collector, identity: signer)
+
+        let readback = try await client.renewWriterLease(
+            accessToken: accessToken,
+            request: renewal,
+        )
+        #expect(readback.authorityScope == "CUSTODY_LEDGER_ONLY")
+        #expect(readback.resolutionStatus == .active)
+        #expect(readback.lease?.leaseId == renewal.leaseId)
+
+        let request = try #require(TraceURLProtocol.lastRequest)
+        #expect(request.httpMethod == "POST")
+        #expect(request.url?.path == "/v1/writer-leases/renew")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer \(accessToken)")
+        #expect(request.value(forHTTPHeaderField: "Cache-Control") == "no-store")
+        let requestBody = try #require(TraceURLProtocol.lastRequestBody)
+        let body = try #require(JSONSerialization.jsonObject(with: requestBody) as? [String: Any])
+        #expect(Set(body.keys) == Set([
+            "workspaceId", "sessionId", "deviceId", "goalId", "goalVersionId", "repositoryId",
+            "repositoryBindingId", "jobId", "executionRunId", "leaseId", "expectedEpoch",
+            "expectedFencingToken", "expectedExpiresAt", "expectedRenewBy", "deviceProof",
+        ]))
+        #expect(body["executionRunId"] as? String == executionRunId)
+        #expect(body["expectedExpiresAt"] as? String == expectedExpiresAt)
+        #expect(body["expectedRenewBy"] as? String == expectedRenewBy)
+        let deviceProof = try #require(body["deviceProof"] as? [String: Any])
+        #expect(Set(deviceProof.keys) == Set([
+            "requestId", "nonce", "issuedAt", "locationRevision", "locationPathDigest", "deviceKeySignature",
+        ]))
+        let proofRequestId = try #require(deviceProof["requestId"] as? String)
+        let proofNonce = try #require(deviceProof["nonce"] as? String)
+        let proofIssuedAt = try #require(deviceProof["issuedAt"] as? String)
+        let proofTimestampFormatter = ISO8601DateFormatter()
+        proofTimestampFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        #expect(UUID(uuidString: proofRequestId) != nil)
+        #expect(proofNonce.range(of: "^[A-Za-z0-9_-]{16,256}$", options: .regularExpression) != nil)
+        #expect(proofTimestampFormatter.date(from: proofIssuedAt) != nil)
+        #expect(deviceProof["locationRevision"] as? Int == renewal.locationRevision)
+        #expect(deviceProof["locationPathDigest"] as? String == locationPathDigest)
+        #expect(deviceProof["deviceKeySignature"] as? String == String(repeating: "A", count: 86))
+        let proofFacts = DesktopWriterLeaseRenewalProofFactsV1(
+            organizationId: organizationId,
+            workspaceId: workspaceId,
+            sessionId: sessionId,
+            deviceId: deviceId,
+            goalId: goalId,
+            goalVersionId: goalVersionId,
+            repositoryId: repositoryId,
+            repositoryBindingId: repositoryBindingId,
+            jobId: jobId,
+            executionRunId: executionRunId,
+            leaseId: renewal.leaseId,
+            expectedEpoch: renewal.expectedEpoch,
+            expectedFencingToken: renewal.expectedFencingToken,
+            expectedExpiresAt: expectedExpiresAt,
+            expectedRenewBy: expectedRenewBy,
+            requestId: proofRequestId,
+            nonce: proofNonce,
+            issuedAt: proofIssuedAt,
+            locationRevision: renewal.locationRevision,
+            locationPathDigest: locationPathDigest,
+        )
+        let expectedProofBytes = ProviderContractV11.writerLeaseRenewalProofV1Bytes(facts: proofFacts)
+        #expect(signer.signedBytes == [expectedProofBytes])
+        #expect(String(decoding: expectedProofBytes, as: UTF8.self).contains("PLANLOOP_WRITER_LEASE_RENEWAL_PROOF_V1.1"))
+        #expect(String(decoding: expectedProofBytes, as: UTF8.self).contains("/v1/writer-leases/renew"))
+        #expect(!collector.events.map(\.detail).joined().contains(accessToken))
+    }
+
+    @Test
     func dispatchedRunReconciliationReadsTheExactJobWithCloudOwnerCredential() async throws {
         let workspaceId = "00000000-0000-0000-0000-000000000002"
         let sessionId = "00000000-0000-0000-0000-000000000003"
@@ -842,9 +1306,13 @@ struct CloudDeviceClientTests {
                 "changedPathsDigest": String(repeating: "e", count: 64),
             ],
             "decision": "ACCEPTED",
+            "acceptedClaimCeiling": "VERIFIED_EVIDENCE",
             "decisionDigest": String(repeating: "f", count: 64),
             "auditEventId": "88888888-8888-4888-8888-888888888888",
             "decidedAt": "2026-10-03T00:00:00.000Z",
+            "verifierId": "planloop.qemu.readonly.candidate.v1",
+            "verifierVersion": "1",
+            "evidenceDigest": String(repeating: "9", count: 64),
         ]
         TraceURLProtocol.reset(statusCode: 200, payload: try JSONSerialization.data(withJSONObject: payload))
         let configuration = URLSessionConfiguration.ephemeral
@@ -865,6 +1333,7 @@ struct CloudDeviceClientTests {
         #expect(acceptance?.jobId == jobId)
         #expect(acceptance?.executionRunId == executionRunId)
         #expect(acceptance?.decision == "ACCEPTED")
+        #expect(acceptance?.acceptedClaimCeiling == "VERIFIED_EVIDENCE")
         #expect(acceptance?.reviewedCandidate.custodyRevision == 3)
         #expect(TraceURLProtocol.requestCount == 1)
         let request = try #require(TraceURLProtocol.lastRequest)
@@ -1417,7 +1886,7 @@ struct CloudDeviceClientTests {
             committedSha: committedSha,
             commitTree: commitTree,
             expectedParent: facts.baselineCommit,
-            canonicalAncestors: [facts.baselineCommit],
+            canonicalAncestors: [committedSha, facts.baselineCommit],
             uniqueCommits: [committedSha],
             indexState: "EMPTY",
             worktreeState: "CLEAN",
@@ -1443,6 +1912,28 @@ struct CloudDeviceClientTests {
         #expect(CloudDeviceClient.isValidGoalGitCustodyObservation(postCommit.facts))
         #expect(GoalGitCustodyObservationV1FactsProducer.postCommitFactsMatch(
             postCommit.facts,
+            from: facts,
+            readback: postCommitReadback,
+        ))
+        let remoteObservedAt = "2026-10-04T12:00:01.000Z"
+        let remote = GoalGitCustodyRemoteObservationV1(
+            registeredRemoteIdentity: "https://github.com/example/repo",
+            registeredBranch: facts.branch,
+            registeredRef: "refs/heads/\(facts.branch)",
+            canonicalHead: committedSha,
+            remoteHead: facts.baselineCommit,
+            remoteObservedAt: remoteObservedAt,
+            canonicalAncestors: postCommitReadback.canonicalAncestors,
+            remoteAncestors: [facts.baselineCommit],
+            uniqueCommits: [committedSha],
+            remoteContainment: .notProven,
+            integrationContainment: .notProven,
+        )
+        let retained = try remote.applying(to: postCommit.facts, issuedAt: remoteObservedAt)
+        #expect(retained.issuedAt == retained.observation.remoteObservedAt)
+        #expect(retained.requestId == postCommit.facts.requestId)
+        #expect(GoalGitCustodyObservationV1FactsProducer.postCommitFactsMatch(
+            retained,
             from: facts,
             readback: postCommitReadback,
         ))
@@ -1531,7 +2022,7 @@ struct CloudDeviceClientTests {
 
         let postPushNow = Date()
         let pushCompletedAt = postPushNow.addingTimeInterval(-2)
-        let remoteObservedAt = postPushNow.addingTimeInterval(-1)
+        let postPushObservedAt = postPushNow.addingTimeInterval(-1)
         let remoteObservedAtFormatter = ISO8601DateFormatter()
         remoteObservedAtFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let pushResult = GoalGitCustodyPushResultV1(
@@ -1549,7 +2040,7 @@ struct CloudDeviceClientTests {
             registeredRef: pushResult.ref,
             canonicalHead: committedSha,
             remoteHead: committedSha,
-            remoteObservedAt: remoteObservedAtFormatter.string(from: remoteObservedAt),
+            remoteObservedAt: remoteObservedAtFormatter.string(from: postPushObservedAt),
             canonicalAncestors: [committedSha, facts.baselineCommit],
             remoteAncestors: [committedSha, facts.baselineCommit],
             uniqueCommits: [],
@@ -2630,6 +3121,487 @@ struct CloudDeviceClientTests {
         #expect(object["writer"] == nil)
     }
 
+    @Test
+    func goalRepoBindingLocationHistoryProvesOnlyTheExactImmediatePathChange() async throws {
+        let organizationId = "11111111-1111-4111-8111-111111111111"
+        let workspaceId = "22222222-2222-4222-8222-222222222222"
+        let sessionId = "66666666-6666-4666-8666-666666666666"
+        let bindingId = "99999999-9999-4999-8999-999999999999"
+        let repositoryId = "77777777-7777-4777-8777-777777777777"
+        let deviceId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        let membershipId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+        let goalId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+        let goalVersionId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+        let boundByUserId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+        let locationId = "ffffffff-ffff-4fff-8fff-ffffffffffff"
+        let currentPathHash = String(repeating: "b", count: 64)
+        let previousPathHash = String(repeating: "a", count: 64)
+        let currentBinding = CurrentGoalRepoBindingReadback(
+            bindingId: bindingId,
+            workspaceId: workspaceId,
+            sessionId: sessionId,
+            goalId: goalId,
+            goalVersionId: goalVersionId,
+            goalVersion: 1,
+            legacyActiveGoalRef: goalId,
+            repositoryId: repositoryId,
+            canonicalRemoteIdentity: "https://github.com/example/planloop.git",
+            branch: "main",
+            inheritedHead: String(repeating: "f", count: 40),
+            inheritedStatusDigest: String(repeating: "c", count: 64),
+            authorityRevision: 1,
+            boundAt: "2026-12-13T00:00:00.000Z",
+            boundByUserId: boundByUserId,
+        )
+        let expectation = GoalRepoSessionBindingLocationHistoryExpectation(
+            sessionId: sessionId,
+            workspaceId: workspaceId,
+            organizationId: organizationId,
+            deviceId: deviceId,
+            membershipId: membershipId,
+            repositoryId: repositoryId,
+            sessionAuthorityRevision: 2,
+            currentBinding: currentBinding,
+            deviceRepositoryLocationId: locationId,
+            locationRevision: 2,
+            canonicalRepoPathHash: currentPathHash,
+        )
+        let readback: [String: Any] = [
+            "authority": "NOT_PROVEN",
+            "source": "cloud_control_plane",
+            "scope": "STORED_CURRENT_BINDING_PROJECTION",
+            "executionAuthority": false,
+            "bindingAuthority": "NOT_EVALUATED",
+            "reason": "STALE_AUTHORITY_REVISION",
+            "organizationId": organizationId,
+            "workspaceId": workspaceId,
+            "session": [
+                "sessionId": sessionId,
+                "status": "ACTIVE",
+                "authorityRevision": 2,
+                "activeGoalRef": goalId,
+            ],
+            "binding": [
+                "bindingId": bindingId,
+                "workspaceId": workspaceId,
+                "sessionId": sessionId,
+                "goalId": goalId,
+                "goalVersionId": goalVersionId,
+                "goalVersion": 1,
+                "legacyActiveGoalRef": goalId,
+                "repositoryId": repositoryId,
+                "authorityRevision": 1,
+            ],
+            "diagnostics": [
+                "sessionBinding": [
+                    "bindingPresent": true,
+                    "bindingIdMatches": true,
+                    "bindingOrganizationIdMatches": true,
+                    "bindingWorkspaceIdMatches": true,
+                    "sessionIdMatches": true,
+                    "repositoryIdMatches": true,
+                    "activeGoalRefMatches": true,
+                    "authorityRevisionMatches": false,
+                ],
+                "goalVersion": [
+                    "present": true,
+                    "goalIdMatches": true,
+                    "versionMatches": true,
+                    "contractDigestMatches": true,
+                ],
+                "locationHistory": [
+                    "currentRevision": 2,
+                    "previousRevision": 1,
+                    "changedSincePrevious": true,
+                    "historyAvailable": true,
+                ],
+            ],
+        ]
+        TraceURLProtocol.reset(statusCode: 200, payload: try JSONSerialization.data(withJSONObject: ["readback": readback]))
+        let client = traceClient(collector: LockedTraceCollector())
+        func expectProjectionFailure(_ response: [String: Any], reason: String) async throws {
+            TraceURLProtocol.reset(statusCode: 200, payload: try JSONSerialization.data(withJSONObject: response))
+            do {
+                _ = try await client.fetchGoalRepoBindingLocationHistory(
+                    accessToken: "owner-token",
+                    expectation: expectation,
+                )
+                Issue.record("Expected Goal/Repo readback projection rejection: \(reason)")
+            } catch CloudDeviceClientError.goalRepoBindingReadbackProjectionRejected(let actualReason) {
+                #expect(actualReason == reason)
+            }
+        }
+
+        let history = try await client.fetchGoalRepoBindingLocationHistory(
+            accessToken: "owner-token",
+            expectation: expectation,
+        )
+
+        #expect(history.provesImmediatePathChange(at: 2))
+        #expect(!history.provesImmediatePathChange(at: 3))
+
+        var mismatchedSessionFlagsReadback = readback
+        var mismatchedSessionFlags = mismatchedSessionFlagsReadback["diagnostics"] as! [String: Any]
+        var sessionBindingFlags = mismatchedSessionFlags["sessionBinding"] as! [String: Any]
+        sessionBindingFlags["repositoryIdMatches"] = false
+        mismatchedSessionFlags["sessionBinding"] = sessionBindingFlags
+        mismatchedSessionFlagsReadback["diagnostics"] = mismatchedSessionFlags
+        try await expectProjectionFailure(
+            ["readback": mismatchedSessionFlagsReadback],
+            reason: "stale-binding-diagnostics-identity-mismatch",
+        )
+
+        var mismatchedBindingPointerReadback = readback
+        var mismatchedBindingPointerDiagnostics = mismatchedBindingPointerReadback["diagnostics"] as! [String: Any]
+        var mismatchedBindingPointerFlags = mismatchedBindingPointerDiagnostics["sessionBinding"] as! [String: Any]
+        mismatchedBindingPointerFlags["bindingWorkspaceIdMatches"] = false
+        mismatchedBindingPointerDiagnostics["sessionBinding"] = mismatchedBindingPointerFlags
+        mismatchedBindingPointerReadback["diagnostics"] = mismatchedBindingPointerDiagnostics
+        try await expectProjectionFailure(
+            ["readback": mismatchedBindingPointerReadback],
+            reason: "stale-binding-diagnostics-identity-mismatch",
+        )
+
+        var mismatchedBindingOrganizationPointerReadback = readback
+        var mismatchedBindingOrganizationPointerDiagnostics = mismatchedBindingOrganizationPointerReadback["diagnostics"] as! [String: Any]
+        var mismatchedBindingOrganizationPointerFlags = mismatchedBindingOrganizationPointerDiagnostics["sessionBinding"] as! [String: Any]
+        mismatchedBindingOrganizationPointerFlags["bindingOrganizationIdMatches"] = false
+        mismatchedBindingOrganizationPointerDiagnostics["sessionBinding"] = mismatchedBindingOrganizationPointerFlags
+        mismatchedBindingOrganizationPointerReadback["diagnostics"] = mismatchedBindingOrganizationPointerDiagnostics
+        try await expectProjectionFailure(
+            ["readback": mismatchedBindingOrganizationPointerReadback],
+            reason: "stale-binding-diagnostics-identity-mismatch",
+        )
+
+        var mismatchedGoalVersionFlagsReadback = readback
+        var mismatchedGoalVersionFlags = mismatchedGoalVersionFlagsReadback["diagnostics"] as! [String: Any]
+        var goalVersionFlags = mismatchedGoalVersionFlags["goalVersion"] as! [String: Any]
+        goalVersionFlags["contractDigestMatches"] = false
+        mismatchedGoalVersionFlags["goalVersion"] = goalVersionFlags
+        mismatchedGoalVersionFlagsReadback["diagnostics"] = mismatchedGoalVersionFlags
+        try await expectProjectionFailure(
+            ["readback": mismatchedGoalVersionFlagsReadback],
+            reason: "stale-binding-diagnostics-identity-mismatch",
+        )
+
+        var wrongRevisionClassificationReadback = readback
+        var wrongRevisionClassification = wrongRevisionClassificationReadback["diagnostics"] as! [String: Any]
+        var wrongRevisionSessionBinding = wrongRevisionClassification["sessionBinding"] as! [String: Any]
+        wrongRevisionSessionBinding["authorityRevisionMatches"] = true
+        wrongRevisionClassification["sessionBinding"] = wrongRevisionSessionBinding
+        wrongRevisionClassificationReadback["diagnostics"] = wrongRevisionClassification
+        try await expectProjectionFailure(
+            ["readback": wrongRevisionClassificationReadback],
+            reason: "stale-binding-diagnostics-identity-mismatch",
+        )
+
+        var contradictoryAuthorityReadback = readback
+        contradictoryAuthorityReadback["authority"] = "CLOUD_AUTHORITATIVE"
+        try await expectProjectionFailure(
+            ["readback": contradictoryAuthorityReadback],
+            reason: "cloud-authority-not-eligible",
+        )
+
+        let request = try #require(TraceURLProtocol.lastRequest)
+        #expect(request.httpMethod == "GET")
+        #expect(request.url?.path == "/v1/admin/sessions/\(sessionId)/goal-authority-readback")
+        let queryItems = URLComponents(url: try #require(request.url), resolvingAgainstBaseURL: false)?.queryItems
+        #expect(queryItems?.first(where: { $0.name == "workspaceId" })?.value == workspaceId)
+        #expect(queryItems?.first(where: { $0.name == "diagnostics" })?.value == "1")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer owner-token")
+        #expect(request.value(forHTTPHeaderField: "Cache-Control") == "no-store")
+
+        // The deployed A2 admin endpoint returns detailed revision rows and a
+        // bounded change classification under readback.staleBindingDiagnostics.
+        // The client reduces those rows to revision and boolean evidence only.
+        var a2Readback = readback
+        a2Readback.removeValue(forKey: "diagnostics")
+        a2Readback["reason"] = "REPOSITORY_BINDING_MISMATCH"
+        a2Readback["staleBindingDiagnostics"] = [
+            "authority": "NOT_PROVEN",
+            "source": "cloud_control_plane",
+            "scope": "STALE_BINDING_DIAGNOSTICS",
+            "executionAuthority": false,
+            "session": [
+                "id": sessionId,
+                "deviceId": deviceId,
+                "membershipId": membershipId,
+                "repositoryId": repositoryId,
+                "status": "ACTIVE",
+                "authorityRevision": 2,
+                "currentGoalRepoBindingId": bindingId,
+                "currentGoalRepoBindingOrganizationId": organizationId,
+                "currentGoalRepoBindingWorkspaceId": workspaceId,
+                "activeGoalRef": goalId,
+            ],
+            "currentBinding": [
+                "id": bindingId,
+                "goalId": goalId,
+                "goalVersionId": goalVersionId,
+                "goalVersion": 1,
+                "authorityRevision": 1,
+                "boundAt": "2026-12-13T00:00:00.000Z",
+                "inheritedHead": String(repeating: "f", count: 40),
+                "inheritedStatusDigest": String(repeating: "c", count: 64),
+            ],
+            "device": [
+                "id": deviceId,
+                "status": "ACTIVE",
+                "lastHeartbeatAt": "2026-12-16T00:00:00.000Z",
+                "desktopLeaseExpiresAt": "2026-12-16T00:15:00.000Z",
+            ],
+            "bindingHistory": [[
+                "id": "88888888-8888-4888-8888-888888888888",
+                "goalId": goalId,
+                "goalVersionId": goalVersionId,
+                "goalVersion": 1,
+                "authorityRevision": 3,
+                "boundAt": "2026-12-12T00:00:00.000Z",
+                "inheritedHead": String(repeating: "e", count: 40),
+                "inheritedStatusDigest": String(repeating: "d", count: 64),
+            ]],
+            "location": ["id": locationId, "locationRevision": 2, "canonicalRepoPathHash": currentPathHash],
+            "locationHistory": [
+                ["locationRevision": 2, "canonicalRepoPathHash": currentPathHash],
+                ["locationRevision": 1, "canonicalRepoPathHash": previousPathHash],
+            ],
+            "locationCurrentMatchesHistory": true,
+            "adjacentLocationChange": "DIFFERENT_PATH",
+            "audit": [[
+                "id": "12121212-1212-4212-8212-121212121212",
+                "resourceType": "GOAL_REPO_BINDING",
+                "resourceId": bindingId,
+                "action": "GOAL_REPO_BINDING_SUCCESSOR_CREATED",
+                "createdAt": "2026-12-13T00:00:00.000Z",
+                "revisions": ["authorityRevisionBefore": 4, "authorityRevisionAfter": 5, "locationRevision": 2],
+            ]],
+            "jobs": [[
+                "id": "13131313-1313-4313-8313-131313131313",
+                "intentId": "intent-2",
+                "goalId": goalId,
+                "goalVersionId": goalVersionId,
+                "repositoryBindingId": bindingId,
+                "executionRunId": "14141414-1414-4414-8414-141414141414",
+                "status": "RUNNING",
+                "writerLeaseId": "15151515-1515-4515-8515-151515151515",
+                "createdAt": "2026-12-13T00:00:00.000Z",
+                "startedAt": "2026-12-13T00:01:00.000Z",
+                "terminalAt": NSNull(),
+            ]],
+            "writerCustody": [[
+                "repositoryBindingId": bindingId,
+                "authorityScope": "CUSTODY_LEDGER_ONLY",
+                "resolutionStatus": "ACTIVE",
+                "writerAuthority": "ACTIVE",
+                "reason": NSNull(),
+                "leaseId": "15151515-1515-4515-8515-151515151515",
+                "expiresAt": "2026-12-13T00:15:00.000Z",
+                "currentEpoch": 4,
+            ]],
+            "coverage": [
+                "bindingHistoryTruncated": false,
+                "locationHistoryTruncated": false,
+                "auditTruncated": false,
+                "jobsTruncated": false,
+                "writerScope": "RETURNED_SESSION_REPOSITORY_BINDINGS_ONLY",
+                "causeAndRepairEligibility": "NOT_EVALUATED",
+            ],
+        ]
+        TraceURLProtocol.reset(statusCode: 200, payload: try JSONSerialization.data(withJSONObject: [
+            "readback": a2Readback,
+        ]))
+        let a2History = try await client.fetchGoalRepoBindingLocationHistory(
+            accessToken: "owner-token",
+            expectation: expectation,
+        )
+        #expect(a2History.provesImmediatePathChange(at: 2))
+        #expect(!String(describing: a2History).contains(currentPathHash))
+
+        TraceURLProtocol.reset(statusCode: 200, payload: try JSONSerialization.data(withJSONObject: ["readback": a2Readback]))
+        let detailedReadback = try await client.fetchWorkspaceAdminGoalAuthorityReadback(
+            accessToken: "owner-token",
+            sessionId: sessionId,
+            workspaceId: workspaceId,
+        )
+        let productionDiagnostics = try #require(detailedReadback.readback.staleBindingDiagnostics)
+        #expect(productionDiagnostics.bindingHistory?.first?.authorityRevision == 3)
+        #expect(productionDiagnostics.audit?.first?.revisions?.authorityRevisionAfter == 5)
+        #expect(productionDiagnostics.jobs?.first?.status == "RUNNING")
+        #expect(productionDiagnostics.writerCustody?.first?.currentEpoch == 4)
+        #expect(productionDiagnostics.coverage?.causeAndRepairEligibility == "NOT_EVALUATED")
+
+        var inconsistentAuthorityReadback = a2Readback
+        inconsistentAuthorityReadback["authority"] = "CLOUD_AUTHORITATIVE"
+        try await expectProjectionFailure(
+            ["readback": inconsistentAuthorityReadback],
+            reason: "stale-binding-diagnostics-scope-mismatch",
+        )
+
+        // The active local Cloud route also returns an envelope-level summary alias.
+        let staleBindingDiagnostics = try #require(readback["diagnostics"] as? [String: Any])
+        TraceURLProtocol.reset(statusCode: 200, payload: try JSONSerialization.data(withJSONObject: [
+            "readback": readback,
+            "staleBindingDiagnostics": staleBindingDiagnostics,
+        ]))
+        let localAliasHistory = try await client.fetchGoalRepoBindingLocationHistory(
+            accessToken: "owner-token",
+            expectation: expectation,
+        )
+        #expect(localAliasHistory.provesImmediatePathChange(at: 2))
+
+        var a2SamePathReadback = a2Readback
+        var a2SamePathDiagnostics = a2SamePathReadback["staleBindingDiagnostics"] as! [String: Any]
+        a2SamePathDiagnostics["locationHistory"] = [
+            ["locationRevision": 2, "canonicalRepoPathHash": currentPathHash],
+            ["locationRevision": 1, "canonicalRepoPathHash": currentPathHash],
+        ]
+        a2SamePathDiagnostics["adjacentLocationChange"] = "SAME_PATH"
+        a2SamePathReadback["staleBindingDiagnostics"] = a2SamePathDiagnostics
+        TraceURLProtocol.reset(statusCode: 200, payload: try JSONSerialization.data(withJSONObject: ["readback": a2SamePathReadback]))
+        let a2SamePath = try await client.fetchGoalRepoBindingLocationHistory(
+            accessToken: "owner-token",
+            expectation: expectation,
+        )
+        #expect(!a2SamePath.provesImmediatePathChange(at: 2))
+
+        var wrongGoalVersionReadback = a2Readback
+        var wrongGoalVersionDiagnostics = wrongGoalVersionReadback["staleBindingDiagnostics"] as! [String: Any]
+        var wrongGoalVersionBinding = wrongGoalVersionDiagnostics["currentBinding"] as! [String: Any]
+        wrongGoalVersionBinding["goalVersionId"] = "12121212-1212-4212-8212-121212121212"
+        wrongGoalVersionDiagnostics["currentBinding"] = wrongGoalVersionBinding
+        wrongGoalVersionReadback["staleBindingDiagnostics"] = wrongGoalVersionDiagnostics
+        try await expectProjectionFailure(["readback": wrongGoalVersionReadback], reason: "stale-binding-diagnostics-identity-mismatch")
+
+        var wrongLocationRevisionReadback = a2Readback
+        var wrongLocationRevisionDiagnostics = wrongLocationRevisionReadback["staleBindingDiagnostics"] as! [String: Any]
+        var wrongLocation = wrongLocationRevisionDiagnostics["location"] as! [String: Any]
+        wrongLocation["locationRevision"] = 3
+        wrongLocationRevisionDiagnostics["location"] = wrongLocation
+        wrongLocationRevisionReadback["staleBindingDiagnostics"] = wrongLocationRevisionDiagnostics
+        try await expectProjectionFailure(["readback": wrongLocationRevisionReadback], reason: "stale-binding-current-location-mismatch")
+
+        var unknownClassificationReadback = a2Readback
+        var unknownClassificationDiagnostics = unknownClassificationReadback["staleBindingDiagnostics"] as! [String: Any]
+        unknownClassificationDiagnostics["adjacentLocationChange"] = "UNKNOWN"
+        unknownClassificationReadback["staleBindingDiagnostics"] = unknownClassificationDiagnostics
+        try await expectProjectionFailure(["readback": unknownClassificationReadback], reason: "location-history-classification-mismatch")
+
+        var outerIdentityConflictReadback = a2Readback
+        var outerConflictBinding = outerIdentityConflictReadback["binding"] as! [String: Any]
+        outerConflictBinding["sessionId"] = sessionId
+        outerConflictBinding["workspaceId"] = workspaceId
+        outerIdentityConflictReadback["binding"] = outerConflictBinding
+        outerIdentityConflictReadback["session"] = ["sessionId": "12121212-1212-4212-8212-121212121212"]
+        try await expectProjectionFailure(["readback": outerIdentityConflictReadback], reason: "response-session-mismatch")
+
+        let conflictingSummaryAlias: [String: Any] = [
+            "locationHistory": [
+                "currentRevision": 2,
+                "previousRevision": 1,
+                "changedSincePrevious": false,
+                "historyAvailable": true,
+            ],
+        ]
+        try await expectProjectionFailure([
+            "readback": a2Readback,
+            "staleBindingDiagnostics": conflictingSummaryAlias,
+        ], reason: "location-history-diagnostics-alias-conflict")
+
+        var wrongDeviceReadback = a2Readback
+        var wrongDeviceDiagnostics = wrongDeviceReadback["staleBindingDiagnostics"] as! [String: Any]
+        var wrongDeviceSession = wrongDeviceDiagnostics["session"] as! [String: Any]
+        wrongDeviceSession["deviceId"] = "12121212-1212-4212-8212-121212121212"
+        wrongDeviceDiagnostics["session"] = wrongDeviceSession
+        wrongDeviceReadback["staleBindingDiagnostics"] = wrongDeviceDiagnostics
+        TraceURLProtocol.reset(statusCode: 200, payload: try JSONSerialization.data(withJSONObject: ["readback": wrongDeviceReadback]))
+        do {
+            _ = try await client.fetchGoalRepoBindingLocationHistory(
+                accessToken: "owner-token",
+                expectation: expectation,
+            )
+            Issue.record("A2 location history from a different Device must not be successor-eligible.")
+        } catch CloudDeviceClientError.goalRepoBindingReadbackProjectionRejected(let reason) {
+            #expect(reason == "stale-binding-diagnostics-identity-mismatch")
+        }
+
+        var wrongGoalNumberReadback = a2Readback
+        var wrongGoalNumberDiagnostics = wrongGoalNumberReadback["staleBindingDiagnostics"] as! [String: Any]
+        var wrongGoalNumberBinding = wrongGoalNumberDiagnostics["currentBinding"] as! [String: Any]
+        wrongGoalNumberBinding["goalVersion"] = 2
+        wrongGoalNumberDiagnostics["currentBinding"] = wrongGoalNumberBinding
+        wrongGoalNumberReadback["staleBindingDiagnostics"] = wrongGoalNumberDiagnostics
+        try await expectProjectionFailure(
+            ["readback": wrongGoalNumberReadback],
+            reason: "stale-binding-diagnostics-identity-mismatch",
+        )
+
+        var duplicateRevisionReadback = a2Readback
+        var duplicateRevisionDiagnostics = duplicateRevisionReadback["staleBindingDiagnostics"] as! [String: Any]
+        duplicateRevisionDiagnostics["locationHistory"] = [
+            ["locationRevision": 2, "canonicalRepoPathHash": currentPathHash],
+            ["locationRevision": 2, "canonicalRepoPathHash": currentPathHash],
+            ["locationRevision": 1, "canonicalRepoPathHash": previousPathHash],
+        ]
+        duplicateRevisionReadback["staleBindingDiagnostics"] = duplicateRevisionDiagnostics
+        TraceURLProtocol.reset(statusCode: 200, payload: try JSONSerialization.data(withJSONObject: ["readback": duplicateRevisionReadback]))
+        do {
+            _ = try await client.fetchGoalRepoBindingLocationHistory(
+                accessToken: "owner-token",
+                expectation: expectation,
+            )
+            Issue.record("Duplicate A2 location revisions must be rejected.")
+        } catch CloudDeviceClientError.goalRepoBindingReadbackProjectionRejected(let reason) {
+            #expect(reason == "duplicate-location-history-revision")
+        }
+
+        let conflictingSummary: [String: Any] = [
+            "currentRevision": 3,
+            "previousRevision": 2,
+            "changedSincePrevious": true,
+            "historyAvailable": true,
+        ]
+        try await expectProjectionFailure(
+            [
+                "readback": readback,
+                "staleBindingDiagnostics": ["locationHistory": conflictingSummary],
+            ],
+            reason: "location-history-diagnostics-alias-conflict",
+        )
+
+        var samePathReadback = readback
+        var samePathDiagnostics = samePathReadback["diagnostics"] as! [String: Any]
+        samePathDiagnostics["locationHistory"] = [
+            "currentRevision": 2,
+            "previousRevision": 1,
+            "changedSincePrevious": false,
+            "historyAvailable": true,
+        ]
+        samePathReadback["diagnostics"] = samePathDiagnostics
+        TraceURLProtocol.reset(statusCode: 200, payload: try JSONSerialization.data(withJSONObject: ["readback": samePathReadback]))
+        let samePath = try await client.fetchGoalRepoBindingLocationHistory(
+            accessToken: "owner-token",
+            expectation: expectation,
+        )
+        #expect(!samePath.provesImmediatePathChange(at: 2))
+
+        var repositoryMismatchReadback = readback
+        repositoryMismatchReadback["reason"] = "REPOSITORY_BINDING_MISMATCH"
+        let historyProjection = try #require((readback["diagnostics"] as? [String: Any])?["locationHistory"] as? [String: Any])
+        TraceURLProtocol.reset(statusCode: 200, payload: try JSONSerialization.data(withJSONObject: [
+            "readback": repositoryMismatchReadback,
+            "staleBindingDiagnostics": ["locationHistory": historyProjection],
+        ]))
+        do {
+            _ = try await client.fetchGoalRepoBindingLocationHistory(
+                accessToken: "owner-token",
+                expectation: expectation,
+            )
+            Issue.record("A repository binding mismatch must not become successor-eligible history evidence.")
+        } catch CloudDeviceClientError.goalRepoBindingReadbackProjectionRejected(let reason) {
+            #expect(reason == "cloud-repository-binding-mismatch")
+        }
+    }
+
     private static func candidateVerifierAuthorityObject() -> [String: Any] {
         ["schemaVersion": 1, "organizationId": "11111111-1111-4111-8111-111111111111", "workspaceId": "22222222-2222-4222-8222-222222222222",
          "sessionId": "66666666-6666-4666-8666-666666666666", "membershipId": "88888888-8888-4888-8888-888888888888", "deviceId": "99999999-9999-4999-8999-999999999999",
@@ -2953,13 +3925,16 @@ struct CloudDeviceClientTests {
         #expect(readback.noChangeClosure?.observationDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil)
     }
 
-    private func traceClient(collector: LockedTraceCollector) -> CloudDeviceClient {
+    private func traceClient(
+        collector: LockedTraceCollector,
+        identity: any DeviceProofSigner = AsyncCloudIdentity(),
+    ) -> CloudDeviceClient {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [TraceURLProtocol.self]
         let client = CloudDeviceClient(
             baseURL: URL(string: "https://cloud.example")!,
             session: URLSession(configuration: configuration),
-            identity: AsyncCloudIdentity(),
+            identity: identity,
         )
         client.setTraceHandler { event in collector.append(event) }
         return client
@@ -3251,6 +4226,8 @@ struct CloudDeviceClientTests {
                 break
             case .rejected, .rejectedWithCode:
                 Issue.record("unexpected rejection status")
+            case .goalRepoBindingReadbackProjectionRejected:
+                Issue.record("unexpected Goal/Repo readback projection rejection")
             }
         } catch {
             Issue.record("unexpected error type")

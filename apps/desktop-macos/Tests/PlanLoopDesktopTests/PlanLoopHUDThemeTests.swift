@@ -53,4 +53,11 @@ final class PlanLoopHUDThemeTests: XCTestCase {
         )
         XCTAssertEqual(PlanLoopHUDScale.allCases.map(\.rawValue), [64, 72, 80, 90, 100, 115, 130])
     }
+
+    func testSimplifyAnimationsDisablesHUDMotionAndHonorsSystemReduceMotion() {
+        XCTAssertFalse(PlanLoopHUDMotionPolicy.shouldReduceMotion(systemPreference: false, appPreference: false))
+        XCTAssertTrue(PlanLoopHUDMotionPolicy.shouldReduceMotion(systemPreference: false, appPreference: true))
+        XCTAssertTrue(PlanLoopHUDMotionPolicy.shouldReduceMotion(systemPreference: true, appPreference: false))
+        XCTAssertTrue(PlanLoopHUDMotionPolicy.shouldReduceMotion(systemPreference: true, appPreference: true))
+    }
 }

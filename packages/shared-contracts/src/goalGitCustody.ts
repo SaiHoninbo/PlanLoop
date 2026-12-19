@@ -4,6 +4,7 @@ import {
   parseGoalGitCustodyObservationV1,
   parseGoalGitCustodyObservationV2,
   type GoalGitCustodyObservationV1Envelope,
+  type GoalGitCustodyObservationV1Facts,
   type GoalGitCustodyObservationV2Envelope,
 } from "./goalGitCustodyObservation.js";
 import {
@@ -643,6 +644,34 @@ function lifecycleV2CloseoutMatchesCustody(
     && binding.writerFencingToken === accepted.writerLease.fencingToken;
 }
 
+export function remoteContainsGoalGitCustodyCommit(observation: GoalGitCustodyObservationV1Facts["observation"]): boolean {
+  return observation.committedSha !== null && observation.remoteHead !== null
+    && observation.remoteObservedAt !== null
+    && observation.remoteAncestors[0] === observation.remoteHead
+    && observation.remoteAncestors.includes(observation.committedSha);
+}
+
+/** Matches the candidate to its pre-commit Tree and accounts for its integration. */
+export function isExactGoalGitCustodyCandidateCommit(
+  facts: Pick<GoalGitCustodyObservationV1Facts, "baselineCommit" | "observation" | "expectedCommitTreeOid">,
+  expectedCommitTreeOid: string | null,
+): boolean {
+  const { baselineCommit, observation } = facts;
+  const { committedSha, canonicalHead, uniqueCommits } = observation;
+  const exactTree = committedSha !== null && committedSha !== baselineCommit
+    && expectedCommitTreeOid !== null && facts.expectedCommitTreeOid === expectedCommitTreeOid
+    && observation.commitTree === expectedCommitTreeOid && observation.expectedParent === baselineCommit
+    && canonicalHead !== null && observation.currentHead === canonicalHead
+    && observation.canonicalAncestors[0] === canonicalHead
+    && observation.canonicalAncestors.includes(committedSha) && observation.canonicalAncestors.includes(baselineCommit)
+    && observation.worktreeState === "CLEAN" && observation.indexState === "EMPTY";
+  if (!exactTree) return false;
+  if (uniqueCommits.length === 1) return canonicalHead === committedSha && uniqueCommits[0] === committedSha;
+  return uniqueCommits.length === 0 && observation.integrationContainment === "PROVEN"
+    && observation.remoteContainment === "PROVEN" && remoteContainsGoalGitCustodyCommit(observation)
+    && observation.remoteAncestors.includes(canonicalHead);
+}
+
 export function evaluateGoalGitCustody(input: GoalGitCustodyEvaluationInput): GoalGitCustodyDecision {
   const parsed = parseGoalGitCustodyEvaluationInput(input);
   if (parsed.mode === "NO_SOURCE_CHANGE") {
@@ -696,7 +725,21 @@ export function evaluateGoalGitCustody(input: GoalGitCustodyEvaluationInput): Go
     );
   }
 
-  const reconciliation = (proofs.canonicalLineageAdvanced || proofs.remoteLineageAdvanced)
+  const signedFacts = parsed.deviceAttestation?.facts;
+  const expectedCandidateAdvance = Boolean(signedFacts
+    && signedFacts.baselineCommit === accepted.acceptedCandidate.baselineCommit
+    && signedFacts.observation.currentHead === observation.currentHead
+    && signedFacts.observation.canonicalHead === observation.canonicalHead
+    && signedFacts.observation.committedSha === observation.committedSha
+    && signedFacts.observation.remoteHead === observation.remoteHead
+    && signedFacts.observation.worktreeState === observation.worktreeState
+    && signedFacts.observation.indexState === observation.indexState
+    && signedFacts.observation.uniqueCommits.length === observation.uniqueCommits.length
+    && signedFacts.observation.uniqueCommits.every((sha, index) => sha === observation.uniqueCommits[index])
+    && proofs.matchingCommitObserved && proofs.commitTreeMatchesAcceptedRevision
+    && proofs.expectedParentMatches && !proofs.extraLocalCommits
+    && isExactGoalGitCustodyCandidateCommit(signedFacts, signedFacts.expectedCommitTreeOid));
+  const reconciliation = ((proofs.canonicalLineageAdvanced && !expectedCandidateAdvance) || proofs.remoteLineageAdvanced)
     && !proofs.integrationContainmentProven;
   if (reconciliation) {
     return decision("RECONCILIATION_REQUIRED", false, false, false, false, "BLOCKED", { LINEAGE_ADVANCED: true });

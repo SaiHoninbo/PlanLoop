@@ -13,10 +13,10 @@ final class CandidateBoundVerifierExecutionV1 {
         materializer: @escaping (CandidateVerifierMaterialInputV1, RepoRoot, URL) throws -> MaterializedCandidateV1 = { input, repository, root in
             try CandidateVerifierMaterializerV1.materialize(input: input, registeredRepository: repository, under: root)
         },
-        runner: QemuReadonlyVerifierRunnerV1 = QemuReadonlyVerifierRunnerV1(),
+        runner: QemuReadonlyVerifierRunnerV1? = nil,
     ) {
         self.materializer = materializer
-        self.runner = runner
+        self.runner = runner ?? QemuReadonlyVerifierRunnerV1()
     }
 
     func execute(
@@ -24,9 +24,11 @@ final class CandidateBoundVerifierExecutionV1 {
         registeredRepository: RepoRoot,
         scratchRoot: URL,
         verification: GoalVerificationContract,
+        runtimeApproval: CandidateVerifierRuntimeApprovalV1? = nil,
+        onVerifierProcessStarted: (() -> Void)? = nil,
     ) async throws -> VerifierResultV1 {
         // Missing product artifacts cannot trigger even candidate rebuilding.
-        _ = try runner.validateContract(verification)
+        try validateContract(verification, runtimeApproval: runtimeApproval)
         var shortLivedPatch = candidate.binaryPatch
         let shortLivedFiles = candidate.files.map { CandidateVerifierEntryV1(
             path: $0.path,
@@ -44,11 +46,20 @@ final class CandidateBoundVerifierExecutionV1 {
 
         let materialized = try materializer(candidate, registeredRepository, scratchRoot)
         defer { try? materialized.dispose() }
-        return try await runner.run(materializedCandidate: materialized, candidateInput: candidate, contract: verification)
+        return try await runner.run(
+            materializedCandidate: materialized,
+            candidateInput: candidate,
+            contract: verification,
+            runtimeApproval: runtimeApproval,
+            onProcessStarted: onVerifierProcessStarted,
+        )
     }
 
-    func validateContract(_ contract: GoalVerificationContract) throws {
-        _ = try runner.validateContract(contract)
+    func validateContract(
+        _ contract: GoalVerificationContract,
+        runtimeApproval: CandidateVerifierRuntimeApprovalV1? = nil,
+    ) throws {
+        _ = try runner.validateContract(contract, runtimeApproval: runtimeApproval)
     }
 
     func currentCandidateIntegrityRuntimeIdentity(
@@ -56,14 +67,16 @@ final class CandidateBoundVerifierExecutionV1 {
         registeredRepository: RepoRoot,
         scratchRoot: URL,
         verification: GoalVerificationContract,
+        runtimeApproval: CandidateVerifierRuntimeApprovalV1? = nil,
     ) throws -> CandidateIntegrityRuntimeIdentityV1 {
-        _ = try runner.validateContract(verification)
+        try validateContract(verification, runtimeApproval: runtimeApproval)
         let materialized = try materializer(candidate, registeredRepository, scratchRoot)
         defer { try? materialized.dispose() }
         return try runner.currentCandidateIntegrityRuntimeIdentity(
             materializedCandidate: materialized,
             candidateInput: candidate,
             contract: verification,
+            runtimeApproval: runtimeApproval,
         )
     }
 }

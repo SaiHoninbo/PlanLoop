@@ -84,6 +84,30 @@ struct CandidateIntegrityEvidenceV1Tests {
         }
         #expect(queue.requests.count == 32)
     }
+    @Test func receiptMustMatchApprovalRetainedWithTheExactRequestBody() throws {
+        let f = try facts()
+        let original = try prepared(f)
+        let approved = String(repeating: "7", count: 64)
+        let request = PreparedCandidateIntegrityEvidenceRequestV1(
+            envelope: original.envelope,
+            encodedBody: original.encodedBody,
+            expectedApprovalDigest: approved,
+        )
+        var queue = CandidateIntegrityEvidencePendingV1()
+        let retained = queue.retain(request)
+        #expect(retained)
+        var rotated = receiptObject(f)
+        rotated["approvalDigest"] = String(repeating: "9", count: 64)
+        let unexpected = try JSONDecoder().decode(CandidateIntegrityEvidenceCloudReceiptV1.self, from: JSONSerialization.data(withJSONObject: rotated))
+        let acceptedRotation = queue.accept(unexpected)
+        #expect(!acceptedRotation)
+        #expect(queue.requests[f.requestId]?.encodedBody == original.encodedBody)
+        let exact = try JSONDecoder().decode(CandidateIntegrityEvidenceCloudReceiptV1.self, from: JSONSerialization.data(withJSONObject: receiptObject(f)))
+        let acceptedOriginal = queue.accept(exact)
+        #expect(acceptedOriginal)
+        #expect(queue.requests.isEmpty)
+    }
+
     @Test func asyncSignerAndExactHttpRetryNeverEncodeCredentialPathOrRawCandidateBytes() async throws {
         var object = try #require(fixture()["facts"] as? [String: Any]); let now = Date()
         object["startedAt"] = CandidateIntegrityEvidenceFactsV1.timestamp(now.addingTimeInterval(-2)); object["completedAt"] = CandidateIntegrityEvidenceFactsV1.timestamp(now.addingTimeInterval(-1)); object["issuedAt"] = CandidateIntegrityEvidenceFactsV1.timestamp(now)
@@ -92,13 +116,20 @@ struct CandidateIntegrityEvidenceV1Tests {
         let client = CloudDeviceClient(baseURL: URL(string: "https://integrity-fixture.example")!, session: URLSession(configuration: configuration), identity: signer)
         let receipt = try JSONSerialization.data(withJSONObject: receiptObject(f))
         IntegrityURLProtocol.reset(payload: receipt)
-        let request = try await client.prepareCandidateIntegrityEvidence(facts: f)
+        let signed = try await client.prepareCandidateIntegrityEvidence(facts: f)
+        let approvalDigest = String(repeating: "7", count: 64)
+        let request = PreparedCandidateIntegrityEvidenceRequestV1(
+            envelope: signed.envelope,
+            encodedBody: signed.encodedBody,
+            expectedApprovalDigest: approvalDigest,
+        )
         #expect(signer.signedBytes == [try f.canonicalBytes()]); #expect(IntegrityURLProtocol.requests.isEmpty)
         do { _ = try await client.submitCandidateIntegrityEvidence(request: request); Issue.record("fixture ambiguity must fail") } catch {}
         let result = try await client.submitCandidateIntegrityEvidence(request: request)
         #expect(result.matches(f)); #expect(signer.signedBytes.count == 1)
         let requests = IntegrityURLProtocol.requests
         #expect(requests.count == 2); #expect(requests[0].httpBody == requests[1].httpBody); #expect(requests[1].httpBody == request.encodedBody)
+        #expect(requests.allSatisfy { $0.value(forHTTPHeaderField: "If-Match") == "\"\(approvalDigest)\"" })
         #expect(requests[1].httpMethod == "POST"); #expect(requests[1].url?.path == "/v1/goals/\(f.goalId)/candidate-integrity-evidence")
         #expect(requests[1].value(forHTTPHeaderField: "Authorization") == nil); #expect(requests[1].value(forHTTPHeaderField: "Cache-Control") == "no-store")
         let json = try #require(JSONSerialization.jsonObject(with: request.encodedBody) as? [String: Any])

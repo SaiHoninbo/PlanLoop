@@ -19,10 +19,22 @@ implementation_status:
   PLANLOOP_DESKTOP: BASELINE_AND_IDENTITY_CLIENT_IMPLEMENTED_LOCAL_ONLY
   BROWSER_EXTENSION: IMPORTED_COMMITTED_SNAPSHOT_IN_MONOREPO
   PLANLOOP_MCP: IMPORTED_COMMITTED_SNAPSHOT_IN_MONOREPO
-  CODEX_COMPANION: SOURCE_NOT_CONFIRMED
+  CODEX_COMPANION: OPTIONAL_LEGACY_SOURCE_PRESENT_LOCAL_ONLY
   LOCAL_READER: PARTIALLY_DOCUMENTED_OUTSIDE_MONOREPO
   TUNNEL_RUNTIME: CURRENTLY_EMBEDDED_IN_PLANLOOP_MCP
   SHARED_CONTRACTS: CONTRACT_V1_1_CANONICAL
+
+official_codex:
+  owner: USER_OPENAI_CODEX_DESKTOP_OR_CLI
+  model_account_and_inference: OFFICIAL_CLIENT
+  planloop_role: GOVERNANCE_COORDINATION_AUTHORITY_AND_EVIDENCE
+  default_desktop_bundle_codex_runtime: NOT_INCLUDED
+  codex_mcp_oauth_client: LOCAL_ROUTE_SMOKE_PASS_NOT_DEPLOYED
+  cloud_codex_goal_identity_source: PERSISTED_GOAL_REPO_BINDING
+  active_provider_thread_readback: NOT_PROVEN
+  native_goal_session_binding: NOT_PROVEN
+  public_thread_goal_id: NOT_EXPOSED
+  app_server_production_maturity: EXPERIMENTAL_UNSUPPORTED
 
 PLANLOOP_MCP:
   source: IMPORTED_COMMITTED_SNAPSHOT
@@ -101,3 +113,84 @@ pixiu:
   commercial product.
 - No database, API, authentication, payment, invoice, POS, LINE, or other
   unconfirmed business module is introduced by this skeleton.
+- Official Codex Desktop/CLI remains the user's engineering executor and owns
+  the user's existing account, subscription and inference. PlanLoop Desktop's
+  standard bundle does not require Codex binaries or use SIWC model quota.
+- The local Codex CIMD OAuth client route supports MCP authentication only; it
+  does not prove active-session Goal binding, Writer permission or engineering
+  execution. Direct host-level reads of the existing Railway Native MCP
+  returned HTTP 200 resource/authorization-server metadata with the expected
+  `planloop.workspace` scope; initialize requests with no or invalid Bearer
+  returned HTTP 401 `AUTH_REQUIRED`. Positive OAuth consent, a valid token and
+  authenticated tool readback remain NOT_PROVEN. The separate local 8888 device
+  MCP advertises `openid`; its health and unauthenticated rejection do not prove
+  Railway workspace OAuth.
+- Cloud's current GoalRepoBinding readback exposes its persisted `codexGoalId`
+  (`legacyActiveGoalRef`) but not an active ProviderThreadBinding. Provider IDs
+  in the Goal lifecycle readback come from a terminal disposition. Reusing the
+  Cloud Goal identity does not itself prove which official Codex thread is
+  active; the device must still provide a fresh provider observation correlated
+  to the Cloud authority.
+- Codex Hooks provide session/turn observations, not Cloud authority or Writer
+  permission. Do not treat `session_id` as a provider Goal ID or infer a fresh
+  provider Goal state from a Hook event alone.
+- OpenAI currently labels `codex app-server` experimental and unsupported for
+  production workloads; it cannot be the production dependency for M2-C Goal
+  binding. See the [App Server documentation](https://learn.chatgpt.com/docs/app-server)
+  and [CLI command maturity](https://learn.chatgpt.com/docs/developer-commands).
+- Local stable CLI help exposes `codex exec --json` and `exec resume` by session
+  ID, but no Goal selector. The production Companion factory still resolves a
+  bundled App Server runtime only after an admitted execution request. The
+  local A-worktree repair defers this check until after admission and before
+  isolated-workspace creation; it preserves provenance, digest validation and
+  fail-closed behavior when the selected executor is unavailable. The latest
+  isolated Desktop package candidate is `1cd27d356316d001b39d4a513e9916c920668981`
+  (`16d7021726e58c49a0d393143cd1bb6efa7dddf4`), and its manifest records
+  `codex_runtime.status: NOT_INCLUDED`. Its receipt records a successful
+  Release package, 360 Companion tests passing and 2 real App Server checks
+  skipped; the App is not installed or launched. This proves Codex-free package
+  production, not Companion execution through the user's active official Codex
+  session. A CLI session therefore cannot be counted as M2-C execution
+  evidence until its observed thread ID is bound to fresh Cloud Goal/Repo
+  authority under the existing device-attestation and Writer admission
+  contract.
+- The legacy app-server adapter's isolated metadata thread and private
+  `goals_1.sqlite` readback do not prove the user's active Codex session.
+- The local A-worktree contains two read-only Cloud Admin reads for active
+  workspace owners/admins: a current Goal/GoalVersion/Repo authority readback,
+  plus a separate saved GoalVersion contract read by explicit scoped IDs. The
+  current-authority path checks Session tenant scope before inspecting
+  Binding. On stale revision or binding-integrity mismatch, it returns a
+  minimal stored Binding projection marked `NOT_PROVEN`; the Admin UI then
+  requests the saved contract separately and labels execution authority
+  unproven. The contract response is marked
+  `SAVED_GOALVERSION_CONTRACT`, `executionAuthority: false`, and
+  `bindingAuthority: NOT_EVALUATED`; it verifies workspace/Goal/Version
+  identity, schema and digest without consulting Session or Binding. The new
+  Admin flow does not call the generic
+  `/v1/goal-repo-bindings/current/:sessionId` route. Neither read issues a
+  capability, Writer Lease or recovery grant. Local typecheck/build and an
+  isolated in-memory HTTP check passed, including an r5/r4 fixture, foreign
+  workspace/Goal 404s and Member rejection before Prisma. The routes remain
+  uncommitted and undeployed; no live Cloud Binding/GoalVersion result has been
+  read through them, and focused Vitest remains blocked before test discovery
+  by the macOS Rollup native-module Team ID signature mismatch.
+- PlanLoop's product direction is to keep cognition, execution, and PM
+  supervision continuous by coordinating the existing Goal, context,
+  continuation, authority, evidence, and verifier capabilities. This direction
+  does not introduce three new engines or change the formal M2-C acceptance
+  contract.
+- Cognition reuses the existing Intent, engineering context reconciliation,
+  and proposal decision contracts.
+- Execution reuses the existing Job claim, Goal continuation, Companion,
+  Writer Lease, and independent verification contracts. Official Codex remains
+  the user's executor and account owner.
+- Supervision requires an independent PM to read current authoritative status,
+  compare it with product decisions, and return any correction to the same Goal.
+  The current local status readback and audited PM acceptance path do not prove
+  a continuous event-to-PM review-and-correction loop: provider-thread readback,
+  PM triggering, and verified same-Goal correction remain NOT_PROVEN.
+- Hooks and MCP events can provide observations or transport; they do not
+  establish Cloud authority, Writer permission, or PM review. Any change to
+  formal M2-C acceptance semantics must use the existing GoalVersion revision
+  procedure.

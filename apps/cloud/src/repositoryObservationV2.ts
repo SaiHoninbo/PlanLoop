@@ -199,7 +199,7 @@ export async function verifySignedRepositoryObservationV2<
   profile: RepositoryObservationV2PurposeProfile<Purpose, Facts>;
   envelope: SignedRepositoryObservationV2<Facts> & { purpose: Purpose };
   session: RepositoryObservationSessionBinding;
-  deviceStore: DeviceStore;
+  deviceStore: Pick<DeviceStore, "getDevice">;
   nonceStore?: RepositoryObservationNonceStore;
   /** Defaults to true. Admission performs request-receipt lookup before nonce consumption. */
   consumeNonce?: boolean;

@@ -23,14 +23,13 @@ SOFTWARE.
 */
 import Foundation
 import SwiftUI
-import CodexUsageStatusCore
 
 struct PlanLoopHUDDailyTokenObservation: Equatable {
     let sourceIsAvailable: Bool
     let observedAt: Date?
     let value: Int64?
 
-    static func make(from snapshot: CodexUsageProjectionSnapshot) -> Self {
+    static func make(from snapshot: PlanLoopCodexUsageSnapshot) -> Self {
         let metric = snapshot.localTokenMetrics?.first { $0.label == "今日累積 token" }
         let rawValue = metric?.value ?? ""
         let digits = String(rawValue.filter(\.isNumber))
@@ -328,6 +327,7 @@ struct PlanLoopHUDComposerButtonStyle: ButtonStyle {
     let isEnabled: Bool
     let isOutlined: Bool
     let isHovered: Bool
+    let reduceMotion: Bool
 
     func makeBody(configuration: Configuration) -> some View {
         let backgroundColor: Color
@@ -361,7 +361,7 @@ struct PlanLoopHUDComposerButtonStyle: ButtonStyle {
             }
             .opacity(isEnabled ? 1 : palette.disabledActionOpacity)
             .scaleEffect(configuration.isPressed && isEnabled ? 0.985 : 1)
-            .animation(.easeOut(duration: 0.08), value: configuration.isPressed)
-            .animation(.easeOut(duration: 0.14), value: isHovered)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.08), value: configuration.isPressed)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isHovered)
     }
 }

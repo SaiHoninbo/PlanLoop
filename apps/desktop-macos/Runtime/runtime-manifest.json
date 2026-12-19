@@ -26,44 +26,44 @@
     "sha256": "4fdf1d8365af224bc70e3c1490d8461d859c37cc70e739a11e987af0215f3e94"
   },
   "codex_runtime": {
-    "status": "NOT_INCLUDED"
+    "status": "INCLUDED"
   },
   "planloop_mcp": {
     "source_identity_type": "GIT_EXACT_HEAD",
-    "source_head_context": "e4a43742399ec2a63896aadd5277fe7552cd0f1c",
+    "source_head_context": "ec9292377dfb33aad4b6f260ced11bccd9760b50",
     "runtime_closure_paths": [
       "components/planloop-mcp",
       "packages/planloop-review-skills",
       "packages/shared-contracts"
     ],
-  "source_commit": "ca00daf86815187b67a759c7b6bfb4559cd40d93",
-  "source_tree": "a8326ed95770eb05091501517ca2b640a79aae90",
-  "package_lock_sha256": "b05092b3fa3df7e18f512b670ab28626b38484e2b1c1e65e10ff3fcd14984102",
-  "artifact_sha256": "7d8f51c994a7c6a637bab6187616034930e176d0bc1354a84b6bcf9acbd1e46a",
-  "runtime_module_graph_digest": "82dabed4e91aa2923785810002b326cad9cc6f069193b9874966c7f256ce8e91"
+    "source_commit": "270b4874cfe002d18a3d59a2fdee9193e5d23dbb",
+    "source_tree": "f87f630946692f9aad4c0fc0196ac579ee255a88",
+    "package_lock_sha256": "b05092b3fa3df7e18f512b670ab28626b38484e2b1c1e65e10ff3fcd14984102",
+    "artifact_sha256": "7249a0d0ac96e3cc963d4d28a54296e3fd3d32839f8577c51f6ac36fbaec5906",
+    "runtime_module_graph_digest": "62b2805c3f42bfe815737b4bb5a3133bee772368245d1ad39bcb83b154c72953"
   },
   "shared_contracts": {
-    "source_commit": "c818c9c9062a8418b1a66c9226548c2d318c791a",
-    "source_tree": "81f94a6f27396e4593ea7fd8230eeea5708e34bc",
+    "source_commit": "270b4874cfe002d18a3d59a2fdee9193e5d23dbb",
+    "source_tree": "75990c9e5a24198834628b900281833e4850120f",
     "package_lock_sha256": "16365537365ead32cb72f0b9889cfeab5127a6ee9ffc1512f1fc1813399f93ed"
   },
   "review_skills": {
-  "source_commit": "ca00daf86815187b67a759c7b6bfb4559cd40d93",
-  "source_tree": "bee855c5c968cf67e4d8573056db0c2acbbfe7c4",
-  "package_lock_sha256": "7d6b24169d4f372507f59448c3be2c11f52d85640e559da7d0ee88006ce73943",
+    "source_commit": "ca00daf86815187b67a759c7b6bfb4559cd40d93",
+    "source_tree": "bee855c5c968cf67e4d8573056db0c2acbbfe7c4",
+    "package_lock_sha256": "7d6b24169d4f372507f59448c3be2c11f52d85640e559da7d0ee88006ce73943",
     "artifact_sha256": "fbdbc965f7c6e3dffed2f835b260e917e4694fab2a345a1f4e2d4fe8b715084e",
     "runtime_data_sha256": "a0714ef7b0c4da01057854d97fd076ae0726d49cbbc8671e545188541ac8e13d"
   },
   "companion": {
     "source_identity_type": "GIT_EXACT_HEAD",
-    "source_head_context": "e4a43742399ec2a63896aadd5277fe7552cd0f1c",
-    "source_commit": "f2abe804a2a3e798d83608f98b048c6a71d9215e",
-    "source_tree": "94de8659901d3e783e9e71a8a83aa12ee4b1774e",
+    "source_head_context": "ec9292377dfb33aad4b6f260ced11bccd9760b50",
+    "source_commit": "ec9292377dfb33aad4b6f260ced11bccd9760b50",
+    "source_tree": "74de67106cbf98ae68d37a56b10b9f12cde30332",
     "package_lock_sha256": "fab9450a293ce4df9dee01084267cd96e616bf6f75438c7c04e3b53d714623a5",
     "closure_paths": [
       "runtimes/codex-companion"
     ],
     "entrypoint": "codex-companion/dist/src/companionProcess.js",
-    "artifact_sha256": "67a9a52bc808d61c13f1af464bc227403c7badcc3c896536d84a1caec6d87a2c"
+    "artifact_sha256": "9cbfcdb6c056878bd450fc82371d921471a36a4c32f816688a31958dc9254489"
   }
 }

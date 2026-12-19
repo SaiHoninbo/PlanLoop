@@ -1,10 +1,14 @@
 import { describe, expect, it } from "vitest";
+import { createHash } from "node:crypto";
 import {
   INFORMATION_GAIN_KEYS_V1,
   MAX_NO_NEW_EVIDENCE_ATTEMPTS_V1,
+  canonicalAcc2ShadowAttemptReportV1Bytes,
   deriveInformationGainV1,
   evaluateNoNewEvidenceShadowV1,
   isInformationGainObservationV1,
+  parseAcc2ShadowAttemptHistoryReadbackV1,
+  type Acc2ShadowAttemptReportFactsV1,
   type InformationGainAttemptV1,
   type InformationGainObservationV1,
   type NoNewEvidenceReadbackV1,
@@ -109,6 +113,95 @@ describe("ACC-2 evidence derivation", () => {
       expect(result.informationGain).toBe("NOT_PROVEN");
     }
   });
+  it("keeps Cloud Goal-level progress separate from attempt gains and resets the Shadow no-progress streak", () => {
+    const context = attempt(2);
+    const sharedGoalProgressV1 = {
+      contractVersion: 1 as const,
+      scope: "GOAL_SHARED" as const,
+      attemptAttribution: "NOT_PROVEN" as const,
+      baselineSemanticRevision: 10,
+      observedSemanticRevision: 11,
+      revisionAdvanced: true,
+      sourceSnapshotDigest: "f".repeat(64),
+      observedAt: at,
+      reportedAttemptHistoryV1: {
+        contractVersion: 1 as const,
+        source: "CLOUD_DEVICE_SIGNED_SHADOW_REPORTS" as const,
+        attemptAttribution: "NOT_PROVEN" as const,
+        observedThrough: at,
+        reports: [{
+          reportId: "11111111-1111-4111-8111-111111111111",
+          sequence: 2,
+          reportDigest: "e".repeat(64),
+          acceptedAt: at,
+          jobId: "22222222-2222-4222-8222-222222222222",
+          attempt: { ...attempt(1), executionRunId: "33333333-3333-4333-8333-333333333333", strategyId: `acc2-v1-${"c".repeat(64)}` },
+        }],
+        hasMore: true,
+        nextBeforeSequence: 2,
+      },
+    };
+    const sharedObservation = { ...observation(context), sharedGoalProgressV1 };
+    const sharedProgressReadback: NoNewEvidenceReadbackV1 = { ...readback(2), observation: sharedObservation };
+    expect(isInformationGainObservationV1(sharedObservation)).toBe(true);
+    const derived = deriveInformationGainV1(sharedProgressReadback);
+    expect(derived.informationGain).toBe("NOT_PROVEN");
+    expect(derived.reasonCode).toBe("SHARED_GOAL_PROGRESS_CHANGED");
+    expect(derived.observation?.gains.NEW_STATE.value).toBe(false);
+    expect(derived.observation?.sharedGoalProgressV1?.attemptAttribution).toBe("NOT_PROVEN");
+
+    const reportAttempt: InformationGainAttemptV1 = {
+      ...context,
+      executionRunId: "33333333-3333-4333-8333-333333333333",
+      strategyId: `acc2-v1-${"b".repeat(64)}`,
+    };
+    const history = {
+      contractVersion: 1 as const,
+      source: "CLOUD_DEVICE_SIGNED_SHADOW_REPORTS" as const,
+      attemptAttribution: "NOT_PROVEN" as const,
+      observedThrough: at,
+      reports: [{
+        reportId: "44444444-4444-4444-8444-444444444444",
+        sequence: 2,
+        reportDigest: "a".repeat(64),
+        acceptedAt: at,
+        jobId: "55555555-5555-4555-8555-555555555555",
+        attempt: reportAttempt,
+      }],
+      hasMore: true,
+      nextBeforeSequence: 2,
+    };
+    const withHistory = { ...sharedObservation, sharedGoalProgressV1: { ...sharedGoalProgressV1, reportedAttemptHistoryV1: history } };
+    expect(isInformationGainObservationV1(withHistory)).toBe(true);
+    const historyDerived = deriveInformationGainV1({ ...readback(2), observation: withHistory });
+    expect(historyDerived.informationGain).toBe("NOT_PROVEN");
+    expect(historyDerived.observation?.sharedGoalProgressV1?.reportedAttemptHistoryV1?.reports[0]?.attempt.executionRunId)
+      .toBe(reportAttempt.executionRunId);
+    expect(derived.observation?.sharedGoalProgressV1?.reportedAttemptHistoryV1?.reports).toHaveLength(1);
+
+    const shadow = evaluateNoNewEvidenceShadowV1("SHADOW", [readback(1), sharedProgressReadback, readback(3)]);
+    expect(shadow.wouldBlockStrategyIds).toEqual([]);
+    expect(shadow.observations.map(row => row.consecutiveNoneCount)).toEqual([1, 0, 1]);
+    expect(shadow.observations[1]?.disposition).toBe("NOT_PROVEN");
+    expect(shadow.observations[1]?.observation?.sharedGoalProgressV1?.revisionAdvanced).toBe(true);
+    const timeMismatch = {
+      ...sharedProgressReadback,
+      observation: { ...sharedObservation, sharedGoalProgressV1: {
+        ...sharedGoalProgressV1,
+        observedAt: "2026-10-04T00:00:01.000Z",
+        reportedAttemptHistoryV1: { ...history, observedThrough: "2026-10-04T00:00:01.000Z" },
+      } },
+    };
+    expect(deriveInformationGainV1(timeMismatch).reasonCode).toBe("OBSERVATION_TIME_MISMATCH");
+    expect(isInformationGainObservationV1({
+      ...sharedObservation,
+      sharedGoalProgressV1: { ...sharedGoalProgressV1, revisionAdvanced: false },
+    })).toBe(false);
+    expect(isInformationGainObservationV1({
+      ...sharedObservation,
+      sharedGoalProgressV1: { ...sharedGoalProgressV1, reportedAttemptHistoryV1: { ...history, nextBeforeSequence: 1 } },
+    })).toBe(false);
+  });
 });
 
 describe("ACC-2 Shadow repetition", () => {
@@ -185,4 +278,137 @@ describe("ACC-2 Shadow repetition", () => {
       expect(result.enforcement).toBe("DISABLED");
     });
   }
+});
+
+describe("ACC-2 signed attempt report canonical bytes", () => {
+  it("matches the Desktop Swift golden signing vector", () => {
+    const attempt: Acc2ShadowAttemptReportFactsV1["attempt"] = {
+      goalId: "11111111-1111-4111-8111-111111111111",
+      repositoryId: "33333333-3333-4333-8333-333333333333",
+      executionRunId: "66666666-6666-4666-8666-666666666666",
+      authorityRevision: 7,
+      laneId: "writer:goal",
+      strategyId: `acc2-v1-${"f".repeat(64)}`,
+      turn: 2,
+      attemptOrdinal: 3,
+      completionOrdinal: 4,
+      startedAt: "2026-12-12T11:59:58.000Z",
+      completedAt: "2026-12-12T12:00:00.000Z",
+    };
+    const facts: Acc2ShadowAttemptReportFactsV1 = {
+      requestId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      nonce: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      issuedAt: "2026-12-12T12:00:00.000Z",
+      organizationId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+      workspaceId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+      sessionId: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+      deviceId: "ffffffff-ffff-4fff-8fff-ffffffffffff",
+      goalId: "11111111-1111-4111-8111-111111111111",
+      goalVersionId: "22222222-2222-4222-8222-222222222222",
+      goalVersionDigest: "1".repeat(64),
+      repositoryId: "33333333-3333-4333-8333-333333333333",
+      repositoryBindingId: "44444444-4444-4444-8444-444444444444",
+      authorityRevision: 7,
+      jobId: "55555555-5555-4555-8555-555555555555",
+      executionRunId: "66666666-6666-4666-8666-666666666666",
+      baselineSemanticRevision: 10,
+      attempt,
+    };
+    const digest = createHash("sha256").update(canonicalAcc2ShadowAttemptReportV1Bytes(facts)).digest("hex");
+    expect(digest).toBe("e99b369def8f4e1da80495d6920c8919a569c94bfa95b8a2f71298a3e03a50a4");
+  });
+});
+
+describe("ACC-2 cross-client attempt history readback", () => {
+  const goalId = "11111111-1111-4111-8111-111111111111";
+  const repositoryId = "33333333-3333-4333-8333-333333333333";
+  const executionRunId = "66666666-6666-4666-8666-666666666666";
+  const scope = {
+    organizationId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+    workspaceId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+    sessionId: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+    membershipId: "88888888-8888-4888-8888-888888888888",
+    deviceId: "ffffffff-ffff-4fff-8fff-ffffffffffff",
+    goalId,
+    goalVersionId: "22222222-2222-4222-8222-222222222222",
+    goalVersionDigest: "1".repeat(64),
+    repositoryId,
+    repositoryBindingId: "44444444-4444-4444-8444-444444444444",
+    authorityRevision: 7,
+  };
+  const attempt: InformationGainAttemptV1 = {
+    goalId, repositoryId, executionRunId, authorityRevision: 7,
+    laneId: "writer:goal", strategyId: `acc2-v1-${"f".repeat(64)}`,
+    turn: 1, attemptOrdinal: 1, completionOrdinal: 2,
+    startedAt: "2026-12-12T11:59:58.000Z", completedAt: "2026-12-12T12:00:00.000Z",
+  };
+  const readback = () => ({
+    contractVersion: 1,
+    authority: "CLOUD_AUTHORITATIVE",
+    source: "CLOUD_CONTROL_PLANE",
+    scope,
+    reportedAttemptHistoryV1: {
+      contractVersion: 1,
+      source: "CLOUD_DEVICE_SIGNED_SHADOW_REPORTS",
+      attemptAttribution: "NOT_PROVEN",
+      observedThrough: "2026-12-12T12:00:03.000Z",
+      reports: [{
+        reportId: "77777777-7777-4777-8777-777777777777",
+        sequence: 1,
+        reportDigest: "a".repeat(64),
+        acceptedAt: "2026-12-12T12:00:02.000Z",
+        jobId: "55555555-5555-4555-8555-555555555555",
+        attempt: { ...attempt },
+      }],
+      hasMore: false,
+      nextBeforeSequence: null,
+    },
+    executionControl: "NONE",
+    enforcement: "DISABLED",
+  });
+
+  it("accepts only the exact scoped Cloud shadow projection and retains NOT_PROVEN labels", () => {
+    const parsed = parseAcc2ShadowAttemptHistoryReadbackV1(readback());
+    expect(parsed.scope).toEqual(scope);
+    expect(parsed.reportedAttemptHistoryV1).toMatchObject({
+      source: "CLOUD_DEVICE_SIGNED_SHADOW_REPORTS",
+      attemptAttribution: "NOT_PROVEN",
+      reports: [{ attempt }],
+      hasMore: false,
+      nextBeforeSequence: null,
+    });
+    expect(parsed.executionControl).toBe("NONE");
+    expect(parsed.enforcement).toBe("DISABLED");
+  });
+
+  it("rejects cross-Goal history, enabled controls, and unlabelled attribution", () => {
+    const crossGoal = readback() as any;
+    crossGoal.reportedAttemptHistoryV1.reports[0].attempt = { ...attempt, goalId: "99999999-9999-4999-8999-999999999999" };
+    expect(() => parseAcc2ShadowAttemptHistoryReadbackV1(crossGoal)).toThrow();
+    expect(() => parseAcc2ShadowAttemptHistoryReadbackV1({ ...readback(), executionControl: "WRITER" })).toThrow();
+    const attributed = readback() as any;
+    attributed.reportedAttemptHistoryV1.attemptAttribution = "PROVEN";
+    expect(() => parseAcc2ShadowAttemptHistoryReadbackV1(attributed)).toThrow();
+  });
+
+  it("rejects duplicate report identities and non-UUID execution runs", () => {
+    const duplicate = readback() as any;
+    duplicate.reportedAttemptHistoryV1.reports.push({
+      ...duplicate.reportedAttemptHistoryV1.reports[0],
+      sequence: 2,
+    });
+    expect(() => parseAcc2ShadowAttemptHistoryReadbackV1(duplicate)).toThrow();
+    const malformedRun = readback() as any;
+    malformedRun.reportedAttemptHistoryV1.reports[0].attempt.executionRunId = "run-label";
+    expect(() => parseAcc2ShadowAttemptHistoryReadbackV1(malformedRun)).toThrow();
+  });
+
+  it("keeps earlier authority revisions as unproven Goal-shared context without treating them as current authority", () => {
+    const previous = readback() as any;
+    previous.reportedAttemptHistoryV1.reports[0].attempt = { ...attempt, authorityRevision: 4 };
+    const parsed = parseAcc2ShadowAttemptHistoryReadbackV1(previous);
+    expect(parsed.scope.authorityRevision).toBe(7);
+    expect(parsed.reportedAttemptHistoryV1.reports[0]?.attempt.authorityRevision).toBe(4);
+    expect(parsed.reportedAttemptHistoryV1.attemptAttribution).toBe("NOT_PROVEN");
+  });
 });

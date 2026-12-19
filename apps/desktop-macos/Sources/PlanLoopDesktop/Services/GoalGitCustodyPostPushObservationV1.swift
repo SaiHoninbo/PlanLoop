@@ -43,7 +43,15 @@ enum GoalGitCustodyPostPushObservationV1 {
             throw GoalGitCustodyPostPushObservationV1Error.containmentNotProven
         }
 
-        return try remoteObservation.applying(to: currentFacts)
+        let formatter = ISO8601DateFormatter()
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return try remoteObservation.applying(
+            to: currentFacts,
+            requestId: UUID().uuidString.lowercased(),
+            nonce: UUID().uuidString.lowercased(),
+            issuedAt: formatter.string(from: now),
+        )
     }
 
     static func isPostPushReceipt(

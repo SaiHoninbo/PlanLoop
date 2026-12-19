@@ -1,6 +1,6 @@
 import { createNativeApiTestRuntime, issueNativeApiTestBearer } from "./helpers/nativeApiAuthFixture.js";
 import { createSecretKey } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { buildCloudApp } from "../src/app.js";
 import { InMemoryControlPlaneStore, createControlSession } from "../src/controlPlaneService.js";
 import { InMemoryDesktopConcurrencyStore } from "../src/desktopConcurrencyService.js";
@@ -62,6 +62,7 @@ async function readyFixture(withRuntime = true) {
   await leases.acquireLease({ organizationId, workspaceId, membershipId, deviceId });
   const session = await createControlSession(identity, { workspaceId, deviceId, membershipId, projectRef: "project_ref-01" }, controlPlane, devices);
   await devices.registerEndpointAtomically({ deviceId, organizationId, workspaceId, endpointIdentity });
+  const issuer = new InMemoryManagedTransportBootstrapIssuer();
   const app = buildCloudApp({
     nativeHumanAuth: createNativeApiTestRuntime(provider.organizationId),
       providerStore: new InMemoryProviderCandidateStore([provider]),
@@ -70,19 +71,23 @@ async function readyFixture(withRuntime = true) {
     desktopConcurrencyStore: leases,
     resolveMembership: async () => ({ membershipActive: true, role: "member", membershipId, userId: identity.userId }),
     managedTransportBootstrap: withRuntime
-      ? { issuer: new InMemoryManagedTransportBootstrapIssuer(), tunnelHostname: "mcp.example.test", ttlSeconds: 90 }
+      ? { issuer, tunnelHostname: "mcp.example.test", ttlSeconds: 90 }
       : undefined,
   });
-  return { app, session };
+  return { app, session, issuer };
 }
 
 describe("managed transport bootstrap HTTP boundary", () => {
   it("derives authority scope and returns a no-store short-lived bootstrap", async () => {
-    const { app, session } = await readyFixture();
+    const { app, session, issuer } = await readyFixture();
+    const issue = vi.spyOn(issuer, "issue");
     const response = await app.inject({
       method: "POST",
       url: `/v1/devices/${deviceId}/managed-transport/bootstrap`,
-      headers: { authorization: `Bearer ${await bearer()}` },
+      headers: {
+        authorization: `Bearer ${await bearer()}`,
+        "x-railway-request-id": "DI0pIGptQ42JuIE7AQeqjw",
+      },
       payload: { sessionId: session.id, endpointIdentity },
     });
     expect(response.statusCode).toBe(201);
@@ -97,6 +102,9 @@ describe("managed transport bootstrap HTTP boundary", () => {
       endpointIdentity,
       oneShot: true,
     });
+    expect(issue).toHaveBeenCalledOnce();
+    expect(issue.mock.calls[0]?.[1].appRequestId).toMatch(/^[A-Za-z0-9._:-]{1,128}$/u);
+    expect(issue.mock.calls[0]?.[1].railwayRequestIdHeader).toBe("DI0pIGptQ42JuIE7AQeqjw");
     await app.close();
   });
 
@@ -109,6 +117,24 @@ describe("managed transport bootstrap HTTP boundary", () => {
       payload: { organizationId, workspaceId, membershipId, sessionId: session.id, endpointIdentity },
     });
     expect(response.statusCode).toBe(400);
+    await app.close();
+  });
+
+  it("drops oversized Railway request-id headers before the provider boundary", async () => {
+    const { app, session, issuer } = await readyFixture();
+    const issue = vi.spyOn(issuer, "issue");
+    const response = await app.inject({
+      method: "POST",
+      url: `/v1/devices/${deviceId}/managed-transport/bootstrap`,
+      headers: {
+        authorization: `Bearer ${await bearer()}`,
+        "x-railway-request-id": "R".repeat(129),
+      },
+      payload: { sessionId: session.id, endpointIdentity },
+    });
+    expect(response.statusCode).toBe(201);
+    expect(issue).toHaveBeenCalledOnce();
+    expect(issue.mock.calls[0]?.[1].railwayRequestIdHeader).toBeUndefined();
     await app.close();
   });
 

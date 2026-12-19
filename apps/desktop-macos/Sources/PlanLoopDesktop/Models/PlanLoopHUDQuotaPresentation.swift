@@ -35,7 +35,7 @@ struct PlanLoopHUDQuotaPresentation {
     let sevenDay: PlanLoopHUDQuotaField<DesktopCodexQuotaV2.Window>
     let credits: PlanLoopHUDQuotaField<DesktopCodexQuotaV2.ResetCredits>
 
-    init(_ state: DesktopCodexQuotaBridgeClient.State, now: Date) {
+    init(_ state: PlanLoopCodexAppServerClient.State, now: Date) {
         let snapshot: DesktopCodexQuotaV2?
         let sourceStatus: PlanLoopHUDQuotaStatus
         switch state {

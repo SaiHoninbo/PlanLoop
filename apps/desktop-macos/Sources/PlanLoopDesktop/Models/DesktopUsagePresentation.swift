@@ -1,4 +1,3 @@
-import CodexUsageStatusCore
 import Foundation
 
 /// A live socket is not evidence that its last observation is still current.
@@ -8,7 +7,7 @@ import Foundation
 enum DesktopQuotaFreshness {
     static let maximumObservationAge: TimeInterval = 120
 
-    static func isFresh(_ snapshot: CodexUsageAccountQuotaSnapshot, now: Date) -> Bool {
+    static func isFresh(_ snapshot: PlanLoopCodexQuotaSnapshot, now: Date) -> Bool {
         guard snapshot.availability == .available, let observedAt = snapshot.observedAt else { return false }
         let age = now.timeIntervalSince(observedAt)
         return age >= 0 && age <= maximumObservationAge
@@ -30,7 +29,7 @@ struct DesktopUsagePresentation: Equatable {
     let health: String
     let isCurrent: Bool
 
-    init(snapshot: CodexUsageAccountQuotaSnapshot, locale: Locale = .current, now: Date = Date()) {
+    init(snapshot: PlanLoopCodexQuotaSnapshot, locale: Locale = .current, now: Date = Date()) {
         let formatter = DateFormatter()
         formatter.locale = locale
         formatter.dateStyle = .medium

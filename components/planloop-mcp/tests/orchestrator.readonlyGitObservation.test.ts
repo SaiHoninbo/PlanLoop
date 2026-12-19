@@ -227,6 +227,78 @@ test("concurrent reads of one canonical worktree share one in-flight Git observa
   }
 });
 
+
+test("read anchor timeout is explicit, partial, and uses a smaller per-read status budget", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-read-anchor-timeout-"));
+  try {
+    await execFile("git", ["init", "-q", root]);
+    const calls: Array<{ args: readonly string[]; timeoutMs: number }> = [];
+    const fakeRun = async (_root: string, args: readonly string[], budget: { timeoutMs: number }) => {
+      calls.push({ args, timeoutMs: budget.timeoutMs });
+      if (args[0] === "status") {
+        return {
+          primaryOutcome: "TIMED_OUT" as const,
+          semanticOutcome: "COMMAND_TIMED_OUT" as const,
+          stdout: Buffer.alloc(0),
+          stderr: Buffer.alloc(0),
+          exitCode: null,
+          terminationSignal: "SIGTERM" as const,
+          stdoutLimitExceeded: false,
+          stderrLimitExceeded: false,
+          timeoutTriggered: true,
+          semanticOutputUsable: false,
+        };
+      }
+      return {
+        primaryOutcome: "SUCCESS" as const,
+        semanticOutcome: "RESOLVED" as const,
+        stdout: Buffer.from("0123456789012345678901234567890123456789\n"),
+        stderr: Buffer.alloc(0),
+        exitCode: 0,
+        terminationSignal: null,
+        stdoutLimitExceeded: false,
+        stderrLimitExceeded: false,
+        timeoutTriggered: false,
+        semanticOutputUsable: true,
+      };
+    };
+    const observation = await observeReadAnchors(root, { runGit: fakeRun as never });
+    assert.equal(observation.gitProbeStatus, "TIMED_OUT");
+    assert.equal(observation.observationCoherence, "PARTIAL");
+    assert.equal(observation.headAnchor, "0123456789012345678901234567890123456789");
+    assert.equal(observation.statusDigest, null);
+    assert.equal(observation.worktreeIdentity.status, "PROVEN");
+    const statusCall = calls.find(call => call.args[0] === "status");
+    assert.equal(statusCall?.timeoutMs, READ_ANCHOR_STATUS_BUDGET.timeoutMs);
+    assert.ok(READ_ANCHOR_STATUS_BUDGET.timeoutMs < PATH_SET_BUDGET.timeoutMs);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("concurrent reads of one canonical worktree share one in-flight Git observation only", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-read-anchor-single-flight-"));
+  try {
+    await execFile("git", ["init", "-q", root]);
+    await execFile("git", ["-C", root, "config", "user.name", "PlanLoop Test"]);
+    await execFile("git", ["-C", root, "config", "user.email", "planloop-test@example.invalid"]);
+    await fs.writeFile(path.join(root, "README.md"), "fixture\n", "utf8");
+    await execFile("git", ["-C", root, "add", "README.md"]);
+    await execFile("git", ["-C", root, "commit", "-qm", "fixture"]);
+
+    const observations = await Promise.all(Array.from({ length: 6 }, () => observeReadAnchors(root)));
+    assert.ok(observations.every(value => value === observations[0]));
+    assert.equal(observations[0]?.gitProbeStatus, "COMPLETE");
+    assert.equal(observations[0]?.observationCoherence, "COHERENT");
+
+    const later = await observeReadAnchors(root);
+    assert.notEqual(later, observations[0]);
+    assert.equal(later.gitProbeStatus, "COMPLETE");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
 test("bounded runner preserves stderr-first terminal cause", async () => {
   const result=await runBoundedProcess({
     executable: process.execPath,

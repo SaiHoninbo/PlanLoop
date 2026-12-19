@@ -412,6 +412,7 @@ describe("candidate verifier authoritative readonly composition", () => {
       expect(response.json()).not.toHaveProperty("goalContractPayload");
       expect(response.json()).toMatchObject({ contractSchemaVersion: 2, contractDigest: f.v2Version.contractDigest,
         proofObligationBindings: [{ obligationId: "candidate-obligation", claimId: "candidate-claim", semanticScope: "CANDIDATE_INTEGRITY_V1" }],
+        candidateIntegrityApprovedRuntimeV1: { schemaVersion: 1, state: "UNAVAILABLE" },
         candidateIntegrityRunEvidenceReadbackV1: {
           schemaVersion: 1,
           state: "NOT_PROVEN",
@@ -457,6 +458,7 @@ describe("candidate verifier authoritative readonly composition", () => {
       const response = await app.inject(request);
       expect(response.statusCode).toBe(200); expect(response.headers["cache-control"]).toBe("no-store");
       expect(response.json()).toMatchObject({ jobId: ids.jobId, executionRunId: ids.executionRunId });
+      expect(response.json()).not.toHaveProperty("candidateIntegrityApprovedRuntimeV1");
       expect(store.introspectCapability.mock.calls[0][0]).not.toBe(token);
       expect((await app.inject({ method: "GET", url })).statusCode).toBe(401);
       for (const key of ["sessionId", "workspaceId", "repositoryId", "deviceId", "authorityRevision"]) {

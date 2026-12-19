@@ -211,7 +211,8 @@ export function projectCandidateIntegrityRunEvidenceReadbackV1(
         || typeof row.payloadDigest !== "string" || !/^[a-f0-9]{64}$/i.test(row.payloadDigest)) return unavailable();
       const proof = parseCandidateIntegrityEvidenceEnvelopeV1(row.provenance.proof);
       const facts = proof.facts;
-      snapshotRows.push({ evidenceId: row.id, payloadDigest: row.payloadDigest, cloudAcceptedAt: new Date(row.observedAt).toISOString(), sourceRef: row.sourceRef,
+      snapshotRows.push({ evidenceId: row.id, payloadDigest: row.payloadDigest, terminalProofDigest: facts.terminalProofDigest,
+        cloudAcceptedAt: new Date(row.observedAt).toISOString(), sourceRef: row.sourceRef,
         applicabilityDigest: applicabilityRows[0].contentDigest });
       if (facts.jobId !== authority.jobId || facts.executionRunId !== authority.executionRunId) continue;
       matchingRunEvidenceCount += 1;
@@ -242,6 +243,7 @@ export function projectCandidateIntegrityRunEvidenceReadbackV1(
         verifierVersion: facts.verifierVersion,
         verifierPolicyVersion: facts.verifierPolicyVersion,
         candidateContentDigest: facts.candidateContentDigest,
+        terminalProofDigest: facts.terminalProofDigest,
         payloadDigest: row.payloadDigest,
         eventStartedAt: facts.startedAt,
         eventCompletedAt: facts.completedAt,

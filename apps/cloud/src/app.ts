@@ -14,9 +14,10 @@ import {
   unprovenCandidateIntegrityRunEvidenceReadbackV1,
   unprovenCandidateVerifierPostWriteGoalCoverageReadbackV1,
 } from "./candidateVerifierEvidenceReuseProjectionV1.js";
+import { readAcc2ShadowAttemptReportsV1, recordAcc2ShadowAttemptReportV1 } from "./acc2ShadowAttemptReportServiceV1.js";
 import { projectPostWriteGoalDagReevaluationV1, unprovenPostWriteGoalDagReevaluationV1 } from "./goalContinuationDagReevaluationV1.js";
 import { recordCandidateIntegrityEvidence } from "./candidateIntegrityEvidenceService.js";
-import { parseCandidateIntegrityEvidenceEnvelopeV1, parseEngineeringIntentByVersion, type CandidateIntegrityApprovedRuntimeV1 } from "@planloop/shared-contracts";
+import { candidateIntegrityRuntimeApprovalDigestV1, parseCandidateIntegrityEvidenceEnvelopeV1, parseEngineeringIntentByVersion, type CandidateIntegrityApprovedRuntimeV1 } from "@planloop/shared-contracts";
 import { createGoalSuccessor, getGoalLifecycle, readGoalLifecycleByProviderIdentity, terminalizeBlockedGoal } from "./goalService.js";
 import { createGoalLifecycleCloseout } from "./goalLifecycleCloseoutService.js";
 import { readGoalGitCustody, recordGoalGitCustodyRevision, recordGoalGitCustodyRevisionInTransaction, withSerializableGoalGitCustodyTransaction } from "./goalGitCustodyService.js";
@@ -36,7 +37,7 @@ import { validateCloudflareAccessAssertion, type ProviderCandidateStore, type Va
 import { approveEnrollmentRequest, requestDeviceEnrollment, recordHeartbeat, type DeviceStore } from "./deviceService.js";
 import { issueAuthoritySnapshot, type AuthoritySnapshotStore } from "./authoritySnapshotService.js";
 import type { DesktopConcurrencyStore } from "./desktopConcurrencyService.js";
-import { parseAuthoritySnapshotRequest, parseControlAccessExchangeRequest, parseControlAuthoritySnapshotV2, parseExecutionAdmissionRequestV1, parseProviderGoalBindingAttestationRequest, parseGoalLifecycleCloseoutAttestationRequest, parseGoalGitCustodyObservationV1, parseGoalGitCustodyObservationV2, parseWriterLeaseNoChangeObservationV1, writerLeaseNoChangeObservationV1EnvelopeDigest } from "@planloop/shared-contracts";
+import { parseAcc2ShadowAttemptHistoryReadbackV1, parseAcc2ShadowAttemptReportV1, parseAuthoritySnapshotRequest, parseControlAccessExchangeRequest, parseControlAuthoritySnapshotV2, parseExecutionAdmissionRequestV1, parseProviderGoalBindingAttestationRequest, parseGoalLifecycleCloseoutAttestationRequest, parseGoalGitCustodyObservationV1, parseGoalGitCustodyObservationV2, parseWriterLeaseNoChangeObservationV1, writerLeaseNoChangeObservationV1EnvelopeDigest } from "@planloop/shared-contracts";
 import { verifySignedRepositoryObservationV2, GOAL_GIT_CUSTODY_OBSERVATION_V1_PROFILE, GOAL_GIT_CUSTODY_OBSERVATION_V2_PROFILE, WRITER_LEASE_NO_CHANGE_OBSERVATION_V1_PROFILE } from "./repositoryObservationV2.js";
 import { issueDeviceRepoDiscoveryExchange } from "./workspaceRepoDiscoveryService.js";
 import { bindDeclaredRepository, declareRepositoryForDevice, listDeclaredRepositories, resolveDeclaredRepositoryAlias } from "./repoLocalAuthorityService.js";
@@ -70,7 +71,7 @@ import { readCloudAdministrationOverview, setCloudRepositoryMembershipAuthority,
 import { createCloudAdministrationPage } from "./cloudAdministrationConsole.js";
 import { createCloudAccountPage } from "./cloudAccountConsole.js";
 import { canonicalizeApprovedRelativePaths, canonicalizeExecutionPlanPayload, executionPlanDigest, executionScopeDigest, freezeExecutionScope } from "./executionScopeApprovalService.js";
-import { admitExecutionAndIssueWriterLease, readUnstartedWriterRecoveryCandidate } from "./executionAdmissionService.js";
+import { admitExecutionAndIssueWriterLease, readUnstartedWriterRecoveryCandidate, renewExecutionWriterLease } from "./executionAdmissionService.js";
 import {
   issueUnstartedWriterRecoveryAuthorization, projectUnstartedWriterRecoveryCapability, reviewUnstartedWriterRecoveryAuthorization,
   UNSTARTED_WRITER_RECOVERY_AUTHORIZATION_PREFIX,
@@ -292,6 +293,14 @@ const controlSessionPathSchema = z.object({ sessionId: uuid }).strict();
 const goalBindingReadbackQuerySchema = z.object({ codexGoalId: z.string().trim().min(1).max(256).optional(), readbackVersion: z.coerce.number().int().refine(value => value === 1 || value === 2, "readbackVersion must be 1 or 2").optional() }).strict();
 const freshSessionDiscoveryQuerySchema = z.object({ workspaceId: uuid.optional(), repositoryId: uuid.optional(), projectRef: z.string().trim().min(1).max(256).regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/u).optional() }).strict();
 const freshSessionWorkContextQuerySchema = z.object({ workspaceId: uuid, sessionId: uuid, deviceId: uuid.optional() }).strict();
+const acc2ShadowAttemptHistoryQuerySchema = z.object({
+  workspaceId: uuid,
+  sessionId: uuid,
+  deviceId: uuid,
+  goalId: uuid,
+  limit: z.coerce.number().int().min(1).max(64).default(64),
+  beforeSequence: z.coerce.number().int().positive().max(4_096).optional(),
+}).strict();
 const materialAuthorizationPathSchema = z.object({ approvalRef: z.string().trim().min(1).max(256) }).strict();
 const materialAuthorizationReadbackQuerySchema = z.object({
   workspaceId: uuid,
@@ -400,6 +409,30 @@ const orphanedGoalRecoveryQuerySchema = z.object({
 }).strict();
 const writerLeaseRecoveryQuerySchema = z.object({ workspaceId: uuid, repositoryBindingId: z.string().trim().min(1).max(128) }).strict();
 const writerLeaseAuthorityQuerySchema = writerLeaseRecoveryQuerySchema;
+const writerLeaseRenewalSchema = z.object({
+  workspaceId: uuid,
+  sessionId: uuid,
+  deviceId: uuid,
+  goalId: uuid,
+  goalVersionId: uuid,
+  repositoryId: uuid,
+  repositoryBindingId: uuid,
+  jobId: uuid,
+  executionRunId: uuid,
+  leaseId: z.string().trim().min(1).max(128),
+  expectedEpoch: z.number().int().positive(),
+  expectedFencingToken: z.number().int().positive(),
+  expectedExpiresAt: z.string().datetime({ offset: true }),
+  expectedRenewBy: z.string().datetime({ offset: true }),
+  deviceProof: z.object({
+    requestId: uuid,
+    nonce: z.string().regex(/^[A-Za-z0-9_-]{16,256}$/u),
+    issuedAt: z.string().datetime({ offset: true }),
+    locationRevision: z.number().int().positive(),
+    locationPathDigest: z.string().regex(/^[a-f0-9]{64}$/u),
+    deviceKeySignature: z.string().regex(/^[A-Za-z0-9_-]{86}$/u),
+  }).strict(),
+}).strict();
 const writerLeaseRecoverySchema = z.object({
   workspaceId: uuid,
   repositoryBindingId: z.string().trim().min(1).max(128),
@@ -805,7 +838,7 @@ function desktopCallbackUrl(redirectUri: string, code: string, state: string): s
 async function requireActiveDesktopLease(
   dependencies: Pick<CloudAppDependencies, "desktopConcurrencyStore">,
   scope: { organizationId: string; workspaceId: string; membershipId: string; deviceId: string },
-): Promise<void> {
+): Promise<number> {
   if (!dependencies.desktopConcurrencyStore) {
     throw new CloudDomainError("RUNTIME_NOT_READY", "desktop concurrency is not configured", 503);
   }
@@ -815,9 +848,12 @@ async function requireActiveDesktopLease(
     membershipId: scope.membershipId,
   });
   const device = devices.find(candidate => candidate.deviceId === scope.deviceId);
-  if (!device || device.status !== "ACTIVE" || !device.leaseActive) {
+  const expiresAt = device?.desktopLeaseExpiresAt;
+  if (!device || device.status !== "ACTIVE" || !device.leaseActive
+    || typeof expiresAt !== "number" || !Number.isSafeInteger(expiresAt) || expiresAt <= Date.now()) {
     throw new CloudDomainError("DESKTOP_LEASE_REQUIRED", "an active desktop lease is required", 409);
   }
+  return expiresAt;
 }
 
 export interface CloudAppDependencies {
@@ -1493,7 +1529,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       });
       if (wantsJson(request)) return reply.send(result);
       return reply.header("referrer-policy", "no-referrer").redirect(result.issuer
-        ? nativePmAuthorizationCallback(result.issuer, result.state, { code: result.code })
+        ? nativePmAuthorizationCallback(result.issuer, result.redirectUri, result.state, { code: result.code })
         : desktopCallbackUrl(result.redirectUri, result.code, result.state));
     } catch (error) {
       const domain = asCloudError(error, "PASSWORD_AUTH_REJECTED", 401);
@@ -2185,6 +2221,15 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
             return { membershipActive: membership.membershipActive, membershipId: membership.membershipId };
           },
         },
+        undefined,
+        {
+          appRequestId: request.id,
+          // Railway documents this edge header for matching HTTP network logs.
+          // Treat it as untrusted, bounded correlation metadata only.
+          ...(typeof request.headers["x-railway-request-id"] === "string"
+            ? { railwayRequestIdHeader: request.headers["x-railway-request-id"] }
+            : {}),
+        },
       );
       return reply.code(201).send(response);
     } catch (error) {
@@ -2739,6 +2784,91 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.send(readback);
     } catch (error) {
       const domain = asCloudError(error, "FRESH_SESSION_WORK_CONTEXT_READ_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  // Session-scoped ACC-2 history lets MCP and Desktop clients reuse the same
+  // bounded Cloud audit projection. Reports remain NOT_PROVEN context only;
+  // this route cannot affect scheduling, evidence, or execution authority.
+  app.get("/v1/control-capabilities/acc2-shadow-attempt-history", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.goalBindingPrisma || !dependencies.controlPlaneStore) {
+        throw new CloudDomainError("RUNTIME_NOT_READY", "ACC-2 attempt history is not configured", 503);
+      }
+      const query = acc2ShadowAttemptHistoryQuerySchema.parse(request.query);
+      const capability = await introspectReadonlyCapability(capabilityBearer(request), dependencies.controlPlaneStore);
+      if (!capability.scope.includes("readonly_filesystem")) {
+        throw new CloudDomainError("CAPABILITY_SCOPE_INVALID", "readonly filesystem capability scope is required", 403);
+      }
+      if (capability.workspaceId !== query.workspaceId || capability.sessionId !== query.sessionId
+        || capability.deviceId !== query.deviceId) {
+        throw new CloudDomainError("CAPABILITY_STALE", "capability is not scoped to the requested control session", 401);
+      }
+      const session = await dependencies.controlPlaneStore.getSession(capability.sessionId);
+      if (!session || session.status !== "ACTIVE" || session.workspaceId !== capability.workspaceId
+        || session.deviceId !== capability.deviceId || session.repositoryId !== capability.repositoryId
+        || session.activeGoalRef !== capability.activeGoalRef || session.authorityRevision !== capability.authorityRevision
+        || !session.membershipId) {
+        throw new CloudDomainError("CAPABILITY_STALE", "capability no longer matches the active control authority", 401);
+      }
+      const membership = await (dependencies.goalBindingPrisma as any).membership.findUnique({
+        where: { id_workspaceId: { id: session.membershipId, workspaceId: capability.workspaceId } },
+      });
+      if (!membership || membership.id !== session.membershipId || membership.workspaceId !== capability.workspaceId
+        || membership.userId === null || membership.userId === undefined || membership.status !== "ACTIVE"
+        || !["workspace_owner", "workspace_admin"].includes(membership.role)) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active workspace owner or administrator is required", 403);
+      }
+      const readback = await readAcc2ShadowAttemptReportsV1(dependencies.goalBindingPrisma, {
+        organizationId: session.organizationId,
+        workspaceId: query.workspaceId,
+        sessionId: query.sessionId,
+        actorUserId: membership.userId,
+        actorMembershipId: membership.id,
+        goalId: query.goalId,
+        scopeMode: "GOAL_SHARED",
+        limit: query.limit,
+        ...(query.beforeSequence === undefined ? {} : { beforeSequence: query.beforeSequence }),
+      });
+      if (readback.scope.organizationId !== session.organizationId || readback.scope.workspaceId !== session.workspaceId
+        || readback.scope.sessionId !== session.id || readback.scope.membershipId !== session.membershipId
+        || readback.scope.deviceId !== session.deviceId) {
+        throw new CloudDomainError("ACC2_SHADOW_HISTORY_SESSION_SCOPE_MISMATCH", "ACC-2 history readback is outside the active session identity", 401);
+      }
+      if (readback.scope.goalId !== query.goalId) {
+        throw new CloudDomainError("ACC2_SHADOW_HISTORY_GOAL_SCOPE_MISMATCH", "ACC-2 history readback is outside the requested Goal", 401);
+      }
+      if (readback.scope.repositoryId !== session.repositoryId || readback.scope.authorityRevision !== session.authorityRevision) {
+        throw new CloudDomainError("ACC2_SHADOW_HISTORY_REPOSITORY_SCOPE_MISMATCH", "ACC-2 history readback is outside the active repository authority", 401);
+      }
+      return reply.send(parseAcc2ShadowAttemptHistoryReadbackV1({
+        contractVersion: 1,
+        authority: "CLOUD_AUTHORITATIVE",
+        source: "CLOUD_CONTROL_PLANE",
+        scope: readback.scope,
+        reportedAttemptHistoryV1: {
+          contractVersion: 1,
+          source: "CLOUD_DEVICE_SIGNED_SHADOW_REPORTS",
+          attemptAttribution: "NOT_PROVEN",
+          observedThrough: readback.observedThrough,
+          reports: readback.reports.map(report => ({
+            reportId: report.reportId,
+            sequence: report.sequence,
+            reportDigest: report.reportDigest,
+            acceptedAt: report.acceptedAt,
+            jobId: report.scope.jobId,
+            attempt: report.attempt,
+          })),
+          hasMore: readback.hasMore,
+          nextBeforeSequence: readback.nextBeforeSequence,
+        },
+        executionControl: "NONE",
+        enforcement: "DISABLED",
+      }));
+    } catch (error) {
+      const domain = asCloudError(error, "ACC2_SHADOW_ATTEMPT_HISTORY_READ_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });
@@ -3756,7 +3886,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         || device.workspaceId !== query.workspaceId || device.membershipId !== membership.membershipId) {
         throw new CloudDomainError("RECOVERY_DEVICE_BINDING_MISMATCH", "the current device is not active for this session and membership", 403);
       }
-      await requireActiveDesktopLease(dependencies, {
+      const recoveryDesktopLeaseExpiresAt = await requireActiveDesktopLease(dependencies, {
         organizationId: identity.organizationId,
         workspaceId: query.workspaceId,
         membershipId: membership.membershipId,
@@ -3885,15 +4015,25 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       } catch {
         scopeDigestIntegrityVerified = false;
       }
-      const now = Date.now();
       const leaseScope = {
         organizationId: identity.organizationId,
         workspaceId: query.workspaceId,
         repositoryBindingId: job.repositoryBindingId,
       };
       let dispatchedRunEvidenceClear: boolean | undefined;
-      const ledgerEvents = query.mode ? await dependencies.writerLeaseCustody.listEvents(leaseScope) : undefined;
-      if (ledgerEvents) {
+      const originalIdentity = query.mode ? undefined : admissionEvent.admission.repositoryObservation?.worktreeIdentity;
+      if (originalIdentity) {
+        const location = await prisma.deviceRepositoryLocation?.findUnique?.({
+          where: { deviceId_repositoryId: { deviceId: session.deviceId, repositoryId: job.repositoryId } },
+        });
+        if (!location || location.organizationId !== session.organizationId || location.workspaceId !== session.workspaceId
+          || location.membershipId !== session.membershipId || location.deviceId !== session.deviceId || location.repositoryId !== job.repositoryId
+          || location.canonicalRepoPathHash !== originalIdentity.pathDigest || location.locationRevision !== originalIdentity.locationRevision) {
+          throw new CloudDomainError("RECOVERY_ORIGINAL_REPOSITORY_LOCATION_STALE", "the original admission observation no longer matches the registered repository location", 409);
+        }
+      }
+      const ledgerEvents = query.mode || originalIdentity ? await dependencies.writerLeaseCustody.listEvents(leaseScope) : undefined;
+      if (query.mode && ledgerEvents) {
         const [evidence, competingJob] = await Promise.all([
           prisma.evidenceItem.findFirst({
             where: {
@@ -3922,12 +4062,18 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
           && evidence === null && competingJob === null
           && !ledgerEvents.some(event => event.lease.executionRunId === job.executionRunId && event.terminal != null);
       }
+      if (originalIdentity && (job.terminalAt != null || job.terminalResult != null
+        || ledgerEvents?.some(event => event.lease.executionRunId === job.executionRunId && event.terminal != null))) {
+        throw new CloudDomainError("RECOVERY_RUN_ALREADY_TERMINAL", "the original Run already has terminal evidence", 409);
+      }
 
+      const now = Date.now();
       const custody = await readWriterLeaseCustody(
         ledgerEvents ? { listEvents: async () => ledgerEvents } : dependencies.writerLeaseCustody,
         leaseScope,
         now,
       );
+      const observedAt = Date.now();
       const currentEpoch = custody.currentEpoch;
       const currentFencingToken = custody.currentFencingToken;
       if (typeof currentEpoch !== "number" || !Number.isSafeInteger(currentEpoch) || currentEpoch < 1
@@ -3936,7 +4082,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       }
       const recoveryCustody = { ...custody, currentEpoch, currentFencingToken };
       const snapshot: ExecutionRunRecoverySnapshot = {
-        now,
+        now: observedAt,
         actor: {
           organizationId: identity.organizationId,
           workspaceId: query.workspaceId,
@@ -3956,7 +4102,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
           currentGoalRepoBindingId: session.currentGoalRepoBindingId ?? null,
         },
         device: { id: device.id, organizationId: device.organizationId, workspaceId: device.workspaceId, membershipId: device.membershipId, status: device.status },
-        desktopLeaseActive: true,
+        desktopLeaseActive: recoveryDesktopLeaseExpiresAt > observedAt,
         job,
         binding: {
           id: sessionBinding.id,
@@ -4849,7 +4995,7 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         || device.workspaceId !== query.workspaceId || device.membershipId !== membership.membershipId) {
         throw new CloudDomainError("GOAL_GIT_CUSTODY_PUSH_AUTHORITY_DEVICE_INVALID", "the signed Desktop device is not active for this membership", 403);
       }
-      await requireActiveDesktopLease(dependencies, {
+      const desktopLeaseExpiresAt = await requireActiveDesktopLease(dependencies, {
         organizationId: identity.organizationId,
         workspaceId: query.workspaceId,
         membershipId: membership.membershipId,
@@ -4890,6 +5036,8 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         registeredRemoteIdentity: binding.canonicalRemoteIdentity,
         registeredDefaultBranch: binding.branch,
         actorUserId: membership.userId,
+        writerLeaseExpiresAt: leaseReadback.lease.expiresAt,
+        desktopLeaseExpiresAt,
       }));
     } catch (error) {
       const domain = asCloudError(error, "GOAL_GIT_CUSTODY_PUSH_AUTHORITY_REJECTED", 400);
@@ -5001,6 +5149,36 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       return reply.send(await readWriterLeaseCustody(dependencies.writerLeaseCustody, { organizationId: identity.organizationId, workspaceId: query.workspaceId, repositoryBindingId: query.repositoryBindingId }));
     } catch (error) {
       const domain = asCloudError(error, "WRITER_LEASE_AUTHORITY_READ_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  // Same-Run renewal is separate from admission/recovery. It only extends the
+  // exact original WriterLease after current Cloud authority is revalidated.
+  app.post("/v1/writer-leases/renew", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "execution renewal authority is not configured", 503);
+      const body = writerLeaseRenewalSchema.parse(request.body);
+      const identity = await validateHumanBearer(request, dependencies);
+      const membership = await dependencies.resolveMembership(identity, body.workspaceId);
+      if (!membership.membershipActive || !membership.membershipId || !membership.userId) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "the original active workspace membership is required", 403);
+      }
+      await requireActiveDesktopLease(dependencies, {
+        organizationId: identity.organizationId,
+        workspaceId: body.workspaceId,
+        membershipId: membership.membershipId,
+        deviceId: body.deviceId,
+      });
+      return reply.send(await renewExecutionWriterLease({
+        prisma: dependencies.goalBindingPrisma,
+        organizationId: identity.organizationId,
+        actorUserId: membership.userId,
+        ...body,
+      }));
+    } catch (error) {
+      const domain = asCloudError(error, "WRITER_LEASE_RENEWAL_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });
@@ -5148,8 +5326,13 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       const params = goalLifecyclePathSchema.parse(request.params);
       const envelope = parseCandidateIntegrityEvidenceEnvelopeV1(request.body);
       if (envelope.facts.goalId !== params.goalId) throw new CloudDomainError("GOAL_PATH_BINDING_MISMATCH", "candidate integrity proof does not match request Goal", 400);
+      const expectedApproval = request.headers["if-match"];
+      if (expectedApproval !== undefined && (typeof expectedApproval !== "string" || !/^"[a-f0-9]{64}"$/u.test(expectedApproval))) {
+        throw new CloudDomainError("CANDIDATE_INTEGRITY_APPROVAL_PRECONDITION_INVALID", "expected one quoted runtime approval digest", 400);
+      }
       return reply.code(201).send(await recordCandidateIntegrityEvidence(dependencies.goalBindingPrisma, {
         envelope, approvedRuntime: dependencies.candidateIntegrityApprovedRuntime,
+        expectedApprovalDigest: expectedApproval?.slice(1, -1),
       }));
     } catch (error) {
       const domain = asCloudError(error, "CANDIDATE_INTEGRITY_EVIDENCE_REJECTED", 400);
@@ -5180,6 +5363,9 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       const identity = await validateHumanBearer(request, dependencies);
       const membership = await dependencies.resolveMembership(identity, body.workspaceId);
       if (!membership.membershipActive || !membership.userId) throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "active membership is required", 403);
+      if (body.independent === true) {
+        throw new CloudDomainError("VERIFICATION_INDEPENDENCE_NOT_ATTESTED", "generic verification writes cannot self-assert independent verifier provenance", 409);
+      }
       return reply.code(201).send(await recordGoalVerification(dependencies.goalBindingPrisma, { ...(body as any), goalId: params.goalId, organizationId: identity.organizationId, workspaceId: body.workspaceId }));
     } catch (error) {
       const domain = asCloudError(error, "VERIFICATION_CREATE_REJECTED", 400);
@@ -5237,6 +5423,65 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         jobId: query.jobId, executionRunId: query.executionRunId, candidateIntegrityApprovedRuntime: dependencies.candidateIntegrityApprovedRuntime }));
     } catch (error) {
       const domain = asCloudError(error, "CLAIM_GRAPH_READ_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post<{ Params: { goalId: string } }>("/v1/goals/:goalId/acc2-shadow-attempt-reports", { bodyLimit: 16_384 }, async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "ACC-2 Shadow report persistence is not configured", 503);
+      const params = goalLifecyclePathSchema.parse(request.params);
+      const envelope = parseAcc2ShadowAttemptReportV1(request.body);
+      if (envelope.facts.goalId !== params.goalId) throw new CloudDomainError("GOAL_PATH_BINDING_MISMATCH", "the signed ACC-2 report does not match the Goal path", 400);
+      const identity = await validateHumanBearer(request, dependencies);
+      const membership = await dependencies.resolveMembership(identity, envelope.facts.workspaceId);
+      if (!membership.membershipActive || !membership.userId || !membership.membershipId
+        || !["workspace_owner", "workspace_admin"].includes(membership.role)) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active workspace owner or administrator is required", 403);
+      }
+      const result = await recordAcc2ShadowAttemptReportV1(dependencies.goalBindingPrisma, {
+        organizationId: identity.organizationId,
+        actorUserId: membership.userId,
+        actorMembershipId: membership.membershipId,
+        envelope,
+      });
+      return reply.code(result.state === "RECORDED" ? 201 : 200).send(result);
+    } catch (error) {
+      const domain = asCloudError(error, "ACC2_SHADOW_ATTEMPT_REPORT_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.get<{ Params: { goalId: string } }>("/v1/goals/:goalId/acc2-shadow-attempt-reports", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    try {
+      if (!dependencies.goalBindingPrisma) throw new CloudDomainError("RUNTIME_NOT_READY", "ACC-2 Shadow report persistence is not configured", 503);
+      const params = goalLifecyclePathSchema.parse(request.params);
+      const query = z.object({
+        workspaceId: uuid,
+        sessionId: uuid,
+        limit: z.coerce.number().int().min(1).max(128).default(64),
+        beforeSequence: z.coerce.number().int().positive().optional(),
+      }).strict().parse(request.query);
+      const identity = await validateHumanBearer(request, dependencies);
+      const membership = await dependencies.resolveMembership(identity, query.workspaceId);
+      if (!membership.membershipActive || !membership.userId || !membership.membershipId
+        || !["workspace_owner", "workspace_admin"].includes(membership.role)) {
+        throw new CloudDomainError("MEMBERSHIP_NOT_AUTHORIZED", "an active workspace owner or administrator is required", 403);
+      }
+      return reply.send(await readAcc2ShadowAttemptReportsV1(dependencies.goalBindingPrisma, {
+        organizationId: identity.organizationId,
+        workspaceId: query.workspaceId,
+        sessionId: query.sessionId,
+        actorUserId: membership.userId,
+        actorMembershipId: membership.membershipId,
+        goalId: params.goalId,
+        limit: query.limit,
+        ...(query.beforeSequence === undefined ? {} : { beforeSequence: query.beforeSequence }),
+      }));
+    } catch (error) {
+      const domain = asCloudError(error, "ACC2_SHADOW_ATTEMPT_REPORT_READ_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });
     }
   });
@@ -5384,7 +5629,24 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
         postWriteGoalDagReevaluationV1 = unprovenPostWriteGoalDagReevaluationV1(result, Date.now(), "GOAL_CLAIM_GRAPH_READBACK_FAILED");
       }
       const { goalContractPayload: _goalContractPayload, ...publicResult } = result;
-      return reply.send({ ...publicResult, reusableCandidateIntegrityEvidence, candidateIntegrityRunEvidenceReadbackV1, postWriteGoalCoverageReadbackV1, postWriteGoalDagReevaluationV1 });
+      const approved = dependencies.candidateIntegrityApprovedRuntime;
+      const runtimeApproval = approved ? {
+        schemaVersion: 1,
+        state: "APPROVED",
+        approvalDigest: candidateIntegrityRuntimeApprovalDigestV1(approved),
+        qemuExecutableSha256: approved.qemuExecutableSha256,
+        qemuDependencyManifestSha256: approved.qemuDependencyManifestSha256,
+        guestKernelSha256: approved.guestKernelSha256,
+        guestInitrdSha256: approved.guestInitrdSha256,
+      } : { schemaVersion: 1, state: "UNAVAILABLE" };
+      return reply.send({
+        ...publicResult,
+        ...(result.contractSchemaVersion === 2 ? { candidateIntegrityApprovedRuntimeV1: runtimeApproval } : {}),
+        reusableCandidateIntegrityEvidence,
+        candidateIntegrityRunEvidenceReadbackV1,
+        postWriteGoalCoverageReadbackV1,
+        postWriteGoalDagReevaluationV1,
+      });
     } catch (error) {
       const domain = asCloudError(error, "CANDIDATE_VERIFIER_READ_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });

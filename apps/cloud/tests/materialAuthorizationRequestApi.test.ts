@@ -135,7 +135,9 @@ function makeContext(role = "workspace_owner", identityOrganizationId = organiza
     deviceStore: new InMemoryDeviceStore(),
     controlPlaneStore,
     desktopConcurrencyStore: {
-      listDevices: async () => [{ deviceId, status: "ACTIVE", leaseActive: true }],
+      listDevices: async () => [{
+        deviceId, status: "ACTIVE", leaseActive: true, desktopLeaseExpiresAt: Date.parse("2099-01-01T00:00:00.000Z"),
+      }],
     } as any,
     materialAuthorizationPrisma: ledger,
     goalBindingPrisma: {

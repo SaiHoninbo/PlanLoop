@@ -8,9 +8,11 @@ import {
   computeWriterLeaseDigest,
   evaluateGoalGitCustody,
   evaluateGoalGitLifecycleReconciliationV2,
+  isExactGoalGitCustodyCandidateCommit,
   isRelativePathWithinAllowedPath,
   parseGoalGitCustodyObservationV1,
   parseGoalGitCustodyObservationV2,
+  remoteContainsGoalGitCustodyCommit,
   verifyAcceptedCandidateEscrowManifestV2,
   goalGitCustodyIdentityDigest,
   type GoalGitCustodyEvaluationInput,
@@ -121,20 +123,19 @@ export function deriveGoalGitCustodyExternalDurableAdmissionProof(input: {
 export function deriveGoalGitCustodyCommitProofs(
   facts: Pick<GoalGitCustodyObservationV1Facts, "baselineCommit" | "observation" | "expectedCommitTreeOid">,
   expectedCommitTreeOid: string | null = null,
-): { matchingCommitObserved: boolean; expectedParentMatches: boolean; commitTreeMatchesAcceptedRevision: boolean } {
+): { matchingCommitObserved: boolean; expectedParentMatches: boolean; commitTreeMatchesAcceptedRevision: boolean; exactCandidateCommit: boolean } {
   const observation = facts.observation;
   const matchingCommitObserved = observation.committedSha !== null
     && (observation.committedSha === observation.canonicalHead || observation.canonicalAncestors.includes(observation.committedSha));
+  const expectedParentMatches = observation.expectedParent === facts.baselineCommit;
+  // The device's signed report cannot establish its own expected Tree.
+  const commitTreeMatchesAcceptedRevision = expectedCommitTreeOid !== null
+    && expectedCommitTreeOid === facts.expectedCommitTreeOid && observation.commitTree === expectedCommitTreeOid;
   return {
     matchingCommitObserved,
-    expectedParentMatches: observation.expectedParent === facts.baselineCommit,
-    // Compare the post-commit observation only with the previously persisted
-    // immutable pre-commit authority. The device-signed facts alone are not
-    // treated as the expected value.
-    commitTreeMatchesAcceptedRevision: expectedCommitTreeOid !== null
-      && expectedCommitTreeOid === facts.expectedCommitTreeOid
-      && observation.commitTree !== null
-      && observation.commitTree === expectedCommitTreeOid,
+    expectedParentMatches,
+    commitTreeMatchesAcceptedRevision,
+    exactCandidateCommit: isExactGoalGitCustodyCandidateCommit(facts, expectedCommitTreeOid),
   };
 }
 
@@ -681,10 +682,14 @@ export async function recordGoalGitCustodyObservation(input: {
     reject("GOAL_GIT_CUSTODY_JOB_BINDING_MISMATCH", "the signed observation does not match one completed authoritative execution Job", 409);
   }
   const terminal = (isRecord(job.terminalResult) ? job.terminalResult : null) as JsonRecord | null;
+  const expectedTerminalHead = input.envelope.requestVersion === 2
+    ? input.envelope.facts.observation.currentHead
+    : input.envelope.facts.baselineCommit;
   if (!terminal || terminal.executionRunId !== facts.executionRunId || terminal.jobId !== job.id || terminal.deviceId !== facts.deviceId
     || terminal.repositoryBindingId !== facts.repositoryBindingId || terminal.terminalProofDigest !== facts.terminalProofDigest
     || !digestText(terminal.changedPathsDigest) || terminal.changedPathsDigest.toLowerCase() !== facts.changedPathsDigest
-    || typeof terminal.finalHead !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(terminal.finalHead)) {
+    || typeof terminal.finalHead !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(terminal.finalHead)
+    || terminal.finalHead.toLowerCase() !== expectedTerminalHead) {
     reject("GOAL_GIT_CUSTODY_TERMINAL_BINDING_MISMATCH", "the signed observation does not match the persisted terminal proof", 409);
   }
 
@@ -788,6 +793,9 @@ export async function recordGoalGitCustodyObservation(input: {
   }
 
   const verification = await prisma.verification.findUnique({ where: { id: acceptance.verificationId }, include: { claim: true } });
+  if (verification?.independent === true) {
+    reject("GOAL_GIT_CUSTODY_PM_EVIDENCE_STALE", "persisted independent=true has no Cloud-owned verifier provenance", 409);
+  }
   const verificationAt = verification?.evaluatedAt instanceof Date ? verification.evaluatedAt.getTime() : Number.NaN;
   const verifierPass = Boolean(verification && verification.organizationId === facts.organizationId && verification.workspaceId === facts.workspaceId
     && verification.goalId === facts.goalId && verification.epistemicState === "SUPPORTED" && verification.classificationReason === "NONE"
@@ -898,16 +906,19 @@ export async function recordGoalGitCustodyObservation(input: {
     facts,
     expectedTreeAuthorityMatches ? expectedTreeAuthority.expectedCommitTreeOid : null,
   );
+  if ((facts.observation.currentHead !== terminal.finalHead.toLowerCase()
+      || facts.observation.committedSha !== null) && !commitProofs.exactCandidateCommit) {
+    reject("GOAL_GIT_CUSTODY_TERMINAL_BINDING_MISMATCH", "the observed HEAD does not match the terminal baseline or the exact accepted candidate commit", 409);
+  }
   const matchingCommitObserved = commitProofs.matchingCommitObserved;
   const remoteFresh = facts.observation.remoteObservedAt !== null
     && Date.parse(facts.observation.remoteObservedAt) <= now
     && now - Date.parse(facts.observation.remoteObservedAt) <= MAX_REMOTE_READBACK_AGE_MS
     && facts.observation.remoteHead !== null;
-  const remoteContainsCommit = matchingCommitObserved && facts.observation.remoteAncestors.includes(facts.observation.committedSha as string);
-  const canonicalContainsCommit = matchingCommitObserved && (facts.observation.canonicalHead === facts.observation.committedSha
-    || facts.observation.canonicalAncestors.includes(facts.observation.committedSha as string));
-  const integrationContainment = facts.observation.integrationContainment === "PROVEN" && remoteContainsCommit && canonicalContainsCommit;
-  const remoteContainment = facts.observation.remoteContainment === "PROVEN" && remoteContainsCommit;
+  const remoteContainsCommit = matchingCommitObserved && remoteFresh && remoteContainsGoalGitCustodyCommit(facts.observation);
+  const remoteContainment = remoteContainsCommit && facts.observation.remoteContainment === "PROVEN";
+  const integrationContainment = commitProofs.exactCandidateCommit && remoteContainment
+    && facts.observation.integrationContainment === "PROVEN";
   const identity = {
     repositoryBindingId: facts.repositoryBindingId,
     goalId: facts.goalId,

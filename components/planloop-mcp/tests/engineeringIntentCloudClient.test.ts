@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { EngineeringIntentCloudClient, EngineeringIntentCloudError } from "../src/pm/engineeringIntentCloudClient.js";
-import { ENGINEERING_INTENT_KIND, ENGINEERING_INTENT_VERSION, PM_OPERATING_CONTRACT, engineeringIntentDigest, parseEngineeringIntent, parseEngineeringIntentByVersion, pmOperatingContractDigest } from "@planloop/shared-contracts";
+import { ENGINEERING_INTENT_KIND, ENGINEERING_INTENT_VERSION, PM_OPERATING_CONTRACT, canonicalGoalVersionBytes, engineeringIntentDigest, parseEngineeringIntent, parseEngineeringIntentByVersion, parseGoalContractPayloadByVersion, pmOperatingContractDigest } from "@planloop/shared-contracts";
 
 const organizationId = "00000000-0000-4000-8000-000000000001";
 const workspaceId = "00000000-0000-4000-8000-000000000002";
@@ -148,6 +149,58 @@ test("Engineering Intent Cloud client reads exact Goal lifecycle state through t
   }]);
 });
 
+test("Engineering Intent Cloud client returns a bounded read-only Goal authority summary", async () => {
+  const sessionId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const workspaceId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const goalId = "00000000-0000-4000-8000-000000000099";
+  const goalVersionId = "00000000-0000-4000-8000-000000000097";
+  const bindingId = "00000000-0000-4000-8000-000000000096";
+  const repositoryId = "00000000-0000-4000-8000-000000000095";
+  const contractPayload = parseGoalContractPayloadByVersion({
+    objective: "Read the exact current Goal authority safely.",
+    acceptanceCriteria: [{ criterionId: "authority-readback", description: "The projection is bound to one GoalVersion.", required: true, verification: { verifierId: "planloop.test", verifierVersion: "1", verifierPolicyVersion: "1", typedParameters: {}, expectedResult: { status: "PASS" }, freeFormCommand: false } }],
+    constraints: [], nonGoals: [], stopConditions: [], verificationPolicy: {},
+  }, 1);
+  const contractDigest = createHash("sha256").update(canonicalGoalVersionBytes(contractPayload, 1)).digest("hex");
+  const calls: Array<{ url: string; method: string; authorization: string | null }> = [];
+  const client = new EngineeringIntentCloudClient({ baseUrl: "https://cloud.example", fetchImpl: async (url, init) => {
+    calls.push({ url: String(url), method: String(init?.method), authorization: new Headers(init?.headers).get("authorization") });
+    return jsonResponse({ readback: {
+      authority: "CLOUD_AUTHORITATIVE", source: "cloud_control_plane",
+      goal: { goalId, workspaceId, organizationId, codexGoalId: "provider-goal", planloopDisposition: null, providerState: null, status: "ACTIVE" },
+      goalVersion: { goalVersionId, goalVersion: 2, contractDigest, contractSchemaVersion: 1, contractPayload },
+      binding: { bindingId, workspaceId, sessionId, goalId, goalVersionId, goalVersion: 2, legacyActiveGoalRef: "provider-goal", repositoryId, canonicalRemoteIdentity: "https://github.com/example/planloop.git", branch: "main", inheritedHead: "b".repeat(40), inheritedStatusDigest: "c".repeat(64), authorityRevision: 8, boundAt: "2026-12-10T00:00:00.000Z" },
+      diagnostics: { sessionBinding: { bindingPresent: true, bindingIdMatches: true, sessionIdMatches: true, repositoryIdMatches: true, activeGoalRefMatches: true, authorityRevisionMatches: true }, goalVersion: { present: true, goalIdMatches: true, versionMatches: true, contractDigestMatches: true }, attestation: { status: "CURRENT", observedActive: true, expiryValid: true, bindingMatches: true, sessionMatches: true, deviceMatches: true, repositoryMatches: true, goalVersionMatches: true, contractDigestMatches: true, providerThreadMatches: true, locationRevisionMatches: true, pathDigestMatches: true, provenanceMatches: true }, locationHistory: { currentRevision: 3, previousRevision: 2, changedSincePrevious: false, pathChangedSinceAttestation: false, attestedRevisionMatchesCurrent: true, historyAvailable: true, truncated: true } },
+    } });
+  } });
+  const result = await client.readGoalAuthority("Bearer owner-token", sessionId.toUpperCase(), workspaceId.toUpperCase());
+  assert.equal(result.executionAuthorized, false);
+  assert.equal(result.readback.authority, "CLOUD_AUTHORITATIVE");
+  if (result.readback.authority !== "CLOUD_AUTHORITATIVE") throw new Error("unexpected stored projection");
+  assert.equal(result.readback.binding.sessionId, sessionId);
+  assert.equal(result.readback.goalVersion.contractDigest, contractDigest);
+  assert.equal("contractPayload" in result.readback.goalVersion, false);
+  assert.deepEqual(calls, [{
+    url: `https://cloud.example/v1/admin/sessions/${sessionId}/goal-authority-readback?workspaceId=${workspaceId}`,
+    method: "GET",
+    authorization: "Bearer owner-token",
+  }]);
+
+  const staleClient = new EngineeringIntentCloudClient({ baseUrl: "https://cloud.example", fetchImpl: async () => jsonResponse({ readback: {
+    authority: "NOT_PROVEN", source: "cloud_control_plane", scope: "STORED_CURRENT_BINDING_PROJECTION",
+    executionAuthority: false, bindingAuthority: "NOT_EVALUATED", reason: "STALE_AUTHORITY_REVISION",
+    organizationId, workspaceId,
+    session: { sessionId, status: "ACTIVE", authorityRevision: 8, activeGoalRef: "provider-goal" },
+    binding: { bindingId, goalId, goalVersionId, goalVersion: 2, repositoryId, authorityRevision: 7 },
+    diagnostics: { sessionBinding: { bindingPresent: true, bindingIdMatches: true, sessionIdMatches: true, repositoryIdMatches: true, activeGoalRefMatches: true, authorityRevisionMatches: false }, goalVersion: { present: true, goalIdMatches: true, versionMatches: true, contractDigestMatches: null }, attestation: { status: "STALE", observedActive: true, expiryValid: true, bindingMatches: true, sessionMatches: true, deviceMatches: true, repositoryMatches: true, goalVersionMatches: true, contractDigestMatches: true, providerThreadMatches: true, locationRevisionMatches: true, pathDigestMatches: true, provenanceMatches: true }, locationHistory: { currentRevision: 3, previousRevision: 2, changedSincePrevious: false, pathChangedSinceAttestation: false, attestedRevisionMatchesCurrent: true, historyAvailable: true, truncated: true } },
+  } }) });
+  const stale = await staleClient.readGoalAuthority("Bearer owner-token", sessionId.toUpperCase(), workspaceId.toUpperCase());
+  assert.equal(stale.executionAuthorized, false);
+  assert.equal(stale.readback.authority, "NOT_PROVEN");
+  if (stale.readback.authority !== "NOT_PROVEN") throw new Error("unexpected authoritative projection");
+  assert.equal(stale.readback.reason, "STALE_AUTHORITY_REVISION");
+});
+
 test("Engineering Intent Cloud client rejects a mismatched Goal or workspace lifecycle response", async () => {
   const goalId = "00000000-0000-4000-8000-000000000099";
   const lifecycle = {
@@ -167,6 +220,67 @@ test("Engineering Intent Cloud client rejects a mismatched Goal or workspace lif
   const unsupportedStatus = new EngineeringIntentCloudClient({ baseUrl: "https://cloud.example", fetchImpl: async () => jsonResponse({ ...lifecycle, goalStatus: "PAUSED" }) });
   await assert.rejects(
     () => unsupportedStatus.readGoalLifecycle("Bearer human-token", goalId, workspaceId),
+    (error: unknown) => error instanceof EngineeringIntentCloudError && error.code === "CLOUD_RESPONSE_INVALID",
+  );
+});
+
+test("Engineering Intent Cloud client reads only scoped non-authorizing ACC-2 report history pages", async () => {
+  const goalId = "70000000-0000-4000-8000-000000000001";
+  const sessionId = "50000000-0000-4000-8000-000000000001";
+  const runId = "c0000000-0000-4000-8000-000000000001";
+  const jobId = "b0000000-0000-4000-8000-000000000001";
+  const attempt = {
+    goalId, repositoryId: "90000000-0000-4000-8000-000000000001", executionRunId: runId,
+    authorityRevision: 7, laneId: "writer:goal", strategyId: `acc2-v1-${"a".repeat(64)}`,
+    turn: 1, attemptOrdinal: 1, completionOrdinal: 2,
+    startedAt: "2026-12-12T12:00:00.000Z", completedAt: "2026-12-12T12:00:01.000Z",
+  };
+  const scope = {
+    organizationId: "10000000-0000-4000-8000-000000000001", workspaceId,
+    sessionId, membershipId: "40000000-0000-4000-8000-000000000001",
+    deviceId: "60000000-0000-4000-8000-000000000001", goalId,
+    goalVersionId: "80000000-0000-4000-8000-000000000001", goalVersionDigest: "d".repeat(64),
+    repositoryId: "90000000-0000-4000-8000-000000000001", repositoryBindingId: "a0000000-0000-4000-8000-000000000001",
+    authorityRevision: 7,
+  };
+  const reportScope = { ...scope, jobId, executionRunId: runId };
+  const acceptedAt = "2026-12-12T12:00:01.000Z";
+  const gains = Object.fromEntries(["NEW_EVIDENCE", "NEW_STATE", "NEW_CLAIM", "NEW_ARTIFACT", "NEW_FAILURE_CLASS", "NEW_DEPENDENCY"].map(key => [key, {
+    value: "NOT_PROVEN", sourceRefs: [], observedAt: acceptedAt,
+  }]));
+  const payload = {
+    schemaVersion: 1, state: "PROJECTED", scope, observedThrough: "2026-12-12T12:00:02.000Z",
+    reports: [{ reportId: "70000000-0000-4000-8000-000000000002", sequence: 4,
+      requestId: "71000000-0000-4000-8000-000000000001", reportDigest: "e".repeat(64), acceptedAt,
+      source: "DEVICE_SIGNED_REPORT", attemptAttribution: "NOT_PROVEN", scope: reportScope, attempt, gains,
+      executionControl: "NONE", enforcement: "DISABLED" }],
+    nextBeforeSequence: 4, hasMore: true, truncated: true, executionControl: "NONE", enforcement: "DISABLED",
+  };
+  const calls: Array<{ url: string; method: string; authorization: string | null }> = [];
+  const client = new EngineeringIntentCloudClient({ baseUrl: "https://cloud.example", fetchImpl: async (url, init) => {
+    calls.push({ url: String(url), method: init?.method ?? "GET", authorization: new Headers(init?.headers).get("Authorization") });
+    return jsonResponse(payload);
+  } });
+  const result = await client.readAcc2ShadowAttemptReports("Bearer human-token", {
+    goalId, sessionId, workspaceId, limit: 8, beforeSequence: 9,
+  });
+  assert.equal(result.executionAuthorized, false);
+  assert.equal(result.readback.reports[0]?.attemptAttribution, "NOT_PROVEN");
+  assert.ok(Object.values(result.readback.reports[0]!.gains).every(gain => gain.value === "NOT_PROVEN"));
+  assert.equal(calls.length, 1);
+  const call = calls[0]!;
+  assert.equal(call.method, "GET");
+  assert.equal(call.authorization, "Bearer human-token");
+  const url = new URL(call.url);
+  assert.equal(url.pathname, `/v1/goals/${goalId}/acc2-shadow-attempt-reports`);
+  assert.deepEqual(Object.fromEntries(url.searchParams.entries()), { workspaceId, sessionId, limit: "8", beforeSequence: "9" });
+
+  const outOfScope = new EngineeringIntentCloudClient({ baseUrl: "https://cloud.example", fetchImpl: async () => jsonResponse({
+    ...payload,
+    reports: [{ ...payload.reports[0], scope: { ...reportScope, repositoryBindingId: "a0000000-0000-4000-8000-000000000099" } }],
+  }) });
+  await assert.rejects(
+    () => outOfScope.readAcc2ShadowAttemptReports("Bearer human-token", { goalId, sessionId, workspaceId }),
     (error: unknown) => error instanceof EngineeringIntentCloudError && error.code === "CLOUD_RESPONSE_INVALID",
   );
 });

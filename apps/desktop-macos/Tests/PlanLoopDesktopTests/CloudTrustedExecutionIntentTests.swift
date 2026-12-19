@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import CryptoKit
 @testable import PlanLoopDesktop
 
 @Suite(.serialized)
@@ -151,6 +152,148 @@ struct CloudTrustedExecutionIntentTests {
     }
 
     @Test
+    func compilesCloseoutOnlyWhenCloudProvidesTheBoundGoalDag() throws {
+        let now = Date()
+        let authority = DesktopExecutionAdmissionBindingTests.authorityForTrustedIntent()
+        let workStatus = DesktopExecutionAdmissionBindingTests.ownerReadback(authority: authority, now: now)
+        let owner = try #require(DesktopCompanionOwnerBinding(authority: authority, readback: workStatus, now: now))
+        let cloudAdmission = try DesktopExecutionAdmissionBindingTests.admissionReadback(
+            now: now,
+            leaseRepositoryBindingId: authority.goalRepoBindingId!,
+            leaseOwnerId: authority.deviceId,
+        )
+        let admission = try #require(DesktopExecutionAdmissionBinding(ownerBinding: owner, readback: cloudAdmission, now: now))
+        let readback = try JSONDecoder().decode(
+            DesktopTrustedExecutionIntentReadback.self,
+            from: Self.payload(requestId: cloudAdmission.requestId, includeContinuationAuthority: true),
+        )
+        #expect(readback.directiveIntent.continuationAuthority?.goalDagCompilerInput?.isValid(maximumPayloadBytes: 1_048_576) == true)
+
+        let projection = try DesktopDirectiveRequestV2.compile(
+            readback: readback,
+            ownerBinding: owner,
+            admission: admission,
+            requestedPaths: ["Sources/Feature.swift", "Tests/FeatureTests.swift"],
+            directive: .continueCloseout,
+            now: now,
+        )
+        #expect(projection.bridgeEnvelope["directive"] as? String == "CONTINUE_CLOSEOUT")
+
+        var pausedEvent: [String: Any] = [
+            "contractVersion": 1,
+            "parentRequestId": projection.messageId,
+            "correlationId": projection.correlationId,
+            "executionRunId": projection.executionRunId,
+            "leaseId": admission.writerLease.leaseId,
+            "fencingToken": admission.writerLease.fencingToken,
+            "eventType": "PROGRESS",
+            "status": "PAUSED",
+            "safeError": ["code": "EXTERNAL_DEPENDENCY", "retryable": true],
+        ]
+        #expect(projection.canReevaluateCloseout(event: pausedEvent, admission: admission, now: now))
+        var waiting = DesktopStore.AutomaticCloseoutDispatch(request: projection, semanticRevision: 5)
+        waiting.recordPause(pausedEvent, sequence: 0, now: now)
+        #expect(!waiting.canResume(at: 5, now: now.addingTimeInterval(2)))
+        #expect(waiting.canResume(at: 6, now: now.addingTimeInterval(2)))
+        var transient = pausedEvent
+        transient["safeError"] = ["code": "INTERNAL_RETRYABLE", "retryable": true, "retryAfterMs": 1_000]
+        #expect(projection.canReevaluateCloseout(event: transient, admission: admission, now: now))
+        waiting.recordPause(transient, sequence: 1, now: now)
+        #expect(!waiting.canResume(at: 5, now: now))
+        #expect(!waiting.canResume(at: 4, now: now.addingTimeInterval(2)))
+        #expect(waiting.canResume(at: 5, now: now.addingTimeInterval(2)))
+        #expect(!waiting.canResume(at: 6, now: now.addingTimeInterval(61)))
+        waiting.usedPreflightRetry = true
+        waiting.recordPause(transient, sequence: 2, now: now)
+        #expect(!waiting.canResume(at: 5, now: now.addingTimeInterval(2)))
+        #expect(waiting.canResume(at: 6, now: now.addingTimeInterval(2)))
+        transient["safeError"] = ["code": "INTERNAL_RETRYABLE", "retryable": true]
+        #expect(!projection.canReevaluateCloseout(event: transient, admission: admission, now: now))
+
+        var delayedRetry = DesktopStore.AutomaticCloseoutDispatch(request: projection, semanticRevision: 5)
+        delayedRetry.recordPause(transient, sequence: 3, now: now)
+        delayedRetry.expiredPreflightRetry = true
+        #expect(delayedRetry.canResume(at: 5, now: now.addingTimeInterval(61)))
+        #expect(!delayedRetry.canResume(at: 4, now: now.addingTimeInterval(61)))
+        delayedRetry.usedPreflightRetry = true
+        #expect(!delayedRetry.canResume(at: 5, now: now.addingTimeInterval(61)))
+        #expect(!projection.canReevaluateCloseout(event: pausedEvent, admission: admission, now: now.addingTimeInterval(61)))
+        pausedEvent["fencingToken"] = admission.writerLease.fencingToken + 1
+        #expect(!projection.canReevaluateCloseout(event: pausedEvent, admission: admission, now: now))
+        pausedEvent["fencingToken"] = admission.writerLease.fencingToken
+        pausedEvent["safeError"] = ["code": "EXTERNAL_DEPENDENCY", "retryable": false]
+        #expect(!projection.canReevaluateCloseout(event: pausedEvent, admission: admission, now: now))
+
+        let paths = projection.requestedPaths
+        let rootProjection = try DesktopDirectiveRequestV2.compile(
+            readback: readback, ownerBinding: owner, admission: admission, requestedPaths: paths, now: now,
+        )
+        #expect(rootProjection.directive == .execute)
+        #expect(throws: DesktopDirectiveRequestV2Error.trustedIntentInvalid) {
+            try DesktopDirectiveRequestV2.compile(
+                readback: readback, ownerBinding: owner, admission: admission,
+                requestedPaths: paths, requiresSuccessorLineage: true, now: now,
+            )
+        }
+
+        var envelope = try #require(JSONSerialization.jsonObject(
+            with: Self.payload(requestId: cloudAdmission.requestId, includeContinuationAuthority: true),
+        ) as? [String: Any])
+        var intent = try #require(envelope["directiveIntent"] as? [String: Any])
+        var continuation = try #require(intent["continuationAuthority"] as? [String: Any])
+        continuation["successorLineageV1"] = continuation["goalDagCompilerInput"]
+        intent["continuationAuthority"] = continuation
+        envelope["directiveIntent"] = intent
+        let successor = try JSONDecoder().decode(
+            DesktopTrustedExecutionIntentReadback.self, from: JSONSerialization.data(withJSONObject: envelope),
+        )
+        let successorProjection = try DesktopDirectiveRequestV2.compile(
+            readback: successor, ownerBinding: owner, admission: admission,
+            requestedPaths: paths, requiresSuccessorLineage: true, now: now,
+        )
+        #expect(successorProjection.directive == .continueCloseout)
+        #expect(successorProjection.executionRunId == admission.writerLease.executionRunId)
+        #expect(successorProjection.requestedPaths == paths)
+        #expect(throws: DesktopDirectiveRequestV2Error.trustedIntentInvalid) {
+            try DesktopDirectiveRequestV2.compile(
+                readback: successor, ownerBinding: owner, admission: admission,
+                requestedPaths: paths, directive: .execute, now: now,
+            )
+        }
+
+        let withoutDag = try JSONDecoder().decode(
+            DesktopTrustedExecutionIntentReadback.self,
+            from: Self.payload(requestId: cloudAdmission.requestId),
+        )
+        #expect(throws: DesktopDirectiveRequestV2Error.trustedIntentInvalid) {
+            try DesktopDirectiveRequestV2.compile(
+                readback: withoutDag,
+                ownerBinding: owner,
+                admission: admission,
+                requestedPaths: ["Sources/Feature.swift", "Tests/FeatureTests.swift"],
+                directive: .continueCloseout,
+                now: now,
+            )
+        }
+    }
+
+    @Test
+    @MainActor
+    func desktopOwnerWireProjectionPreservesTheCloudContinuationEnvelope() throws {
+        let readback = try JSONDecoder().decode(
+            DesktopTrustedExecutionIntentReadback.self,
+            from: Self.payload(requestId: requestId, includeContinuationAuthority: true),
+        )
+        let wire = try DesktopStore.trustedIntentWireObject(readback.directiveIntent)
+        let continuation = try #require(wire["continuationAuthority"] as? [String: Any])
+        let dag = try #require(continuation["goalDagCompilerInput"] as? [String: Any])
+        #expect(dag["contractVersion"] as? Int == 1)
+        #expect(dag["payloadDigest"] as? String == readback.directiveIntent.continuationAuthority?.goalDagCompilerInput?.payloadDigest)
+        #expect(dag["payloadBase64"] as? String == readback.directiveIntent.continuationAuthority?.goalDagCompilerInput?.payloadBase64)
+        #expect(wire["approvedRelativePaths"] == nil, "the Desktop still reconstructs approved scope from the admitted lease")
+    }
+
+    @Test
     func v2ProjectionFailsClosedWhenFreshPolicyDeniesLocalSourceWrite() throws {
         let now = Date()
         let authority = DesktopExecutionAdmissionBindingTests.authorityForTrustedIntent()
@@ -181,7 +324,7 @@ struct CloudTrustedExecutionIntentTests {
         }
     }
 
-    static func payload(requestId: String, sourceMutationEffect: String = "ALLOW") -> Data {
+    static func payload(requestId: String, sourceMutationEffect: String = "ALLOW", includeContinuationAuthority: Bool = false) -> Data {
         let now = Date()
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -229,7 +372,7 @@ struct CloudTrustedExecutionIntentTests {
                 "verified": true,
             ],
         ]
-        let intent: [String: Any] = [
+        var intent: [String: Any] = [
             "organizationId": "11111111-1111-4111-8111-111111111111",
             "workspaceId": "22222222-2222-4222-8222-222222222222",
             "goalId": "33333333-3333-4333-8333-333333333333",
@@ -247,6 +390,23 @@ struct CloudTrustedExecutionIntentTests {
             "operationClass": "SOURCE_MUTATION",
             "executionRequest": request,
         ]
+        if includeContinuationAuthority {
+            let compilerInput = Data("{}".utf8)
+            let compilerDigest = SHA256.hash(data: compilerInput).map { String(format: "%02x", $0) }.joined()
+            intent["continuationAuthority"] = [
+                "contractVersion": 1,
+                "approvedByUserId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+                "approvedAt": issuedAt,
+                "goalVersionId": "44444444-4444-4444-8444-444444444444",
+                "goalVersionDigest": String(repeating: "a", count: 64),
+                "acceptanceCriteria": [["criterionId": "claim-1", "required": true]],
+                "goalDagCompilerInput": [
+                    "contractVersion": 1,
+                    "payloadDigest": compilerDigest,
+                    "payloadBase64": compilerInput.base64EncodedString(),
+                ],
+            ]
+        }
         return try! JSONSerialization.data(withJSONObject: [
             "contractVersion": 1,
             "messageType": "trusted.execution.intent",

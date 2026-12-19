@@ -1,5 +1,7 @@
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
-import { computeWriterLeaseDigest } from "@planloop/shared-contracts";
+import { canonicalGoalGitCustodyObservationV1Bytes, computeWriterLeaseDigest, goalGitCustodyIdentityDigest, parseGoalGitCustodyObservationV1 } from "@planloop/shared-contracts";
 import {
   InMemoryWriterLeaseCustodyStore,
   PrismaWriterLeaseCustodyStore,
@@ -165,6 +167,168 @@ describe("Writer lease orphan recovery authority", () => {
     findJob.mockResolvedValue({ ...job, terminalResult: { ...terminalResult, writerLeaseId: "other-lease" } });
     await expect(read()).resolves.toBeNull();
     expect(findCustody).not.toHaveBeenCalled();
+  });
+
+  it("rechecks the signed integration and its previously accepted Tree before Writer release", async () => {
+    const fixture = JSON.parse(readFileSync(new URL("../../../packages/shared-contracts/fixtures/goalGitCustodyObservationV1.json", import.meta.url), "utf8"));
+    const baseFacts = fixture.payload;
+    const baselineCommit = lease.expectedHead;
+    const committedSha = "a".repeat(40);
+    const treeOid = "b".repeat(40);
+    const remoteObservedAt = "2026-08-27T00:30:00.000Z";
+    const observedAt = new Date("2026-08-27T00:30:02.000Z");
+    const treeObservedAt = new Date("2026-08-27T00:29:00.000Z");
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const digest = (value: unknown) => createHash("sha256").update(stableJson(value)).digest("hex");
+    function stableJson(value: unknown): string {
+      if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
+      if (value !== null && typeof value === "object") {
+        const entries = Object.entries(value).sort(([left], [right]) => left.localeCompare(right));
+        return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${stableJson(item)}`).join(",")}}`;
+      }
+      return JSON.stringify(value) ?? "null";
+    }
+    const request = { ...integrationProofRequest(), repositoryBindingId: baseFacts.repositoryBindingId };
+    const facts = {
+      ...baseFacts,
+      organizationId, workspaceId, goalId: request.goalId,
+      engineeringExecutionJobId: request.jobId, executionRunId: request.executionRunId,
+      writerLeaseId: request.leaseId, terminalProofDigest: request.terminalProofDigest, head: baselineCommit,
+      baselineCommit, expectedCommitTreeOid: treeOid, issuedAt: "2026-08-27T00:30:01.000Z",
+      changedPathsDigest: terminalFacts.changedPathsDigest,
+      observation: {
+        ...baseFacts.observation,
+        currentHead: committedSha, canonicalHead: committedSha, remoteHead: committedSha, committedSha,
+        commitTree: treeOid, expectedParent: baselineCommit,
+        canonicalAncestors: [committedSha, baselineCommit], remoteAncestors: [committedSha, baselineCommit],
+        uniqueCommits: [], worktreeState: "CLEAN", indexState: "EMPTY",
+        changedPathsDigest: terminalFacts.changedPathsDigest, currentCandidateBytesDigest: request.candidateContentDigest,
+        escrowBytesDigest: request.candidateContentDigest, escrowManifestDigest: baseFacts.escrowDigest,
+        remoteObservedAt, integrationContainment: "PROVEN", remoteContainment: "PROVEN",
+      },
+    };
+    const envelope = parseGoalGitCustodyObservationV1({ requestVersion: 1, purpose: "GOAL_GIT_CUSTODY_OBSERVATION", facts,
+      signature: sign(null, canonicalGoalGitCustodyObservationV1Bytes(facts), privateKey).toString("base64url"),
+    });
+    const { goalVersionId, repositoryId, deviceId, sessionId, custodyRevision } = envelope.facts;
+    const { goalId, jobId, repositoryBindingId: bindingId, executionRunId, terminalProofDigest, candidateContentDigest } = request;
+    const { escrowDigest, diffSha256, changedPathsDigest } = envelope.facts;
+    const scope = { organizationId, workspaceId, goalId, goalVersionId, repositoryBindingId: bindingId, repositoryId, deviceId, jobId, executionRunId };
+    const candidate = { baselineCommit, escrowDigest, diffSha256, changedPathsDigest };
+    const custodyId = "88888888-8888-4888-8888-888888888889";
+    const currentAuthority = { repositoryBindingId: bindingId, goalId, goalVersionId, custodyRevision, acceptedCandidate: candidate };
+    const acceptedIdentity = { ...currentAuthority, writerLease: {
+      leaseId: request.leaseId, epoch: request.expectedEpoch, fencingToken: request.expectedFencingToken, leaseDigest: request.expectedLeaseDigest,
+    } };
+    const evaluation = {
+      mode: "SOURCE_CHANGE",
+      acceptedIdentity,
+      currentAuthorityReadback: currentAuthority,
+      currentWriterAuthority: {
+        status: "ACTIVE", referencedLeaseId: request.leaseId, referencedLeaseDigest: request.expectedLeaseDigest,
+        currentEpoch: request.expectedEpoch, currentFencingToken: request.expectedFencingToken, supersedingWriterActive: false,
+        transitionProof: { valid: true, transition: "NONE", referencesAcceptedLease: true, occurredAfterIntegration: false },
+      },
+      observation: {
+        branchRef: envelope.facts.observation.branchRef, worktreeRealpath: null,
+        worktreeStatusDigest: envelope.facts.observation.worktreeStatusDigest, worktreeState: "CLEAN", indexState: "EMPTY",
+        currentHead: committedSha, canonicalHead: committedSha, remoteHead: committedSha, committedSha,
+        containment: "PROVEN", uniqueCommits: [], untrackedState: "NONE",
+      },
+      proofs: {
+        pmAcceptance: "VALID", verifier: "PASS", durableEscrowVerified: true, currentCandidateBytesMatchEscrow: true,
+        observedGoalOwnedDeltaMatches: true, outOfScopeBytes: false, overlappingWriter: false, canonicalAncestryAdmissible: true,
+        matchingCommitObserved: true, commitTreeMatchesAcceptedRevision: true, expectedParentMatches: true, extraLocalCommits: false,
+        freshRemoteReadback: true, remoteContainsMatchingCommit: true, forcePushRequired: false, explicitPushAuthority: true,
+        canonicalLineageAdvanced: true, remoteLineageAdvanced: true, integrationContainmentProven: true, remoteContainmentProven: true,
+        ambiguousUniqueSourceBytes: false, childGoalReferencesCustody: true, durableEscrowOutsideDisposableWorkspace: true, retirementObserved: false,
+      },
+      deviceAttestation: envelope,
+    };
+    const state = "INTEGRATION_PROVEN";
+    const decision = { state };
+    const decisionDigest = digest(decision);
+    const identityDigest = goalGitCustodyIdentityDigest(acceptedIdentity);
+    const auditEventId = "77777777-7777-4777-8777-777777777781";
+    const writerLeaseAuditEventId = null;
+    const requestDigest = digest({ evaluation, writerLeaseAuditEventId });
+    const evaluationDigest = digest(evaluation);
+    const revision = { id: "88888888-8888-4888-8888-888888888890", organizationId, workspaceId, goalId, custodyId,
+      revision: request.integrationCustodyRevision, mode: "SOURCE_CHANGE", idempotencyKey: envelope.facts.requestId,
+      observedAt, state, decision, decisionDigest, identityDigest, evaluation, evaluationDigest, requestDigest,
+      auditEventId, writerLeaseAuditEventId,
+      recordedByUserId: null, createdAt: observedAt };
+    const auditEvent = {
+      id: auditEventId, organizationId, actorUserId: null, resourceType: "GOAL_GIT_CUSTODY", resourceId: custodyId,
+      action: "GOAL_GIT_CUSTODY_REVISION_RECORDED", createdAt: observedAt,
+      metadata: {
+        custodyId, goalId, mode: revision.mode, revision: revision.revision, identityDigest, state,
+        decisionDigest, evaluationDigest, requestDigest, writerLeaseAuditEventId,
+      },
+    };
+    const escrow = {
+      ...scope, id: "77777777-7777-4777-8777-777777777778", custodyRevision, terminalProofDigest, candidateContentDigest,
+      baselineCommit, acceptedEscrowDigest: escrowDigest, acceptedDiffSha256: diffSha256, changedPathsDigest,
+    };
+    const tree = {
+      ...scope, id: "77777777-7777-4777-8777-777777777779", schemaVersion: 1, observedAt: treeObservedAt,
+      acceptedCandidateEscrowAuthorityId: escrow.id, acceptedAuthority: escrow, writerLeaseId: request.leaseId,
+      writerEpoch: request.expectedEpoch, writerFencingToken: request.expectedFencingToken, terminalProofDigest, candidateContentDigest,
+      custodyRevision, baselineCommit, expectedCommitTreeOid: treeOid, acceptedEscrowDigest: escrowDigest, acceptedDiffSha256: diffSha256,
+      changedPathsDigest, eligibilityDecisionDigest: "1".repeat(64), requestDigest: "2".repeat(64), idempotencyKey: "pre-commit",
+      auditEventId: "77777777-7777-4777-8777-777777777780",
+    };
+    const treeWithAudit = { ...tree, auditEvent: {
+      id: tree.auditEventId, organizationId, createdAt: treeObservedAt, action: "EXPECTED_COMMIT_TREE_AUTHORITY_ACCEPTED",
+      resourceType: "EXPECTED_COMMIT_TREE_AUTHORITY", resourceId: tree.id,
+      metadata: { authorityId: tree.id, requestDigest: tree.requestDigest, expectedCommitTreeOid: treeOid },
+    } };
+    const readTree = vi.fn().mockResolvedValue(treeWithAudit);
+    const readRevision = vi.fn().mockResolvedValue(revision);
+    const tx = {
+      $queryRaw: vi.fn().mockResolvedValue([]),
+      organization: { findUnique: async () => ({ id: organizationId, active: true }) },
+      workspace: { findUnique: async () => ({ id: workspaceId, organizationId, active: true }) },
+      engineeringExecutionJob: { findUnique: async () => ({
+        ...scope, id: jobId, targetDeviceId: deviceId, writerLeaseId: request.leaseId, status: "COMPLETED",
+        terminalResult: { ...scope, status: "COMPLETED", terminalProofDigest, candidateContentDigest, changedPathsDigest,
+          finalHead: baselineCommit, evidenceReference: `writer-lease-release:${request.leaseId}:${terminalProofDigest}` },
+      }) },
+      goalGitCustody: { findMany: async () => [{ ...scope, id: custodyId, mode: "SOURCE_CHANGE", custodyRevision, acceptedIdentity, identityDigest,
+        currentState: state, currentDecisionDigest: decisionDigest, currentRevision: revision.revision }] },
+      goalGitCustodyRevision: { findUnique: readRevision },
+      expectedCommitTreeAuthority: { findUnique: readTree },
+      auditEvent: { findUnique: vi.fn().mockImplementation(async ({ where }: any) => where.id === auditEventId ? auditEvent : null) },
+      goalRepoBinding: { findUnique: async () => ({ ...scope, sessionId }) },
+      device: { findUnique: async () => ({ id: deviceId, organizationId, workspaceId, status: "ACTIVE",
+        publicKeyPem: publicKey.export({ type: "spki", format: "pem" }).toString() }) },
+    };
+    const store = new PrismaWriterLeaseCustodyStore({ $transaction: (work: (client: typeof tx) => Promise<unknown>) => work(tx) } as any);
+    const read = () => store.withScopeLock({ organizationId, workspaceId, repositoryBindingId: bindingId },
+      locked => locked.readIntegrationProof!(request));
+
+    await expect(read()).resolves.toMatchObject({ custodyId, revision: request.integrationCustodyRevision });
+    readTree.mockResolvedValueOnce(null);
+    await expect(read()).resolves.toBeNull();
+    readTree.mockResolvedValueOnce({ ...treeWithAudit, expectedCommitTreeOid: "c".repeat(40) });
+    await expect(read()).resolves.toBeNull();
+    const rejectedEvaluation = { ...evaluation, proofs: { ...evaluation.proofs, explicitPushAuthority: false } };
+    const rejectedEvaluationDigest = digest(rejectedEvaluation);
+    const rejectedRequestDigest = digest({ evaluation: rejectedEvaluation, writerLeaseAuditEventId });
+    const rejectedRevision = {
+      ...revision,
+      evaluation: rejectedEvaluation,
+      evaluationDigest: rejectedEvaluationDigest,
+      requestDigest: rejectedRequestDigest,
+    };
+    const rejectedAuditEvent = {
+      ...auditEvent,
+      metadata: { ...auditEvent.metadata, evaluationDigest: rejectedEvaluationDigest, requestDigest: rejectedRequestDigest },
+    };
+    const findAuditEvent = tx.auditEvent.findUnique as ReturnType<typeof vi.fn>;
+    readRevision.mockImplementation(async () => rejectedRevision);
+    findAuditEvent.mockImplementation(async ({ where }: any) => where.id === auditEventId ? rejectedAuditEvent : null);
+    await expect(read()).resolves.toBeNull();
   });
 
   it("rejects a same-millisecond append across different leases in the same repository binding", async () => {
@@ -375,6 +539,32 @@ describe("Writer lease orphan recovery authority", () => {
 
     await expect(store.findAdmissionIssue({ organizationId, requestId: "admission-v3-request" }))
       .resolves.toMatchObject({ admission: metadata.admission, lease: admittedLease });
+
+    const repositoryObservation = {
+      branch: "main",
+      head: admittedLease.expectedHead,
+      statusDigest: "c".repeat(64),
+      worktreeIdentity: { pathDigest: "d".repeat(64), device: "1", inode: "2", locationRevision: 3 },
+    };
+    const v11Row = {
+      ...row,
+      metadata: {
+        ...metadata,
+        schemaVersion: 11,
+        admission: { ...metadata.admission, repositoryObservation },
+      },
+    };
+    const v11Store = new PrismaWriterLeaseCustodyStore({ auditEvent: { findMany: async () => [v11Row] } } as any);
+    await expect(v11Store.findAdmissionIssue({ organizationId, requestId: "admission-v3-request" }))
+      .resolves.toMatchObject({ admission: { ...metadata.admission, repositoryObservation }, lease: admittedLease });
+    const malformedV11Store = new PrismaWriterLeaseCustodyStore({
+      auditEvent: { findMany: async () => [{
+        ...v11Row,
+        metadata: { ...v11Row.metadata, admission: { ...v11Row.metadata.admission, repositoryObservation: { ...repositoryObservation, path: "/raw/local/path" } } },
+      }] },
+    } as any);
+    await expect(malformedV11Store.findAdmissionIssue({ organizationId, requestId: "admission-v3-request" }))
+      .rejects.toMatchObject({ code: "WRITER_LEASE_LEDGER_INTEGRITY_FAILURE" });
   });
 
   it("reports an expired lease as unproven until an explicit fence is applied", async () => {
@@ -953,6 +1143,69 @@ describe("Writer lease orphan recovery authority", () => {
       terminalProofDigest: "0".repeat(64),
       now: firstReceiptAt + 2_000,
     })).rejects.toMatchObject({ code: "WRITER_LEASE_TERMINAL_CONFLICT" });
+  });
+
+  it("checks the lease window after acquiring the custody lock", async () => {
+    const start = Date.parse(lease.expiresAt) - 1;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+    const store = new InMemoryWriterLeaseCustodyStore();
+    store.seedLease({ organizationId, workspaceId, lease });
+    const lock = store.withScopeLock.bind(store);
+    store.withScopeLock = (scope, work) => {
+      clock.mockReturnValue(start + 1);
+      return lock(scope, work);
+    };
+    try {
+      await expect(recordWriterLeaseTerminal(store, { ...baseRequest, ...terminalFacts }))
+        .rejects.toMatchObject({ code: "WRITER_LEASE_EXPIRED" });
+      await expect(store.listEvents({ organizationId, workspaceId, repositoryBindingId })).resolves.toHaveLength(1);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("does not release a terminal lease that expires during integration readback", async () => {
+    const start = Date.parse(lease.expiresAt) - 1;
+    const store = new InMemoryWriterLeaseCustodyStore();
+    store.seedLease({ organizationId, workspaceId, lease });
+    await recordTerminal(store, start - 10_000);
+    const integration = integrationProofRequest();
+    setIntegrationProof(store, integration, start);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+    const read = store.readIntegrationProof.bind(store);
+    store.readIntegrationProof = async request => {
+      const proof = await read(request);
+      clock.mockReturnValue(start + 1);
+      return proof;
+    };
+    try {
+      await expect(releaseWriterLease(store, {
+        ...baseRequest, ...terminalFacts, integrationProofRequest: integration,
+      })).rejects.toMatchObject({ code: "WRITER_LEASE_EXPIRED" });
+      await expect(store.listEvents({ organizationId, workspaceId, repositoryBindingId }))
+        .resolves.not.toContainEqual(expect.objectContaining({ action: "WRITER_LEASE_RELEASED" }));
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("passes a deadline check through to the terminal ledger append", async () => {
+    const start = Date.parse(lease.expiresAt) - 1;
+    const store = new InMemoryWriterLeaseCustodyStore();
+    store.seedLease({ organizationId, workspaceId, lease });
+    const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+    const append = store.appendEvent.bind(store);
+    store.appendEvent = (event, assertCanAppend) => {
+      clock.mockReturnValue(start + 1);
+      return append(event, assertCanAppend);
+    };
+    try {
+      await expect(recordWriterLeaseTerminal(store, { ...baseRequest, ...terminalFacts }))
+        .rejects.toMatchObject({ code: "WRITER_LEASE_EXPIRED" });
+      await expect(store.listEvents({ organizationId, workspaceId, repositoryBindingId })).resolves.toHaveLength(1);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it("keeps the exact terminal WriterLease active until Cloud proves the exact integration revision", async () => {

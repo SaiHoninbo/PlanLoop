@@ -94,6 +94,7 @@ describe("candidate integrity evidence semantic boundary and canonical proof", (
         verifierVersion: golden.facts.verifierVersion,
         verifierPolicyVersion: golden.facts.verifierPolicyVersion,
         candidateContentDigest: golden.facts.candidateContentDigest,
+        terminalProofDigest: golden.facts.terminalProofDigest,
         payloadDigest: golden.requestDigest,
         eventStartedAt: golden.facts.startedAt,
         eventCompletedAt: golden.facts.completedAt,
@@ -110,8 +111,18 @@ describe("candidate integrity evidence semantic boundary and canonical proof", (
     const parsed = parseCandidateIntegrityRunEvidenceReadbackV1(run);
     expect(parsed.state).toBe("PROVEN_COMPLETE");
     expect(parsed.evidence[0].laneId).toBe(`verifier:${golden.facts.obligationId}`);
+    expect(parsed.evidence[0].terminalProofDigest).toBe(golden.facts.terminalProofDigest);
     expect(parsed.producerCompletion).toBe("NOT_PROVEN");
     expect(parsed.attemptAttribution).toBe("NOT_PROVEN");
+    const legacyReadback = {
+      ...run,
+      evidence: run.evidence.map(({ terminalProofDigest: _terminalProofDigest, ...item }) => item),
+    };
+    expect(parseCandidateIntegrityRunEvidenceReadbackV1(legacyReadback).evidence[0]).not.toHaveProperty("terminalProofDigest");
+    expect(() => parseCandidateIntegrityRunEvidenceReadbackV1({
+      ...run,
+      evidence: [{ ...run.evidence[0], terminalProofDigest: "invalid" }],
+    })).toThrow();
   });
 
   it("rejects incomplete, mismatched, or causally overclaimed Run snapshots", () => {

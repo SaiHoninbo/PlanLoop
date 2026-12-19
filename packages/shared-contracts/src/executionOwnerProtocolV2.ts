@@ -3,7 +3,14 @@ import {
   parseExecutionRequestAdmissionInput,
   type ExecutionRequestAdmissionInput,
 } from "./executionRequestAdmission.js";
-import { parseCandidateIntegrityRunEvidenceReadbackV1 } from "./candidateIntegrityEvidenceV1.js";
+import {
+  parseCandidateIntegrityRunEvidenceReadbackV1,
+  type CandidateIntegrityRunEvidenceReadbackV1,
+} from "./candidateIntegrityEvidenceV1.js";
+import {
+  parseCandidateVerifierGoalDagReevaluationReadbackV1,
+  type CandidateVerifierGoalDagReevaluationReadbackV1,
+} from "./goalContinuationDagReevaluationV1.js";
 import {
   goalContinuationSuccessorAuthorizationDigestV1,
   goalContinuationSuccessorPlanDigestV1,
@@ -23,6 +30,7 @@ import type {
   GoalGitCustodyObservationV2CompanionInventory,
   GoalGitCustodyObservationV2Worktree,
 } from "./goalGitCustodyObservation.js";
+import { ENGINEERING_CONTEXT_CLAIM_LEVELS, type EngineeringContextClaimCeiling } from "./engineeringContextMatrix.js";
 
 /**
  * Secret-free local Desktop owner callback used by the Companion source
@@ -35,6 +43,8 @@ export const EXECUTION_OWNER_V2_OPERATIONS = [
   "execution.runtime-context.read",
   "execution.authority.read",
   "execution.candidate-integrity.readback",
+  "execution.candidate-integrity.verify",
+  "execution.pm-acceptance.readback",
   "execution.authority.terminal",
   "execution.authority.release",
 ] as const;
@@ -97,6 +107,8 @@ export type ExecutionOwnerV2Request =
   | (ExecutionOwnerV2RequestBase & { readonly operation: "execution.runtime-context.read"; readonly requestedPaths: readonly string[] })
   | (ExecutionOwnerV2RequestBase & { readonly operation: "execution.authority.read" })
   | (ExecutionOwnerV2RequestBase & { readonly operation: "execution.candidate-integrity.readback"; readonly jobId: string })
+  | (ExecutionOwnerV2RequestBase & { readonly operation: "execution.candidate-integrity.verify"; readonly jobId: string })
+  | (ExecutionOwnerV2RequestBase & { readonly operation: "execution.pm-acceptance.readback"; readonly jobId: string })
   | (ExecutionOwnerV2RequestBase & {
       readonly operation: "execution.authority.terminal";
       readonly terminalProof: ExecutionOwnerV2TerminalProof;
@@ -135,6 +147,7 @@ const COMMON_REQUEST_KEYS = new Set(["protocolVersion", "requestId", "operation"
 const RUNTIME_CONTEXT_REQUEST_KEYS = new Set([...COMMON_REQUEST_KEYS, "requestedPaths"]);
 const TERMINAL_REQUEST_KEYS = new Set([...COMMON_REQUEST_KEYS, "terminalProof"]);
 const CANDIDATE_INTEGRITY_READBACK_REQUEST_KEYS = new Set(["protocolVersion", "requestId", "operation", "requestedAt", "requestExpiresAt", "identity", "jobId"]);
+const PM_ACCEPTANCE_READBACK_REQUEST_KEYS = new Set(["protocolVersion", "requestId", "operation", "requestedAt", "requestExpiresAt", "identity", "jobId"]);
 const IDENTITY_KEYS = new Set([
   "bindingId", "admissionRequestId", "workspaceId", "sessionId", "repositoryId", "goalId", "authorityRevision",
   "deviceId", "executionRunId", "goalVersionId", "planVersionId", "repositoryBindingId", "leaseId", "scopeDigest", "expectedHead", "epoch", "fencingToken",
@@ -307,6 +320,13 @@ function positive(value: unknown): number {
   return value;
 }
 
+function uniqueIdentifierArray(value: unknown): string[] {
+  if (!Array.isArray(value)) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
+  const identifiers = value.map(identifier);
+  if (new Set(identifiers).size !== identifiers.length) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
+  return identifiers;
+}
+
 function digest(value: unknown): string {
   if (typeof value !== "string" || !DIGEST.test(value)) throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST");
   return value;
@@ -333,6 +353,110 @@ function workspaceObservation(value: unknown): ExecutionOwnerV2WorkspaceObservat
     isolatedWorkspaceIdentity = { pathDigest: digest(identity.pathDigest), device: identity.device, inode: identity.inode };
   }
   return { branchRef, worktreeStatusDigest, worktreeState: root.worktreeState, indexState: root.indexState, currentHead, workspaceIdentity: isolatedWorkspaceIdentity };
+}
+
+function parsePmAcceptanceReadbackV1(
+  input: unknown,
+  expectedRequest: Extract<ExecutionOwnerV2Request, { operation: "execution.pm-acceptance.readback" }>,
+): ExecutionOwnerV2PmAcceptanceReadbackV1 {
+  try {
+    const value = record(input);
+    if (value.state === "ABSENT") {
+      exactKeys(value, new Set(["state", "readbackAt"]));
+      const readbackAt = timestamp(value.readbackAt);
+      if (Date.parse(readbackAt) < Date.parse(expectedRequest.requestedAt)
+        || Date.parse(readbackAt) > Date.parse(expectedRequest.requestExpiresAt)) throw new Error("readback window");
+      return Object.freeze({ state: "ABSENT", readbackAt });
+    }
+    if (value.state !== "RECORDED") throw new Error("state");
+    exactKeys(value, new Set(["state", "readbackAt", "acceptance"]));
+    const readbackAt = timestamp(value.readbackAt);
+    if (Date.parse(readbackAt) < Date.parse(expectedRequest.requestedAt)
+      || Date.parse(readbackAt) > Date.parse(expectedRequest.requestExpiresAt)) throw new Error("readback window");
+    const acceptance = record(value.acceptance);
+    exactKeys(acceptance, new Set([
+      "id", "organizationId", "workspaceId", "goalId", "jobId", "goalVersionId", "repositoryBindingId", "repositoryId", "deviceId",
+      "executionRunId", "terminalProofDigest", "reviewedCandidate", "decision", "acceptedClaimCeiling", "decisionDigest", "auditEventId", "decidedAt",
+      "verifierId", "verifierVersion", "evidenceDigest",
+    ]));
+    const uuidFields = ["id", "organizationId", "workspaceId", "goalId", "jobId", "goalVersionId", "repositoryBindingId", "repositoryId", "deviceId", "auditEventId"] as const;
+    for (const key of uuidFields) {
+      if (typeof acceptance[key] !== "string" || !UUID.test(acceptance[key] as string)) throw new Error(`identity ${key}`);
+    }
+    if (acceptance.workspaceId !== expectedRequest.identity.workspaceId
+      || acceptance.goalId !== expectedRequest.identity.goalId
+      || acceptance.jobId !== expectedRequest.jobId
+      || acceptance.goalVersionId !== expectedRequest.identity.goalVersionId
+      || acceptance.repositoryBindingId !== expectedRequest.identity.repositoryBindingId
+      || acceptance.repositoryId !== expectedRequest.identity.repositoryId
+      || acceptance.deviceId !== expectedRequest.identity.deviceId
+      || acceptance.executionRunId !== expectedRequest.identity.executionRunId) throw new Error("identity binding");
+    digest(acceptance.terminalProofDigest);
+    digest(acceptance.decisionDigest);
+    digest(acceptance.evidenceDigest);
+    const decidedAt = timestamp(acceptance.decidedAt);
+    const isAccepted = acceptance.decision === "ACCEPTED" || acceptance.decision === "ACCEPTED_WITH_DECLARED_LIMITS";
+    if (!isAccepted && acceptance.decision !== "NOT_ACCEPTED") throw new Error("decision");
+    const decision = acceptance.decision as ExecutionOwnerV2PmAcceptanceProjectionV1["decision"];
+    const acceptedClaimCeiling = acceptance.acceptedClaimCeiling;
+    if (isAccepted) {
+      if (typeof acceptedClaimCeiling !== "string"
+        || !(ENGINEERING_CONTEXT_CLAIM_LEVELS as readonly string[]).includes(acceptedClaimCeiling)) throw new Error("accepted claim ceiling");
+    } else if (acceptedClaimCeiling !== null) {
+      throw new Error("NOT_ACCEPTED cannot carry a claim ceiling");
+    }
+    const verifierId = identifier(acceptance.verifierId);
+    const verifierVersion = identifier(acceptance.verifierVersion);
+
+    const candidate = record(acceptance.reviewedCandidate);
+    const candidateBaseKeys = ["custodyRevision", "baselineCommit", "diffSha256", "changedPathsDigest"];
+    const hasEscrowDigest = Object.hasOwn(candidate, "escrowDigest");
+    const hasCandidateDigest = Object.hasOwn(candidate, "candidateContentDigest");
+    if (hasEscrowDigest === hasCandidateDigest) throw new Error("candidate identity");
+    exactKeys(candidate, new Set([...candidateBaseKeys, hasEscrowDigest ? "escrowDigest" : "candidateContentDigest"]));
+    const custodyRevision = positive(candidate.custodyRevision);
+    if (typeof candidate.baselineCommit !== "string" || !HEAD.test(candidate.baselineCommit)) throw new Error("baseline commit");
+    const diffSha256 = digest(candidate.diffSha256);
+    const changedPathsDigest = digest(candidate.changedPathsDigest);
+    const escrowDigest = hasEscrowDigest ? digest(candidate.escrowDigest) : undefined;
+    const candidateContentDigest = hasCandidateDigest ? digest(candidate.candidateContentDigest) : undefined;
+
+    return Object.freeze({
+      state: "RECORDED",
+      readbackAt,
+      acceptance: Object.freeze({
+        id: acceptance.id as string,
+        organizationId: acceptance.organizationId as string,
+        workspaceId: acceptance.workspaceId as string,
+        goalId: acceptance.goalId as string,
+        jobId: acceptance.jobId as string,
+        goalVersionId: acceptance.goalVersionId as string,
+        repositoryBindingId: acceptance.repositoryBindingId as string,
+        repositoryId: acceptance.repositoryId as string,
+        deviceId: acceptance.deviceId as string,
+        executionRunId: identifier(acceptance.executionRunId),
+        terminalProofDigest: acceptance.terminalProofDigest as string,
+        reviewedCandidate: Object.freeze({
+          custodyRevision,
+          baselineCommit: (candidate.baselineCommit as string).toLowerCase(),
+          ...(escrowDigest ? { escrowDigest } : {}),
+          ...(candidateContentDigest ? { candidateContentDigest } : {}),
+          diffSha256,
+          changedPathsDigest,
+        }),
+        decision,
+        acceptedClaimCeiling: acceptedClaimCeiling as EngineeringContextClaimCeiling | null,
+        decisionDigest: acceptance.decisionDigest as string,
+        auditEventId: acceptance.auditEventId as string,
+        decidedAt,
+        verifierId,
+        verifierVersion,
+        evidenceDigest: acceptance.evidenceDigest as string,
+      }),
+    });
+  } catch {
+    throw new Error("EXECUTION_OWNER_V2_INVALID_RESPONSE");
+  }
 }
 
 export function parseExecutionOwnerV2Request(input: unknown, now = Date.now()): ExecutionOwnerV2Request {
@@ -379,8 +503,13 @@ export function parseExecutionOwnerV2Request(input: unknown, now = Date.now()): 
     exactKeys(value, COMMON_REQUEST_KEYS);
     return { protocolVersion: 2, requestId, operation: value.operation, requestedAt, requestExpiresAt, identity };
   }
-  if (value.operation === "execution.candidate-integrity.readback") {
+  if (value.operation === "execution.candidate-integrity.readback" || value.operation === "execution.candidate-integrity.verify") {
     exactKeys(value, CANDIDATE_INTEGRITY_READBACK_REQUEST_KEYS);
+    const jobId = typeof value.jobId === "string" && UUID.test(value.jobId) ? value.jobId.toLowerCase() : (() => { throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST"); })();
+    return { protocolVersion: 2, requestId, operation: value.operation, requestedAt, requestExpiresAt, identity, jobId };
+  }
+  if (value.operation === "execution.pm-acceptance.readback") {
+    exactKeys(value, PM_ACCEPTANCE_READBACK_REQUEST_KEYS);
     const jobId = typeof value.jobId === "string" && UUID.test(value.jobId) ? value.jobId.toLowerCase() : (() => { throw new Error("EXECUTION_OWNER_V2_INVALID_REQUEST"); })();
     return { protocolVersion: 2, requestId, operation: value.operation, requestedAt, requestExpiresAt, identity, jobId };
   }
@@ -450,6 +579,51 @@ export interface ExecutionOwnerV2SuccessResponse {
   readonly result: "OK";
   readonly payload: Record<string, unknown>;
 }
+
+/** Read-only terminal-run lookup. ABSENT means no completed terminal context
+ * is retained for this exact Job/Run; RECORDED carries the Cloud projections. */
+export type ExecutionOwnerV2CandidateIntegrityReadbackV1 =
+  | { readonly state: "ABSENT"; readonly readbackAt: string }
+  | {
+    readonly state?: "RECORDED";
+    readonly candidateIntegrityRunEvidenceReadbackV1: CandidateIntegrityRunEvidenceReadbackV1;
+    readonly postWriteGoalDagReevaluationV1: CandidateVerifierGoalDagReevaluationReadbackV1 | null;
+  };
+
+export interface ExecutionOwnerV2PmAcceptanceProjectionV1 {
+  readonly id: string;
+  readonly organizationId: string;
+  readonly workspaceId: string;
+  readonly goalId: string;
+  readonly jobId: string;
+  readonly goalVersionId: string;
+  readonly repositoryBindingId: string;
+  readonly repositoryId: string;
+  readonly deviceId: string;
+  readonly executionRunId: string;
+  readonly terminalProofDigest: string;
+  readonly reviewedCandidate: {
+    readonly custodyRevision: number;
+    readonly baselineCommit: string;
+    readonly escrowDigest?: string;
+    readonly candidateContentDigest?: string;
+    readonly diffSha256: string;
+    readonly changedPathsDigest: string;
+  };
+  readonly decision: "ACCEPTED" | "ACCEPTED_WITH_DECLARED_LIMITS" | "NOT_ACCEPTED";
+  readonly acceptedClaimCeiling: EngineeringContextClaimCeiling | null;
+  readonly decisionDigest: string;
+  readonly auditEventId: string;
+  readonly decidedAt: string;
+  readonly verifierId: string;
+  readonly verifierVersion: string;
+  readonly evidenceDigest: string;
+}
+
+/** Read-only, secret-free PM decision for one exact completed Job/Run. */
+export type ExecutionOwnerV2PmAcceptanceReadbackV1 =
+  | { readonly state: "ABSENT"; readonly readbackAt: string }
+  | { readonly state: "RECORDED"; readonly readbackAt: string; readonly acceptance: ExecutionOwnerV2PmAcceptanceProjectionV1 };
 
 /** Strict Desktop projection returned for an owner-bound runtime-context read. */
 export interface ExecutionOwnerV2TrustedIntentProjection {
@@ -587,7 +761,8 @@ function parseContinuationAuthorityV1(
         || typeof boundaryIntent.revisionId !== "string" || !IDENTIFIER.test(boundaryIntent.revisionId)
         || !Number.isSafeInteger(boundaryIntent.revisionNumber) || Number(boundaryIntent.revisionNumber) < 1
         || boundaryIntent.state !== "INTENT_READY"
-        || boundary.contractVersion !== 1 || boundary.executionAuthorized !== false || boundary.executionClass !== "WRITER"
+        || boundary.contractVersion !== 1 || boundary.executionAuthorized !== false
+        || (boundary.executionClass !== "WRITER" && boundary.executionClass !== "REPAIR")
         || boundary.mutationAllowed !== true || boundary.materialActionAllowed !== false
         || boundaryRequest.action !== projection.action || boundaryRequest.source !== "USER"
         || boundaryRequest.authorityKind !== "USER_DELEGATION" || boundaryRequest.authorityRef !== projection.scopeApprovalId
@@ -609,6 +784,75 @@ function parseContinuationAuthorityV1(
         || typeof readback.executionJobId !== "string" || !IDENTIFIER.test(readback.executionJobId)
         || typeof readback.observedAt !== "string" || !Number.isFinite(Date.parse(readback.observedAt))) {
         throw new Error("compiler input identity mismatch");
+      }
+      if (boundary.executionClass === "REPAIR") {
+        const allowedCapabilities = authority.allowedCapabilities;
+        const repairableClaimIds = compilerInput.repairableClaimIds;
+        const claimBindings = compilerInput.claimBindings;
+        if (!Array.isArray(allowedCapabilities)
+          || !allowedCapabilities.includes("LOCAL_SOURCE_WRITE")
+          || !allowedCapabilities.includes("TEST_BUILD")
+          || !allowedCapabilities.includes("AUTO_REPAIR")
+          || !Array.isArray(repairableClaimIds) || repairableClaimIds.length === 0
+          || !Array.isArray(claimBindings)) throw new Error("invalid repair authority projection");
+
+        const persistedClaimIds = new Set<string>();
+        const persistedIdByContractClaimId = new Map<string, string>();
+        const applicableContractClaimIds = new Set(contract.acceptanceClaims
+          .filter(claim => claim.applicability === "APPLICABLE")
+          .map(claim => claim.claimId));
+        for (const bindingValue of claimBindings) {
+          const binding = record(bindingValue);
+          exactKeys(binding, new Set(["contractClaimId", "persistedClaimId"]));
+          const contractClaimId = identifier(binding.contractClaimId);
+          const persistedClaimId = identifier(binding.persistedClaimId);
+          if (!applicableContractClaimIds.has(contractClaimId)
+            || persistedIdByContractClaimId.has(contractClaimId)
+            || persistedClaimIds.has(persistedClaimId)) throw new Error("invalid repair claim binding");
+          persistedIdByContractClaimId.set(contractClaimId, persistedClaimId);
+          persistedClaimIds.add(persistedClaimId);
+        }
+        if (persistedIdByContractClaimId.size !== applicableContractClaimIds.size
+          || [...applicableContractClaimIds].some(claimId => !persistedIdByContractClaimId.has(claimId))) {
+          throw new Error("repair claim bindings do not exactly cover applicable claims");
+        }
+        const repairableIds = repairableClaimIds.map(identifier);
+        if (new Set(repairableIds).size !== repairableIds.length
+          || repairableIds.some(claimId => !persistedClaimIds.has(claimId))) {
+          throw new Error("repair targets are not bound to persisted claims");
+        }
+
+        const coverageProjection = record(compilerInput.coverage);
+        exactKeys(coverageProjection, new Set([
+          "coverageNumerator", "coverageDenominator", "coverageRatio", "coverageState",
+          "unresolvedRequiredClaimIds", "conflictedRequiredClaimIds", "requiredObligationCount",
+          "satisfiedObligationCount", "obligationCoverageRatio", "unresolvedObligationIds",
+          "conflictedCriticalClaimIds", "closureCoverageState",
+        ]));
+        if (coverageProjection.closureCoverageState !== "PARTIAL" && coverageProjection.closureCoverageState !== "CONFLICTED") {
+          throw new Error("repair coverage does not require mutation");
+        }
+        const unresolvedRequiredClaimIds = uniqueIdentifierArray(coverageProjection.unresolvedRequiredClaimIds);
+        const conflictedRequiredClaimIds = uniqueIdentifierArray(coverageProjection.conflictedRequiredClaimIds);
+        const conflictedCriticalClaimIds = uniqueIdentifierArray(coverageProjection.conflictedCriticalClaimIds);
+        const unresolvedObligationIds = uniqueIdentifierArray(coverageProjection.unresolvedObligationIds);
+        const mutationTargetIds = new Set([
+          ...unresolvedRequiredClaimIds,
+          ...conflictedRequiredClaimIds,
+          ...conflictedCriticalClaimIds,
+        ]);
+        if ([...mutationTargetIds].some(claimId => !persistedClaimIds.has(claimId))) {
+          throw new Error("repair coverage references an unbound persisted claim");
+        }
+        for (const obligationId of unresolvedObligationIds) {
+          const obligation = contract.proofObligations.find(item => item.obligationId === obligationId);
+          const persistedClaimId = obligation && persistedIdByContractClaimId.get(obligation.claimId);
+          if (!persistedClaimId) throw new Error("repair coverage references an unbound proof obligation");
+          mutationTargetIds.add(persistedClaimId);
+        }
+        if (mutationTargetIds.size === 0 || [...mutationTargetIds].some(claimId => !repairableIds.includes(claimId))) {
+          throw new Error("repairability does not cover current mutation targets");
+        }
       }
       if (hasSuccessorLineage) {
         const lineage = parseGoalContinuationSuccessorLineageV1(compilerInput.successorV1);
@@ -839,24 +1083,79 @@ export function parseExecutionOwnerV2Response(input: unknown, expectedRequest: E
       || payload.branchRef.split("/").some(part => part === "." || part === "..")
       || !record(payload.capabilityPolicyV2)) throw new Error("EXECUTION_OWNER_V2_INVALID_RESPONSE");
     payload.trustedIntent = intent as unknown as Record<string, unknown>;
-  } else if (value.operation === "execution.candidate-integrity.readback") {
-    exactKeys(payload, new Set(["candidateIntegrityRunEvidenceReadbackV1"]));
-    const readback = parseCandidateIntegrityRunEvidenceReadbackV1(payload.candidateIntegrityRunEvidenceReadbackV1);
-    const scope = readback.scope;
-    const readbackMillis = Date.parse(readback.readbackAt);
-    if (expectedRequest.operation !== "execution.candidate-integrity.readback"
-      || readbackMillis < Date.parse(expectedRequest.requestedAt)
-      || readbackMillis > Date.parse(expectedRequest.requestExpiresAt)
-      || scope.workspaceId !== expectedRequest.identity.workspaceId
-      || scope.sessionId !== expectedRequest.identity.sessionId
-      || scope.goalId !== expectedRequest.identity.goalId
-      || scope.goalVersionId !== expectedRequest.identity.goalVersionId
-      || scope.repositoryId !== expectedRequest.identity.repositoryId
-      || scope.repositoryBindingId !== expectedRequest.identity.repositoryBindingId
-      || scope.authorityRevision !== expectedRequest.identity.authorityRevision
-      || scope.jobId !== expectedRequest.jobId
-      || scope.executionRunId !== expectedRequest.identity.executionRunId) throw new Error("EXECUTION_OWNER_V2_INVALID_RESPONSE");
-    payload.candidateIntegrityRunEvidenceReadbackV1 = readback as unknown as Record<string, unknown>;
+  } else if (value.operation === "execution.candidate-integrity.readback" || value.operation === "execution.candidate-integrity.verify") {
+    try {
+      if (payload.state === "ABSENT") {
+        exactKeys(payload, new Set(["state", "readbackAt"]));
+        if (expectedRequest.operation !== "execution.candidate-integrity.readback" && expectedRequest.operation !== "execution.candidate-integrity.verify") throw new Error("invalid operation");
+        const readbackAt = timestamp(payload.readbackAt);
+        const readbackMillis = Date.parse(readbackAt);
+        if (readbackMillis < Date.parse(expectedRequest.requestedAt)
+          || readbackMillis > Date.parse(expectedRequest.requestExpiresAt)) throw new Error("absent readback window");
+        return {
+          protocolVersion: 2,
+          requestId: expectedRequest.requestId,
+          operation: expectedRequest.operation,
+          result: "OK",
+          payload: { state: "ABSENT", readbackAt } as unknown as Record<string, unknown>,
+        };
+      }
+      const readbackKeys = new Set(["candidateIntegrityRunEvidenceReadbackV1"]);
+      const readbackWithDagKeys = new Set(["candidateIntegrityRunEvidenceReadbackV1", "postWriteGoalDagReevaluationV1"]);
+      const includesDag = Object.hasOwn(payload, "postWriteGoalDagReevaluationV1");
+      const includesRecordedState = Object.hasOwn(payload, "state");
+      if (includesRecordedState && payload.state !== "RECORDED") throw new Error("EXECUTION_OWNER_V2_INVALID_RESPONSE");
+      const allowedKeys = new Set(includesDag ? readbackWithDagKeys : readbackKeys);
+      if (includesRecordedState) allowedKeys.add("state");
+      exactKeys(payload, allowedKeys);
+      const readback = parseCandidateIntegrityRunEvidenceReadbackV1(payload.candidateIntegrityRunEvidenceReadbackV1);
+      const scope = readback.scope;
+      const readbackMillis = Date.parse(readback.readbackAt);
+      if ((expectedRequest.operation !== "execution.candidate-integrity.readback" && expectedRequest.operation !== "execution.candidate-integrity.verify")
+        || readbackMillis < Date.parse(expectedRequest.requestedAt)
+        || readbackMillis > Date.parse(expectedRequest.requestExpiresAt)
+        || scope.workspaceId !== expectedRequest.identity.workspaceId
+        || scope.sessionId !== expectedRequest.identity.sessionId
+        || scope.goalId !== expectedRequest.identity.goalId
+        || scope.goalVersionId !== expectedRequest.identity.goalVersionId
+        || scope.repositoryId !== expectedRequest.identity.repositoryId
+        || scope.repositoryBindingId !== expectedRequest.identity.repositoryBindingId
+        || scope.authorityRevision !== expectedRequest.identity.authorityRevision
+        || scope.jobId !== expectedRequest.jobId
+        || scope.executionRunId !== expectedRequest.identity.executionRunId) throw new Error("EXECUTION_OWNER_V2_INVALID_RESPONSE");
+      payload.state = "RECORDED";
+      payload.candidateIntegrityRunEvidenceReadbackV1 = readback as unknown as Record<string, unknown>;
+      if (includesDag) {
+        const goalDag = parseCandidateVerifierGoalDagReevaluationReadbackV1(payload.postWriteGoalDagReevaluationV1);
+        const dagScope = goalDag.scope;
+        const dagReadbackMillis = Date.parse(goalDag.readbackAt);
+        if (dagReadbackMillis < Date.parse(expectedRequest.requestedAt)
+          || dagReadbackMillis > Date.parse(expectedRequest.requestExpiresAt)
+          || dagScope.workspaceId !== expectedRequest.identity.workspaceId
+          || dagScope.sessionId !== expectedRequest.identity.sessionId
+          || dagScope.deviceId !== expectedRequest.identity.deviceId
+          || dagScope.goalId !== expectedRequest.identity.goalId
+          || dagScope.goalVersionId !== expectedRequest.identity.goalVersionId
+          || dagScope.repositoryId !== expectedRequest.identity.repositoryId
+          || dagScope.repositoryBindingId !== expectedRequest.identity.repositoryBindingId
+          || dagScope.authorityRevision !== expectedRequest.identity.authorityRevision
+          || dagScope.jobId !== expectedRequest.jobId
+          || dagScope.executionRunId !== expectedRequest.identity.executionRunId
+          || dagScope.writerLeaseId !== expectedRequest.identity.leaseId
+          || dagScope.writerEpoch !== expectedRequest.identity.epoch
+          || dagScope.writerFencingToken !== expectedRequest.identity.fencingToken) {
+          throw new Error("EXECUTION_OWNER_V2_INVALID_RESPONSE");
+        }
+        payload.postWriteGoalDagReevaluationV1 = goalDag as unknown as Record<string, unknown>;
+      }
+    } catch (error) {
+      if (error instanceof Error && error.message === "EXECUTION_OWNER_V2_INVALID_RESPONSE") throw error;
+      throw new Error("EXECUTION_OWNER_V2_INVALID_RESPONSE");
+    }
+  } else if (value.operation === "execution.pm-acceptance.readback") {
+    exactKeys(payload, new Set(["pmAcceptanceReadbackV1"]));
+    if (expectedRequest.operation !== "execution.pm-acceptance.readback") throw new Error("EXECUTION_OWNER_V2_INVALID_RESPONSE");
+    payload.pmAcceptanceReadbackV1 = parsePmAcceptanceReadbackV1(payload.pmAcceptanceReadbackV1, expectedRequest) as unknown as Record<string, unknown>;
   } else if (value.operation === "execution.authority.read") {
     exactKeys(payload, new Set(["workContextBodyBase64", "repository", "custody"]));
     if (typeof payload.workContextBodyBase64 !== "string" || payload.workContextBodyBase64.length === 0 || payload.workContextBodyBase64.length > 40 * 1024) throw new Error("EXECUTION_OWNER_V2_INVALID_RESPONSE");

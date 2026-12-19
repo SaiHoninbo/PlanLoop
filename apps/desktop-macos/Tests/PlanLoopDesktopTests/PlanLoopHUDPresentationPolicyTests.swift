@@ -1,5 +1,4 @@
 import CoreGraphics
-import CodexUsageStatusCore
 import Foundation
 import XCTest
 @testable import PlanLoopDesktop
@@ -204,7 +203,7 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
 
     func testAvailableUsageProjectionPreservesObservedZero() {
         let now = Date(timeIntervalSince1970: 1_792_118_400)
-        let session = CodexUsageSessionProjection(
+        let session = PlanLoopCodexSessionProjection(
             displayName: "PlanLoop task",
             workspaceName: "PlanLoop",
             state: "Running",
@@ -215,7 +214,7 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
             tokenRate: "0 tok/s",
             eta: "0s"
         )
-        let snapshot = CodexUsageProjectionSnapshot(
+        let snapshot = PlanLoopCodexUsageSnapshot(
             availability: .available,
             trackedSessions: [session],
             lastObservedAt: now,
@@ -236,7 +235,7 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
         XCTAssertEqual(projection.eta.displayText, "PlanLoop task: 0s")
         XCTAssertEqual(projection.tokenRateRetention.displayText, "60s")
 
-        let emptySnapshot = CodexUsageProjectionSnapshot(
+        let emptySnapshot = PlanLoopCodexUsageSnapshot(
             availability: .available,
             trackedSessions: [],
             lastObservedAt: now,
@@ -250,7 +249,7 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
 
     func testSessionCardsProjectZeroOneAndTwoSessions() {
         let now = Date(timeIntervalSince1970: 1_792_118_400)
-        let emptySnapshot = CodexUsageProjectionSnapshot(
+        let emptySnapshot = PlanLoopCodexUsageSnapshot(
             availability: .available,
             trackedSessions: [],
             lastObservedAt: now,
@@ -259,7 +258,7 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
         XCTAssertTrue(PlanLoopHUDUsageProjection.project(emptySnapshot, now: now).sessions.isEmpty)
 
         let first = makeSession(name: "First task", startedAt: now.addingTimeInterval(-30), lastObservedAt: now)
-        let oneSession = CodexUsageProjectionSnapshot(
+        let oneSession = PlanLoopCodexUsageSnapshot(
             availability: .available,
             trackedSessions: [first],
             lastObservedAt: now,
@@ -270,7 +269,7 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
         XCTAssertEqual(oneProjection.sessions[0].title.displayText, "First task")
 
         let second = makeSession(name: "Second task", startedAt: now.addingTimeInterval(-60), lastObservedAt: now)
-        let twoSessions = CodexUsageProjectionSnapshot(
+        let twoSessions = PlanLoopCodexUsageSnapshot(
             availability: .available,
             trackedSessions: [first, second],
             lastObservedAt: now,
@@ -281,7 +280,7 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
         XCTAssertEqual(Set(twoProjection.sessions.map(\.id)).count, 2)
 
         let completedAt = now.addingTimeInterval(-5)
-        let completed = CodexUsageSessionProjection(
+        let completed = PlanLoopCodexSessionProjection(
             displayName: "Completed task",
             workspaceName: "PlanLoop",
             state: "Completed",
@@ -294,7 +293,7 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
             eta: nil,
             etaConfidence: nil
         )
-        let completedSnapshot = CodexUsageProjectionSnapshot(
+        let completedSnapshot = PlanLoopCodexUsageSnapshot(
             availability: .available,
             trackedSessions: [completed],
             lastObservedAt: completedAt,
@@ -309,7 +308,7 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
     func testSessionCardPreservesLongTitleAndLargeTokenCount() {
         let now = Date(timeIntervalSince1970: 1_792_118_400)
         let title = String(repeating: "A very long Codex execution title ", count: 12)
-        let session = CodexUsageSessionProjection(
+        let session = PlanLoopCodexSessionProjection(
             displayName: title,
             workspaceName: "PlanLoop",
             state: "Running",
@@ -320,7 +319,7 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
             tokenRate: "120 tok/s",
             eta: "12m"
         )
-        let snapshot = CodexUsageProjectionSnapshot(
+        let snapshot = PlanLoopCodexUsageSnapshot(
             availability: .available,
             trackedSessions: [session],
             lastObservedAt: now,
@@ -340,7 +339,7 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
             startedAt: lastObservedAt.addingTimeInterval(-45),
             lastObservedAt: lastObservedAt
         )
-        let snapshot = CodexUsageProjectionSnapshot(
+        let snapshot = PlanLoopCodexUsageSnapshot(
             availability: .unavailable,
             trackedSessions: [session],
             lastObservedAt: lastObservedAt,
@@ -358,7 +357,7 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
 
     func testMissingSessionAndAccountQuotaFieldsRemainNotProven() {
         let now = Date(timeIntervalSince1970: 1_792_118_400)
-        let session = CodexUsageSessionProjection(
+        let session = PlanLoopCodexSessionProjection(
             displayName: "Task with partial observation",
             workspaceName: nil,
             state: "Running",
@@ -369,7 +368,7 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
             tokenRate: nil,
             eta: nil
         )
-        let snapshot = CodexUsageProjectionSnapshot(
+        let snapshot = PlanLoopCodexUsageSnapshot(
             availability: .available,
             trackedSessions: [session],
             lastObservedAt: now,
@@ -399,7 +398,7 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
         let now = Date(timeIntervalSince1970: 1_792_118_400)
         let resetAt = now.addingTimeInterval(6 * 24 * 60 * 60)
         let resetCreditExpiry = now.addingTimeInterval(2 * 24 * 60 * 60)
-        let accountQuota = CodexUsageAccountQuotaSnapshot(
+        let accountQuota = PlanLoopCodexQuotaSnapshot(
             availability: .available,
             observedAt: now,
             accountDisplayIdentity: "boss@example.com",
@@ -412,7 +411,7 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
             resetCredits: 2,
             resetCreditExpiry: resetCreditExpiry
         )
-        let snapshot = CodexUsageProjectionSnapshot(
+        let snapshot = PlanLoopCodexUsageSnapshot(
             availability: .available,
             trackedSessions: [],
             lastObservedAt: now,
@@ -437,7 +436,7 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
 
     func testAccountQuotaUnavailablePreservesLastObservationAndNeverRendersZero() {
         let lastObservedAt = Date(timeIntervalSince1970: 1_792_118_400)
-        let accountQuota = CodexUsageAccountQuotaSnapshot(
+        let accountQuota = PlanLoopCodexQuotaSnapshot(
             availability: .unavailable,
             observedAt: lastObservedAt,
             accountDisplayIdentity: "stale@example.com",
@@ -446,7 +445,7 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
             quotaWindowLabel: "7 天",
             quotaRemainingDuration: "6 天"
         )
-        let snapshot = CodexUsageProjectionSnapshot(
+        let snapshot = PlanLoopCodexUsageSnapshot(
             availability: .available,
             trackedSessions: [],
             lastObservedAt: nil,
@@ -467,14 +466,14 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
     }
 
     func testAccountQuotaResetCreditAbsentStaysNotProvenAndSnapshotHasNoCredentialFields() {
-        let accountQuota = CodexUsageAccountQuotaSnapshot(
+        let accountQuota = PlanLoopCodexQuotaSnapshot(
             availability: .available,
             observedAt: Date(timeIntervalSince1970: 1_792_118_400),
             rollingQuotaPercent: 0,
             resetCredits: nil,
             resetCreditExpiry: nil
         )
-        let snapshot = CodexUsageProjectionSnapshot(
+        let snapshot = PlanLoopCodexUsageSnapshot(
             availability: .available,
             trackedSessions: [],
             lastObservedAt: nil,
@@ -509,10 +508,10 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
     func testHUDRejectsStaleAndFutureQuotaObservationsFromAnAvailableSource() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         for observedAt in [now.addingTimeInterval(-121), now.addingTimeInterval(1)] {
-            let accountQuota = CodexUsageAccountQuotaSnapshot(
+            let accountQuota = PlanLoopCodexQuotaSnapshot(
                 availability: .available, observedAt: observedAt, rollingQuotaPercent: 61, resetCredits: 2,
             )
-            let snapshot = CodexUsageProjectionSnapshot(
+            let snapshot = PlanLoopCodexUsageSnapshot(
                 availability: .available, trackedSessions: [], lastObservedAt: nil,
                 tokenRateRetentionSeconds: 60, accountQuotaSnapshot: accountQuota,
             )
@@ -525,11 +524,11 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
 
     func testHUDStopsShowingNumbersAtResetAndCreditExpiry() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
-        let accountQuota = CodexUsageAccountQuotaSnapshot(
+        let accountQuota = PlanLoopCodexQuotaSnapshot(
             availability: .available, observedAt: now, rollingQuotaPercent: 61,
             resetAt: now, resetCredits: 2, resetCreditExpiry: now,
         )
-        let snapshot = CodexUsageProjectionSnapshot(
+        let snapshot = PlanLoopCodexUsageSnapshot(
             availability: .available, trackedSessions: [], lastObservedAt: nil,
             tokenRateRetentionSeconds: 60, accountQuotaSnapshot: accountQuota,
         )
@@ -542,17 +541,17 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
     func testDonorLocalMetricsAreProjectedAndObservedZeroRemainsZero() {
         let now = Date(timeIntervalSince1970: 1_792_118_400)
         let observedAt = now.addingTimeInterval(-12)
-        let snapshot = CodexUsageProjectionSnapshot(
+        let snapshot = PlanLoopCodexUsageSnapshot(
             availability: .available,
             trackedSessions: [],
             lastObservedAt: now,
             tokenRateRetentionSeconds: 60,
             localTokenMetrics: [
                 .init(label: "今日累積 token", value: "0"),
-                .init(label: "本機單日峰值", value: "24,000"),
-                .init(label: "本機最長 Turn", value: "18m"),
-                .init(label: "本機目前連續", value: "3 天"),
-                .init(label: "本機最長連續", value: "8 天"),
+                .init(label: "帳號單日峰值", value: "24,000"),
+                .init(label: "帳號最長 Turn", value: "18m"),
+                .init(label: "帳號目前連續", value: "3 天"),
+                .init(label: "帳號最長連續", value: "8 天"),
             ],
             localTokenMetricsLastObservedAt: observedAt
         )
@@ -570,7 +569,7 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
 
     func testUnavailableUsagePreservesTimestampAndNeverRendersZero() {
         let lastObservedAt = Date(timeIntervalSince1970: 1_792_118_400)
-        let snapshot = CodexUsageProjectionSnapshot(
+        let snapshot = PlanLoopCodexUsageSnapshot(
             availability: .unavailable,
             trackedSessions: [],
             lastObservedAt: lastObservedAt,
@@ -638,18 +637,6 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
             PlanLoopHUDGeometryPolicy.clampedOrigin(.init(x: -30, y: 800), panelSize: .init(width: 310, height: 200), visibleFrame: screen),
             CGPoint(x: 0, y: 700)
         )
-    }
-
-    func testLedgerTotalReadsOnlyTheMatchingPersistedObservation() throws {
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent("hud-ledger-\(UUID().uuidString).json")
-        defer { try? FileManager.default.removeItem(at: file) }
-        let observedAt = Date(timeIntervalSince1970: 1_800_000_000)
-        try Data(#"{"totalObservedTokens":1234567,"lastObservedAt":1800000000,"dailyUsageBuckets":[]}"#.utf8).write(to: file)
-        XCTAssertEqual(PlanLoopHUDLedgerTotal.read(file, matching: observedAt)?.totalObservedTokens, 1_234_567)
-        XCTAssertNil(PlanLoopHUDLedgerTotal.read(file, matching: observedAt.addingTimeInterval(1)))
-
-        try Data(#"{"lastObservedAt":1800000000,"dailyUsageBuckets":[]}"#.utf8).write(to: file)
-        XCTAssertNil(PlanLoopHUDLedgerTotal.read(file, matching: observedAt))
     }
 
     func testHUDOnlyShowsLocalEstimateForRecentRunningObservations() throws {
@@ -802,66 +789,9 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
         XCTAssertEqual(diagnostics.etaText, "ETA —")
     }
 
-    @MainActor
-    func testSharedObserverProjectsMultipleChatSessionsAndDismissesOneCard() async throws {
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("planloop-hud-session-source-\(UUID().uuidString)", isDirectory: true)
-        let sessionsDirectory = root.appendingPathComponent("sessions", isDirectory: true)
-        let cursorURL = root.appendingPathComponent("state/observer-cursor.json")
-        let ledgerURL = root.appendingPathComponent("state/local-token-usage-ledger.json")
-        defer { try? FileManager.default.removeItem(at: root) }
-        try FileManager.default.createDirectory(at: sessionsDirectory, withIntermediateDirectories: true)
-
-        let now = Date()
-        for threadID in ["first-chat", "second-chat"] {
-            try makeActiveTurnFixture(threadID: threadID, now: now)
-                .write(to: sessionsDirectory.appendingPathComponent("rollout-\(threadID).jsonl"))
-        }
-
-        let accountQuota = CodexUsageAccountQuotaSnapshot(
-            availability: .available,
-            observedAt: now,
-            accountDisplayIdentity: "boss@example.com",
-            plan: "Plus",
-            rollingQuotaPercent: 92,
-            quotaWindowLabel: "7 天",
-            quotaRemainingDuration: "5 天",
-            resetCredits: 1
-        )
-        let accountQuotaSource = FixedCodexUsageAccountQuotaProjectionSource(accountQuota)
-        let provider = CodexUsageProjectionProvider(
-            rootURL: root,
-            cursorURL: cursorURL,
-            localLedgerURL: ledgerURL,
-            accountQuotaSource: accountQuotaSource,
-        )
-        defer { provider.stop() }
-        let deadline = Date().addingTimeInterval(5)
-        while provider.snapshot.trackedSessions.count < 2 && Date() < deadline {
-            try await Task.sleep(nanoseconds: 20_000_000)
-        }
-
-        XCTAssertEqual(provider.snapshot.availability, .available)
-        XCTAssertEqual(provider.snapshot.trackedSessions.count, 2)
-        XCTAssertEqual(provider.snapshot.accountQuotaSnapshot, accountQuota)
-        XCTAssertEqual(Set(provider.snapshot.trackedSessions.map(\.id)).count, 2)
-        XCTAssertTrue(provider.snapshot.trackedSessions.allSatisfy { $0.currentTurnTokens == 6_000 })
-        XCTAssertTrue(provider.snapshot.trackedSessions.allSatisfy { $0.modelOutputSpeed == "—" })
-        let projection = PlanLoopHUDUsageProjection.project(provider.snapshot)
-        XCTAssertEqual(projection.account.displayText, "boss@example.com")
-        XCTAssertEqual(projection.rollingQuota.displayText, "92%")
-        XCTAssertTrue(projection.activeSessions.displayText.hasPrefix("2 · "))
-        XCTAssertTrue(projection.sessions.allSatisfy { $0.outputSpeed.displayText == "—" })
-
-        let dismissedID = try XCTUnwrap(provider.snapshot.trackedSessions.first?.id)
-        provider.dismissTrackedSession(id: dismissedID)
-        XCTAssertEqual(provider.snapshot.trackedSessions.count, 1)
-        XCTAssertFalse(provider.snapshot.trackedSessions.contains { $0.id == dismissedID })
-    }
-
     func testCheckingUsageIsNotProvenAndReconnectRestoresLiveValues() {
         let now = Date(timeIntervalSince1970: 1_792_118_400)
-        let checking = CodexUsageProjectionSnapshot(
+        let checking = PlanLoopCodexUsageSnapshot(
             availability: .checking,
             trackedSessions: [],
             lastObservedAt: nil,
@@ -869,7 +799,7 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
         )
         XCTAssertEqual(PlanLoopHUDUsageProjection.project(checking).activeSessions.displayText, "Not proven")
 
-        let offline = CodexUsageProjectionSnapshot(
+        let offline = PlanLoopCodexUsageSnapshot(
             availability: .unavailable,
             trackedSessions: [],
             lastObservedAt: now.addingTimeInterval(-30),
@@ -877,7 +807,7 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
         )
         XCTAssertTrue(PlanLoopHUDUsageProjection.project(offline).activeSessions.displayText.hasPrefix("Unavailable"))
 
-        let reconnectedSession = CodexUsageSessionProjection(
+        let reconnectedSession = PlanLoopCodexSessionProjection(
             displayName: "Recovered task",
             workspaceName: "PlanLoop",
             state: "Running",
@@ -888,7 +818,7 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
             tokenRate: "4 tok/s",
             eta: "3m"
         )
-        let reconnected = CodexUsageProjectionSnapshot(
+        let reconnected = PlanLoopCodexUsageSnapshot(
             availability: .available,
             trackedSessions: [reconnectedSession],
             lastObservedAt: now,
@@ -919,7 +849,7 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
                 try FileManager.default.createDirectory(at: expectedDefaultRoot, withIntermediateDirectories: false)
             }
             XCTAssertEqual(FileManager.default.fileExists(atPath: expectedDefaultRoot.path), exists)
-            let resolved = CodexUsageProjectionProvider.resolvedObservationRoot(fileManager: fixture, environment: [:])
+            let resolved = PlanLoopCodexUsageProjectionProvider.resolvedObservationRoot(fileManager: fixture, environment: [:])
             // Foundation may represent the same filesystem path with or without
             // a directory slash, especially before the default root exists.
             XCTAssertTrue(resolved.isFileURL)
@@ -928,17 +858,17 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
 
         try FileManager.default.createDirectory(at: customRoot, withIntermediateDirectories: true)
         XCTAssertEqual(
-            CodexUsageProjectionProvider.resolvedObservationRoot(customRootURL: customRoot),
+            PlanLoopCodexUsageProjectionProvider.resolvedObservationRoot(customRootURL: customRoot),
             customRoot.standardizedFileURL.resolvingSymlinksInPath()
         )
         XCTAssertEqual(
-            CodexUsageProjectionProvider.resolvedObservationRoot(environment: ["CODEX_HOME": customRoot.path]),
+            PlanLoopCodexUsageProjectionProvider.resolvedObservationRoot(environment: ["CODEX_HOME": customRoot.path]),
             customRoot.standardizedFileURL.resolvingSymlinksInPath()
         )
 
         try FileManager.default.createSymbolicLink(at: symlinkRoot, withDestinationURL: customRoot)
         XCTAssertEqual(
-            CodexUsageProjectionProvider.resolvedObservationRoot(customRootURL: symlinkRoot),
+            PlanLoopCodexUsageProjectionProvider.resolvedObservationRoot(customRootURL: symlinkRoot),
             customRoot.standardizedFileURL.resolvingSymlinksInPath()
         )
     }
@@ -963,8 +893,8 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
         eta: String? = "3m",
         etaConfidence: String? = nil,
         modelOutputSpeed: String? = nil
-    ) -> CodexUsageSessionProjection {
-        CodexUsageSessionProjection(
+    ) -> PlanLoopCodexSessionProjection {
+        PlanLoopCodexSessionProjection(
             displayName: name,
             workspaceName: "PlanLoop",
             state: "Running",
@@ -980,45 +910,4 @@ final class PlanLoopHUDPresentationPolicyTests: XCTestCase {
         )
     }
 
-    private func makeActiveTurnFixture(threadID: String, now: Date) throws -> Data {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let turnID = "turn-\(threadID)"
-        let lines: [[String: Any]] = [
-            ["type": "session_meta", "payload": [
-                "id": threadID,
-                "cwd": "/tmp/planloop-parity-project",
-                "thread_source": "user",
-            ]],
-            ["timestamp": formatter.string(from: now.addingTimeInterval(-240)), "type": "event_msg", "payload": [
-                "type": "task_started",
-                "turn_id": turnID,
-            ]],
-            ["timestamp": formatter.string(from: now.addingTimeInterval(-239)), "type": "turn_context", "payload": [
-                "turn_id": turnID,
-                "model": "gpt-6.1-sol",
-                "effort": "max",
-            ]],
-            ["timestamp": formatter.string(from: now.addingTimeInterval(-5)), "type": "token_usage_record", "payload": [
-                "thread_id": threadID,
-                "turn_id": turnID,
-                "turn_token_usage": ["total_tokens": 6_000],
-            ]],
-        ]
-        var data = Data()
-        for line in lines {
-            data.append(try JSONSerialization.data(withJSONObject: line, options: [.sortedKeys]))
-            data.append(0x0A)
-        }
-        return data
-    }
-}
-
-@MainActor
-private final class FixedCodexUsageAccountQuotaProjectionSource: CodexUsageAccountQuotaProjectionSource {
-    let accountQuotaSnapshot: CodexUsageAccountQuotaSnapshot
-
-    init(_ accountQuotaSnapshot: CodexUsageAccountQuotaSnapshot) {
-        self.accountQuotaSnapshot = accountQuotaSnapshot
-    }
 }

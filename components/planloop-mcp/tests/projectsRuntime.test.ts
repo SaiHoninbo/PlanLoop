@@ -224,9 +224,9 @@ test("the existing Cloud-native runtime presents PM and Projects at one workspac
     const list = await modern("/mcp", "Bearer workspace-test", "tools/list");
     assert.equal(list.status, 200, await list.clone().text());
     const tools = (await list.json()).result.tools as Array<{ name: string; securitySchemes: unknown }>;
-    assert.equal(tools.length, 10 + MANAGED_REPOSITORY_TOOLS.length);
+    assert.equal(tools.length, 12 + MANAGED_REPOSITORY_TOOLS.length);
     assert.deepEqual(tools.map(tool => tool.name).sort(), [
-      ...PROJECTS_TOOL_NAMES, "planloop_pm_context_get", "planloop_goal_lifecycle_get", "planloop_engineering_intent_create", "planloop_engineering_intent_revision_append",
+      ...PROJECTS_TOOL_NAMES, "planloop_pm_context_get", "planloop_goal_lifecycle_get", "planloop_goal_authority_readback_get", "planloop_acc2_shadow_attempt_reports_get", "planloop_engineering_intent_create", "planloop_engineering_intent_revision_append",
       MANAGED_REPOSITORY_ADMISSION_DIAGNOSTIC_TOOL_NAME,
       ...MANAGED_REPOSITORY_TOOLS,
     ].sort());
@@ -237,7 +237,7 @@ test("the existing Cloud-native runtime presents PM and Projects at one workspac
     assert.equal(health.status, 200);
     assert.deepEqual(await health.json(), {
       status: "ok", service: "planloop-cloud-native-mcp", endpoint: "/mcp",
-      toolCount: 10 + MANAGED_REPOSITORY_TOOLS.length, profile: "cloud_native",
+      toolCount: 12 + MANAGED_REPOSITORY_TOOLS.length, profile: "cloud_native",
     });
     const call = (name: string, args: Record<string, unknown>) =>
       modern("/mcp", "Bearer workspace-test", "tools/call", { name, arguments: args });
@@ -298,7 +298,7 @@ test("the existing Cloud-native runtime presents PM and Projects at one workspac
 
     const pm = await modern("/pm/mcp", "Bearer pm-test", "tools/list");
     assert.equal(pm.status, 200);
-    assert.equal((await pm.json()).result.tools.length, 4);
+    assert.equal((await pm.json()).result.tools.length, 6);
     const legacy = await postWithHeaders(baseUrl, { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }, {
       accept: "application/json, text/event-stream", "content-type": "application/json", authorization: "Bearer workspace-test",
     });

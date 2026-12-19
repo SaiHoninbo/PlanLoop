@@ -102,7 +102,7 @@ function persistence() {
         const scope = where.workspaceId_organizationId;
         const overrides = state.workspaceCapabilityPolicies.get(`${scope.workspaceId}:${scope.organizationId}`);
         return overrides ? { overrides: overrides.filter((entry: { capabilityId: string }) =>
-          entry.capabilityId === select.overrides.where.capabilityId) } : null;
+          entry.capabilityId === select.overrides.where.capabilityId) } : state.workspaceCapabilityPolicy ?? null;
       },
     },
     membership: { findUnique: async ({ where }: any) => where.userId_workspaceId?.userId === actorUserId && where.userId_workspaceId?.workspaceId === workspaceId ? { id: state.membershipId, userId: actorUserId, workspaceId, status: "ACTIVE", role: "workspace_owner" } : null },
@@ -284,6 +284,7 @@ function observationProofV2(input: Omit<EngineeringWorkStatusObservationV2ProofP
 describe("Engineering Work Status read-only API", () => {
   it("reads Cloud-authoritative work status through one bound MCP HTTP identity", async () => {
     const persistenceStore = persistence();
+    persistenceStore.state.workspaceCapabilityPolicy = { overrides: [{ effect: "ALLOW" }] };
     const payload = {
       ...draftPayload(),
       state: "INTENT_READY" as const,
@@ -736,7 +737,7 @@ describe("Engineering Work Status read-only API", () => {
           method: "tools/call",
           params: {
             name: "planloop_engineering_work_status_get",
-            arguments: { repository_alias: "planloop", intent_id: "intent-work-status-1" },
+            arguments: { repository_alias: "planloop", workspace_id: workspaceId, intent_id: "intent-work-status-1" },
           },
         }),
       });

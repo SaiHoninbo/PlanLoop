@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { fileURLToPath } from "node:url";
+import { resolveSharedContractTypeScriptSource } from "../vitest.config.js";
 import {
   BRIDGE_FEATURES,
   computePayloadDigest,
@@ -96,6 +98,16 @@ function executionAdmissionBinding(overrides: Record<string, unknown> = {}) {
 }
 
 describe("execution companion bridge contracts", () => {
+  it("configures Vitest to resolve relative JavaScript specifiers to current TypeScript inputs", () => {
+    const importer = fileURLToPath(new URL("./executionCompanionBridge.test.ts", import.meta.url));
+    const resolved = resolveSharedContractTypeScriptSource("../src/executionCompanionBridge.js", importer);
+    expect(resolved).toBe(fileURLToPath(new URL("../src/executionCompanionBridge.ts", import.meta.url)));
+
+    const configImporter = fileURLToPath(new URL("../vitest.config.ts", import.meta.url));
+    expect(resolveSharedContractTypeScriptSource("./src/executionCompanionBridge.js", configImporter)).toBeNull();
+    expect(resolveSharedContractTypeScriptSource("../../../runtimes/codex-companion/src/codexExecutionHost.js", importer)).toBeNull();
+  });
+
   it("parses a token-free Desktop owner binding and rejects drift or unknown capability references", () => {
     const binding = {
       contractVersion: 1,
@@ -185,6 +197,25 @@ describe("execution companion bridge contracts", () => {
     )).toThrow(/expired/);
   });
 
+  it("requires a bounded same-Run recovery scope when Desktop requests recovery-only admission", () => {
+    const exactJobId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const recovery = {
+      ...executionAdmissionBinding({
+        engineeringExecutionJobId: exactJobId,
+        recoveryRequired: true,
+        recoveryRequestedPaths: ["packages/shared-contracts"],
+      }),
+    };
+    expect(parseExecutionAdmissionBinding(recovery, Date.parse("2099-01-01T00:01:00.000Z")))
+      .toMatchObject({ recoveryRequired: true, recoveryRequestedPaths: ["packages/shared-contracts"] });
+    expect(() => parseExecutionAdmissionBinding({ ...recovery, recoveryRequestedPaths: ["apps/cloud"] }, Date.parse("2099-01-01T00:01:00.000Z")))
+      .toThrow(/exceeds its WriterLease/);
+    expect(() => parseExecutionAdmissionBinding({ ...recovery, recoveryRequestedPaths: undefined }, Date.parse("2099-01-01T00:01:00.000Z")))
+      .toThrow(/recovery scope is incomplete/);
+    expect(() => parseExecutionAdmissionBinding({ ...recovery, recoveryRequired: false }, Date.parse("2099-01-01T00:01:00.000Z")))
+      .toThrow(/recovery flag/);
+  });
+
   it("negotiates capabilities fail-closed when a required feature is absent", () => {
     const hello = parseCapabilityHello({
       contractVersion: 1,
@@ -199,10 +230,34 @@ describe("execution companion bridge contracts", () => {
     });
     const peer = parseCapabilityHello({ ...hello, nodeId: "adapter-1", role: "CODEX_APP_SERVER_ADAPTER", features: ["event.sequence"], requiredFeatures: [] });
     expect(negotiateCapabilities(hello, peer, Date.parse(now)).acceptedFeatures).toEqual(["event.sequence"]);
-    expect(() => negotiateCapabilities({ ...hello, requiredFeatures: ["thread.resume"] }, peer, Date.parse(now))).toThrow(/unavailable/);
+    expect(() => negotiateCapabilities({ ...hello, requiredFeatures: ["semantic.progress.read"] }, peer, Date.parse(now))).toThrow(/unavailable/);
     expect(() => negotiateCapabilities({ ...hello, expiresAt: "2098-12-31T23:59:00.000Z" }, peer, Date.parse(now))).toThrow(/Local capability hello expired/);
     expect(() => negotiateCapabilities(hello, { ...peer, expiresAt: "2098-12-31T23:59:00.000Z" }, Date.parse(now))).toThrow(/Peer capability hello expired/);
     expect(negotiateCapabilities({ ...hello, expiresAt: "2099-01-01T00:05:00.000Z" }, peer, Date.parse(now)).expiresAt).toBe("2099-01-01T00:05:00.000Z");
+  });
+
+  it("accepts the deprecated optional thread.resume token from old peers without negotiating it", () => {
+    const local = parseCapabilityHello({
+      contractVersion: 1,
+      messageType: "capability.hello",
+      nodeId: "companion-1",
+      role: "EXECUTION_COMPANION",
+      supportedVersions: [1, 2],
+      features: [...BRIDGE_FEATURES],
+      requiredFeatures: [],
+      issuedAt: now,
+      expiresAt: later,
+    });
+    const oldPeer = parseCapabilityHello({
+      ...local,
+      nodeId: "old-control-plane",
+      role: "PLANLOOP_CONTROL_PLANE",
+      features: [...BRIDGE_FEATURES, "thread.resume"],
+      requiredFeatures: [],
+    });
+    expect(oldPeer.features).toContain("thread.resume");
+    expect(negotiateCapabilities(local, oldPeer, Date.parse(now)).acceptedFeatures).not.toContain("thread.resume");
+    expect(local.features).not.toContain("thread.resume");
   });
 
   it("preserves V1 capability hello while advertising the independently versioned directive V2", () => {

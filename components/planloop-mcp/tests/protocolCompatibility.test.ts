@@ -389,6 +389,16 @@ test("legacy and modern tools/list expose the same frozen readonly contract", as
     assert.deepEqual(statusPayload.tool_surface?.descriptor_fingerprint?.tool_names, FROZEN_TOOL_NAMES);
     assert.equal(statusPayload.tool_surface?.human_metadata_fingerprint?.algorithm, "PLANLOOP_MCP_HUMAN_TOOL_SURFACE_METADATA_V1");
     assert.equal(statusPayload.tool_surface?.tools?.length, FROZEN_TOOL_NAMES.length);
+    const workStatusTool = modernTools.find(tool => tool.name === "planloop_engineering_work_status_get");
+    assert.ok(workStatusTool);
+    assert.match(workStatusTool.description ?? "", /acc2_history_before_sequence/u);
+    assert.ok(Object.hasOwn(workStatusTool.inputSchema?.properties ?? {}, "acc2_history_before_sequence"));
+    const contextTool = modernTools.find(tool => tool.name === "planloop_context_get");
+    const legacyContextTool = legacyTools.find(tool => tool.name === "planloop_context_get");
+    assert.ok(contextTool && legacyContextTool);
+    assert.match(contextTool.description ?? "", /cloud_acc2_shadow_attempt_history_v1/u);
+    assert.match(contextTool.description ?? "", /NOT_PROVEN/u);
+    assert.equal(contextTool.description, legacyContextTool.description);
     assert.deepEqual(statusPayload.tool_surface?.readonly_annotations, {
       readOnlyHint: true,
       destructiveHint: false,
