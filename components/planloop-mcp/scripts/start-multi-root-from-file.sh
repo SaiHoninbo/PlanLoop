@@ -36,17 +36,18 @@ declare -a ROOT_MAPPINGS=()
 
 load_managed_mappings() {
   local mapping_file="${MCP_DEVICE_REPO_MAPPINGS_FILE:-}"
+  local node_bin
   if [[ -z "$mapping_file" || ! -f "$mapping_file" ]]; then
     echo "Missing managed device repository mapping file: $mapping_file" >&2
     return 1
   fi
-  if ! command -v node >/dev/null 2>&1; then
+  if ! node_bin="$(find_node_bin)"; then
     echo "Node.js is required to validate managed device repository mappings." >&2
     return 1
   fi
   local managed_output
   managed_output="$(mktemp)"
-  if ! node - "$mapping_file" >"$managed_output" <<'NODE'
+  if ! "$node_bin" - "$mapping_file" >"$managed_output" <<'NODE'
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
@@ -115,9 +116,14 @@ NODE
 
 load_config_mappings() {
   local sidecar_path="${MCP_PROJECT_TARGETS_FILE:-$(dirname "$CONFIG_PATH")/mcp-project-targets.json}"
+  local node_bin
+  if ! node_bin="$(find_node_bin)"; then
+    echo "Node.js is required to validate configured root identities." >&2
+    return 1
+  fi
   local projection_output
   projection_output="$(mktemp)"
-  if ! node "$ROOT_DIR/scripts/runtime-root-projection.mjs" \
+  if ! "$node_bin" "$ROOT_DIR/scripts/runtime-root-projection.mjs" \
     --config "$CONFIG_PATH" \
     --sidecar "$sidecar_path" \
     --format lines > "$projection_output"; then

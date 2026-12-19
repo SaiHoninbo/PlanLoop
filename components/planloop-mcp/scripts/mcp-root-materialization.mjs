@@ -34,6 +34,34 @@ export function canonical(value) {
   return fs.realpathSync.native(path.resolve(value));
 }
 
+const SYSTEM_DATA_VOLUME_PATH = "/System/Volumes/Data";
+const APFS_VOLUME_UUID = /^[A-F0-9]{8}-(?:[A-F0-9]{4}-){3}[A-F0-9]{12}$/u;
+
+export function currentSystemDataVolumeIdentity() {
+  if (process.platform !== "darwin") return undefined;
+  try {
+    const before = fs.lstatSync(SYSTEM_DATA_VOLUME_PATH, { bigint: true });
+    if (!before.isDirectory()) return undefined;
+    const plist = execFileSync("/usr/sbin/diskutil", ["info", "-plist", SYSTEM_DATA_VOLUME_PATH], {
+      encoding: "utf8", timeout: 5_000, maxBuffer: 256 * 1024, stdio: ["ignore", "pipe", "ignore"],
+    });
+    const plistValue = key => {
+      const marker = `<key>${key}</key>`;
+      const index = plist.indexOf(marker);
+      if (index < 0 || index !== plist.lastIndexOf(marker)) return undefined;
+      return plist.slice(index + marker.length).match(/^\s*<string>([^<&]+)<\/string>/u)?.[1];
+    };
+    const mountPoint = plistValue("MountPoint");
+    const filesystemType = plistValue("FilesystemType")?.toLowerCase();
+    const filesystemVolumeUuid = plistValue("VolumeUUID")?.toUpperCase();
+    const after = fs.lstatSync(SYSTEM_DATA_VOLUME_PATH, { bigint: true });
+    if (!after.isDirectory() || after.dev !== before.dev || after.ino !== before.ino || mountPoint !== SYSTEM_DATA_VOLUME_PATH || filesystemType !== "apfs" || !filesystemVolumeUuid || !APFS_VOLUME_UUID.test(filesystemVolumeUuid)) return undefined;
+    return { filesystem_device: after.dev.toString(), filesystem_volume_uuid: filesystemVolumeUuid };
+  } catch {
+    return undefined;
+  }
+}
+
 // Retain the historical SMB source observation used by explicitly bound roots.
 // Device numbers can change after a remount, so the source and inode are used
 // together with the Git directory digests for those existing bindings.
@@ -242,7 +270,7 @@ export function loadSidecar(metadataPath) {
     if (item.discovered_at !== undefined && (typeof item.discovered_at !== "string" || Number.isNaN(Date.parse(item.discovered_at)))) return { state: "INVALID", targets: [], parent_confirmations: [] };
     if (item.identity !== undefined) {
       if (!item.identity || typeof item.identity !== "object" || Array.isArray(item.identity)) return { state: "INVALID", targets: [], parent_confirmations: [] };
-      const identityKeys = new Set(["remote", "default_branch", "filesystem_device", "filesystem_inode", "filesystem_mount", "git_dir_digest", "git_common_dir_digest"]);
+      const identityKeys = new Set(["remote", "default_branch", "filesystem_device", "filesystem_inode", "filesystem_mount", "git_dir_digest", "git_common_dir_digest", "filesystem_volume_uuid"]);
       if (Object.keys(item.identity).some(key => !identityKeys.has(key))) return { state: "INVALID", targets: [], parent_confirmations: [] };
       const identity = item.identity;
       if (identity.remote !== undefined && (typeof identity.remote !== "string" || identity.remote.length > 512 || identity.remote.includes("@") || /[\u0000-\u001f\u007f]/u.test(identity.remote))) return { state: "INVALID", targets: [], parent_confirmations: [] };
@@ -251,10 +279,12 @@ export function loadSidecar(metadataPath) {
       if (identity.filesystem_inode !== undefined && (typeof identity.filesystem_inode !== "string" || !/^[1-9][0-9]*$/u.test(identity.filesystem_inode))) return { state: "INVALID", targets: [], parent_confirmations: [] };
       if (identity.filesystem_mount !== undefined && (typeof identity.filesystem_mount !== "string" || identity.filesystem_mount.length > 512 || !/^smb:\/\/[^/@\s?#]+\/[^/\s?#]+$/u.test(identity.filesystem_mount) || /[\u0000-\u001f\u007f]/u.test(identity.filesystem_mount))) return { state: "INVALID", targets: [], parent_confirmations: [] };
       for (const key of ["git_dir_digest", "git_common_dir_digest"]) if (identity[key] !== undefined && (typeof identity[key] !== "string" || !/^[a-f0-9]{64}$/iu.test(identity[key]))) return { state: "INVALID", targets: [], parent_confirmations: [] };
+      if (identity.filesystem_volume_uuid !== undefined && (typeof identity.filesystem_volume_uuid !== "string" || !APFS_VOLUME_UUID.test(identity.filesystem_volume_uuid) || identity.filesystem_mount !== undefined || item.kind !== "directory" || item.alias !== "private" || item.canonical_path !== "/private" || item.classification_basis !== "explicit_directory_scope" || item.reason !== "EXPLICIT_DIRECTORY_SCOPE")) return { state: "INVALID", targets: [], parent_confirmations: [] };
       if (identity.filesystem_mount !== undefined && item.kind === "repository" && (!identity.git_dir_digest || !identity.git_common_dir_digest)) return { state: "INVALID", targets: [], parent_confirmations: [] };
       if ((item.kind === "evidence" || item.kind === "directory") && (identity.remote !== undefined || identity.default_branch !== undefined || identity.git_dir_digest !== undefined || identity.git_common_dir_digest !== undefined)) return { state: "INVALID", targets: [], parent_confirmations: [] };
     }
     if (item.kind === "directory" && (!item.identity?.filesystem_device || !item.identity?.filesystem_inode)) return { state: "INVALID", targets: [], parent_confirmations: [] };
+    if (item.kind === "directory" && item.classification_basis === "explicit_directory_scope" && (item.alias === "private" || item.canonical_path === "/private") && !item.identity?.filesystem_volume_uuid) return { state: "INVALID", targets: [], parent_confirmations: [] };
     const expectedIdentity = item.identity?.remote ? `remote:${digest(item.identity.remote)}` : `path:${digest(item.canonical_path)}`;
     if (String(item.project_identity).toLowerCase() !== expectedIdentity) return { state: "INVALID", targets: [], parent_confirmations: [] };
     if (item.identity?.remote && typeof item.identity.remote !== "string") return { state: "INVALID", targets: [], parent_confirmations: [] };
@@ -354,6 +384,9 @@ export function identitiesMatch(left, right) {
   const rightDevice = right.identity?.filesystem_device;
   const leftInode = left.identity?.filesystem_inode;
   const rightInode = right.identity?.filesystem_inode;
+  const leftVolume = left.identity?.filesystem_volume_uuid;
+  const rightVolume = right.identity?.filesystem_volume_uuid;
+  if ((leftVolume !== undefined || rightVolume !== undefined) && (!leftVolume || !rightVolume || leftVolume !== rightVolume)) return false;
   const leftMount = left.identity?.filesystem_mount;
   const rightMount = right.identity?.filesystem_mount;
   for (const key of ["git_dir_digest", "git_common_dir_digest"]) {
@@ -383,6 +416,7 @@ export function matchesRegisteredRootIdentity(target, inspected) {
       filesystem_device: inspected.stat.dev.toString(),
       filesystem_inode: inspected.stat.ino.toString(),
     }),
+    ...(target.identity.filesystem_volume_uuid ? currentSystemDataVolumeIdentity() : {}),
     ...(smbMount ? { filesystem_mount: smbMount.identity } : {}),
     ...(target.identity.git_dir_digest && inspected.gitDir ? { git_dir_digest: digest(inspected.gitDir) } : {}),
     ...(target.identity.git_common_dir_digest && inspected.gitCommonDir ? { git_common_dir_digest: digest(inspected.gitCommonDir) } : {}),
@@ -413,6 +447,7 @@ export function identityConflict(left, right) {
     return !leftInode || !rightInode || leftInode !== rightInode;
   }
   if ((leftDevice || leftInode || rightDevice || rightInode) && (leftDevice !== rightDevice || leftInode !== rightInode)) return true;
+  if ((left.identity?.filesystem_volume_uuid || right.identity?.filesystem_volume_uuid) && left.identity?.filesystem_volume_uuid !== right.identity?.filesystem_volume_uuid) return true;
   return false;
 }
 
@@ -421,7 +456,7 @@ function isRootAuditRecord(value) {
   const item = value;
   const allowed = new Set([
     "schema_version", "event_id", "occurred_at", "actor", "action", "result", "alias", "previous_alias",
-    "root_type", "root_path_digest", "root_identity_digest", "filesystem_device", "filesystem_inode",
+    "root_type", "root_path_digest", "root_identity_digest", "filesystem_device", "filesystem_inode", "filesystem_volume_uuid",
     "git_capability", "scope_item_count", "config_digest_before", "config_digest_after",
     "metadata_digest_before", "metadata_digest_after",
   ]);
@@ -440,6 +475,7 @@ function isRootAuditRecord(value) {
   for (const key of ["filesystem_device", "filesystem_inode"]) {
     if (item[key] !== null && item[key] !== undefined && (typeof item[key] !== "string" || !/^[1-9][0-9]*$/u.test(item[key]))) return false;
   }
+  if (item.filesystem_volume_uuid !== null && item.filesystem_volume_uuid !== undefined && (typeof item.filesystem_volume_uuid !== "string" || !APFS_VOLUME_UUID.test(item.filesystem_volume_uuid))) return false;
   if (!ROOT_AUDIT_GIT_CAPABILITIES.has(item.git_capability)) return false;
   if (item.scope_item_count !== undefined && (!Number.isSafeInteger(item.scope_item_count) || item.scope_item_count < 0)) return false;
   for (const key of ["config_digest_before", "config_digest_after", "metadata_digest_after"]) if (!isDigest(item[key])) return false;
@@ -625,6 +661,7 @@ function createRootAuditRecords(events, configDigestBefore, configDigestAfter, m
       root_identity_digest: event.root_identity_digest ?? null,
       filesystem_device: event.filesystem_device ?? null,
       filesystem_inode: event.filesystem_inode ?? null,
+      ...(event.filesystem_volume_uuid ? { filesystem_volume_uuid: event.filesystem_volume_uuid } : {}),
       git_capability: event.git_capability ?? "UNKNOWN",
       ...(event.scope_item_count !== undefined ? { scope_item_count: event.scope_item_count } : {}),
       config_digest_before: configDigestBefore,

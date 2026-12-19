@@ -85,12 +85,7 @@ for index in "${!ROOT_MAPPINGS[@]}"; do
   ROOT_MAPPINGS[$index]="$alias_name=$root_path"
 done
 
-if [[ "$PORT" == "$LEGACY_LOCAL_PORT" ]]; then
-  ensure_shared_contracts_build
-  ensure_persistent_shared_contracts_dependency
-fi
-
-ensure_fresh_build
+ensure_8787_runtime_ready
 
 wait_for_health() {
   local health_url="http://$HOST:$PORT/health"

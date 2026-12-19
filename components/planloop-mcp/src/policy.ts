@@ -6,6 +6,7 @@ import path from "node:path";
 import { Minimatch } from "minimatch";
 import type { AuthoritativeGoalRepoBindingReadback, ControlAuthoritySnapshot, ControlAuthoritySnapshotV2, EngineeringIntentBootstrapContext } from "@planloop/shared-contracts";
 import { LEGACY_LOCAL_PORT, type AppConfig } from "./config.js";
+import { currentSystemDataVolumeIdentitySync } from "./apfsVolumeIdentity.js";
 import { loadDeviceRepoMappings } from "./deviceRepoMappings.js";
 import { computeMappingFingerprint, loadLocalRootApprovals } from "./localRootApprovals.js";
 import {
@@ -44,6 +45,10 @@ export const DENY_PATTERNS = [
   "**/.mcp-runtime/cloudflared-token.txt",
   ".git",
   ".git/**",
+  ".gitbk",
+  ".gitbk/**",
+  "**/.gitbk",
+  "**/.gitbk/**",
   "node_modules",
   "node_modules/**",
   "dist",
@@ -170,6 +175,7 @@ export interface ResolvedPath {
 export interface ReadTextFileResult {
   content: string;
   byteLength: number;
+  fileReadCompletedAt: string;
   fullSourceContentDigest: string;
   digestBasis: "COMPLETE_SOURCE_BYTES";
   /** Time spent hashing the exact descriptor-backed buffer (benchmark only). */
@@ -187,7 +193,12 @@ export const MAX_BOUNDED_READ_SOURCE_BYTES = 1024 * 1024;
 
 export interface ReadTextFileOptions {
   allowBoundedLargeFile?: boolean;
+  deferReadObservation?: boolean;
+  observeGitStatus?: boolean;
 }
+export type DeferredReadTextFileResult = Omit<ReadTextFileResult, "readObservation"> & {
+  readObservation: null;
+};
 
 export function sha256Text(value: string): string {
   return createHash("sha256").update(Buffer.from(value, "utf8")).digest("hex");
@@ -677,6 +688,20 @@ async function assertCurrentRootIdentity(context: PolicyContext, root: RootPolic
       candidate.alias === root.alias && candidate.canonical_path === root.rootRealPath && candidate.status === "ACTIVE",
     );
     if (!target) throw new PolicyError("root_identity_unavailable", "The configured root no longer has an active identity record.");
+    if (target.kind === "directory" && target.classification_basis === "explicit_directory_scope" &&
+        (target.alias === "private" || target.canonical_path === "/private") && (
+          target.alias !== "private" || target.canonical_path !== "/private" ||
+          target.reason !== "EXPLICIT_DIRECTORY_SCOPE" || target.identity?.filesystem_volume_uuid === undefined
+        )) {
+      throw new PolicyError("root_identity_unavailable", "The private directory scope has no complete APFS volume binding.");
+    }
+    if (target.identity?.filesystem_volume_uuid !== undefined) {
+      const currentVolume = currentSystemDataVolumeIdentitySync();
+      if (!currentVolume) throw new PolicyError("root_identity_unavailable", "The authorized APFS data-volume identity could not be revalidated.");
+      if (currentVolume.filesystem_volume_uuid !== target.identity.filesystem_volume_uuid) {
+        throw new PolicyError("root_identity_changed", "The authorized APFS data-volume identity changed.");
+      }
+    }
     const currentGitStatus = gitTopLevelStatus(root.rootRealPath);
     if (currentGitStatus === "UNKNOWN") throw new PolicyError("root_identity_unavailable", "The configured root Git identity could not be revalidated.");
     if (target.kind === "repository") {
@@ -690,11 +715,21 @@ async function assertCurrentRootIdentity(context: PolicyContext, root: RootPolic
   }
 }
 
+export function readTextFile(
+  context: PolicyContext,
+  resolved: ResolvedPath,
+  options: ReadTextFileOptions & { deferReadObservation: true },
+): Promise<DeferredReadTextFileResult>;
+export function readTextFile(
+  context: PolicyContext,
+  resolved: ResolvedPath,
+  options?: ReadTextFileOptions,
+): Promise<ReadTextFileResult>;
 export async function readTextFile(
   context: PolicyContext,
   resolved: ResolvedPath,
   options: ReadTextFileOptions = {},
-): Promise<ReadTextFileResult> {
+): Promise<ReadTextFileResult | DeferredReadTextFileResult> {
   const rootContext = context.rootByAlias.get(resolved.alias);
   if (!rootContext) throw new PolicyError("unknown_root_alias", "The configured root alias is unavailable.");
   await assertCurrentRootIdentity(context, rootContext);
@@ -709,7 +744,7 @@ export async function readTextFile(
   }
 
   let buffer: Buffer | undefined;
-  let readObservation: ReadObservationAnchors | undefined;
+  let readObservation: ReadObservationAnchors | null | undefined;
   let lastError: unknown;
 
   // The production path reads through one descriptor and compares fstat
@@ -759,7 +794,9 @@ export async function readTextFile(
       }
       buffer = candidate;
       const observationRoot = context.rootByAlias.get(resolved.alias)?.rootRealPath ?? context.rootRealPath;
-      readObservation = await observeReadAnchors(observationRoot, { includeGitStatus: false });
+      readObservation = options.deferReadObservation
+        ? null
+        : await observeReadAnchors(observationRoot, { includeGitStatus: options.observeGitStatus === true });
       break;
     } catch (error) {
       lastError = error;
@@ -775,7 +812,7 @@ export async function readTextFile(
     }
   }
 
-  if (!buffer || !readObservation) {
+  if (!buffer || readObservation === undefined) {
     if (lastError instanceof PolicyError) throw lastError;
     throw new PolicyError("read_failed", "Path could not be read.");
   }
@@ -786,6 +823,7 @@ export async function readTextFile(
   return {
     content: TEXT_DECODER.decode(buffer),
     byteLength: buffer.byteLength,
+    fileReadCompletedAt: new Date().toISOString(),
     fullSourceContentDigest,
     digestBasis: "COMPLETE_SOURCE_BYTES",
     hashDurationMs,

@@ -129,6 +129,27 @@ export type McpTraceEvent = {
   resolution?: string;
   response_status?: number;
   response_completed?: boolean;
+  request_content_length_bytes?: number;
+  request_body_bytes_basis?: "CONTENT_LENGTH_HEADER";
+  request_body_normalized_json_bytes?: number;
+  request_body_normalized_json_basis?: "JSON_STRINGIFY_PARSED_BODY_UTF8";
+  response_body_bytes?: number;
+  response_body_bytes_basis?: "NODE_HTTP_RESPONSE_CHUNKS";
+  mcp_request_json_token_estimate?: number;
+  mcp_result_content_text_bytes?: number;
+  mcp_result_content_token_estimate?: number;
+  mcp_content_token_estimate_basis?: "ESTIMATED_UTF8_BYTES_DIV_4";
+  mcp_result_truncated?: boolean;
+  mcp_result_scope_complete?: boolean;
+  mcp_dedup_reference_count?: number;
+  mcp_dedup_content_bytes_saved?: number;
+  mcp_read_mode_full_requested_count?: number;
+  mcp_read_mode_targeted_requested_count?: number;
+  mcp_read_mode_digest_requested_count?: number;
+  mcp_read_mode_summary_requested_count?: number;
+  mcp_read_mode_metadata_requested_count?: number;
+  duration_scope?: "MCP_HTTP_REQUEST";
+  tool_call_count?: number;
   tool_name?: string;
   result_kind?: "success" | "error";
 };
@@ -179,6 +200,44 @@ function sanitizeTraceEvent(event: McpTraceEvent): McpTraceEvent | undefined {
   if (typeof event.resolution === "string" && /^[A-Z_]{1,64}$/u.test(event.resolution)) safe.resolution = event.resolution;
   if (typeof event.response_status === "number" && Number.isInteger(event.response_status)) safe.response_status = event.response_status;
   if (typeof event.response_completed === "boolean") safe.response_completed = event.response_completed;
+  if (typeof event.request_content_length_bytes === "number" && Number.isSafeInteger(event.request_content_length_bytes) && event.request_content_length_bytes >= 0) {
+    safe.request_content_length_bytes = event.request_content_length_bytes;
+  }
+  if (event.request_body_bytes_basis === "CONTENT_LENGTH_HEADER") safe.request_body_bytes_basis = event.request_body_bytes_basis;
+  if (typeof event.request_body_normalized_json_bytes === "number" && Number.isSafeInteger(event.request_body_normalized_json_bytes) && event.request_body_normalized_json_bytes >= 0) {
+    safe.request_body_normalized_json_bytes = event.request_body_normalized_json_bytes;
+  }
+  if (event.request_body_normalized_json_basis === "JSON_STRINGIFY_PARSED_BODY_UTF8") {
+    safe.request_body_normalized_json_basis = event.request_body_normalized_json_basis;
+  }
+  if (typeof event.response_body_bytes === "number" && Number.isSafeInteger(event.response_body_bytes) && event.response_body_bytes >= 0) {
+    safe.response_body_bytes = event.response_body_bytes;
+  }
+  if (event.response_body_bytes_basis === "NODE_HTTP_RESPONSE_CHUNKS") safe.response_body_bytes_basis = event.response_body_bytes_basis;
+  for (const key of [
+    "mcp_request_json_token_estimate",
+    "mcp_result_content_text_bytes",
+    "mcp_result_content_token_estimate",
+    "mcp_dedup_reference_count",
+    "mcp_dedup_content_bytes_saved",
+    "mcp_read_mode_full_requested_count",
+    "mcp_read_mode_targeted_requested_count",
+    "mcp_read_mode_digest_requested_count",
+    "mcp_read_mode_summary_requested_count",
+    "mcp_read_mode_metadata_requested_count",
+  ] as const) {
+    const value = event[key];
+    if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) safe[key] = value;
+  }
+  if (event.mcp_content_token_estimate_basis === "ESTIMATED_UTF8_BYTES_DIV_4") {
+    safe.mcp_content_token_estimate_basis = event.mcp_content_token_estimate_basis;
+  }
+  if (typeof event.mcp_result_truncated === "boolean") safe.mcp_result_truncated = event.mcp_result_truncated;
+  if (typeof event.mcp_result_scope_complete === "boolean") safe.mcp_result_scope_complete = event.mcp_result_scope_complete;
+  if (event.duration_scope === "MCP_HTTP_REQUEST") safe.duration_scope = event.duration_scope;
+  if (typeof event.tool_call_count === "number" && Number.isSafeInteger(event.tool_call_count) && event.tool_call_count >= 0) {
+    safe.tool_call_count = event.tool_call_count;
+  }
   if (typeof event.tool_name === "string" && /^[a-z][a-z0-9_]{0,63}$/u.test(event.tool_name)) safe.tool_name = event.tool_name;
   if (event.result_kind === "success" || event.result_kind === "error") safe.result_kind = event.result_kind;
   return safe;

@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
@@ -7,6 +8,8 @@ import path from "node:path";
 import { parseConfig } from "../src/config.js";
 import { createReadonlyApp } from "../src/index.js";
 import { createPolicyContext } from "../src/policy.js";
+import { canonicalPathDigest, type ProjectTargetRecord } from "../src/projectDiscovery.js";
+import { localRepositories } from "../src/tools/repositorySelection.js";
 import { registerListDirTool } from "../src/tools/listDir.js";
 import { registerReadFileTool } from "../src/tools/readFile.js";
 import { registerSearchTextTool } from "../src/tools/searchText.js";
@@ -50,6 +53,7 @@ async function withMultiRoot<T>(
     firstRoot: string;
     secondRoot: string;
   }) => Promise<T>,
+  firstRootIsRepository = false,
 ): Promise<T> {
   const parent = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-multi-root-"));
   const firstRoot = path.join(parent, "first");
@@ -58,6 +62,7 @@ async function withMultiRoot<T>(
   await fs.mkdir(secondRoot);
   await fs.writeFile(path.join(firstRoot, "first.txt"), "first needle\n", "utf8");
   await fs.writeFile(path.join(secondRoot, "second.txt"), "second needle\n", "utf8");
+  if (firstRootIsRepository) execFileSync("git", ["init", "-q", firstRoot]);
 
   const config = parseConfig([
     "--root-map",
@@ -106,6 +111,56 @@ test("list_dir exposes a virtual root and routes an alias-scoped path", async ()
     assert.equal(selectedRoot.structuredContent.root_label, "SECOND");
     assert.equal(selectedRoot.structuredContent.path_scope, "second");
   });
+});
+
+test("list_dir exposes authorized directory scopes as directories, not repositories", async () => {
+  await withMultiRoot(async ({ context, firstRoot, secondRoot }) => {
+    const firstRealPath = await fs.realpath(firstRoot);
+    const secondRealPath = await fs.realpath(secondRoot);
+    const firstStat = await fs.stat(firstRealPath, { bigint: true });
+    const secondStat = await fs.stat(secondRealPath, { bigint: true });
+    const makeTarget = (
+      alias: string,
+      realPath: string,
+      kind: ProjectTargetRecord["kind"],
+      classificationBasis: NonNullable<ProjectTargetRecord["classification_basis"]>,
+      stat: typeof firstStat,
+      reason: string,
+    ): ProjectTargetRecord => {
+      const pathDigest = canonicalPathDigest(realPath);
+      return {
+        project_identity: `path:${pathDigest}`,
+        display_name: alias,
+        selected_parent: path.dirname(realPath),
+        alias,
+        kind,
+        status: "ACTIVE",
+        canonical_path: realPath,
+        canonical_path_digest: pathDigest,
+        scan_depth: 1,
+        scan_status: "SCANNED",
+        classification_basis: classificationBasis,
+        identity: { filesystem_device: stat.dev.toString(), filesystem_inode: stat.ino.toString() },
+        reason,
+        discovered_at: new Date(0).toISOString(),
+      };
+    };
+    context.projectTargets = {
+      schemaVersion: 1,
+      targets: [
+        makeTarget("first", firstRealPath, "repository", "explicit_local_root", firstStat, "EXPLICIT_LOCAL_ROOT"),
+        makeTarget("second", secondRealPath, "directory", "explicit_directory_scope", secondStat, "EXPLICIT_DIRECTORY_SCOPE"),
+      ],
+    };
+    context.projectTargetsState = "VALID";
+
+    const listDir = captureToolHandler(registerListDirTool, context);
+    const virtualRoot = await listDir({ relative_path: "." });
+    const entries = virtualRoot.structuredContent.data.entries as Array<{ name: string; target_kind?: string }>;
+    assert.equal(entries.find(entry => entry.name === "first")?.target_kind, "repository");
+    assert.equal(entries.find(entry => entry.name === "second")?.target_kind, "directory");
+    assert.deepEqual(localRepositories(context).map(repository => repository.repository_alias), ["first"]);
+  }, true);
 });
 
 test("read_file routes an alias-scoped path", async () => {

@@ -160,7 +160,15 @@ test("MCP trace channel writes only allowlisted metadata with restricted permiss
       method: "POST",
       assertion_present: true,
       assertion_three_segment_shape: true,
-      ...( { assertion: "header.payload.signature", token: "capability-secret" } as unknown as Record<string, unknown>),
+      response_body_bytes: 4321,
+      response_body_bytes_basis: "NODE_HTTP_RESPONSE_CHUNKS",
+      request_content_length_bytes: 98,
+      request_body_bytes_basis: "CONTENT_LENGTH_HEADER",
+      request_body_normalized_json_bytes: 98,
+      request_body_normalized_json_basis: "JSON_STRINGIFY_PARSED_BODY_UTF8",
+      duration_scope: "MCP_HTTP_REQUEST",
+      tool_call_count: 1,
+      ...( { assertion: "header.payload.signature", token: "capability-secret", response_content: "private source text" } as unknown as Record<string, unknown>),
     } as never);
     channel.write({
       request_id: TRACE_REQUEST_ID,
@@ -188,8 +196,14 @@ test("MCP trace channel writes only allowlisted metadata with restricted permiss
     assert.match(content, /"call_id":"mcp-call-42"/);
     assert.match(content, /"stage":"tool.call.result"/);
     assert.match(content, /"tool_name":"read_file"/);
+    assert.match(content, /"response_body_bytes":4321/);
+    assert.match(content, /"request_content_length_bytes":98/);
+    assert.match(content, /"request_body_normalized_json_bytes":98/);
+    assert.match(content, /"request_body_normalized_json_basis":"JSON_STRINGIFY_PARSED_BODY_UTF8"/);
+    assert.match(content, /"tool_call_count":1/);
+    assert.match(content, /"duration_scope":"MCP_HTTP_REQUEST"/);
     assert.match(content, /"error_code":"UNPARSEABLE"/);
-    assert.doesNotMatch(content, /header\.payload\.signature|capability-secret|UNKNOWN_SECRET_ERROR|assertion"|token"/);
+    assert.doesNotMatch(content, /header\.payload\.signature|capability-secret|UNKNOWN_SECRET_ERROR|private source text|assertion"|token"/);
     await channel.close();
   });
 });
@@ -208,10 +222,11 @@ test("MCP tool-call trace correlates JSON-RPC id and preserves isError result ki
     try {
       const address = server.address();
       assert.ok(address && typeof address !== "string");
+      const requestBody = JSON.stringify({ jsonrpc: "2.0", id: "call-1", method: "tools/call", params: { name: "read_file", arguments: { repository_alias: "default", relative_path: "missing", source_scope: "LOCAL_ONLY", response_mode: "summary" } } });
       const response = await fetch(`http://127.0.0.1:${address.port}/mcp`, {
         method: "POST",
         headers: { accept: "application/json, text/event-stream", "content-type": "application/json" },
-        body: JSON.stringify({ jsonrpc: "2.0", id: "call-1", method: "tools/call", params: { name: "list_dir", arguments: { relative_path: "missing" } } }),
+        body: requestBody,
       });
       const body = await response.text();
       assert.equal(response.status, 200);
@@ -222,9 +237,26 @@ test("MCP tool-call trace correlates JSON-RPC id and preserves isError result ki
       assert.deepEqual(result && { request_id: result.request_id, call_id: result.call_id, tool_name: result.tool_name, result_kind: result.result_kind }, {
         request_id: result?.request_id,
         call_id: "call-1",
-        tool_name: "list_dir",
+        tool_name: "read_file",
         result_kind: "error",
       });
+      assert.equal(result?.response_body_bytes, Buffer.byteLength(body, "utf8"));
+      assert.equal(result?.response_body_bytes_basis, "NODE_HTTP_RESPONSE_CHUNKS");
+      assert.equal(result?.duration_scope, "MCP_HTTP_REQUEST");
+      assert.ok(Number.isSafeInteger(result?.mcp_result_content_text_bytes));
+      assert.equal(result?.mcp_result_content_token_estimate, Math.ceil(Number(result?.mcp_result_content_text_bytes) / 4));
+      assert.equal(result?.mcp_content_token_estimate_basis, "ESTIMATED_UTF8_BYTES_DIV_4");
+      assert.equal(result?.mcp_request_json_token_estimate, Math.ceil(Buffer.byteLength(requestBody, "utf8") / 4));
+      assert.equal(result?.mcp_read_mode_summary_requested_count, 1);
+      assert.equal(result?.tool_call_count, 1);
+      assert.equal(typeof result?.elapsed_ms, "number");
+      assert.ok(Number(result?.elapsed_ms) >= 0);
+      if (typeof result?.request_content_length_bytes === "number") {
+        assert.equal(result.request_content_length_bytes, Buffer.byteLength(requestBody, "utf8"));
+        assert.equal(result.request_body_bytes_basis, "CONTENT_LENGTH_HEADER");
+      }
+      assert.equal(result?.request_body_normalized_json_bytes, Buffer.byteLength(requestBody, "utf8"));
+      assert.equal(result?.request_body_normalized_json_basis, "JSON_STRINGIFY_PARSED_BODY_UTF8");
       assert.ok(events.some(event => event.stage === "mcp.transport.response" && event.call_id === "call-1"));
     } finally {
       await new Promise<void>(resolve => server.close(() => resolve()));

@@ -59,6 +59,7 @@ import { ENGINEERING_INTENT_TOOL_NAMES, PLUGIN_PM_DRAFT_CREATE_OPERATION, PLUGIN
 import { mountEngineeringIntentRoutes } from "./pm/engineeringIntentHttp.js";
 import { resolveEngineeringIntentMcpOAuth, type EngineeringIntentMcpOAuthConfig } from "./pm/engineeringIntentOAuth.js";
 import { createLegacyProtocolAdapter } from "./protocolAdapter.js";
+import { requestedReadModeCounts, summarizeMcpToolResponsePayload, type McpReadModeCounts, type McpToolResponseMetrics } from "./mcpTraceMetrics.js";
 import {
   createModernProtocolHandler,
   isModernProtocolRequest,
@@ -122,7 +123,7 @@ function extractToolRepositoryAlias(body: unknown): string | undefined {
   return parseRequestedRepositoryAlias(raw);
 }
 
-function extractToolCallTraceContext(body: unknown): { callId?: string; toolName?: string } {
+function extractToolCallTraceContext(body: unknown): { callId?: string; toolName?: string; readModeCounts?: McpReadModeCounts } {
   if (!body || typeof body !== "object" || Array.isArray(body)) return {};
   const request = body as { id?: unknown; method?: unknown; params?: unknown };
   if (request.method !== "tools/call" || !request.params || typeof request.params !== "object" || Array.isArray(request.params)) return {};
@@ -131,11 +132,32 @@ function extractToolCallTraceContext(body: unknown): { callId?: string; toolName
     : typeof request.id === "number" && Number.isFinite(request.id)
       ? String(request.id)
       : undefined;
-  const rawName = (request.params as { name?: unknown }).name;
+  const params = request.params as { name?: unknown; arguments?: unknown };
+  const rawName = params.name;
   const toolName = typeof rawName === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u.test(rawName)
     ? rawName
     : undefined;
-  return { callId, toolName };
+  const readModeCounts = requestedReadModeCounts(toolName, params.arguments);
+  return { callId, toolName, ...(readModeCounts ? { readModeCounts } : {}) };
+}
+
+function responseChunkByteLength(chunk: unknown, encoding: unknown): number {
+  if (typeof chunk === "string") {
+    const selectedEncoding = typeof encoding === "string" ? encoding as BufferEncoding : "utf8";
+    return Buffer.byteLength(chunk, selectedEncoding);
+  }
+  if (Buffer.isBuffer(chunk)) return chunk.byteLength;
+  if (ArrayBuffer.isView(chunk)) return chunk.byteLength;
+  return 0;
+}
+
+function normalizedRequestJsonByteLength(body: unknown): number | undefined {
+  try {
+    const serialized = JSON.stringify(body);
+    return typeof serialized === "string" ? Buffer.byteLength(serialized, "utf8") : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function extractPmBootstrapRequest(body: unknown): { intentId: string; workspaceId: string } | undefined {
@@ -172,8 +194,10 @@ function isLoopbackHost(value: string | undefined, port: number): boolean {
 function notProvenReadObservationAnchors(observedAt = new Date().toISOString()): ReadObservationAnchors {
   return {
     observedAt,
+    scope: "FILE_AFTER_READ",
     headAnchor: null,
     statusDigest: null,
+    statusDigestScope: "UNAVAILABLE",
     observationId: null,
     observationCoherence: "NOT_PROVEN",
     gitProbeStatus: "FAILED",
@@ -1206,6 +1230,13 @@ export function createReadonlyApp(
     const localPm = res.locals.localWorkspacePm as EngineeringIntentMcpContext | undefined;
     let requestPmDraftCreateContext: PluginPmDraftCreateContext | undefined;
     const requestId = randomUUID();
+    const requestStartedAt = process.hrtime.bigint();
+    const contentLengthHeader = req.headers["content-length"];
+    const requestContentLengthBytes = typeof contentLengthHeader === "string" && /^\d+$/u.test(contentLengthHeader) && Number.isSafeInteger(Number(contentLengthHeader))
+      ? Number(contentLengthHeader)
+      : undefined;
+    const requestBodyNormalizedJsonBytes = normalizedRequestJsonByteLength(req.body);
+    let responseBodyBytes = 0;
     const toolCallTrace = extractToolCallTraceContext(req.body);
     const pmBootstrapRequest = extractPmBootstrapRequest(req.body);
     const traceContextChannel = {
@@ -1219,6 +1250,7 @@ export function createReadonlyApp(
     };
     const traceContext = { requestId, channel: traceContextChannel, ...toolCallTrace };
     let observedToolResultKind: "success" | "error" | undefined;
+    let observedToolResultMetrics: McpToolResponseMetrics | undefined;
     const observeToolResultChunk = (chunk: unknown): void => {
       if (!toolCallTrace.callId || chunk === undefined || chunk === null) return;
       let text: string | undefined;
@@ -1230,10 +1262,18 @@ export function createReadonlyApp(
       for (const match of text.matchAll(/^data:\s*(\{.*\})\s*$/gmu)) candidates.push(match[1]);
       for (const candidate of candidates) {
         try {
-          const payload = JSON.parse(candidate) as { error?: unknown; result?: { isError?: unknown } };
+          const payload = JSON.parse(candidate) as { id?: unknown; error?: unknown; result?: { isError?: unknown } };
           if (payload && typeof payload === "object" && payload.error !== undefined) observedToolResultKind = "error";
           else if (payload?.result && typeof payload.result === "object") {
             observedToolResultKind = payload.result.isError === true ? "error" : "success";
+            const responseCallId = typeof payload.id === "string" && /^[A-Za-z0-9._:-]{1,128}$/u.test(payload.id)
+              ? payload.id
+              : typeof payload.id === "number" && Number.isFinite(payload.id)
+                ? String(payload.id)
+                : undefined;
+            if (toolCallTrace.callId && responseCallId === toolCallTrace.callId) {
+              observedToolResultMetrics = summarizeMcpToolResponsePayload(payload, toolCallTrace.toolName);
+            }
           }
         } catch {
           // Streaming chunks may be partial; the HTTP status remains the fallback.
@@ -1242,11 +1282,13 @@ export function createReadonlyApp(
     };
     const originalResponseWrite = res.write.bind(res);
     res.write = ((...args: Parameters<typeof res.write>) => {
+      responseBodyBytes += responseChunkByteLength(args[0], args[1]);
       observeToolResultChunk(args[0]);
       return originalResponseWrite(...args);
     }) as typeof res.write;
     const originalResponseEnd = res.end.bind(res);
     res.end = ((...args: Parameters<typeof res.end>) => {
+      responseBodyBytes += responseChunkByteLength(args[0], args[1]);
       observeToolResultChunk(args[0]);
       return originalResponseEnd(...args);
     }) as typeof res.end;
@@ -1264,12 +1306,47 @@ export function createReadonlyApp(
       assertion_three_segment_shape: assertionThreeSegmentShape,
     });
     res.once("finish", () => {
+      const measured = {
+        ...(requestContentLengthBytes !== undefined ? {
+          request_content_length_bytes: requestContentLengthBytes,
+          request_body_bytes_basis: "CONTENT_LENGTH_HEADER" as const,
+        } : {}),
+        ...(requestBodyNormalizedJsonBytes !== undefined ? {
+          request_body_normalized_json_bytes: requestBodyNormalizedJsonBytes,
+          request_body_normalized_json_basis: "JSON_STRINGIFY_PARSED_BODY_UTF8" as const,
+          mcp_request_json_token_estimate: Math.ceil(requestBodyNormalizedJsonBytes / 4),
+        } : {}),
+        response_body_bytes: responseBodyBytes,
+        response_body_bytes_basis: "NODE_HTTP_RESPONSE_CHUNKS" as const,
+        elapsed_ms: Number(process.hrtime.bigint() - requestStartedAt) / 1e6,
+        duration_scope: "MCP_HTTP_REQUEST" as const,
+        ...(toolCallTrace.callId && toolCallTrace.toolName ? { tool_call_count: 1 } : {}),
+        ...(toolCallTrace.readModeCounts ? {
+          mcp_read_mode_full_requested_count: toolCallTrace.readModeCounts.full,
+          mcp_read_mode_targeted_requested_count: toolCallTrace.readModeCounts.targeted,
+          mcp_read_mode_digest_requested_count: toolCallTrace.readModeCounts.digest,
+          mcp_read_mode_summary_requested_count: toolCallTrace.readModeCounts.summary,
+          mcp_read_mode_metadata_requested_count: toolCallTrace.readModeCounts.metadata,
+        } : {}),
+        ...(observedToolResultMetrics ? {
+          mcp_result_content_text_bytes: observedToolResultMetrics.contentTextBytes,
+          mcp_result_content_token_estimate: observedToolResultMetrics.contentTokenEstimate,
+          mcp_content_token_estimate_basis: "ESTIMATED_UTF8_BYTES_DIV_4" as const,
+          ...(observedToolResultMetrics.truncated !== undefined ? { mcp_result_truncated: observedToolResultMetrics.truncated } : {}),
+          ...(observedToolResultMetrics.scopeComplete !== undefined ? { mcp_result_scope_complete: observedToolResultMetrics.scopeComplete } : {}),
+          ...(observedToolResultMetrics.deduplicatedReferenceCount !== undefined ? {
+            mcp_dedup_reference_count: observedToolResultMetrics.deduplicatedReferenceCount,
+            mcp_dedup_content_bytes_saved: observedToolResultMetrics.deduplicatedContentBytesSaved ?? 0,
+          } : {}),
+        } : {}),
+      };
       traceChannel.write({
         request_id: requestId,
         stage: "mcp.transport.response",
         ...(toolCallTrace.callId ? { call_id: toolCallTrace.callId } : {}),
         response_status: res.statusCode,
         response_completed: true,
+        ...measured,
       });
       if (toolCallTrace.callId) {
         traceChannel.write({
@@ -1279,6 +1356,7 @@ export function createReadonlyApp(
           ...(toolCallTrace.toolName ? { tool_name: toolCallTrace.toolName } : {}),
           result_kind: observedToolResultKind ?? (res.statusCode >= 400 ? "error" : "success"),
           response_status: res.statusCode,
+          ...measured,
         });
       }
     });

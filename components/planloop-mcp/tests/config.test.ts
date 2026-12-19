@@ -1,8 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { currentSystemDataVolumeIdentitySync, parseSystemDataVolumePlist } from "../src/apfsVolumeIdentity.js";
 import { isDangerousRootCandidate, parseConfig } from "../src/config.js";
 
 test("parseConfig assigns the default single active profile", () => {
@@ -24,6 +26,109 @@ test("parseConfig preserves dangerous root protection", () => {
     () => parseConfig(["--root", "/"]),
     /Refusing to use dangerous root path:/,
   );
+});
+
+test("parseConfig rejects /private without an explicit directory scope", () => {
+  const previous = {
+    roots: process.env.MCP_ROOTS,
+    rootsFile: process.env.MCP_ROOTS_FILE,
+    targetsFile: process.env.MCP_PROJECT_TARGETS_FILE,
+  };
+  delete process.env.MCP_ROOTS;
+  delete process.env.MCP_ROOTS_FILE;
+  delete process.env.MCP_PROJECT_TARGETS_FILE;
+  try {
+    assert.throws(
+      () => parseConfig(["--root-map", "private=/private"]),
+      /Refusing to use dangerous root path:/,
+    );
+  } finally {
+    if (previous.roots === undefined) delete process.env.MCP_ROOTS;
+    else process.env.MCP_ROOTS = previous.roots;
+    if (previous.rootsFile === undefined) delete process.env.MCP_ROOTS_FILE;
+    else process.env.MCP_ROOTS_FILE = previous.rootsFile;
+    if (previous.targetsFile === undefined) delete process.env.MCP_PROJECT_TARGETS_FILE;
+    else process.env.MCP_PROJECT_TARGETS_FILE = previous.targetsFile;
+  }
+});
+
+test("APFS identity parser requires the exact Data volume mount and a valid UUID", () => {
+  const plist = "<plist><dict><key>MountPoint</key><string>/System/Volumes/Data</string><key>FilesystemType</key><string>apfs</string><key>VolumeUUID</key><string>01234567-89AB-CDEF-0123-456789ABCDEF</string></dict></plist>";
+  assert.deepEqual(parseSystemDataVolumePlist(plist, "16777232"), {
+    filesystem_device: "16777232",
+    filesystem_volume_uuid: "01234567-89AB-CDEF-0123-456789ABCDEF",
+  });
+  assert.equal(parseSystemDataVolumePlist(plist, "0"), undefined);
+  assert.equal(parseSystemDataVolumePlist(plist.replace("/System/Volumes/Data", "/Volumes/Other"), "16777232"), undefined);
+});
+
+test("parseConfig accepts /private only for its current explicit APFS directory scope on 8787", async t => {
+  if (process.platform !== "darwin") {
+    t.skip("the explicit /private scope is bound to the macOS APFS Data volume");
+    return;
+  }
+  const volumeIdentity = currentSystemDataVolumeIdentitySync();
+  if (!volumeIdentity) {
+    t.skip("the current APFS Data volume identity is unavailable");
+    return;
+  }
+  const previous = {
+    roots: process.env.MCP_ROOTS,
+    rootsFile: process.env.MCP_ROOTS_FILE,
+    targetsFile: process.env.MCP_PROJECT_TARGETS_FILE,
+  };
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-private-root-scope-"));
+  const rootsFile = path.join(directory, "mcp-roots.conf");
+  const targetsFile = path.join(directory, "mcp-project-targets.json");
+  const privateStat = await fs.stat("/private", { bigint: true });
+  const pathDigest = createHash("sha256").update("/private", "utf8").digest("hex");
+  const target = {
+    project_identity: `path:${pathDigest}`,
+    display_name: "Private",
+    selected_parent: "/",
+    alias: "private",
+    kind: "directory",
+    status: "ACTIVE",
+    canonical_path: "/private",
+    canonical_path_digest: pathDigest,
+    scan_depth: 1,
+    scan_status: "SCANNED",
+    classification_basis: "explicit_directory_scope",
+    identity: {
+      filesystem_device: volumeIdentity.filesystem_device,
+      filesystem_inode: privateStat.ino.toString(),
+      filesystem_volume_uuid: volumeIdentity.filesystem_volume_uuid,
+    },
+    reason: "EXPLICIT_DIRECTORY_SCOPE",
+  };
+  const writeTargets = async (value: typeof target) => {
+    await fs.writeFile(targetsFile, JSON.stringify({ schemaVersion: 1, targets: [value] }), { mode: 0o600 });
+    await fs.chmod(targetsFile, 0o600);
+  };
+  delete process.env.MCP_PROJECT_TARGETS_FILE;
+  process.env.MCP_ROOTS_FILE = rootsFile;
+  process.env.MCP_ROOTS = "private=/private";
+  try {
+    await writeTargets(target);
+    assert.equal(parseConfig([]).roots[0]?.path, "/private");
+    assert.throws(() => parseConfig(["--port", "8888"]), /Refusing to use dangerous root path:/);
+    await writeTargets({
+      ...target,
+      identity: { ...target.identity, filesystem_volume_uuid: "00000000-0000-0000-0000-000000000000" },
+    });
+    assert.throws(() => parseConfig([]), /Refusing to use dangerous root path:/);
+    process.env.MCP_ROOTS = "private=/private/.";
+    await writeTargets(target);
+    assert.throws(() => parseConfig([]), /Refusing to use dangerous root path:/);
+  } finally {
+    if (previous.roots === undefined) delete process.env.MCP_ROOTS;
+    else process.env.MCP_ROOTS = previous.roots;
+    if (previous.rootsFile === undefined) delete process.env.MCP_ROOTS_FILE;
+    else process.env.MCP_ROOTS_FILE = previous.rootsFile;
+    if (previous.targetsFile === undefined) delete process.env.MCP_PROJECT_TARGETS_FILE;
+    else process.env.MCP_PROJECT_TARGETS_FILE = previous.targetsFile;
+    await fs.rm(directory, { recursive: true, force: true });
+  }
 });
 
 test("dangerous root basename protection is case insensitive", () => {

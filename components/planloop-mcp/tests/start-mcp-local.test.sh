@@ -25,6 +25,13 @@ cp "$SOURCE_ROOT/scripts/runtime-common.sh" "$COMPONENT_ROOT/scripts/runtime-com
 cp "$SOURCE_ROOT/scripts/start-mcp-local.sh" "$COMPONENT_ROOT/scripts/start-mcp-local.sh"
 mkdir -p "$COMPONENT_ROOT/config"
 cp "$SOURCE_ROOT/config/access-identity-binding.json" "$COMPONENT_ROOT/config/access-identity-binding.json"
+mkdir -p "$COMPONENT_ROOT/scripts/autostart-8787"
+export PLANLOOP_TEST_ROOT="$TEMP_ROOT/repo"
+# This test covers the launcher environment handoff; keep Root Gate behavior
+# represented by a fixture checker instead of weakening the production gate.
+cat > "$COMPONENT_ROOT/scripts/autostart-8787/check-roots.mjs" <<'EOF'
+process.stdout.write(`legacy=${process.env.PLANLOOP_TEST_ROOT}\n`);
+EOF
 
 BINDING_VALUES="$(node --input-type=module - "$COMPONENT_ROOT/config/access-identity-binding.json" <<'NODE'
 import fs from "node:fs";
@@ -51,6 +58,7 @@ if [[ -n "${MCP_ACCESS_EXCHANGE_MODE:-}" || -n "${MCP_CONTROLLED_MODE:-}" || -n 
 fi
 
 printf 'PORT=%s\nHOST=%s\nALLOWED_HOSTS=%s\nMCP_ROOTS_FILE=%s\nPLANLOOP_MCP_MODERN_RUNTIME_ENABLED=%s\nMCP_LOCAL_AUTH_TOKEN_FILE=%s\nMCP_LOCAL_AUTH_MODE=%s\nMCP_CLOUDFLARE_ACCESS_TEAM_DOMAIN=%s\nMCP_CLOUDFLARE_ACCESS_AUDIENCE=%s\nMCP_PUBLIC_ORIGIN=%s\nMCP_LOCAL_PM_CLOUD_ORIGIN=%s\n' "$PORT" "$HOST" "$ALLOWED_HOSTS" "$MCP_ROOTS_FILE" "${PLANLOOP_MCP_MODERN_RUNTIME_ENABLED:-}" "${MCP_LOCAL_AUTH_TOKEN_FILE:-}" "${MCP_LOCAL_AUTH_MODE:-}" "${MCP_CLOUDFLARE_ACCESS_TEAM_DOMAIN:-}" "${MCP_CLOUDFLARE_ACCESS_AUDIENCE:-}" "${MCP_PUBLIC_ORIGIN:-}" "${MCP_LOCAL_PM_CLOUD_ORIGIN:-}" > "$MCP_LOCAL_CAPTURE"
+printf 'PLANLOOP_MCP_TRACE_PATH=%s\n' "${PLANLOOP_MCP_TRACE_PATH:-}" >> "$MCP_LOCAL_CAPTURE"
 EOF
 chmod +x "$COMPONENT_ROOT/scripts/start-mcp-local.sh" "$COMPONENT_ROOT/scripts/start-multi-root-from-file.sh"
 
@@ -83,9 +91,29 @@ if grep -Fxq 'HOST=mcp.foodiebro.tech' "$CAPTURE_FILE"; then
   echo "mcp.foodiebro.tech must not become the local socket bind address." >&2
   exit 1
 fi
-grep -Fxq "MCP_ROOTS_FILE=$CONFIG_FILE" "$CAPTURE_FILE"
+grep -Fxq "MCP_ROOTS_FILE=$COMPONENT_ROOT/.mcp-runtime/launch-repository-roots.conf" "$CAPTURE_FILE"
 grep -Fxq 'PLANLOOP_MCP_MODERN_RUNTIME_ENABLED=true' "$CAPTURE_FILE"
 grep -Fxq 'MCP_LOCAL_AUTH_TOKEN_FILE=' "$CAPTURE_FILE"
+
+TRACE_PATH="$COMPONENT_ROOT/.mcp-runtime/mcp-trace.jsonl"
+mkdir -p "$COMPONENT_ROOT/.mcp-runtime"
+PATH="$BIN_DIR:/usr/bin:/bin" \
+  MCP_ROOTS_FILE="$CONFIG_FILE" \
+  MCP_LOCAL_CAPTURE="$CAPTURE_FILE" \
+  PLANLOOP_MCP_TRACE_PATH="$TRACE_PATH" \
+  PLANLOOP_MCP_LOCAL_START_TUNNEL=false \
+  bash "$COMPONENT_ROOT/scripts/start-mcp-local.sh" >/dev/null
+grep -Fxq "PLANLOOP_MCP_TRACE_PATH=$TRACE_PATH" "$CAPTURE_FILE"
+
+if PATH="$BIN_DIR:/usr/bin:/bin" \
+  MCP_ROOTS_FILE="$CONFIG_FILE" \
+  MCP_LOCAL_CAPTURE="$CAPTURE_FILE" \
+  PLANLOOP_MCP_TRACE_PATH="$TEMP_ROOT/arbitrary-trace.jsonl" \
+  PLANLOOP_MCP_LOCAL_START_TUNNEL=false \
+  bash "$COMPONENT_ROOT/scripts/start-mcp-local.sh" >/dev/null 2>&1; then
+  echo "mcp-local must reject a trace path outside its versioned runtime state." >&2
+  exit 1
+fi
 
 AUTH_FILE="$TEMP_ROOT/mcp-local-auth-token"
 printf '%s\n' 'abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKL' > "$AUTH_FILE"

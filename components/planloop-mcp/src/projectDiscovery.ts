@@ -16,6 +16,9 @@ export const MAX_DISCOVERY_CHILDREN = 1000;
 export const MAX_DISCOVERY_TARGETS = 5000;
 export const MAX_PROJECT_TARGETS_BYTES = 2 * 1024 * 1024;
 export const DEFAULT_PROJECT_TARGETS_FILE = "mcp-project-targets.json";
+const APFS_VOLUME_UUID = /^[A-F0-9]{8}-(?:[A-F0-9]{4}-){3}[A-F0-9]{12}$/iu;
+const SMB_FILESYSTEM_MOUNT = /^smb:\/\/[^/@\s?#]+\/[^/\s?#]+$/u;
+const SHA256_HEX = /^[a-f0-9]{64}$/iu;
 
 export type ProjectTargetKind = "repository" | "evidence" | "directory" | "excluded";
 export type ProjectTargetStatus = "ACTIVE" | "PENDING" | "REJECTED";
@@ -23,6 +26,7 @@ export type ProjectClassificationBasis =
   | "git_top_level"
   | "evidence_signal"
   | "explicit_local_root"
+  | "explicit_directory_scope"
   | "source_manifest"
   | "symlink_escape"
   | "unknown";
@@ -33,6 +37,10 @@ export interface ProjectIdentity {
   default_branch?: string;
   filesystem_device?: string;
   filesystem_inode?: string;
+  filesystem_mount?: string;
+  git_dir_digest?: string;
+  git_common_dir_digest?: string;
+  filesystem_volume_uuid?: string;
 }
 
 export interface ProjectTargetRecord {
@@ -625,37 +633,61 @@ function isTargetRecord(value: unknown): value is ProjectTargetRecord {
   const item = value as Record<string, unknown>;
   const allowed = new Set(["project_identity", "display_name", "selected_parent", "alias", "kind", "status", "canonical_path", "canonical_path_digest", "scan_depth", "scan_status", "classification_basis", "identity", "reason", "discovered_at"]);
   if (Object.keys(item).some(key => !allowed.has(key))) return false;
-  if (typeof item.project_identity !== "string" || !/^(path|remote):[a-f0-9]{64}$/i.test(item.project_identity) || typeof item.display_name !== "string" || item.display_name.length > 160 || /[\u0000-\u001f\u007f]/u.test(item.display_name) || typeof item.selected_parent !== "string" || !path.isAbsolute(item.selected_parent) || path.resolve(item.selected_parent) !== item.selected_parent || /[\u0000-\u001f\u007f]/u.test(item.selected_parent) || typeof item.canonical_path !== "string" || !path.isAbsolute(item.canonical_path) || path.resolve(item.canonical_path) !== item.canonical_path || /[\u0000-\u001f\u007f]/u.test(item.canonical_path) || typeof item.canonical_path_digest !== "string" || !/^[a-f0-9]{64}$/i.test(item.canonical_path_digest) || typeof item.scan_depth !== "number" || !Number.isInteger(item.scan_depth) || item.scan_depth < 1 || item.scan_depth > MAX_DISCOVERY_DEPTH || (item.scan_status !== "SCANNED" && item.scan_status !== "PENDING" && item.scan_status !== "ERROR") || (item.kind !== "repository" && item.kind !== "evidence" && item.kind !== "directory" && item.kind !== "excluded") || (item.status !== "ACTIVE" && item.status !== "PENDING" && item.status !== "REJECTED")) return false;
+  if (typeof item.project_identity !== "string" || !/^(path|remote):[a-f0-9]{64}$/iu.test(item.project_identity) || typeof item.display_name !== "string" || item.display_name.length > 160 || /[\u0000-\u001f\u007f]/u.test(item.display_name) || typeof item.selected_parent !== "string" || !path.isAbsolute(item.selected_parent) || path.resolve(item.selected_parent) !== item.selected_parent || /[\u0000-\u001f\u007f]/u.test(item.selected_parent) || typeof item.canonical_path !== "string" || !path.isAbsolute(item.canonical_path) || path.resolve(item.canonical_path) !== item.canonical_path || /[\u0000-\u001f\u007f]/u.test(item.canonical_path) || typeof item.canonical_path_digest !== "string" || !SHA256_HEX.test(item.canonical_path_digest) || typeof item.scan_depth !== "number" || !Number.isInteger(item.scan_depth) || item.scan_depth < 1 || item.scan_depth > MAX_DISCOVERY_DEPTH || (item.scan_status !== "SCANNED" && item.scan_status !== "PENDING" && item.scan_status !== "ERROR") || (item.kind !== "repository" && item.kind !== "evidence" && item.kind !== "directory" && item.kind !== "excluded") || (item.status !== "ACTIVE" && item.status !== "PENDING" && item.status !== "REJECTED")) return false;
   if (item.alias !== undefined && (typeof item.alias !== "string" || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(item.alias))) return false;
-  if (item.classification_basis !== undefined && !["git_top_level", "evidence_signal", "explicit_local_root", "source_manifest", "symlink_escape", "unknown"].includes(item.classification_basis as string)) return false;
+  if (item.classification_basis !== undefined && !["git_top_level", "evidence_signal", "explicit_local_root", "explicit_directory_scope", "source_manifest", "symlink_escape", "unknown"].includes(item.classification_basis as string)) return false;
   if (item.classification_basis !== undefined) {
     const allowedBasis = item.kind === "repository"
       ? new Set(["git_top_level", "source_manifest", "explicit_local_root"])
       : item.kind === "evidence" ? new Set(["evidence_signal", "explicit_local_root"])
-        : item.kind === "directory" ? new Set(["explicit_local_root"]) : new Set(["unknown", "symlink_escape"]);
+        : item.kind === "directory" ? new Set(["explicit_local_root", "explicit_directory_scope"]) : new Set(["unknown", "symlink_escape"]);
     if (!allowedBasis.has(item.classification_basis as string)) return false;
     if (item.kind === "repository" && item.classification_basis === "explicit_local_root" && !["EXPLICIT_LOCAL_ROOT", "RETAINED_ROOT_MIGRATION", "MOVED_EXISTING_TARGET"].includes(item.reason as string)) return false;
     if (item.kind === "repository" && item.classification_basis === "explicit_local_root" && isEvidenceSignalName(item.display_name as string)) return false;
     if (item.kind === "evidence" && item.classification_basis === "evidence_signal" && !isEvidenceSignalName(item.display_name as string)) return false;
     if (item.kind === "directory" && item.classification_basis === "explicit_local_root" && item.reason !== "EXPLICIT_DIRECTORY_ROOT") return false;
+    if (item.kind === "directory" && item.classification_basis === "explicit_directory_scope" && item.reason !== "EXPLICIT_DIRECTORY_SCOPE") return false;
   }
-  if (item.kind === "directory" && (item.classification_basis !== "explicit_local_root" || item.reason !== "EXPLICIT_DIRECTORY_ROOT")) return false;
+  if (item.kind === "directory" && (
+    !["ACTIVE"].includes(item.status as string) ||
+    !["explicit_local_root", "explicit_directory_scope"].includes(item.classification_basis as string) ||
+    (item.classification_basis === "explicit_local_root" && item.reason !== "EXPLICIT_DIRECTORY_ROOT") ||
+    (item.classification_basis === "explicit_directory_scope" && item.reason !== "EXPLICIT_DIRECTORY_SCOPE")
+  )) return false;
   // Evidence can be an explicitly confirmed local read target. Unknown and
   // excluded folders can never become active through advisory metadata.
   if (item.kind === "excluded" && item.status === "ACTIVE") return false;
   if (item.discovered_at !== undefined && (typeof item.discovered_at !== "string" || Number.isNaN(Date.parse(item.discovered_at)))) return false;
   if (item.reason !== undefined && (typeof item.reason !== "string" || item.reason.length > 128 || /[\u0000-\u001f\u007f]/u.test(item.reason))) return false;
+  let identity: ProjectIdentity | undefined;
   if (item.identity !== undefined) {
     if (!item.identity || typeof item.identity !== "object" || Array.isArray(item.identity)) return false;
-    const identity = item.identity as Record<string, unknown>;
-    if (Object.keys(identity).some(key => !["remote", "default_branch", "filesystem_device", "filesystem_inode"].includes(key))) return false;
+    const identityRecord = item.identity as Record<string, unknown>;
+    if (Object.keys(identityRecord).some(key => !["remote", "default_branch", "filesystem_device", "filesystem_inode", "filesystem_mount", "git_dir_digest", "git_common_dir_digest", "filesystem_volume_uuid"].includes(key))) return false;
+    identity = identityRecord as ProjectIdentity;
     if (identity.remote !== undefined && (typeof identity.remote !== "string" || identity.remote.length > 512 || identity.remote.includes("@") || /[\u0000-\u001f\u007f]/u.test(identity.remote))) return false;
     if ((item.kind === "directory" || item.kind === "evidence") && identity.remote !== undefined) return false;
     if (identity.default_branch !== undefined && (typeof identity.default_branch !== "string" || identity.default_branch.length > 128 || /[\u0000-\u001f\u007f]/u.test(identity.default_branch))) return false;
-    if (identity.filesystem_device !== undefined && (typeof identity.filesystem_device !== "string" || !/^[1-9][0-9]*$/.test(identity.filesystem_device))) return false;
-    if (identity.filesystem_inode !== undefined && (typeof identity.filesystem_inode !== "string" || !/^[1-9][0-9]*$/.test(identity.filesystem_inode))) return false;
+    if (identity.filesystem_device !== undefined && (typeof identity.filesystem_device !== "string" || !/^[1-9][0-9]*$/u.test(identity.filesystem_device))) return false;
+    if (identity.filesystem_inode !== undefined && (typeof identity.filesystem_inode !== "string" || !/^[1-9][0-9]*$/u.test(identity.filesystem_inode))) return false;
+    if (identity.filesystem_mount !== undefined && (typeof identity.filesystem_mount !== "string" || !SMB_FILESYSTEM_MOUNT.test(identity.filesystem_mount) || /[\u0000-\u001f\u007f]/u.test(identity.filesystem_mount))) return false;
+    for (const key of ["git_dir_digest", "git_common_dir_digest"] as const) {
+      if (identity[key] !== undefined && (typeof identity[key] !== "string" || !SHA256_HEX.test(identity[key]))) return false;
+    }
+    if (identity.filesystem_volume_uuid !== undefined && (
+      typeof identity.filesystem_volume_uuid !== "string" ||
+      !APFS_VOLUME_UUID.test(identity.filesystem_volume_uuid) ||
+      identity.filesystem_mount !== undefined ||
+      item.kind !== "directory" ||
+      item.alias !== "private" ||
+      item.canonical_path !== "/private" ||
+      item.classification_basis !== "explicit_directory_scope" ||
+      item.reason !== "EXPLICIT_DIRECTORY_SCOPE"
+    )) return false;
+    if (item.kind === "repository" && identity.filesystem_mount !== undefined && (!identity.git_dir_digest || !identity.git_common_dir_digest)) return false;
+    if ((item.kind === "evidence" || item.kind === "directory") && (identity.remote !== undefined || identity.default_branch !== undefined || identity.git_dir_digest !== undefined || identity.git_common_dir_digest !== undefined)) return false;
   }
-  const identity = item.identity as ProjectIdentity | undefined;
+  if (item.kind === "directory" && (!identity?.filesystem_device || !identity.filesystem_inode || item.status !== "ACTIVE")) return false;
   const expectedProjectIdentity = identity?.remote ? `remote:${digest(identity.remote)}` : `path:${digest(item.canonical_path)}`;
   if (item.project_identity.toLowerCase() !== expectedProjectIdentity) return false;
   return true;
@@ -712,6 +744,7 @@ export async function loadProjectTargetsState(filePath: string | undefined, opti
     const rawTargets = rawRecord.targets as unknown[];
     if (rawTargets.some(target => !isTargetRecord(target))) return { state: "INVALID" };
     const targets = rawTargets as ProjectTargetRecord[];
+    let acceptedTargets = targets;
     const digests = new Set<string>();
     const aliases = new Set<string>();
     const aliasKeys = new Set<string>();
@@ -727,15 +760,23 @@ export async function loadProjectTargetsState(filePath: string | undefined, opti
     }
     if (options.expectedRootPaths) {
       const expected = new Set(options.expectedRootPaths.map(root => path.resolve(root)));
+      // Evidence classification is advisory metadata, not runtime filesystem
+      // authority. A stale ACTIVE evidence item that is not projected into a
+      // configured root must not poison unrelated Repo reads; remove it from
+      // this runtime view. ACTIVE Repository and Directory scopes stay strict.
+      const unprojectedEvidence = new Set<string>();
       for (const target of targets) {
-        if (target.status === "ACTIVE" && !expected.has(target.canonical_path)) return { state: "INVALID" };
+        if (target.status !== "ACTIVE" || expected.has(target.canonical_path)) continue;
+        if (target.kind !== "evidence") return { state: "INVALID" };
+        unprojectedEvidence.add(target.canonical_path_digest.toLowerCase());
       }
+      if (unprojectedEvidence.size > 0) acceptedTargets = targets.filter(target => !unprojectedEvidence.has(target.canonical_path_digest.toLowerCase()));
     }
     return {
       state: "VALID",
       targets: {
         schemaVersion: 1,
-        targets: targets.map(target => ({ ...target, display_name: safeDisplayName(target.display_name) })),
+        targets: acceptedTargets.map(target => ({ ...target, display_name: safeDisplayName(target.display_name) })),
         ...(parentConfirmations.length > 0 ? { parent_confirmations: parentConfirmations } : {}),
       },
     };
@@ -758,11 +799,16 @@ function strongIdentityMatches(left: ProjectTargetRecord, right: ProjectTargetRe
   const rightDevice = right.identity?.filesystem_device;
   const leftInode = left.identity?.filesystem_inode;
   const rightInode = right.identity?.filesystem_inode;
+  const leftVolume = left.identity?.filesystem_volume_uuid;
+  const rightVolume = right.identity?.filesystem_volume_uuid;
+  if (leftVolume !== undefined || rightVolume !== undefined) {
+    if (!leftVolume || !rightVolume || leftVolume !== rightVolume) return false;
+  }
   if (leftDevice !== undefined || rightDevice !== undefined || leftInode !== undefined || rightInode !== undefined) {
     if (!leftDevice || !rightDevice || !leftInode || !rightInode) return false;
     if (leftDevice !== rightDevice || leftInode !== rightInode) return false;
   }
-  return Boolean(leftRemote || (leftDevice && leftInode));
+  return Boolean(leftRemote || (leftDevice && leftInode) || leftVolume);
 }
 
 function samePathIdentityConflict(left: ProjectTargetRecord, right: ProjectTargetRecord): boolean {
@@ -772,7 +818,7 @@ function samePathIdentityConflict(left: ProjectTargetRecord, right: ProjectTarge
   if (leftRemote || rightRemote) {
     if (leftRemote !== rightRemote) return true;
   }
-  const fields = ["filesystem_device", "filesystem_inode"] as const;
+  const fields = ["filesystem_device", "filesystem_inode", "filesystem_volume_uuid"] as const;
   return fields.some(field => {
     const a = left.identity?.[field];
     const b = right.identity?.[field];
