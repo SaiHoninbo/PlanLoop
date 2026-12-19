@@ -26,7 +26,7 @@
     "sha256": "4fdf1d8365af224bc70e3c1490d8461d859c37cc70e739a11e987af0215f3e94"
   },
   "codex_runtime": {
-    "status": "INCLUDED"
+    "status": "NOT_INCLUDED"
   },
   "planloop_mcp": {
     "source_identity_type": "GIT_EXACT_HEAD",

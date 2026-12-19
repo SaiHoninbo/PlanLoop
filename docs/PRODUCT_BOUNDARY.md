@@ -63,7 +63,9 @@ PLANLOOP_DESKTOP:
   architecture_docs: CONFIRMED_IN_PLANLOOP_MCP
   implementation_source: apps/desktop-macos
   implementation_state: BASELINE_AND_OAUTH_DEVICE_CLIENT_COMMITTED
-  distribution_state: NOT_CLOSED
+  local_development_build: DEBUG_ADHOC
+  internal_acceptance_build: RELEASE_CONFIG_ADHOC_CODEX_NOT_INCLUDED
+  distribution_state: DEFERRED_RELEASE
 
 PLANLOOP_CLOUD:
   architecture_docs: PARTIALLY_CONFIRMED_IN_PLANLOOP_MCP

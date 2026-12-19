@@ -1,0 +1,73 @@
+name: Desktop Internal Acceptance Package
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Branch, tag, or commit to package for internal acceptance
+        required: true
+        default: main
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-internal-acceptance-${{ inputs.source_ref }}
+  cancel-in-progress: false
+
+jobs:
+  internal-acceptance-package:
+    name: Desktop internal package (Codex not bundled)
+    runs-on: xcode-27
+    timeout-minutes: 90
+    steps:
+      - name: Check out selected source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref }}
+          fetch-depth: 0
+
+      - name: Record exact source and toolchain
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse --verify 'HEAD^{commit}')" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain)"
+          sw_vers
+          xcodebuild -version
+          swift --version
+
+      - name: Build optimized Internal Acceptance package
+        env:
+          PLANLOOP_SWIFT_CONFIGURATION: release
+          PLANLOOP_DESKTOP_SOURCE_IDENTITY_MODE: GIT_EXACT_HEAD
+          PLANLOOP_NPM_OFFLINE: "false"
+          PLANLOOP_SWIFT_BUILD_PATH: /private/tmp/planloop-swift-internal-${{ github.run_id }}-${{ github.run_attempt }}
+          PLANLOOP_APP_DIST_DIR: /private/tmp/planloop-desktop-internal-${{ github.run_id }}-${{ github.run_attempt }}
+          TMPDIR: /private/tmp/planloop-internal-temp-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          mkdir -m 700 "$TMPDIR"
+          ./apps/desktop-macos/script/build_and_run.sh package
+
+      - name: Verify Internal Acceptance package identity and local signature
+        env:
+          PLANLOOP_APP_DIST_DIR: /private/tmp/planloop-desktop-internal-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          app="$PLANLOOP_APP_DIST_DIR/PlanLoop Desktop.app"
+          manifest="$app/Contents/Resources/Runtime/runtime-manifest.json"
+          test -d "$app"
+          test -f "$manifest"
+          /usr/bin/codesign --verify --deep --strict --verbose=2 "$app"
+          test "$(jq -er '.codex_runtime.status' "$manifest")" = "NOT_INCLUDED"
+          test ! -e "$app/Contents/Resources/Runtime/codex/bin/codex"
+          source_commit="$(git rev-parse --verify 'HEAD^{commit}')"
+          source_tree="$(git rev-parse --verify 'HEAD^{tree}')"
+          build_time="$(jq -er '.desktop.build_timestamp_utc' "$manifest")"
+          jq -e --arg commit "$source_commit" --arg tree "$source_tree" --arg build_time "$build_time" \
+            '.desktop.source_identity_type == "GIT_EXACT_HEAD" and .desktop.source_commit == $commit and .desktop.source_tree == $tree and .desktop.build_timestamp_utc == $build_time and .codex_runtime.status == "NOT_INCLUDED"' \
+            "$manifest" >/dev/null
+          manifest_sha="$(/usr/bin/shasum -a 256 "$manifest" | awk '{print $1}')"
+          printf 'Internal Acceptance package built and locally signature-verified.\nSource commit: %s\nRuntime: NOT_INCLUDED\nManifest SHA-256: %s\nThis is not a Production Distribution Release. The bundle remains on the runner and is not uploaded.\n' \
+            "$source_commit" "$manifest_sha" >> "$GITHUB_STEP_SUMMARY"
