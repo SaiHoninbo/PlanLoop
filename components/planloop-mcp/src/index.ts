@@ -59,7 +59,7 @@ import { ENGINEERING_INTENT_TOOL_NAMES, PLUGIN_PM_DRAFT_CREATE_OPERATION, PLUGIN
 import { mountEngineeringIntentRoutes } from "./pm/engineeringIntentHttp.js";
 import { resolveEngineeringIntentMcpOAuth, type EngineeringIntentMcpOAuthConfig } from "./pm/engineeringIntentOAuth.js";
 import { createLegacyProtocolAdapter } from "./protocolAdapter.js";
-import { requestedReadModeCounts, summarizeMcpToolResponsePayload, type McpReadModeCounts, type McpToolResponseMetrics } from "./mcpTraceMetrics.js";
+import { requestedReadModeCounts, requestedTaskCorrelationDigests, summarizeMcpToolResponsePayload, type McpReadModeCounts, type McpToolResponseMetrics, type RequestedTaskCorrelationDigests } from "./mcpTraceMetrics.js";
 import {
   createModernProtocolHandler,
   isModernProtocolRequest,
@@ -123,7 +123,7 @@ function extractToolRepositoryAlias(body: unknown): string | undefined {
   return parseRequestedRepositoryAlias(raw);
 }
 
-function extractToolCallTraceContext(body: unknown): { callId?: string; toolName?: string; readModeCounts?: McpReadModeCounts } {
+function extractToolCallTraceContext(body: unknown): { callId?: string; toolName?: string; readModeCounts?: McpReadModeCounts } & RequestedTaskCorrelationDigests {
   if (!body || typeof body !== "object" || Array.isArray(body)) return {};
   const request = body as { id?: unknown; method?: unknown; params?: unknown };
   if (request.method !== "tools/call" || !request.params || typeof request.params !== "object" || Array.isArray(request.params)) return {};
@@ -138,7 +138,8 @@ function extractToolCallTraceContext(body: unknown): { callId?: string; toolName
     ? rawName
     : undefined;
   const readModeCounts = requestedReadModeCounts(toolName, params.arguments);
-  return { callId, toolName, ...(readModeCounts ? { readModeCounts } : {}) };
+  const correlationDigests = requestedTaskCorrelationDigests(params.arguments);
+  return { callId, toolName, ...(readModeCounts ? { readModeCounts } : {}), ...correlationDigests };
 }
 
 function responseChunkByteLength(chunk: unknown, encoding: unknown): number {
@@ -1242,13 +1243,18 @@ export function createReadonlyApp(
     const traceContextChannel = {
       write: (event: Parameters<typeof traceChannel.write>[0]) => traceChannel.write({
         ...event,
-        ...(toolCallTrace.callId ? { call_id: toolCallTrace.callId } : {}),
         ...(toolCallTrace.toolName ? { tool_name: toolCallTrace.toolName } : {}),
+        ...(toolCallTrace.requestedIntentIdSha256 ? { requested_intent_id_sha256: toolCallTrace.requestedIntentIdSha256 } : {}),
+        ...(toolCallTrace.requestedRunIdSha256 ? { requested_run_id_sha256: toolCallTrace.requestedRunIdSha256 } : {}),
       }),
       flush: traceChannel.flush.bind(traceChannel),
       close: traceChannel.close.bind(traceChannel),
     };
-    const traceContext = { requestId, channel: traceContextChannel, ...toolCallTrace };
+    const traceContext: McpTraceContext = {
+      requestId,
+      channel: traceContextChannel,
+      ...(toolCallTrace.toolName ? { toolName: toolCallTrace.toolName } : {}),
+    };
     let observedToolResultKind: "success" | "error" | undefined;
     let observedToolResultMetrics: McpToolResponseMetrics | undefined;
     const observeToolResultChunk = (chunk: unknown): void => {
@@ -1300,13 +1306,14 @@ export function createReadonlyApp(
       stage: "request.received",
       route: "/mcp",
       method: "POST",
-      ...(toolCallTrace.callId ? { call_id: toolCallTrace.callId } : {}),
       ...(toolCallTrace.toolName ? { tool_name: toolCallTrace.toolName } : {}),
+      ...(toolCallTrace.requestedIntentIdSha256 ? { requested_intent_id_sha256: toolCallTrace.requestedIntentIdSha256 } : {}),
+      ...(toolCallTrace.requestedRunIdSha256 ? { requested_run_id_sha256: toolCallTrace.requestedRunIdSha256 } : {}),
       assertion_present: assertionPresent,
       assertion_three_segment_shape: assertionThreeSegmentShape,
     });
     res.once("finish", () => {
-      const measured = {
+      const transportMetrics = {
         ...(requestContentLengthBytes !== undefined ? {
           request_content_length_bytes: requestContentLengthBytes,
           request_body_bytes_basis: "CONTENT_LENGTH_HEADER" as const,
@@ -1320,6 +1327,8 @@ export function createReadonlyApp(
         response_body_bytes_basis: "NODE_HTTP_RESPONSE_CHUNKS" as const,
         elapsed_ms: Number(process.hrtime.bigint() - requestStartedAt) / 1e6,
         duration_scope: "MCP_HTTP_REQUEST" as const,
+      };
+      const toolMetrics = {
         ...(toolCallTrace.callId && toolCallTrace.toolName ? { tool_call_count: 1 } : {}),
         ...(toolCallTrace.readModeCounts ? {
           mcp_read_mode_full_requested_count: toolCallTrace.readModeCounts.full,
@@ -1343,20 +1352,21 @@ export function createReadonlyApp(
       traceChannel.write({
         request_id: requestId,
         stage: "mcp.transport.response",
-        ...(toolCallTrace.callId ? { call_id: toolCallTrace.callId } : {}),
+        ...(toolCallTrace.requestedIntentIdSha256 ? { requested_intent_id_sha256: toolCallTrace.requestedIntentIdSha256 } : {}),
+        ...(toolCallTrace.requestedRunIdSha256 ? { requested_run_id_sha256: toolCallTrace.requestedRunIdSha256 } : {}),
         response_status: res.statusCode,
         response_completed: true,
-        ...measured,
+        ...transportMetrics,
       });
       if (toolCallTrace.callId) {
         traceChannel.write({
           request_id: requestId,
-          call_id: toolCallTrace.callId,
           stage: "tool.call.result",
           ...(toolCallTrace.toolName ? { tool_name: toolCallTrace.toolName } : {}),
+          ...(toolCallTrace.requestedIntentIdSha256 ? { requested_intent_id_sha256: toolCallTrace.requestedIntentIdSha256 } : {}),
+          ...(toolCallTrace.requestedRunIdSha256 ? { requested_run_id_sha256: toolCallTrace.requestedRunIdSha256 } : {}),
           result_kind: observedToolResultKind ?? (res.statusCode >= 400 ? "error" : "success"),
-          response_status: res.statusCode,
-          ...measured,
+          ...toolMetrics,
         });
       }
     });
