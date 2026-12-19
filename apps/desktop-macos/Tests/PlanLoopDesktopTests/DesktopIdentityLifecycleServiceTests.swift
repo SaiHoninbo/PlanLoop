@@ -4312,8 +4312,11 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(oauth.refreshedTokenInputs == [originalRefreshToken])
         #expect(tokenStore.boundValue?.tokens.accessToken == "refreshed-in-place-access-token")
         #expect(tokenStore.boundValue?.tokens.refreshToken == "rotated-in-place-refresh-token")
+        let refreshRequestId = try #require(oauth.refreshIdempotencyKeys.first ?? nil)
+        #expect(UUID(uuidString: refreshRequestId) != nil)
+        #expect(tokenStore.boundValue?.tokens.pendingRefreshRequestId == nil)
         #expect(tokenStore.boundValue?.providerBindingId == originalCredential.providerBindingId)
-        #expect(tokenStore.asyncBoundSaveCount == credentialSavesBeforeRefresh + 1)
+        #expect(tokenStore.asyncBoundSaveCount == credentialSavesBeforeRefresh + 2)
 
         #expect(service.snapshot.state == .active)
         #expect(service.snapshot.credentialReusable == true)
@@ -4411,9 +4414,22 @@ struct DesktopIdentityLifecycleServiceTests {
     @Test
     func inPlaceBoundCredentialRefreshFailureRetainsCredentialAndActiveAuthority() async throws {
         let cloud = MockLifecycleCloud()
+        cloud.providerClientId = "planloop-desktop"
+        cloud.providerScopes = ["openid", "offline_access"]
         let oauth = MockLifecycleOAuth()
         oauth.refreshError = OAuthPKCEError.tokenExchangeFailed
         let tokenStore = try Self.boundTokenStore()
+        let fixtureCredential = try #require(tokenStore.boundValue)
+        tokenStore.boundValue = try StoredOAuthCredential(
+            tokens: fixtureCredential.tokens,
+            savedAt: fixtureCredential.savedAt,
+            providerBindingId: fixtureCredential.providerBindingId,
+            normalizedIssuer: cloud.providerIssuer,
+            canonicalAudience: cloud.providerAudience,
+            clientId: cloud.providerClientId,
+            redirectURI: fixtureCredential.redirectURI,
+            organizationId: fixtureCredential.organizationId,
+        )
         let originalCredential = try #require(tokenStore.boundValue)
         let originalRefreshToken = try #require(originalCredential.tokens.refreshToken)
         var treatActiveCredentialAsExpired = false
@@ -4451,11 +4467,13 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(oauth.authorizeCount == 0)
         #expect(oauth.refreshCount == 1)
         #expect(oauth.refreshedTokenInputs == [originalRefreshToken])
+        let pendingRefreshRequestId = try #require(tokenStore.boundValue?.tokens.pendingRefreshRequestId)
+        #expect(UUID(uuidString: pendingRefreshRequestId) != nil)
         #expect(tokenStore.boundValue?.tokens.accessToken == originalCredential.tokens.accessToken)
         #expect(tokenStore.boundValue?.tokens.refreshToken == originalCredential.tokens.refreshToken)
         #expect(tokenStore.boundValue?.savedAt == originalCredential.savedAt)
         #expect(tokenStore.syncBoundSaveCount == synchronousSavesBeforeRefresh)
-        #expect(tokenStore.asyncBoundSaveCount == asynchronousSavesBeforeRefresh)
+        #expect(tokenStore.asyncBoundSaveCount == asynchronousSavesBeforeRefresh + 1)
 
         #expect(service.snapshot.state == .active)
         #expect(service.snapshot.credentialReusable == false)
@@ -4471,8 +4489,65 @@ struct DesktopIdentityLifecycleServiceTests {
         #expect(cloud.leaseReleaseCount == desktopLeaseReleasesBeforeRefresh)
 
         let repeatedManualRetry = await service.refreshBoundCredentialInPlace(force: true)
-        #expect(repeatedManualRetry == .reauthorizationRequired)
+        #expect(repeatedManualRetry == .failed)
+        #expect(oauth.refreshCount == 2)
+        #expect(oauth.refreshIdempotencyKeys == [pendingRefreshRequestId, pendingRefreshRequestId])
+        #expect(tokenStore.boundValue?.tokens.pendingRefreshRequestId == pendingRefreshRequestId)
+        #expect(tokenStore.asyncBoundSaveCount == asynchronousSavesBeforeRefresh + 1)
+    }
+
+    @Test
+    func interruptedRefreshReusesPendingRequestIdAfterLifecycleRestart() async throws {
+        let cloud = MockLifecycleCloud()
+        cloud.providerClientId = "planloop-desktop"
+        cloud.providerScopes = ["openid", "offline_access"]
+        let oauth = MockLifecycleOAuth()
+        oauth.refreshError = OAuthPKCEError.tokenExchangeFailed
+        let tokenStore = BoundMemoryOAuthTokenStore()
+        tokenStore.boundValue = try StoredOAuthCredential(
+            tokens: OAuthTokens(accessToken: "expired-access-token", tokenType: "Bearer", expiresIn: 60, refreshToken: "persistent-refresh-token"),
+            savedAt: Date().addingTimeInterval(-120),
+            providerBindingId: "provider-binding-01",
+            normalizedIssuer: cloud.providerIssuer,
+            canonicalAudience: cloud.providerAudience,
+            clientId: cloud.providerClientId,
+            redirectURI: "com.planloop.desktop://oauth/callback",
+            organizationId: Self.configuration().organizationId,
+        )
+        let firstLifecycle = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(), tokenStore: tokenStore,
+            cloudFactory: { _, _ in cloud }, oauthFactory: { _ in oauth },
+        )
+
+        firstLifecycle.start(configuration: Self.configuration())
+        try await waitUntil { firstLifecycle.snapshot.state == .connectionInterrupted }
+        #expect(oauth.authorizeCount == 0)
         #expect(oauth.refreshCount == 1)
+        let pendingRequestId = try #require(tokenStore.boundValue?.tokens.pendingRefreshRequestId)
+        #expect(UUID(uuidString: pendingRequestId) != nil)
+        firstLifecycle.stop()
+
+        oauth.refreshError = nil
+        oauth.refreshResponse = OAuthTokens(
+            accessToken: "recovered-access-token",
+            tokenType: "Bearer",
+            expiresIn: 3_600,
+            refreshToken: "recovered-refresh-token",
+        )
+        let resumedLifecycle = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(), tokenStore: tokenStore,
+            cloudFactory: { _, _ in cloud }, oauthFactory: { _ in oauth },
+        )
+        defer { resumedLifecycle.stop() }
+
+        resumedLifecycle.start(configuration: Self.configuration())
+        try await waitUntil { resumedLifecycle.snapshot.state == .active }
+
+        #expect(oauth.authorizeCount == 0)
+        #expect(oauth.refreshIdempotencyKeys == [pendingRequestId, pendingRequestId])
+        #expect(tokenStore.boundValue?.tokens.accessToken == "recovered-access-token")
+        #expect(tokenStore.boundValue?.tokens.refreshToken == "recovered-refresh-token")
+        #expect(tokenStore.boundValue?.tokens.pendingRefreshRequestId == nil)
     }
 
     @Test
@@ -10591,6 +10666,7 @@ private final class MockLifecycleOAuth: DesktopOAuthAPI, @unchecked Sendable {
     var revokeRefreshCount = 0
     var revokeAccessCount = 0
     var refreshedTokenInputs: [String] = []
+    var refreshIdempotencyKeys: [String?] = []
     var revokedRefreshTokens: [String] = []
     var revokedAccessTokens: [String] = []
     var refreshError: Error?
@@ -10613,6 +10689,11 @@ private final class MockLifecycleOAuth: DesktopOAuthAPI, @unchecked Sendable {
         if let refreshError { throw refreshError }
         if let refreshResponse { return refreshResponse }
         return OAuthTokens(accessToken: "refreshed-access-token", tokenType: "Bearer", expiresIn: 3600, refreshToken: refreshToken)
+    }
+
+    func refreshAccessToken(_ refreshToken: String, idempotencyKey: String?) async throws -> OAuthTokens {
+        refreshIdempotencyKeys.append(idempotencyKey)
+        return try await refreshAccessToken(refreshToken)
     }
 
     func revokeRefreshToken(_ refreshToken: String) async throws {

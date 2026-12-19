@@ -1498,9 +1498,14 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
       const parsed = humanTokenSchema.parse(parseOAuthForm(request.body));
       if (parsed.grant_type === "refresh_token") {
         try {
+          const idempotencyHeader = request.headers["idempotency-key"];
+          if (idempotencyHeader !== undefined && typeof idempotencyHeader !== "string") {
+            throw new CloudDomainError("HUMAN_AUTH_TOKEN_REQUEST_INVALID", "the native refresh idempotency key is invalid", 400);
+          }
           return reply.send(await refreshNativeHumanToken(dependencies.nativeHumanAuth, {
             clientId: parsed.client_id,
             refreshToken: parsed.refresh_token,
+            ...(idempotencyHeader !== undefined ? { idempotencyKey: idempotencyHeader } : {}),
           }));
         } catch (error) {
           const domain = asCloudError(error, "HUMAN_AUTH_TOKEN_REJECTED", 400);

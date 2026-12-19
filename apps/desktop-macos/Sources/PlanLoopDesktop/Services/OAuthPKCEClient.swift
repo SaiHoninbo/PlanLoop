@@ -79,6 +79,9 @@ struct OAuthTokens: Codable, Equatable, Sendable {
     let expiresIn: Int?
     let refreshToken: String?
     let idToken: String?
+    /// Persisted before a Desktop refresh request so an interrupted response
+    /// can be retried as the same logical rotation after restart.
+    let pendingRefreshRequestId: String?
 
     init(
         accessToken: String,
@@ -86,12 +89,14 @@ struct OAuthTokens: Codable, Equatable, Sendable {
         expiresIn: Int?,
         refreshToken: String?,
         idToken: String? = nil,
+        pendingRefreshRequestId: String? = nil,
     ) {
         self.accessToken = accessToken
         self.tokenType = tokenType
         self.expiresIn = expiresIn
         self.refreshToken = refreshToken
         self.idToken = idToken
+        self.pendingRefreshRequestId = pendingRefreshRequestId
     }
 
     enum CodingKeys: String, CodingKey {
@@ -100,6 +105,7 @@ struct OAuthTokens: Codable, Equatable, Sendable {
         case expiresIn = "expires_in"
         case refreshToken = "refresh_token"
         case idToken = "id_token"
+        case pendingRefreshRequestId = "pending_refresh_request_id"
     }
 }
 
@@ -310,9 +316,19 @@ final class OAuthPKCEClient: NSObject, ASWebAuthenticationPresentationContextPro
     }
 
     func refreshAccessToken(_ refreshToken: String) async throws -> OAuthTokens {
+        try await refreshAccessToken(refreshToken, idempotencyKey: nil)
+    }
+
+    func refreshAccessToken(_ refreshToken: String, idempotencyKey: String?) async throws -> OAuthTokens {
         var request = URLRequest(url: configuration.tokenEndpoint)
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        if let idempotencyKey,
+           UUID(uuidString: idempotencyKey) != nil {
+            request.setValue(idempotencyKey.lowercased(), forHTTPHeaderField: "Idempotency-Key")
+        } else if idempotencyKey != nil {
+            throw OAuthPKCEError.tokenExchangeFailed
+        }
         request.httpBody = [
             "grant_type=refresh_token",
             "client_id=\(configuration.clientId.formEncoded)",

@@ -326,8 +326,9 @@ describe("native human auth HTTP seam", () => {
       clock.value += 901_000;
       const expiredAccess = await app.inject({ method: "POST", url: "/v1/identity/validate", headers: { authorization: `Bearer ${first.access_token}` } });
       expect(expiredAccess.statusCode).toBe(401);
+      const refreshRequestId = "4d5d3f3b-1158-4c80-b9ec-0c812ea71a56";
       const rotatedResponse = await app.inject({
-        method: "POST", url: "/v1/auth/human/token", headers: { "content-type": "application/x-www-form-urlencoded" },
+        method: "POST", url: "/v1/auth/human/token", headers: { "content-type": "application/x-www-form-urlencoded", "idempotency-key": refreshRequestId },
         payload: new URLSearchParams({ grant_type: "refresh_token", client_id: "planloop-desktop", refresh_token: first.refresh_token }).toString(),
       });
       expect(rotatedResponse.statusCode).toBe(200);
@@ -337,13 +338,29 @@ describe("native human auth HTTP seam", () => {
       expect(rotated.expires_in).toBe(900);
       expect((await app.inject({ method: "POST", url: "/v1/identity/validate", headers: { authorization: `Bearer ${rotated.access_token}` } })).statusCode).toBe(200);
 
+      // Simulate a lost response followed by sleep/wake after the original
+      // access token lifetime. The same persisted request ID recovers the
+      // same unused refresh child and receives a fresh access token.
+      clock.value += 3_601_000;
+      const recoveredResponse = await app.inject({
+        method: "POST", url: "/v1/auth/human/token", headers: { "content-type": "application/x-www-form-urlencoded", "idempotency-key": refreshRequestId },
+        payload: new URLSearchParams({ grant_type: "refresh_token", client_id: "planloop-desktop", refresh_token: first.refresh_token }).toString(),
+      });
+      expect(recoveredResponse.statusCode).toBe(200);
+      const recovered = recoveredResponse.json() as { access_token: string; refresh_token: string; expires_in: number };
+      expect(recovered.refresh_token).toBe(rotated.refresh_token);
+      expect(recovered.access_token).not.toBe(rotated.access_token);
+      expect(recovered.expires_in).toBe(900);
+      expect((await app.inject({ method: "POST", url: "/v1/identity/validate", headers: { authorization: `Bearer ${recovered.access_token}` } })).statusCode).toBe(200);
+
       const replay = await app.inject({
-        method: "POST", url: "/v1/auth/human/token", headers: { "content-type": "application/x-www-form-urlencoded" },
+        method: "POST", url: "/v1/auth/human/token", headers: { "content-type": "application/x-www-form-urlencoded", "idempotency-key": "77d54765-9419-4401-a0bc-5a8735109a49" },
         payload: new URLSearchParams({ grant_type: "refresh_token", client_id: "planloop-desktop", refresh_token: first.refresh_token }).toString(),
       });
       expect(replay.statusCode).toBe(400);
       expect(replay.json()).toEqual({ error: "invalid_grant" });
       expect((await app.inject({ method: "POST", url: "/v1/identity/validate", headers: { authorization: `Bearer ${rotated.access_token}` } })).statusCode).toBe(401);
+      expect((await app.inject({ method: "POST", url: "/v1/identity/validate", headers: { authorization: `Bearer ${recovered.access_token}` } })).statusCode).toBe(401);
       const descendantRefresh = await app.inject({
         method: "POST", url: "/v1/auth/human/token", headers: { "content-type": "application/x-www-form-urlencoded" },
         payload: new URLSearchParams({ grant_type: "refresh_token", client_id: "planloop-desktop", refresh_token: rotated.refresh_token }).toString(),

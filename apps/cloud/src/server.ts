@@ -138,6 +138,32 @@ export function createNativeHumanAuthProductionWiring(
       });
       return result.count === 1;
     },
+    async consumeRefreshWithReceipt({ tokenId, grantId, organizationId, userId, requestDigest, receiptCiphertext }: {
+      tokenId: string;
+      grantId: string;
+      organizationId: string;
+      userId: string;
+      requestDigest: string | null;
+      receiptCiphertext: string | null;
+    }) {
+      const metadata = requestDigest && receiptCiphertext
+        ? { schemaVersion: 1, requestDigest, receiptCiphertext }
+        : {};
+      const result = await prisma.auditEvent.createMany({
+        data: {
+          id: tokenId, organizationId, actorUserId: userId,
+          action: `NATIVE_${authority}_OAUTH_REFRESH_CONSUMED`, resourceType: "OAUTH_REFRESH_GRANT",
+          resourceId: grantId, metadata,
+        },
+        skipDuplicates: true,
+      });
+      if (result.count === 1) return { created: true };
+      const receipt = await prisma.auditEvent.findUnique({
+        where: { id: tokenId },
+        select: { action: true, organizationId: true, actorUserId: true, resourceType: true, resourceId: true, metadata: true },
+      });
+      return { created: false, receipt };
+    },
   });
   return {
     config,

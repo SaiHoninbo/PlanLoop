@@ -338,11 +338,15 @@ protocol DesktopRepositoryDeclarationCloudAPI: Sendable {
     func authorize(state: String) async throws -> (code: String, verifier: String)
     func exchangeCode(_ code: String, verifier: String) async throws -> OAuthTokens
     func refreshAccessToken(_ refreshToken: String) async throws -> OAuthTokens
+    func refreshAccessToken(_ refreshToken: String, idempotencyKey: String?) async throws -> OAuthTokens
     func revokeRefreshToken(_ refreshToken: String) async throws
     func revokeAccessToken(_ accessToken: String) async throws
 }
 
 extension DesktopOAuthAPI {
+    func refreshAccessToken(_ refreshToken: String, idempotencyKey: String?) async throws -> OAuthTokens {
+        try await refreshAccessToken(refreshToken)
+    }
     func revokeRefreshToken(_ refreshToken: String) async throws {}
     func revokeAccessToken(_ accessToken: String) async throws {}
 }
@@ -6784,7 +6788,15 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
                    let refreshToken = stored.tokens.refreshToken,
                    !refreshToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     do {
-                        let refreshed = try await oauth.refreshAccessToken(refreshToken)
+                        let refreshCredential = try await prepareBoundRefreshRequest(
+                            stored,
+                            provider: provider,
+                            organizationId: configuration.organizationId,
+                        )
+                        let refreshed = try await oauth.refreshAccessToken(
+                            refreshToken,
+                            idempotencyKey: refreshCredential.tokens.pendingRefreshRequestId,
+                        )
                         let rotatedRefreshToken = refreshed.refreshToken.flatMap { value in
                             value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : value
                         }
@@ -6811,6 +6823,10 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
                         }
                     } catch {
                         trace("oauthCredential.refresh.failed", detail: "errorType=\(String(reflecting: type(of: error)))")
+                        if provider.clientId == "planloop-desktop",
+                           error as? OAuthPKCEError != .refreshGrantRejected {
+                            throw DesktopIdentityLifecycleError.humanAuthDiscoveryInterrupted
+                        }
                     }
                 } else {
                     trace("oauthCredential.rejected", detail: "binding_or_expiry_invalid")
@@ -6948,7 +6964,16 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
                     self?.trace(event.stage, detail: event.detail)
                 }
             }
-            let refreshed = try await oauth.refreshAccessToken(refreshToken)
+            let refreshCredential = try await prepareBoundRefreshRequest(
+                credential,
+                provider: provider,
+                organizationId: configuration.organizationId,
+            )
+            guard stillOwnsRefresh() else { return .unavailable }
+            let refreshed = try await oauth.refreshAccessToken(
+                refreshToken,
+                idempotencyKey: refreshCredential.tokens.pendingRefreshRequestId,
+            )
             guard stillOwnsRefresh() else { return .unavailable }
             let rotatedRefreshToken = refreshed.refreshToken.flatMap { value in
                 value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : value
@@ -7027,14 +7052,18 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
             return .refreshed
         } catch {
             guard stillOwnsRefresh() else { return .unavailable }
-            credentialRefreshBlockedAuthorityGeneration = generation
             snapshot.credentialReusable = activeCredential?.isReusable(at: credentialNow())
             if error as? OAuthPKCEError == .refreshGrantRejected {
+                credentialRefreshBlockedAuthorityGeneration = generation
                 trace("oauthCredential.refresh.rejected", detail: "reason=invalid_grant")
                 stop()
                 snapshot.message = "Cloud 已拒絕目前 PlanLoop refresh grant，已停止本機執行權威並要求重新授權。"
                 return .reauthorizationRequired
             }
+            // Keep the persisted idempotency key and retry the same logical
+            // refresh after connectivity returns or the next heartbeat. The
+            // server may already have consumed the old token even if its
+            // response or the following Keychain write was interrupted.
             snapshot.message = "OAuth 憑證無法安全更新；保留原 Session、Device Lease 與登入資料。"
             trace("oauthCredential.refresh.failed", detail: "in_place_errorType=\(String(reflecting: type(of: error)))")
             return .failed
@@ -7045,6 +7074,42 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
         try await tokenStore.saveBoundAsync(credential)
         snapshot.hasRetainedPlanLoopCredential = true
         snapshot.credentialReusable = credential.isReusable()
+    }
+
+    private func prepareBoundRefreshRequest(
+        _ credential: StoredOAuthCredential,
+        provider: OAuthProviderMetadata,
+        organizationId: String,
+    ) async throws -> StoredOAuthCredential {
+        guard provider.clientId == "planloop-desktop" else { return credential }
+        let requestId: String
+        if let existing = credential.tokens.pendingRefreshRequestId {
+            guard let uuid = UUID(uuidString: existing) else { throw OAuthPKCEError.tokenExchangeFailed }
+            requestId = uuid.uuidString.lowercased()
+        } else {
+            requestId = UUID().uuidString.lowercased()
+        }
+        guard credential.tokens.pendingRefreshRequestId != requestId else { return credential }
+
+        let pendingTokens = OAuthTokens(
+            accessToken: credential.tokens.accessToken,
+            tokenType: credential.tokens.tokenType,
+            expiresIn: credential.tokens.expiresIn,
+            refreshToken: credential.tokens.refreshToken,
+            idToken: credential.tokens.idToken,
+            pendingRefreshRequestId: requestId,
+        )
+        let pendingCredential = try makeStoredCredential(
+            tokens: pendingTokens,
+            provider: provider,
+            organizationId: organizationId,
+            savedAt: credential.savedAt,
+        )
+        try await saveBoundCredential(pendingCredential)
+        if activeCredential?.tokens.accessToken == credential.tokens.accessToken {
+            activeCredential = pendingCredential
+        }
+        return pendingCredential
     }
 
     private func makeStoredCredential(

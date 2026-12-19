@@ -56,6 +56,7 @@ const NATIVE_AUTHORIZATION_TRANSACTION_KIND = "planloop-native-human-authorizati
 const NATIVE_PM_BEARER_KIND = "planloop-native-pm-bearer";
 const NATIVE_PM_REFRESH_KIND = "planloop-native-pm-refresh";
 const NATIVE_HUMAN_REFRESH_KIND = "planloop-native-human-refresh";
+const NATIVE_HUMAN_REFRESH_RECEIPT_KIND = "planloop-native-human-refresh-receipt-v1";
 const NATIVE_IDENTITY_AUTHORITY = "PLANLOOP_NATIVE" as const;
 const NATIVE_HUMAN_REFRESH_TTL_SECONDS = NATIVE_PM_REFRESH_TTL_SECONDS;
 const EMAIL_MAX_BYTES = 320;
@@ -228,6 +229,23 @@ export interface NativeHumanTokenRevocations {
   revoke(input: NativePmTokenReceipt & { kind?: "grant" }): Promise<void>;
   /** Returns false when this refresh-token ID has already been consumed. */
   consumeRefresh(input: NativePmTokenReceipt & { grantId: string }): Promise<boolean>;
+  consumeRefreshWithReceipt(input: NativePmTokenReceipt & {
+    grantId: string;
+    requestDigest: string | null;
+    receiptCiphertext: string | null;
+  }): Promise<NativeHumanRefreshConsumptionReadback>;
+}
+
+export interface NativeHumanRefreshConsumptionReadback {
+  created: boolean;
+  receipt?: {
+    action: string;
+    organizationId: string;
+    actorUserId: string | null;
+    resourceType: string;
+    resourceId: string | null;
+    metadata: unknown;
+  } | null;
 }
 
 export interface NativePmTokenRevocations {
@@ -1036,6 +1054,7 @@ async function issueNativeToken(
   workspacePasswordChangedAt?: number | null,
   clientId?: string,
   humanRenewal?: NativeHumanRenewal,
+  humanRefreshTokenOverride?: string,
 ): Promise<NativeHumanTokenResponse> {
   const nowSeconds = Math.floor(now / 1_000);
   const bearerTtl = configValue(runtime, "bearerTtlSeconds");
@@ -1088,7 +1107,7 @@ async function issueNativeToken(
     }
     return {
       ...response,
-      refresh_token: await issueNativeHumanRefreshToken(runtime, principal, humanRenewal, now),
+      refresh_token: humanRefreshTokenOverride ?? await issueNativeHumanRefreshToken(runtime, principal, humanRenewal, now),
     };
   }
   if (resource === undefined || !renewal) return response;
@@ -1144,6 +1163,7 @@ async function issueNativeHumanRefreshToken(
   principal: NativeHumanPrincipal,
   renewal: NativeHumanRenewal,
   now: number,
+  tokenId = randomUUID(),
 ): Promise<string> {
   return new EncryptJWT({
     typ: NATIVE_HUMAN_REFRESH_KIND,
@@ -1156,8 +1176,54 @@ async function issueNativeHumanRefreshToken(
   })
     .setProtectedHeader({ alg: "dir", enc: "A256GCM", typ: "JWT" })
     .setIssuer(runtime.config.issuer).setAudience(runtime.config.audience).setSubject(nativeSubject(principal.userId))
-    .setJti(randomUUID()).setIssuedAt(Math.floor(now / 1_000)).setExpirationTime(renewal.expiresAt)
+    .setJti(tokenId).setIssuedAt(Math.floor(now / 1_000)).setExpirationTime(renewal.expiresAt)
     .encrypt(keyFor(runtime, "human-refresh"));
+}
+
+async function encryptNativeHumanRefreshReceipt(
+  runtime: NativeHumanAuthRuntime,
+  claims: NativeHumanRefreshClaims,
+  requestDigest: string,
+  rotatedRefreshToken: string,
+  now: number,
+): Promise<string> {
+  return new EncryptJWT({
+    typ: NATIVE_HUMAN_REFRESH_RECEIPT_KIND,
+    refresh_token_id: claims.jti,
+    grant_id: claims.grant_id,
+    client_id: claims.client_id,
+    pl_org: claims.pl_org,
+    pl_user: claims.pl_user,
+    pl_membership: claims.pl_membership,
+    request_digest: requestDigest,
+    refresh_token: rotatedRefreshToken,
+  })
+    .setProtectedHeader({ alg: "dir", enc: "A256GCM", typ: "JWT" })
+    .setIssuer(runtime.config.issuer).setAudience(runtime.config.audience).setSubject(nativeSubject(claims.pl_user))
+    .setJti(claims.jti).setIssuedAt(Math.floor(now / 1_000)).setExpirationTime(claims.exp)
+    .encrypt(keyFor(runtime, "human-refresh-receipt"));
+}
+
+async function readNativeHumanRefreshReceipt(
+  runtime: NativeHumanAuthRuntime,
+  ciphertext: string,
+  claims: NativeHumanRefreshClaims,
+  requestDigest: string,
+): Promise<string> {
+  const { payload } = await jwtDecrypt(ciphertext, keyFor(runtime, "human-refresh-receipt"), {
+    keyManagementAlgorithms: ["dir"], contentEncryptionAlgorithms: ["A256GCM"],
+    issuer: runtime.config.issuer, audience: runtime.config.audience, subject: nativeSubject(claims.pl_user),
+    currentDate: new Date(nowMs(runtime)), requiredClaims: ["jti", "iat", "exp"],
+  });
+  if (payload.typ !== NATIVE_HUMAN_REFRESH_RECEIPT_KIND
+      || payload.jti !== claims.jti || payload.refresh_token_id !== claims.jti
+      || payload.grant_id !== claims.grant_id || payload.client_id !== claims.client_id
+      || payload.pl_org !== claims.pl_org || payload.pl_user !== claims.pl_user
+      || payload.pl_membership !== claims.pl_membership || payload.request_digest !== requestDigest
+      || typeof payload.refresh_token !== "string" || payload.exp !== claims.exp) {
+    throw new Error("invalid native human refresh receipt");
+  }
+  return payload.refresh_token;
 }
 
 async function readNativeHumanRefresh(runtime: NativeHumanAuthRuntime, token: string): Promise<NativeHumanRefreshClaims> {
@@ -1183,11 +1249,15 @@ async function readNativeHumanRefresh(runtime: NativeHumanAuthRuntime, token: st
 export async function refreshNativeHumanToken(runtime: NativeHumanAuthRuntime, request: {
   clientId: string;
   refreshToken: string;
+  idempotencyKey?: string;
 }): Promise<NativeHumanTokenResponse> {
   assertEnabled(runtime);
   assertConfigured(runtime);
   if (request.clientId !== PLANLOOP_NATIVE_HUMAN_AUTH_CLIENT_ID) {
     throw new CloudDomainError("HUMAN_AUTH_TOKEN_REQUEST_INVALID", "the native refresh client is invalid", 400);
+  }
+  if (request.idempotencyKey !== undefined && !isUuid(request.idempotencyKey)) {
+    throw new CloudDomainError("HUMAN_AUTH_TOKEN_REQUEST_INVALID", "the native refresh idempotency key is invalid", 400);
   }
   const revocations = runtime.humanTokenRevocations;
   if (!revocations) throw new CloudDomainError("HUMAN_AUTH_PERSISTENCE_UNAVAILABLE", "native refresh persistence is not configured", 503);
@@ -1207,23 +1277,88 @@ export async function refreshNativeHumanToken(runtime: NativeHumanAuthRuntime, r
   if (grantRevoked) throw new CloudDomainError("ACCESS_TOKEN_NOT_AUTHORIZED", "refresh credential was revoked", 401);
 
   const now = nowMs(runtime);
-  const rotated = await issueNativeToken(runtime, principal, now, undefined, undefined, undefined, request.clientId, {
+  const renewal = {
     id: claims.grant_id,
     expiresAt: claims.exp,
     passwordChangedAt: claims.password_changed_at,
+  };
+  const rotated = await issueNativeToken(runtime, principal, now, undefined, undefined, undefined, request.clientId, {
+    ...renewal,
   });
+  const requestDigest = request.idempotencyKey
+    ? keyedHash(runtime.config.signingSecret, "planloop-native-human-refresh-idempotency-v1", request.idempotencyKey)
+    : null;
+  const receiptCiphertext = requestDigest && rotated.refresh_token
+    ? await encryptNativeHumanRefreshReceipt(runtime, claims, requestDigest, rotated.refresh_token, now)
+    : null;
   const receipt = { tokenId: claims.jti, grantId: claims.grant_id, organizationId: claims.pl_org, userId: claims.pl_user };
+  let consumed: NativeHumanRefreshConsumptionReadback;
   try {
-    if (!(await revocations.consumeRefresh(receipt))) {
-      await revocations.revoke({ tokenId: claims.grant_id, organizationId: claims.pl_org, userId: claims.pl_user, kind: "grant" });
-      throw new CloudDomainError("ACCESS_TOKEN_NOT_AUTHORIZED", "refresh credential replay was rejected", 401);
-    }
+    consumed = await revocations.consumeRefreshWithReceipt({
+      ...receipt,
+      requestDigest,
+      receiptCiphertext,
+    });
   } catch (error) {
     if (error instanceof CloudDomainError) throw error;
     throw new CloudDomainError("RUNTIME_NOT_READY", "native refresh rotation could not be persisted", 503);
   }
 
-  return rotated;
+  if (consumed.created) return rotated;
+  const storedMetadata = consumed.receipt?.metadata && typeof consumed.receipt.metadata === "object" && !Array.isArray(consumed.receipt.metadata)
+    ? consumed.receipt.metadata as Record<string, unknown>
+    : {};
+  const matchesOriginalReceipt = Boolean(
+    requestDigest
+      && consumed.receipt?.action === "NATIVE_HUMAN_OAUTH_REFRESH_CONSUMED"
+      && consumed.receipt.organizationId === claims.pl_org
+      && consumed.receipt.actorUserId === claims.pl_user
+      && consumed.receipt.resourceType === "OAUTH_REFRESH_GRANT"
+      && consumed.receipt.resourceId === claims.grant_id
+      && storedMetadata.schemaVersion === 1
+      && storedMetadata.requestDigest === requestDigest
+      && typeof storedMetadata.receiptCiphertext === "string"
+      && storedMetadata.receiptCiphertext.length <= 16_384,
+  );
+  if (matchesOriginalReceipt) {
+    try {
+      const cachedRefreshToken = await readNativeHumanRefreshReceipt(
+        runtime,
+        storedMetadata.receiptCiphertext as string,
+        claims,
+        requestDigest!,
+      );
+      const cachedClaims = await readNativeHumanRefresh(runtime, cachedRefreshToken);
+      if (cachedClaims.grant_id !== claims.grant_id
+          || cachedClaims.pl_org !== claims.pl_org
+          || cachedClaims.pl_user !== claims.pl_user
+          || cachedClaims.pl_membership !== claims.pl_membership
+          || cachedClaims.password_changed_at !== claims.password_changed_at) {
+        throw new Error("refresh receipt identity mismatch");
+      }
+      const cachedChildRevoked = await revocations.isRevoked(cachedClaims.jti).catch(() => {
+        throw new CloudDomainError("RUNTIME_NOT_READY", "native refresh receipt status could not be read", 503);
+      });
+      if (cachedChildRevoked) {
+        throw new CloudDomainError("NATIVE_REFRESH_RECEIPT_STALE", "the refresh retry is no longer current", 401);
+      }
+      // Access credentials are short-lived and can safely be reissued for a
+      // retry. Reuse only the exact encrypted refresh child recorded by the
+      // first consume, so the same pending request never creates a second grant.
+      return await issueNativeToken(runtime, principal, now, undefined, undefined, undefined, request.clientId, renewal, cachedRefreshToken);
+    } catch (error) {
+      if (error instanceof CloudDomainError && (error.code === "NATIVE_REFRESH_RECEIPT_STALE" || error.httpStatus >= 500)) throw error;
+      await revocations.revoke({ tokenId: claims.grant_id, organizationId: claims.pl_org, userId: claims.pl_user, kind: "grant" }).catch(() => {
+        throw new CloudDomainError("RUNTIME_NOT_READY", "native refresh replay revocation could not be persisted", 503);
+      });
+      throw new CloudDomainError("ACCESS_TOKEN_NOT_AUTHORIZED", "native refresh receipt could not be recovered", 401);
+    }
+  }
+  await revocations.revoke({ tokenId: claims.grant_id, organizationId: claims.pl_org, userId: claims.pl_user, kind: "grant" }).catch(() => {
+    throw new CloudDomainError("RUNTIME_NOT_READY", "native refresh replay revocation could not be persisted", 503);
+  });
+  throw new CloudDomainError("ACCESS_TOKEN_NOT_AUTHORIZED", "refresh credential replay was rejected", 401);
+
 }
 
 export async function revokeNativeHumanToken(runtime: NativeHumanAuthRuntime, request: {
@@ -1607,9 +1742,10 @@ export class InMemoryNativeHumanAuthIdentityStore implements NativeHumanAuthIden
 export class InMemoryNativeHumanTokenRevocations implements NativeHumanTokenRevocations {
   private readonly revoked = new Set<string>();
   private readonly consumedRefreshTokens = new Set<string>();
+  private readonly refreshReceipts = new Map<string, NativeHumanRefreshConsumptionReadback["receipt"]>();
 
   async isRevoked(tokenId: string): Promise<boolean> {
-    return this.revoked.has(tokenId);
+    return this.revoked.has(tokenId) || this.consumedRefreshTokens.has(tokenId);
   }
 
   async revoke(input: NativePmTokenReceipt & { kind?: "grant" }): Promise<void> {
@@ -1620,5 +1756,29 @@ export class InMemoryNativeHumanTokenRevocations implements NativeHumanTokenRevo
     if (this.consumedRefreshTokens.has(input.tokenId)) return false;
     this.consumedRefreshTokens.add(input.tokenId);
     return true;
+  }
+
+  async consumeRefreshWithReceipt(input: NativePmTokenReceipt & {
+    grantId: string;
+    requestDigest: string | null;
+    receiptCiphertext: string | null;
+  }): Promise<NativeHumanRefreshConsumptionReadback> {
+    const existing = this.refreshReceipts.get(input.tokenId);
+    if (this.consumedRefreshTokens.has(input.tokenId)) return { created: false, receipt: existing ?? null };
+    this.consumedRefreshTokens.add(input.tokenId);
+    const receipt: NonNullable<NativeHumanRefreshConsumptionReadback["receipt"]> = {
+      action: "NATIVE_HUMAN_OAUTH_REFRESH_CONSUMED",
+      organizationId: input.organizationId,
+      actorUserId: input.userId,
+      resourceType: "OAUTH_REFRESH_GRANT",
+      resourceId: input.grantId,
+      metadata: input.requestDigest && input.receiptCiphertext ? {
+        schemaVersion: 1,
+        requestDigest: input.requestDigest,
+        receiptCiphertext: input.receiptCiphertext,
+      } : {},
+    };
+    this.refreshReceipts.set(input.tokenId, receipt);
+    return { created: true };
   }
 }
