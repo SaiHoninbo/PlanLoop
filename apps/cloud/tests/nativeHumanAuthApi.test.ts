@@ -6,9 +6,10 @@ import { InMemoryProviderCandidateStore } from "../src/providerBinding.js";
 import {
   InMemoryNativeHumanAuthIdentityStore,
   InMemoryNativeHumanAuthStore,
+  InMemoryNativeHumanTokenRevocations,
   type NativeHumanAuthRuntime,
 } from "../src/nativeHumanAuthService.js";
-import { InMemoryPasswordCredentialLifecycleStore, verifyPlanLoopPassword } from "../src/passwordAuthService.js";
+import { createOrReplacePlanLoopPasswordCredential, InMemoryPasswordCredentialLifecycleStore, verifyPlanLoopPassword } from "../src/passwordAuthService.js";
 
 const issuer = "https://planloop.foodiebro.tech";
 const email = "operator@example.test";
@@ -35,10 +36,45 @@ function runtime(nowRef: { value: number } = { value: 1_700_000_000_000 }): Nati
     },
     store: new InMemoryNativeHumanAuthStore(),
     identityStore: new InMemoryNativeHumanAuthIdentityStore([{ userId, membershipId, organizationId: "org-native-api-1", emailNormalized: email }]),
+    humanTokenRevocations: new InMemoryNativeHumanTokenRevocations(),
     delivery: { sendVerificationCode: async () => undefined },
     now: () => nowRef.value,
     generateVerificationCode: () => "123456",
   };
+}
+
+async function desktopOfflineTokenPair(app: ReturnType<typeof buildCloudApp>) {
+  const verifier = "B".repeat(43);
+  const codeChallenge = createHash("sha256").update(verifier, "ascii").digest("base64url");
+  const redirectUri = "com.planloop.desktop://oauth/callback";
+  const authorize = await app.inject({
+    method: "GET",
+    url: `/v1/auth/human/authorize?response_type=code&client_id=planloop-desktop&redirect_uri=${encodeURIComponent(redirectUri)}&scope=${encodeURIComponent("openid offline_access")}&state=desktop-state&code_challenge=${codeChallenge}&code_challenge_method=S256`,
+  });
+  expect(authorize.statusCode).toBe(302);
+  const verificationUrl = new URL(authorize.headers.location!);
+  const transactionId = verificationUrl.searchParams.get("transaction_id")!;
+  const state = verificationUrl.searchParams.get("state")!;
+  const sent = await app.inject({
+    method: "POST", url: "/v1/auth/human/verify", headers: { accept: "application/json" },
+    payload: { transaction_id: transactionId, state, email },
+  });
+  expect(sent.statusCode).toBe(200);
+  const complete = await app.inject({
+    method: "POST", url: "/v1/auth/human/verify/complete", headers: { accept: "application/json" },
+    payload: { transaction_id: transactionId, state, email, code: "123456" },
+  });
+  expect(complete.statusCode).toBe(200);
+  const authorization = complete.json() as { code: string; state: string; redirectUri: string };
+  const token = await app.inject({
+    method: "POST", url: "/v1/auth/human/token", headers: { "content-type": "application/x-www-form-urlencoded" },
+    payload: new URLSearchParams({
+      grant_type: "authorization_code", client_id: "planloop-desktop", code: authorization.code,
+      redirect_uri: authorization.redirectUri, code_verifier: verifier, state: authorization.state,
+    }).toString(),
+  });
+  expect(token.statusCode).toBe(200);
+  return token.json() as { access_token: string; refresh_token: string; expires_in: number };
 }
 
 describe("native human auth HTTP seam", () => {
@@ -261,10 +297,161 @@ describe("native human auth HTTP seam", () => {
       });
       expect(token.statusCode).toBe(200);
       expect(token.json()).toMatchObject({ token_type: "Bearer", expires_in: 900 });
+      expect(token.json().refresh_token).toBeUndefined();
 
       const identity = await app.inject({ method: "POST", url: "/v1/identity/validate", headers: { authorization: `Bearer ${token.json().access_token}` } });
       expect(identity.statusCode).toBe(200);
       expect(identity.json().identity).toMatchObject({ subject: `planloop-native-user:${userId}`, normalizedIssuer: issuer, providerBindingId: "planloop-native-human" });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("rotates bounded Desktop refresh grants and revokes the whole family on replay", async () => {
+    const clock = { value: 1_700_000_000_000 };
+    const native = runtime(clock);
+    const app = buildCloudApp({
+      providerStore: new InMemoryProviderCandidateStore([]),
+      deviceStore: new InMemoryDeviceStore(),
+      nativeHumanAuth: native,
+      resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner", userId }),
+    });
+    try {
+      const first = await desktopOfflineTokenPair(app);
+      expect(first.refresh_token).toEqual(expect.any(String));
+      expect(first.expires_in).toBe(900);
+      const firstIdentity = await app.inject({ method: "POST", url: "/v1/identity/validate", headers: { authorization: `Bearer ${first.access_token}` } });
+      expect(firstIdentity.statusCode).toBe(200);
+
+      clock.value += 901_000;
+      const expiredAccess = await app.inject({ method: "POST", url: "/v1/identity/validate", headers: { authorization: `Bearer ${first.access_token}` } });
+      expect(expiredAccess.statusCode).toBe(401);
+      const rotatedResponse = await app.inject({
+        method: "POST", url: "/v1/auth/human/token", headers: { "content-type": "application/x-www-form-urlencoded" },
+        payload: new URLSearchParams({ grant_type: "refresh_token", client_id: "planloop-desktop", refresh_token: first.refresh_token }).toString(),
+      });
+      expect(rotatedResponse.statusCode).toBe(200);
+      expect(rotatedResponse.headers["cache-control"]).toBe("no-store");
+      const rotated = rotatedResponse.json() as { access_token: string; refresh_token: string; expires_in: number };
+      expect(rotated.refresh_token).not.toBe(first.refresh_token);
+      expect(rotated.expires_in).toBe(900);
+      expect((await app.inject({ method: "POST", url: "/v1/identity/validate", headers: { authorization: `Bearer ${rotated.access_token}` } })).statusCode).toBe(200);
+
+      const replay = await app.inject({
+        method: "POST", url: "/v1/auth/human/token", headers: { "content-type": "application/x-www-form-urlencoded" },
+        payload: new URLSearchParams({ grant_type: "refresh_token", client_id: "planloop-desktop", refresh_token: first.refresh_token }).toString(),
+      });
+      expect(replay.statusCode).toBe(400);
+      expect(replay.json()).toEqual({ error: "invalid_grant" });
+      expect((await app.inject({ method: "POST", url: "/v1/identity/validate", headers: { authorization: `Bearer ${rotated.access_token}` } })).statusCode).toBe(401);
+      const descendantRefresh = await app.inject({
+        method: "POST", url: "/v1/auth/human/token", headers: { "content-type": "application/x-www-form-urlencoded" },
+        payload: new URLSearchParams({ grant_type: "refresh_token", client_id: "planloop-desktop", refresh_token: rotated.refresh_token }).toString(),
+      });
+      expect(descendantRefresh.statusCode).toBe(400);
+      expect(descendantRefresh.json()).toEqual({ error: "invalid_grant" });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("binds Desktop refresh and access tokens to the current PlanLoop password version", async () => {
+    const native = runtime();
+    const credentials = new InMemoryPasswordCredentialLifecycleStore();
+    native.passwordAuth = { config: { enabled: true }, store: credentials };
+    native.passwordCredentialLifecycle = { config: { enabled: true }, store: credentials };
+    await createOrReplacePlanLoopPasswordCredential({ config: { enabled: true }, store: credentials }, {
+      userId, password: "initial-desktop-password-2026",
+    });
+    const app = buildCloudApp({
+      providerStore: new InMemoryProviderCandidateStore([]),
+      deviceStore: new InMemoryDeviceStore(),
+      nativeHumanAuth: native,
+      resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner", userId }),
+    });
+    try {
+      const tokens = await desktopOfflineTokenPair(app);
+      expect((await app.inject({ method: "POST", url: "/v1/identity/validate", headers: { authorization: `Bearer ${tokens.access_token}` } })).statusCode).toBe(200);
+      await createOrReplacePlanLoopPasswordCredential({ config: { enabled: true }, store: credentials }, {
+        userId, password: "rotated-desktop-password-2026",
+      });
+      const oldAccess = await app.inject({ method: "POST", url: "/v1/identity/validate", headers: { authorization: `Bearer ${tokens.access_token}` } });
+      expect(oldAccess.statusCode).toBe(401);
+      const oldRefresh = await app.inject({
+        method: "POST", url: "/v1/auth/human/token", headers: { "content-type": "application/x-www-form-urlencoded" },
+        payload: new URLSearchParams({ grant_type: "refresh_token", client_id: "planloop-desktop", refresh_token: tokens.refresh_token }).toString(),
+      });
+      expect(oldRefresh.statusCode).toBe(400);
+      expect(oldRefresh.json()).toEqual({ error: "invalid_grant" });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("revokes Desktop access and refresh tokens through the first-party revocation endpoint", async () => {
+    const native = runtime();
+    const app = buildCloudApp({
+      providerStore: new InMemoryProviderCandidateStore([]),
+      deviceStore: new InMemoryDeviceStore(),
+      nativeHumanAuth: native,
+      resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner", userId }),
+    });
+    try {
+      const tokens = await desktopOfflineTokenPair(app);
+      const revoked = await app.inject({
+        method: "POST", url: "/v1/auth/human/revoke", headers: { "content-type": "application/x-www-form-urlencoded" },
+        payload: new URLSearchParams({ client_id: "planloop-desktop", token: tokens.refresh_token, token_type_hint: "refresh_token" }).toString(),
+      });
+      expect(revoked.statusCode).toBe(200);
+      expect(revoked.body).toBe("");
+      expect((await app.inject({ method: "POST", url: "/v1/identity/validate", headers: { authorization: `Bearer ${tokens.access_token}` } })).statusCode).toBe(401);
+      const refresh = await app.inject({
+        method: "POST", url: "/v1/auth/human/token", headers: { "content-type": "application/x-www-form-urlencoded" },
+        payload: new URLSearchParams({ grant_type: "refresh_token", client_id: "planloop-desktop", refresh_token: tokens.refresh_token }).toString(),
+      });
+      expect(refresh.statusCode).toBe(400);
+      expect(refresh.json()).toEqual({ error: "invalid_grant" });
+      const wrongClient = await app.inject({
+        method: "POST", url: "/v1/auth/human/token", headers: { "content-type": "application/x-www-form-urlencoded" },
+        payload: new URLSearchParams({ grant_type: "refresh_token", client_id: "planloop-cloud-admin", refresh_token: tokens.refresh_token }).toString(),
+      });
+      expect(wrongClient.statusCode).toBe(400);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("rejects a Desktop refresh when the original PlanLoop membership has been removed", async () => {
+    const native = runtime();
+    let membershipActive = true;
+    native.identityStore = {
+      findNativePrincipalsByEmail: async ({ organizationId, emailNormalized }) => membershipActive && organizationId === "org-native-api-1" && emailNormalized === email
+        ? [{ userId, membershipId, organizationId: "org-native-api-1", emailNormalized: email }]
+        : [],
+      findNativePrincipal: async ({ organizationId, userId: requestedUserId, membershipId: requestedMembershipId }) => membershipActive
+        && organizationId === "org-native-api-1" && requestedUserId === userId && requestedMembershipId === membershipId
+        ? { userId, membershipId, organizationId: "org-native-api-1", emailNormalized: email }
+        : null,
+    };
+    const app = buildCloudApp({
+      providerStore: new InMemoryProviderCandidateStore([]),
+      deviceStore: new InMemoryDeviceStore(),
+      nativeHumanAuth: native,
+      resolveMembership: async () => ({ membershipActive: true, role: "workspace_owner", userId }),
+    });
+    try {
+      const tokens = await desktopOfflineTokenPair(app);
+      membershipActive = false;
+      const access = await app.inject({
+        method: "POST", url: "/v1/identity/validate", headers: { authorization: `Bearer ${tokens.access_token}` },
+      });
+      expect(access.statusCode).toBe(401);
+      const refresh = await app.inject({
+        method: "POST", url: "/v1/auth/human/token", headers: { "content-type": "application/x-www-form-urlencoded" },
+        payload: new URLSearchParams({ grant_type: "refresh_token", client_id: "planloop-desktop", refresh_token: tokens.refresh_token }).toString(),
+      });
+      expect(refresh.statusCode).toBe(400);
+      expect(refresh.json()).toEqual({ error: "invalid_grant" });
     } finally {
       await app.close();
     }

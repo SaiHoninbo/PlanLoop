@@ -4,8 +4,10 @@ import {
   completeNativeHumanToken,
   InMemoryNativeHumanAuthIdentityStore,
   InMemoryNativeHumanAuthStore,
+  InMemoryNativeHumanTokenRevocations,
   normalizeCanonicalHumanEmail,
   PLANLOOP_NATIVE_HUMAN_AUTH_PROVIDER_ID,
+  readNativeHumanProviderMetadata,
   requestNativeHumanVerificationCode,
   resolveNativeHumanOperatorPrincipal,
   startNativeHumanAuthorization,
@@ -65,6 +67,23 @@ async function begin(runtimeValue: NativeHumanAuthRuntime) {
 }
 
 describe("PlanLoop-native human auth state machine", () => {
+  it("advertises Desktop offline access only when durable refresh replay protection exists", async () => {
+    const service = runtime();
+    expect(readNativeHumanProviderMetadata(service).scopes).toEqual(["openid"]);
+    await expect(startNativeHumanAuthorization(service, {
+      responseType: "code", clientId: "planloop-desktop", redirectUri: "com.planloop.desktop://oauth/callback",
+      scope: "openid offline_access", state: "desktop-offline-state", codeChallenge: challenge, codeChallengeMethod: "S256",
+    })).rejects.toMatchObject({ code: "HUMAN_AUTH_REQUEST_INVALID" });
+
+    service.humanTokenRevocations = new InMemoryNativeHumanTokenRevocations();
+    expect(readNativeHumanProviderMetadata(service).scopes).toEqual(["openid", "offline_access"]);
+    const authorization = await startNativeHumanAuthorization(service, {
+      responseType: "code", clientId: "planloop-desktop", redirectUri: "com.planloop.desktop://oauth/callback",
+      scope: "openid offline_access", state: "desktop-offline-state", codeChallenge: challenge, codeChallengeMethod: "S256",
+    });
+    expect(authorization.state).toBe("desktop-offline-state");
+  });
+
   it("normalizes canonical email, sends a bounded code, consumes it once, and issues a native bearer", async () => {
     const messages: Array<{ recipientEmail: string; code: string; expiresAt: string }> = [];
     const service = runtime({ delivery: { sendVerificationCode: async (input) => { messages.push(input); } } });

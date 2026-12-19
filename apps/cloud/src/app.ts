@@ -100,6 +100,8 @@ import {
   isNativePmIdentity,
   normalizeCanonicalHumanEmail,
   readNativeHumanProviderMetadata,
+  refreshNativeHumanToken,
+  revokeNativeHumanToken,
   requestNativeHumanVerificationCode,
   validateNativePmBearer,
   resolveNativeHumanPrincipalByEmail,
@@ -223,13 +225,24 @@ const humanAuthorizationQuerySchema = z.object({
   code_challenge_method: z.string(),
 }).strict();
 
-const humanTokenSchema = z.object({
-  grant_type: z.string(),
+const humanAuthorizationCodeTokenSchema = z.object({
+  grant_type: z.literal("authorization_code"),
   client_id: z.string(),
   code: z.string(),
   redirect_uri: z.string(),
   code_verifier: z.string(),
   state: z.string(),
+}).strict();
+const humanRefreshTokenSchema = z.object({
+  grant_type: z.literal("refresh_token"),
+  client_id: z.literal("planloop-desktop"),
+  refresh_token: z.string().min(1).max(8_192),
+}).strict();
+const humanTokenSchema = z.discriminatedUnion("grant_type", [humanAuthorizationCodeTokenSchema, humanRefreshTokenSchema]);
+const humanRevocationSchema = z.object({
+  client_id: z.literal("planloop-desktop"),
+  token: z.string().min(1).max(8_192),
+  token_type_hint: z.enum(["access_token", "refresh_token"]).optional(),
 }).strict();
 
 const nativeHumanVerificationQuerySchema = z.object({
@@ -1480,8 +1493,22 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
   app.post("/v1/auth/human/token", async (request, reply) => {
     try {
       reply.header("cache-control", "no-store");
+      reply.header("pragma", "no-cache");
       if (!dependencies.nativeHumanAuth) throw new CloudDomainError("HUMAN_AUTH_NATIVE_REQUIRED", "PlanLoop native human authentication is required", 503);
       const parsed = humanTokenSchema.parse(parseOAuthForm(request.body));
+      if (parsed.grant_type === "refresh_token") {
+        try {
+          return reply.send(await refreshNativeHumanToken(dependencies.nativeHumanAuth, {
+            clientId: parsed.client_id,
+            refreshToken: parsed.refresh_token,
+          }));
+        } catch (error) {
+          const domain = asCloudError(error, "HUMAN_AUTH_TOKEN_REJECTED", 400);
+          return reply.code(domain.httpStatus >= 500 ? 503 : 400).send({
+            error: domain.httpStatus >= 500 ? "temporarily_unavailable" : "invalid_grant",
+          });
+        }
+      }
       return reply.send(await completeNativeHumanToken(dependencies.nativeHumanAuth, {
         grantType: parsed.grant_type,
         clientId: parsed.client_id,
@@ -1493,6 +1520,19 @@ export function buildCloudApp(dependencies: CloudAppDependencies): FastifyInstan
     } catch (error) {
       const domain = asCloudError(error, "HUMAN_AUTH_TOKEN_REJECTED", 400);
       return reply.code(domain.httpStatus).send({ error: domain.code });
+    }
+  });
+
+  app.post("/v1/auth/human/revoke", async (request, reply) => {
+    reply.header("cache-control", "no-store").header("pragma", "no-cache");
+    try {
+      if (!dependencies.nativeHumanAuth) throw new CloudDomainError("HUMAN_AUTH_NATIVE_REQUIRED", "PlanLoop native human authentication is required", 503);
+      const parsed = humanRevocationSchema.parse(parseOAuthForm(request.body));
+      await revokeNativeHumanToken(dependencies.nativeHumanAuth, { clientId: parsed.client_id, token: parsed.token });
+      return reply.code(200).send();
+    } catch (error) {
+      const domain = asCloudError(error, "HUMAN_AUTH_REVOCATION_REJECTED", 400);
+      return reply.code(domain.httpStatus).send({ error: domain.httpStatus >= 500 ? "temporarily_unavailable" : domain.code });
     }
   });
 

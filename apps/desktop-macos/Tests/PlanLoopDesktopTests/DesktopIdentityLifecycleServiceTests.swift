@@ -3211,7 +3211,7 @@ struct DesktopIdentityLifecycleServiceTests {
             "controlAuthority.establish.accepted",
         ])
 
-        service.signOut()
+        await service.signOut()
         try await waitUntil { cloud.leaseReleaseCount == 1 }
         #expect(service.snapshot.state == .stopped)
         #expect(!service.snapshot.isAccountSignedIn)
@@ -4118,6 +4118,107 @@ struct DesktopIdentityLifecycleServiceTests {
     }
 
     @Test
+    func planLoopRefreshWithoutRotatedTokenStopsActiveAuthorityAndRequiresAuthorization() async throws {
+        let cloud = MockLifecycleCloud()
+        cloud.providerClientId = "planloop-desktop"
+        cloud.providerScopes = ["openid", "offline_access"]
+        let oauth = MockLifecycleOAuth()
+        oauth.refreshResponse = OAuthTokens(accessToken: "unexpected-access-token", tokenType: "Bearer", expiresIn: 3_600, refreshToken: nil)
+        let tokenStore = BoundMemoryOAuthTokenStore()
+        tokenStore.boundValue = try StoredOAuthCredential(
+            tokens: OAuthTokens(accessToken: "planloop-access-token", tokenType: "Bearer", expiresIn: 3_600, refreshToken: "planloop-refresh-token"),
+            savedAt: Date(), providerBindingId: "provider-binding-01", normalizedIssuer: cloud.providerIssuer,
+            canonicalAudience: cloud.providerAudience, clientId: cloud.providerClientId,
+            redirectURI: "com.planloop.desktop://oauth/callback", organizationId: Self.configuration().organizationId,
+        )
+        let original = try #require(tokenStore.boundValue)
+        var expired = false
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(), tokenStore: tokenStore,
+            cloudFactory: { _, _ in cloud }, oauthFactory: { _ in oauth },
+            heartbeatIntervalNanoseconds: 30_000_000_000,
+            credentialNow: { Date().addingTimeInterval(expired ? 7_200 : 0) },
+        )
+        defer { service.stop() }
+        service.start(configuration: Self.configuration())
+        try await waitUntil { service.snapshot.state == .active }
+        let activeSession = service.snapshot.sessionId
+        expired = true
+
+        let result = await service.refreshBoundCredentialInPlace()
+
+        #expect(result == .reauthorizationRequired)
+        #expect(service.currentAuthority == nil)
+        #expect(service.snapshot.sessionId.isEmpty)
+        #expect(tokenStore.boundValue?.tokens.accessToken == original.tokens.accessToken)
+        #expect(tokenStore.boundValue?.tokens.refreshToken == original.tokens.refreshToken)
+        #expect(activeSession == MockLifecycleCloud.session)
+    }
+
+    @Test
+    func revokedPlanLoopRefreshGrantStopsTheDesktopAuthority() async throws {
+        let cloud = MockLifecycleCloud()
+        cloud.providerClientId = "planloop-desktop"
+        cloud.providerScopes = ["openid", "offline_access"]
+        let oauth = MockLifecycleOAuth()
+        oauth.refreshError = OAuthPKCEError.refreshGrantRejected
+        let tokenStore = BoundMemoryOAuthTokenStore()
+        tokenStore.boundValue = try StoredOAuthCredential(
+            tokens: OAuthTokens(accessToken: "planloop-access-token", tokenType: "Bearer", expiresIn: 3_600, refreshToken: "planloop-refresh-token"),
+            savedAt: Date(), providerBindingId: "provider-binding-01", normalizedIssuer: cloud.providerIssuer,
+            canonicalAudience: cloud.providerAudience, clientId: cloud.providerClientId,
+            redirectURI: "com.planloop.desktop://oauth/callback", organizationId: Self.configuration().organizationId,
+        )
+        let original = try #require(tokenStore.boundValue)
+        var expired = false
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(), tokenStore: tokenStore,
+            cloudFactory: { _, _ in cloud }, oauthFactory: { _ in oauth },
+            heartbeatIntervalNanoseconds: 30_000_000_000,
+            credentialNow: { Date().addingTimeInterval(expired ? 7_200 : 0) },
+        )
+        defer { service.stop() }
+        service.start(configuration: Self.configuration())
+        try await waitUntil { service.snapshot.state == .active }
+        expired = true
+
+        let result = await service.refreshBoundCredentialInPlace()
+
+        #expect(result == .reauthorizationRequired)
+        #expect(service.currentAuthority == nil)
+        #expect(tokenStore.boundValue?.tokens.accessToken == original.tokens.accessToken)
+        #expect(tokenStore.boundValue?.tokens.refreshToken == original.tokens.refreshToken)
+    }
+
+    @Test
+    func PlanLoopSignOutRevokesRefreshAndAccessTokensAfterLocalCredentialDeletion() async throws {
+        let cloud = MockLifecycleCloud()
+        cloud.providerClientId = "planloop-desktop"
+        cloud.providerScopes = ["openid", "offline_access"]
+        let oauth = MockLifecycleOAuth()
+        let configuration = Self.configuration()
+        let tokenStore = BoundMemoryOAuthTokenStore()
+        tokenStore.boundValue = try StoredOAuthCredential(
+            tokens: OAuthTokens(accessToken: "planloop-access-token", tokenType: "Bearer", expiresIn: 3_600, refreshToken: "planloop-refresh-token"),
+            savedAt: Date(), providerBindingId: "provider-binding-01", normalizedIssuer: cloud.providerIssuer,
+            canonicalAudience: cloud.providerAudience, clientId: "planloop-desktop",
+            redirectURI: "com.planloop.desktop://oauth/callback", organizationId: configuration.organizationId,
+        )
+        let service = DesktopIdentityLifecycleService(
+            identity: FixedLifecycleIdentity(), tokenStore: tokenStore, cloudFactory: { _, _ in cloud }, oauthFactory: { _ in oauth },
+        )
+        service.start(configuration: configuration)
+        try await waitUntil { service.snapshot.state == .active }
+
+        await service.signOut()
+
+        #expect(tokenStore.boundValue == nil)
+        #expect(oauth.revokedRefreshTokens == ["planloop-refresh-token"])
+        #expect(oauth.revokedAccessTokens == ["planloop-access-token"])
+        #expect(service.currentAuthority == nil)
+    }
+
+    @Test
     func failedRefreshNeverSendsExpiredCredentialToCloud() async throws {
         let cloud = MockLifecycleCloud()
         let oauth = MockLifecycleOAuth()
@@ -4153,6 +4254,8 @@ struct DesktopIdentityLifecycleServiceTests {
     @Test
     func inPlaceBoundCredentialRefreshPreservesActiveAuthoritySessionAndLease() async throws {
         let cloud = MockLifecycleCloud()
+        cloud.providerClientId = "planloop-desktop"
+        cloud.providerScopes = ["openid", "offline_access"]
         let oauth = MockLifecycleOAuth()
         oauth.refreshResponse = OAuthTokens(
             accessToken: "refreshed-in-place-access-token",
@@ -4160,7 +4263,13 @@ struct DesktopIdentityLifecycleServiceTests {
             expiresIn: 3_600,
             refreshToken: "rotated-in-place-refresh-token",
         )
-        let tokenStore = try Self.boundTokenStore()
+        let tokenStore = BoundMemoryOAuthTokenStore()
+        tokenStore.boundValue = try StoredOAuthCredential(
+            tokens: OAuthTokens(accessToken: "planloop-active-access-token", tokenType: "Bearer", expiresIn: 3_600, refreshToken: "planloop-original-refresh-token"),
+            savedAt: Date(), providerBindingId: "provider-binding-01", normalizedIssuer: cloud.providerIssuer,
+            canonicalAudience: cloud.providerAudience, clientId: "planloop-desktop",
+            redirectURI: "com.planloop.desktop://oauth/callback", organizationId: Self.configuration().organizationId,
+        )
         let originalCredential = try #require(tokenStore.boundValue)
         let originalRefreshToken = try #require(originalCredential.tokens.refreshToken)
         var treatActiveCredentialAsExpired = false
@@ -4872,7 +4981,7 @@ struct DesktopIdentityLifecycleServiceTests {
         )
         secondService.start(configuration: Self.configuration())
         try await waitUntil { secondService.snapshot.state == .awaitingApproval }
-        secondService.signOut()
+        await secondService.signOut()
         #expect(!secondService.hasPendingEnrollmentApproval)
     }
 
@@ -8796,6 +8905,8 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopControlSession
     var deviceStatus = "ACTIVE"
     var providerIssuer = "https://idp.example"
     var providerAudience = "https://api.planloop.example"
+    var providerClientId = "desktop-client"
+    var providerScopes = ["openid", "profile"]
     var lastAccessToken: String?
     var humanAuthDiscoveryError: Error?
     var freshSessionRequestCount = 0
@@ -8935,8 +9046,8 @@ private class MockLifecycleCloud: DesktopIdentityCloudAPI, DesktopControlSession
             canonicalAudience: providerAudience,
             authorizationEndpoint: URL(string: "https://idp.example/authorize")!,
             tokenEndpoint: URL(string: "https://idp.example/token")!,
-            clientId: "desktop-client",
-            scopes: ["openid", "profile"],
+            clientId: providerClientId,
+            scopes: providerScopes,
             pkceMethod: "S256",
             redirectUri: "com.planloop.desktop://oauth/callback",
         )
@@ -10477,7 +10588,11 @@ private final class LockedAuthorityCollector: @unchecked Sendable {
 private final class MockLifecycleOAuth: DesktopOAuthAPI, @unchecked Sendable {
     var authorizeCount = 0
     var refreshCount = 0
+    var revokeRefreshCount = 0
+    var revokeAccessCount = 0
     var refreshedTokenInputs: [String] = []
+    var revokedRefreshTokens: [String] = []
+    var revokedAccessTokens: [String] = []
     var refreshError: Error?
     var refreshResponse: OAuthTokens?
     var refreshGate: LifecycleResponseGate?
@@ -10498,6 +10613,16 @@ private final class MockLifecycleOAuth: DesktopOAuthAPI, @unchecked Sendable {
         if let refreshError { throw refreshError }
         if let refreshResponse { return refreshResponse }
         return OAuthTokens(accessToken: "refreshed-access-token", tokenType: "Bearer", expiresIn: 3600, refreshToken: refreshToken)
+    }
+
+    func revokeRefreshToken(_ refreshToken: String) async throws {
+        revokeRefreshCount += 1
+        revokedRefreshTokens.append(refreshToken)
+    }
+
+    func revokeAccessToken(_ accessToken: String) async throws {
+        revokeAccessCount += 1
+        revokedAccessTokens.append(accessToken)
     }
 }
 

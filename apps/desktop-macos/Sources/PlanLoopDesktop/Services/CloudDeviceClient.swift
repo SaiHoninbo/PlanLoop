@@ -21,6 +21,11 @@ struct OAuthProviderMetadata: Equatable, Sendable {
     let scopes: [String]
     let pkceMethod: String
     let redirectUri: String
+
+    var revocationEndpoint: URL? {
+        guard clientId == "planloop-desktop" else { return nil }
+        return URL(string: "/v1/auth/human/revoke", relativeTo: authorizationEndpoint)?.absoluteURL
+    }
 }
 
 struct ExecutionAdmissionObservationV1WorktreeIdentity: Codable, Equatable, Sendable {
@@ -2321,7 +2326,7 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
             authorizationEndpoint: authorizationEndpoint,
             tokenEndpoint: tokenEndpoint,
             clientId: "planloop-desktop",
-            scopes: ["openid"],
+            scopes: ["openid", "offline_access"],
             pkceMethod: "S256",
             redirectUri: Self.desktopOAuthRedirectURI,
         )

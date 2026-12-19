@@ -21,28 +21,34 @@ struct PKCEPair {
 struct OAuthConfiguration {
     let authorizationEndpoint: URL
     let tokenEndpoint: URL
+    let revocationEndpoint: URL?
     let clientId: String
     let audience: String?
     let redirectURI: String
     let scopes: [String]
     let additionalAuthorizationParameters: [URLQueryItem]
+    let requiresRefreshTokenRotation: Bool
 
     init(
         authorizationEndpoint: URL,
         tokenEndpoint: URL,
+        revocationEndpoint: URL? = nil,
         clientId: String,
         audience: String? = nil,
         redirectURI: String,
         scopes: [String],
         additionalAuthorizationParameters: [URLQueryItem] = [],
+        requiresRefreshTokenRotation: Bool? = nil,
     ) {
         self.authorizationEndpoint = authorizationEndpoint
         self.tokenEndpoint = tokenEndpoint
+        self.revocationEndpoint = revocationEndpoint
         self.clientId = clientId
         self.audience = audience
         self.redirectURI = redirectURI
         self.scopes = scopes
         self.additionalAuthorizationParameters = additionalAuthorizationParameters
+        self.requiresRefreshTokenRotation = requiresRefreshTokenRotation ?? (clientId == "planloop-desktop")
     }
 }
 
@@ -97,11 +103,13 @@ struct OAuthTokens: Codable, Equatable, Sendable {
     }
 }
 
-enum OAuthPKCEError: LocalizedError {
+enum OAuthPKCEError: LocalizedError, Equatable {
     case presentationUnavailable
     case authorizationCancelled
     case invalidCallback
     case tokenExchangeFailed
+    case refreshGrantRejected
+    case refreshTemporarilyUnavailable
 
     var errorDescription: String? {
         switch self {
@@ -109,6 +117,8 @@ enum OAuthPKCEError: LocalizedError {
         case .authorizationCancelled: return "OAuth 授權已取消"
         case .invalidCallback: return "OAuth callback 無效"
         case .tokenExchangeFailed: return "OAuth token exchange 失敗"
+        case .refreshGrantRejected: return "PlanLoop refresh grant 已失效，必須重新授權"
+        case .refreshTemporarilyUnavailable: return "PlanLoop 暫時無法更新登入憑證"
         }
     }
 }
@@ -281,10 +291,17 @@ final class OAuthPKCEClient: NSObject, ASWebAuthenticationPresentationContextPro
         request.httpBody = fields.joined(separator: "&").data(using: .utf8)
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            trace("oauth.token.exchange.rejected.\(safeOAuthErrorCode(data))", detail: "httpStatus=\((response as? HTTPURLResponse)?.statusCode ?? 0)")
             throw OAuthPKCEError.tokenExchangeFailed
         }
         do {
             let tokens = try JSONDecoder().decode(OAuthTokens.self, from: data)
+            if configuration.clientId == "planloop-desktop",
+               configuration.scopes.contains("offline_access"),
+               (tokens.refreshToken?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+                trace("oauth.token.exchange.response.invalid", detail: "reason=refresh_token_missing")
+                throw OAuthPKCEError.tokenExchangeFailed
+            }
             currentAuthorizationState = nil
             return tokens
         } catch {
@@ -303,13 +320,49 @@ final class OAuthPKCEClient: NSObject, ASWebAuthenticationPresentationContextPro
         ].joined(separator: "&").data(using: .utf8)
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            let safeError = safeOAuthErrorCode(data)
+            trace("oauth.refresh.rejected.\(safeError)", detail: "httpStatus=\((response as? HTTPURLResponse)?.statusCode ?? 0)")
+            if safeError == "invalid_grant" { throw OAuthPKCEError.refreshGrantRejected }
+            if safeError == "temporarily_unavailable" { throw OAuthPKCEError.refreshTemporarilyUnavailable }
             throw OAuthPKCEError.tokenExchangeFailed
         }
         do {
-            return try JSONDecoder().decode(OAuthTokens.self, from: data)
+            let tokens = try JSONDecoder().decode(OAuthTokens.self, from: data)
+            if configuration.requiresRefreshTokenRotation,
+               (tokens.refreshToken?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+                trace("oauth.refresh.response.invalid", detail: "reason=rotated_refresh_token_missing")
+                throw OAuthPKCEError.tokenExchangeFailed
+            }
+            return tokens
         } catch {
             throw OAuthPKCEError.tokenExchangeFailed
         }
+    }
+
+    func revokeRefreshToken(_ refreshToken: String) async throws {
+        try await revokeToken(refreshToken, tokenTypeHint: "refresh_token")
+    }
+
+    func revokeAccessToken(_ accessToken: String) async throws {
+        try await revokeToken(accessToken, tokenTypeHint: "access_token")
+    }
+
+    private func revokeToken(_ token: String, tokenTypeHint: String) async throws {
+        guard let revocationEndpoint = configuration.revocationEndpoint else { return }
+        var request = URLRequest(url: revocationEndpoint)
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.httpBody = [
+            "client_id=\(configuration.clientId.formEncoded)",
+            "token=\(token.formEncoded)",
+            "token_type_hint=\(tokenTypeHint.formEncoded)",
+        ].joined(separator: "&").data(using: .utf8)
+        let (_, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            trace("oauth.revoke.rejected", detail: "tokenType=\(tokenTypeHint) httpStatus=\((response as? HTTPURLResponse)?.statusCode ?? 0)")
+            throw OAuthPKCEError.tokenExchangeFailed
+        }
+        trace("oauth.revoke.completed", detail: "tokenType=\(tokenTypeHint)")
     }
 
     func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
@@ -334,6 +387,19 @@ final class OAuthPKCEClient: NSObject, ASWebAuthenticationPresentationContextPro
     private func trace(_ stage: String, detail: String = "") {
         traceHandler?(OAuthPKCETraceEvent(stage: stage, detail: detail))
     }
+
+    private func safeOAuthErrorCode(_ data: Data) -> String {
+        guard data.count <= 8_192,
+              let payload = try? JSONDecoder().decode(OAuthErrorResponse.self, from: data) else { return "other" }
+        switch payload.error {
+        case "invalid_grant", "invalid_request", "temporarily_unavailable": return payload.error
+        default: return "other"
+        }
+    }
+}
+
+private struct OAuthErrorResponse: Decodable {
+    let error: String
 }
 
 private extension String {

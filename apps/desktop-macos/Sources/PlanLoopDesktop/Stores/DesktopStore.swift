@@ -1360,12 +1360,15 @@ final class DesktopStore: ObservableObject {
     func signOutIdentity() {
         clearPendingPlanloopRebind()
         clearOwnerCapabilityProductPath(clearPendingBinding: true)
-        identityLifecycleService.signOut()
         authorityBrokerService.stop()
         pendingMaterialOperation = nil
         materialApprovalState = .idle
         materialAuthorizationReadback = nil
-        refreshProductReadiness()
+        Task { [weak self] in
+            guard let self else { return }
+            await identityLifecycleService.signOut()
+            refreshProductReadiness()
+        }
     }
 
     func openGPTWebSettings() {

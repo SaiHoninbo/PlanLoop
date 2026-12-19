@@ -580,7 +580,8 @@ struct CloudDeviceClientTests {
         #expect(provider.authorizationEndpoint.absoluteString == "https://cloud.example/v1/auth/human/authorize")
         #expect(provider.tokenEndpoint.absoluteString == "https://cloud.example/v1/auth/human/token")
         #expect(provider.clientId == "planloop-desktop")
-        #expect(provider.scopes == ["openid"])
+        #expect(provider.scopes == ["openid", "offline_access"])
+        #expect(provider.revocationEndpoint?.absoluteString == "https://cloud.example/v1/auth/human/revoke")
         #expect(provider.pkceMethod == "S256")
         #expect(provider.redirectUri == "com.planloop.desktop://oauth/callback")
     }

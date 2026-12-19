@@ -34,6 +34,26 @@ struct OAuthPKCEClientTests {
     }
 
     @Test
+    func desktopAuthorizationRequestsExplicitBoundOfflineAccess() {
+        let config = OAuthConfiguration(
+            authorizationEndpoint: URL(string: "https://cloud.example/v1/auth/human/authorize")!,
+            tokenEndpoint: URL(string: "https://cloud.example/v1/auth/human/token")!,
+            revocationEndpoint: URL(string: "https://cloud.example/v1/auth/human/revoke")!,
+            clientId: "planloop-desktop",
+            audience: "planloop-desktop",
+            redirectURI: "com.planloop.desktop://oauth/callback",
+            scopes: ["openid", "offline_access"],
+        )
+        let request = OAuthPKCEClient(configuration: config).authorizationRequest(
+            state: "state-1", pkce: PKCEPair(verifier: "verifier-1"),
+        )
+        let query = URLComponents(url: request.url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        #expect(query.first(where: { $0.name == "scope" })?.value == "openid offline_access")
+        #expect(config.requiresRefreshTokenRotation)
+        #expect(config.revocationEndpoint?.absoluteString == "https://cloud.example/v1/auth/human/revoke")
+    }
+
+    @Test
     func authorizeUsesRealAnchorAndStartsExactlyOnce() async throws {
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 320, height: 200),

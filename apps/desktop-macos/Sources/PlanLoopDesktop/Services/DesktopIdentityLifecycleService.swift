@@ -338,6 +338,13 @@ protocol DesktopRepositoryDeclarationCloudAPI: Sendable {
     func authorize(state: String) async throws -> (code: String, verifier: String)
     func exchangeCode(_ code: String, verifier: String) async throws -> OAuthTokens
     func refreshAccessToken(_ refreshToken: String) async throws -> OAuthTokens
+    func revokeRefreshToken(_ refreshToken: String) async throws
+    func revokeAccessToken(_ accessToken: String) async throws
+}
+
+extension DesktopOAuthAPI {
+    func revokeRefreshToken(_ refreshToken: String) async throws {}
+    func revokeAccessToken(_ accessToken: String) async throws {}
 }
 
 protocol DesktopDeviceIdentity: DeviceProofSigner, Sendable {
@@ -4693,12 +4700,14 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
         }
     }
 
-    func signOut() {
+    func signOut() async {
         guard !isRefreshingBoundCredential else {
             snapshot.message = "登入憑證更新中；暫時不能登出。"
             trace("oauthCredential.signOut.skipped", detail: "refresh_in_progress")
             return
         }
+        let credentialToRevoke = activeCredential
+        let cloudForRevocation = activeCloud
         stop()
         do {
             try tokenStore.deleteBound()
@@ -4706,6 +4715,31 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
         } catch {
             snapshot.state = .failed
             snapshot.message = "OAuth credentials 清除失敗：\(error.localizedDescription)"
+            return
+        }
+        guard let credentialToRevoke,
+              credentialToRevoke.clientId == "planloop-desktop",
+              let cloudForRevocation else { return }
+        do {
+            let provider = try await cloudForRevocation.discoverPlanLoopHumanAuth()
+            let oauth = oauthFactory(OAuthConfiguration(
+                authorizationEndpoint: provider.authorizationEndpoint,
+                tokenEndpoint: provider.tokenEndpoint,
+                revocationEndpoint: provider.revocationEndpoint,
+                clientId: provider.clientId,
+                audience: provider.canonicalAudience,
+                redirectURI: provider.redirectUri,
+                scopes: provider.scopes,
+            ))
+            if let refreshToken = credentialToRevoke.tokens.refreshToken, !refreshToken.isEmpty {
+                try await oauth.revokeRefreshToken(refreshToken)
+            }
+            try await oauth.revokeAccessToken(credentialToRevoke.tokens.accessToken)
+            trace("oauthCredential.revocation.completed", detail: "client=planloop-desktop")
+        } catch {
+            // Local sign-out has completed. Keep only the safe error type in diagnostics.
+            trace("oauthCredential.revocation.failed", detail: "errorType=\(String(reflecting: type(of: error)))")
+            snapshot.message = "本機 PlanLoop 登出完成；Cloud 憑證撤銷尚未確認。"
         }
     }
 
@@ -5439,6 +5473,7 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
         let oauth = oauthFactory(OAuthConfiguration(
             authorizationEndpoint: provider.authorizationEndpoint,
             tokenEndpoint: provider.tokenEndpoint,
+            revocationEndpoint: provider.revocationEndpoint,
             clientId: provider.clientId,
             audience: provider.canonicalAudience,
             redirectURI: provider.redirectUri,
@@ -6750,15 +6785,18 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
                    !refreshToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     do {
                         let refreshed = try await oauth.refreshAccessToken(refreshToken)
-                        // OAuth providers may omit refresh_token when they do
-                        // not rotate it. Keep the exact bound token in that
-                        // case so the next access-token expiry can refresh
-                        // without forcing a new browser authorization.
+                        let rotatedRefreshToken = refreshed.refreshToken.flatMap { value in
+                            value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : value
+                        }
+                        if provider.clientId == "planloop-desktop", rotatedRefreshToken == nil {
+                            trace("oauthCredential.refresh.failed", detail: "reason=rotated_refresh_token_missing")
+                            throw OAuthPKCEError.tokenExchangeFailed
+                        }
                         let reboundTokens = OAuthTokens(
                             accessToken: refreshed.accessToken,
                             tokenType: refreshed.tokenType,
                             expiresIn: refreshed.expiresIn,
-                            refreshToken: refreshed.refreshToken ?? refreshToken,
+                            refreshToken: rotatedRefreshToken ?? refreshToken,
                             idToken: refreshed.idToken,
                         )
                         if let rebound = try? makeStoredCredential(
@@ -6899,6 +6937,7 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
             let oauth = oauthFactory(OAuthConfiguration(
                 authorizationEndpoint: provider.authorizationEndpoint,
                 tokenEndpoint: provider.tokenEndpoint,
+                revocationEndpoint: provider.revocationEndpoint,
                 clientId: provider.clientId,
                 audience: provider.canonicalAudience,
                 redirectURI: provider.redirectUri,
@@ -6911,11 +6950,22 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
             }
             let refreshed = try await oauth.refreshAccessToken(refreshToken)
             guard stillOwnsRefresh() else { return .unavailable }
+            let rotatedRefreshToken = refreshed.refreshToken.flatMap { value in
+                value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : value
+            }
+            if provider.clientId == "planloop-desktop", rotatedRefreshToken == nil {
+                credentialRefreshBlockedAuthorityGeneration = generation
+                snapshot.credentialReusable = activeCredential?.isReusable(at: credentialNow())
+                snapshot.message = "Cloud 未輪替 Desktop refresh token，已停止本機執行權威並要求重新授權。"
+                trace("oauthCredential.refresh.failed", detail: "reason=rotated_refresh_token_missing")
+                stop()
+                return .reauthorizationRequired
+            }
             let reboundTokens = OAuthTokens(
                 accessToken: refreshed.accessToken,
                 tokenType: refreshed.tokenType,
                 expiresIn: refreshed.expiresIn,
-                refreshToken: refreshed.refreshToken ?? refreshToken,
+                refreshToken: rotatedRefreshToken ?? refreshToken,
                 idToken: refreshed.idToken,
             )
             let rebound = try makeStoredCredential(
@@ -6979,6 +7029,12 @@ final class DesktopIdentityLifecycleService: ObservableObject, MaterialApprovalA
             guard stillOwnsRefresh() else { return .unavailable }
             credentialRefreshBlockedAuthorityGeneration = generation
             snapshot.credentialReusable = activeCredential?.isReusable(at: credentialNow())
+            if error as? OAuthPKCEError == .refreshGrantRejected {
+                trace("oauthCredential.refresh.rejected", detail: "reason=invalid_grant")
+                stop()
+                snapshot.message = "Cloud 已拒絕目前 PlanLoop refresh grant，已停止本機執行權威並要求重新授權。"
+                return .reauthorizationRequired
+            }
             snapshot.message = "OAuth 憑證無法安全更新；保留原 Session、Device Lease 與登入資料。"
             trace("oauthCredential.refresh.failed", detail: "in_place_errorType=\(String(reflecting: type(of: error)))")
             return .failed
