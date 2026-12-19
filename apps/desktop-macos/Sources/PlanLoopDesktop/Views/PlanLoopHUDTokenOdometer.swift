@@ -23,14 +23,13 @@ SOFTWARE.
 */
 import Foundation
 import SwiftUI
-import CodexUsageStatusCore
 
 struct PlanLoopHUDDailyTokenObservation: Equatable {
     let sourceIsAvailable: Bool
     let observedAt: Date?
     let value: Int64?
 
-    static func make(from snapshot: CodexUsageProjectionSnapshot) -> Self {
+    static func make(from snapshot: PlanLoopCodexUsageSnapshot) -> Self {
         let metric = snapshot.localTokenMetrics?.first { $0.label == "今日累積 token" }
         let rawValue = metric?.value ?? ""
         let digits = String(rawValue.filter(\.isNumber))

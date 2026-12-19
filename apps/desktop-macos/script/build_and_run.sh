@@ -4,11 +4,6 @@ set -euo pipefail
 MODE="${1:-run}"
 APP_NAME="PlanLoopDesktop"
 BUNDLE_ID="com.planloop.desktop"
-STAGING_PACKAGE="false"
-if [[ "$MODE" == "staging-package" || "$MODE" == "--staging-package" ]]; then
-  STAGING_PACKAGE="true"
-  BUNDLE_ID="com.planloop.desktop.staging-verification"
-fi
 MIN_SYSTEM_VERSION="27.0"
 DESKTOP_SOURCE_IDENTITY_MODE="${PLANLOOP_DESKTOP_SOURCE_IDENTITY_MODE:-GIT_EXACT_HEAD}"
 [[ "$DESKTOP_SOURCE_IDENTITY_MODE" == "GIT_EXACT_HEAD" || "$DESKTOP_SOURCE_IDENTITY_MODE" == "CONTENT_ADDRESSED_SOURCE_SNAPSHOT" ]] || {
@@ -23,22 +18,6 @@ SWIFT_CONFIGURATION="${PLANLOOP_SWIFT_CONFIGURATION:-debug}"
 SWIFT_BUILD_PATH="${PLANLOOP_SWIFT_BUILD_PATH:-}"
 PLANLOOP_NPM_OFFLINE="${PLANLOOP_NPM_OFFLINE:-true}"
 [[ "$PLANLOOP_NPM_OFFLINE" == "true" || "$PLANLOOP_NPM_OFFLINE" == "false" ]] || { echo "PLANLOOP_NPM_OFFLINE must be true or false." >&2; exit 2; }
-
-SWIFTPM_HANDOFF_RECEIPT="${PLANLOOP_SWIFTPM_HANDOFF_RECEIPT:-}"
-SWIFTPM_SCRATCH="${PLANLOOP_SWIFTPM_SCRATCH_PATH:-}"
-if [[ "$STAGING_PACKAGE" == "true" ]]; then
-  [[ "$SWIFT_CONFIGURATION" == "debug" && -n "$SWIFTPM_HANDOFF_RECEIPT" && -n "$SWIFTPM_SCRATCH" ]] || {
-    echo "Staging packaging requires a debug SwiftPM handoff receipt and its isolated scratch path." >&2
-    exit 1
-  }
-  [[ "${PLANLOOP_APP_DIST_DIR:-}" == /private/tmp/* ]] || {
-    echo "Staging packaging requires an explicit isolated /private/tmp output directory." >&2
-    exit 1
-  }
-elif [[ -n "$SWIFTPM_HANDOFF_RECEIPT" || -n "$SWIFTPM_SCRATCH" ]]; then
-  echo "SwiftPM handoff is accepted only for staging packaging." >&2
-  exit 1
-fi
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REPO_DIR="$(cd "$ROOT_DIR/../.." && pwd)"
@@ -177,52 +156,10 @@ if [[ -n "$SWIFT_BUILD_PATH" ]]; then
       exit 1
     }
   done
-  [[ -f "$SWIFT_BUILD_PATH/config/mirrors.json" ]] || {
-    echo "Isolated SwiftPM packaging requires the pinned local mirror at $SWIFT_BUILD_PATH/config/mirrors.json." >&2
-    exit 1
-  }
-  SWIFT_CODEX_USAGE_MIRROR="$(jq -er '.object[] | select(.original == "https://github.com/SaiHoninbo/CodexUsageStatus.git") | .mirror' "$SWIFT_BUILD_PATH/config/mirrors.json")"
-  [[ "$SWIFT_CODEX_USAGE_MIRROR" =~ ^file:///private/tmp/[A-Za-z0-9._/-]+$ ]] || {
-    echo "CodexUsageStatus must resolve through a local /private/tmp SwiftPM mirror." >&2
-    exit 1
-  }
-  SWIFT_CODEX_USAGE_MIRROR_PATH="${SWIFT_CODEX_USAGE_MIRROR#file://}"
-  [[ ! -L "$SWIFT_CODEX_USAGE_MIRROR_PATH" && -d "$SWIFT_CODEX_USAGE_MIRROR_PATH" ]] || {
-    echo "Pinned CodexUsageStatus SwiftPM mirror is unavailable." >&2
-    exit 1
-  }
-  SWIFT_CODEX_USAGE_MIRROR_PATH_RESOLVED="$(cd "$SWIFT_CODEX_USAGE_MIRROR_PATH" && pwd -P)"
-  [[ "$SWIFT_CODEX_USAGE_MIRROR_PATH_RESOLVED" == /private/tmp/* \
-    && "$SWIFT_CODEX_USAGE_MIRROR_PATH_RESOLVED" == "$SWIFT_CODEX_USAGE_MIRROR_PATH" ]] || {
-    echo "Pinned CodexUsageStatus SwiftPM mirror resolves outside /private/tmp." >&2
-    exit 1
-  }
-  SWIFT_CODEX_USAGE_PINNED_REVISION="$(jq -er '.pins[] | select(.identity == "codexusagestatus") | .state.revision' "$ROOT_DIR/Package.resolved")"
-  [[ "$SWIFT_CODEX_USAGE_PINNED_REVISION" =~ ^[a-f0-9]{40}$ ]] || {
-    echo "Package.resolved does not contain an exact CodexUsageStatus revision." >&2
-    exit 1
-  }
-  if [[ "$(git -C "$SWIFT_CODEX_USAGE_MIRROR_PATH_RESOLVED" rev-parse --is-bare-repository)" != true ]]; then
-    git -C "$SWIFT_CODEX_USAGE_MIRROR_PATH_RESOLVED" merge-base --is-ancestor \
-      "$SWIFT_CODEX_USAGE_PINNED_REVISION" HEAD \
-      && git -C "$SWIFT_CODEX_USAGE_MIRROR_PATH_RESOLVED" diff --quiet \
-      && git -C "$SWIFT_CODEX_USAGE_MIRROR_PATH_RESOLVED" diff --cached --quiet || {
-      echo "Non-bare CodexUsageStatus mirror must be clean and contain the locked revision from HEAD." >&2
-      exit 1
-    }
-  fi
-  git -C "$SWIFT_CODEX_USAGE_MIRROR_PATH_RESOLVED" cat-file -e "${SWIFT_CODEX_USAGE_PINNED_REVISION}^{commit}" 2>/dev/null || {
-    echo "Pinned CodexUsageStatus revision is missing from the isolated SwiftPM mirror." >&2
-    exit 1
-  }
   export CLANG_MODULE_CACHE_PATH="$SWIFT_BUILD_PATH/clang-module-cache"
   export SWIFT_MODULECACHE_PATH="$SWIFT_BUILD_PATH/swift-module-cache"
 fi
 APP_BUNDLE="$DIST_DIR/PlanLoop Desktop.app"
-if [[ "$STAGING_PACKAGE" == "true" && ( -e "$APP_BUNDLE" || -L "$APP_BUNDLE" ) ]]; then
-  echo "Staging output already exists; select a new isolated output directory." >&2
-  exit 1
-fi
 APP_CONTENTS="$APP_BUNDLE/Contents"
 APP_MACOS="$APP_CONTENTS/MacOS"
 APP_RESOURCES="$APP_CONTENTS/Resources/Runtime"
@@ -346,7 +283,7 @@ cleanup_content_addressed_snapshot_dependencies() {
 
 trap cleanup_mcp_snapshot EXIT
 
-if [[ "${PLANLOOP_BUILD_AND_RUN_SOURCE_ONLY:-false}" != "true" && "$STAGING_PACKAGE" != "true" && "$MODE" != package && "$MODE" != --package ]]; then
+if [[ "${PLANLOOP_BUILD_AND_RUN_SOURCE_ONLY:-false}" != "true" && "$MODE" != package && "$MODE" != --package ]]; then
   pkill -x "$APP_NAME" >/dev/null 2>&1 || true
 fi
 
@@ -1161,41 +1098,6 @@ verify_runtime_inputs() {
   fi
 }
 
-verify_swiftpm_build_handoff() {
-  [[ -n "$SWIFTPM_HANDOFF_RECEIPT" ]] || {
-    echo "Verified SwiftPM handoff receipt is required for this packaging path." >&2
-    return 1
-  }
-  [[ -n "$SWIFTPM_SCRATCH" ]] || {
-    echo "Verified SwiftPM packaging requires an explicit isolated scratch path." >&2
-    return 1
-  }
-  [[ "$SWIFTPM_SCRATCH" == /private/tmp/* && "$SWIFTPM_HANDOFF_RECEIPT" == /private/tmp/* ]] || {
-    echo "SwiftPM handoff paths must be under /private/tmp." >&2
-    return 1
-  }
-  local candidate_binary="${1:-}"
-  local output_mode="${2:-}"
-  local verifier_args=(
-    verify
-    --receipt "$SWIFTPM_HANDOFF_RECEIPT"
-    --planloop-repo "$REPO_DIR"
-    --donor-repo "$ROOT_DIR/../../../CodexUsageStatus"
-    --planloop-package "$ROOT_DIR"
-    --expected-scratch "$SWIFTPM_SCRATCH"
-    --producer-script "$ROOT_DIR/script/produce_swiftpm_build_handoff.zsh"
-    --consumer-script "$ROOT_DIR/script/build_and_run.sh"
-  )
-  if [[ -n "$candidate_binary" ]]; then
-    verifier_args+=(--candidate-binary "$candidate_binary")
-  fi
-  if [[ "$output_mode" == "print-binary-path" ]]; then
-    verifier_args+=(--print-binary-path)
-  fi
-  /usr/bin/python3 "$ROOT_DIR/script/verified_swiftpm_build_handoff.py" "${verifier_args[@]}"
-}
-
-
 compile_with_swiftc_fallback() {
   local sdk_path
   sdk_path="${PLANLOOP_MACOS_SDK:-$(xcrun --sdk macosx26.5 --show-sdk-path 2>/dev/null || xcrun --sdk macosx --show-sdk-path)}"
@@ -1236,18 +1138,6 @@ swift_build() {
 
 build_desktop_binary() {
   mkdir -p "$APP_MACOS"
-  if [[ "$STAGING_PACKAGE" == "true" ]]; then
-    local verified_swiftpm_binary expected_binary_sha
-    verified_swiftpm_binary="$(verify_swiftpm_build_handoff "" print-binary-path)"
-    cp "$verified_swiftpm_binary" "$APP_BINARY"
-    expected_binary_sha="$(jq -er '.artifact.sha256' "$SWIFTPM_HANDOFF_RECEIPT")"
-    [[ "$(sha256_file "$APP_BINARY")" == "$expected_binary_sha" ]] || {
-      echo "Copied Desktop executable differs from the verified SwiftPM handoff." >&2
-      return 1
-    }
-    chmod +x "$APP_BINARY"
-    return 0
-  fi
   if [[ -n "$SWIFT_BUILD_PATH" ]]; then
     if swift_build -c "$SWIFT_CONFIGURATION" --package-path "$ROOT_DIR"; then
       cp "$(swift_build --show-bin-path --configuration "$SWIFT_CONFIGURATION" --package-path "$ROOT_DIR")/$APP_NAME" "$APP_BINARY"
@@ -1559,68 +1449,6 @@ desktop_source_is_clean() {
 write_desktop_build_identity_manifest() {
   local destination="$APP_RESOURCES/runtime-manifest.json"
   local temporary="$destination.tmp"
-  if [[ "$STAGING_PACKAGE" == "true" ]]; then
-    verify_swiftpm_build_handoff "$APP_BINARY" >/dev/null
-    local receipt_json
-    receipt_json="$(cat "$SWIFTPM_HANDOFF_RECEIPT")"
-    jq \
-      --argjson receipt "$receipt_json" \
-      '.desktop = {
-        source_commit: $receipt.sources.planloop.commit,
-        source_tree: $receipt.sources.planloop.tree,
-        source_content_sha256: $receipt.sources.planloop.swift_package.content_sha256,
-        package_manifest_sha256: $receipt.sources.planloop.swift_package.package_manifest_sha256,
-        package_resolved_sha256: $receipt.sources.planloop.swift_package.package_resolved_sha256,
-        working_tree_status_sha256: $receipt.sources.planloop.status_sha256,
-        dirty_path_count: $receipt.sources.planloop.status_entry_count,
-        staged_diff_sha256: $receipt.sources.planloop.staged_diff_sha256,
-        worktree_diff_sha256: $receipt.sources.planloop.worktree_diff_sha256,
-        head_to_worktree_diff_sha256: $receipt.sources.planloop.head_to_worktree_diff_sha256
-      }
-      | .codex_usage_status = {
-        source_commit: $receipt.sources.codex_usage_status.commit,
-        source_tree: $receipt.sources.codex_usage_status.tree,
-        source_content_sha256: $receipt.sources.codex_usage_status.swift_package.content_sha256,
-        package_manifest_sha256: $receipt.sources.codex_usage_status.swift_package.package_manifest_sha256,
-        package_resolved_sha256: $receipt.sources.codex_usage_status.swift_package.package_resolved_sha256,
-        working_tree_status_sha256: $receipt.sources.codex_usage_status.status_sha256,
-        dirty_path_count: $receipt.sources.codex_usage_status.status_entry_count,
-        staged_diff_sha256: $receipt.sources.codex_usage_status.staged_diff_sha256,
-        worktree_diff_sha256: $receipt.sources.codex_usage_status.worktree_diff_sha256,
-        head_to_worktree_diff_sha256: $receipt.sources.codex_usage_status.head_to_worktree_diff_sha256
-      }
-      | .swiftpm_build_handoff = {
-        handoff_id: $receipt.handoff_id,
-        artifact_sha256: $receipt.artifact.sha256,
-        artifact_size_bytes: $receipt.artifact.size_bytes,
-        architectures: $receipt.artifact.architectures,
-        package_path: $receipt.build.package_path,
-        scratch_path: $receipt.build.scratch_path,
-        build_log_sha256: $receipt.build.log_sha256,
-        swift_path: $receipt.producer.toolchain.swift_path,
-        swift_sha256: $receipt.producer.toolchain.swift_sha256,
-        swift_version: $receipt.producer.toolchain.swift_version,
-        producer_script_sha256: $receipt.producer.script_sha256,
-        consumer_script_sha256: $receipt.producer.consumer_script_sha256
-      }' \
-      "$destination" > "$temporary"
-    mv "$temporary" "$destination"
-    jq -e \
-      --argjson receipt "$receipt_json" \
-      '.desktop.source_commit == $receipt.sources.planloop.commit
-        and .desktop.source_tree == $receipt.sources.planloop.tree
-        and .desktop.source_content_sha256 == $receipt.sources.planloop.swift_package.content_sha256
-        and .codex_usage_status.source_commit == $receipt.sources.codex_usage_status.commit
-        and .codex_usage_status.source_tree == $receipt.sources.codex_usage_status.tree
-        and .codex_usage_status.source_content_sha256 == $receipt.sources.codex_usage_status.swift_package.content_sha256
-        and .swiftpm_build_handoff.handoff_id == $receipt.handoff_id
-        and .swiftpm_build_handoff.artifact_sha256 == $receipt.artifact.sha256' \
-      "$destination" >/dev/null || {
-      echo "Dual-repository SwiftPM handoff manifest readback mismatch." >&2
-      exit 1
-    }
-    return 0
-  fi
   local source_commit source_tree source_snapshot_digest="" build_timestamp_utc normalized_build_timestamp
   if [[ "$DESKTOP_SOURCE_IDENTITY_MODE" == "GIT_EXACT_HEAD" ]]; then
     desktop_source_is_clean "$REPO_DIR" || {
@@ -2005,7 +1833,6 @@ write_info_plist() {
   /usr/libexec/PlistBuddy -c "Add :LSUIElement bool true" "$INFO_PLIST"
   /usr/libexec/PlistBuddy -c "Add :LSMinimumSystemVersion string $MIN_SYSTEM_VERSION" "$INFO_PLIST"
   /usr/libexec/PlistBuddy -c "Add :NSPrincipalClass string NSApplication" "$INFO_PLIST"
-  if [[ "$STAGING_PACKAGE" != "true" ]]; then
   /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes array" "$INFO_PLIST"
   /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0 dict" "$INFO_PLIST"
   /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleTypeRole string Editor" "$INFO_PLIST"
@@ -2017,7 +1844,6 @@ write_info_plist() {
   /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:1:CFBundleURLName string com.planloop.desktop.genesis" "$INFO_PLIST"
   /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:1:CFBundleURLSchemes array" "$INFO_PLIST"
   /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:1:CFBundleURLSchemes:0 string planloop" "$INFO_PLIST"
-  fi
 }
 
 sign_local_bundle() {
@@ -2122,11 +1948,6 @@ build_bundle() {
   stage_runtime
   write_info_plist
   sign_local_bundle
-  if [[ "$STAGING_PACKAGE" == "true" ]]; then
-    # Signing changes the executable bytes. Recheck the original handoff and
-    # sources after signing; signature verification remains in sign_local_bundle.
-    verify_swiftpm_build_handoff >/dev/null
-  fi
 }
 
 open_app() {
@@ -2144,13 +1965,6 @@ case "$MODE" in
     cleanup_content_addressed_snapshot_dependencies
     assert_forbidden_scope_unchanged
     open_app
-    ;;
-  staging-package|--staging-package)
-    FORBIDDEN_STATUS_BEFORE="$(capture_forbidden_status)"
-    build_bundle
-    cleanup_content_addressed_snapshot_dependencies
-    assert_forbidden_scope_unchanged
-    echo "PlanLoop Desktop isolated Staging verification bundle created."
     ;;
   package|--package)
     FORBIDDEN_STATUS_BEFORE="$(capture_forbidden_status)"

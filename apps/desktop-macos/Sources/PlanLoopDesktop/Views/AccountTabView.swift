@@ -1,16 +1,15 @@
-import CodexUsageStatusCore
 import SwiftUI
 
 struct AccountTabView: View {
     @ObservedObject var store: DesktopStore
-    @ObservedObject var usageProjection: CodexUsageProjectionProvider
+    @ObservedObject var usageProjection: PlanLoopCodexUsageProjectionProvider
     @ObservedObject private var identityService: DesktopIdentityLifecycleService
     @ObservedObject private var tunnelService: CloudflareTunnelService
     let onOpenCloud: () -> Void
     let onOpenRepository: () -> Void
     let isIsolatedUIValidation: Bool
 
-    init(store: DesktopStore, usageProjection: CodexUsageProjectionProvider, onOpenCloud: @escaping () -> Void,
+    init(store: DesktopStore, usageProjection: PlanLoopCodexUsageProjectionProvider, onOpenCloud: @escaping () -> Void,
          onOpenRepository: @escaping () -> Void,
          isIsolatedUIValidation: Bool = false) {
         self.store = store

@@ -1,5 +1,4 @@
 import AppKit
-import CodexUsageStatusCore
 import SwiftUI
 
 enum DesktopMenuTab: String, CaseIterable, Identifiable {
@@ -42,8 +41,8 @@ struct MenuBarView: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var store: DesktopStore
     @ObservedObject private var hudController: PlanLoopFloatingHUDController
-    @ObservedObject private var usageProjection: CodexUsageProjectionProvider
-    @ObservedObject private var quotaSource: DesktopCodexQuotaBridgeClient
+    @ObservedObject private var usageProjection: PlanLoopCodexUsageProjectionProvider
+    @ObservedObject private var quotaSource: PlanLoopCodexAppServerClient
     @ObservedObject private var preferences: DesktopPreferences
     @ObservedObject private var localRepositories: LocalRepositoryCatalog
     private let isIsolatedUIValidation: Bool
@@ -52,8 +51,8 @@ struct MenuBarView: View {
     init(
         store: DesktopStore,
         hudController: PlanLoopFloatingHUDController,
-        usageProjection: CodexUsageProjectionProvider,
-        quotaSource: DesktopCodexQuotaBridgeClient,
+        usageProjection: PlanLoopCodexUsageProjectionProvider,
+        quotaSource: PlanLoopCodexAppServerClient,
         preferences: DesktopPreferences,
         localRepositories: LocalRepositoryCatalog,
         isIsolatedUIValidation: Bool = false,

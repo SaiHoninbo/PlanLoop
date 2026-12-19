@@ -248,9 +248,6 @@ jobs:
       - name: Run Desktop Swift tests
         run: swift test --package-path apps/desktop-macos --only-use-versions-from-resolved-file
 
-      - name: Check SwiftPM handoff contract
-        run: python3 apps/desktop-macos/script/test_verified_swiftpm_build_handoff.py
-
   desktop-release-candidate:
     name: Desktop Release candidate
     needs: desktop
@@ -270,26 +267,6 @@ jobs:
           sw_vers
           xcodebuild -version
           swift --version
-
-      - name: Prepare the exact SwiftPM source mirror
-        env:
-          PLANLOOP_SWIFT_BUILD_PATH: /private/tmp/planloop-swift-release-${{ github.run_id }}-${{ github.run_attempt }}
-          SWIFTPM_MIRROR_ROOT: /private/tmp/planloop-swiftpm-mirrors-${{ github.run_id }}-${{ github.run_attempt }}
-        run: |
-          set -euo pipefail
-          revision="$(jq -er '.pins[] | select(.identity == "codexusagestatus") | .state.revision' apps/desktop-macos/Package.resolved)"
-          [[ "$revision" =~ ^[a-f0-9]{40}$ ]]
-          (umask 077; mkdir -p "$PLANLOOP_SWIFT_BUILD_PATH/config" "$SWIFTPM_MIRROR_ROOT")
-          mirror="$SWIFTPM_MIRROR_ROOT/CodexUsageStatus"
-          git clone --depth 1 --no-checkout https://github.com/SaiHoninbo/CodexUsageStatus.git "$mirror"
-          git -C "$mirror" fetch --depth 1 origin "$revision"
-          git -C "$mirror" checkout --detach "$revision"
-          test "$(git -C "$mirror" rev-parse HEAD)" = "$revision"
-          test -z "$(git -C "$mirror" status --porcelain)"
-          jq -n --arg original "https://github.com/SaiHoninbo/CodexUsageStatus.git" --arg mirror "file://$mirror" \
-            '{version: 1, object: [{original: $original, mirror: $mirror}]}' \
-            > "$PLANLOOP_SWIFT_BUILD_PATH/config/mirrors.json"
-          chmod 600 "$PLANLOOP_SWIFT_BUILD_PATH/config/mirrors.json"
 
       - name: Build signed Release Desktop bundle
         env:
@@ -348,14 +325,17 @@ jobs:
             '{schemaVersion: 1, buildKind: "DesktopReleaseCandidate", sourceCommit: $source_commit, sourceTree: $source_tree, pullRequestHead: $pr_head, pullRequestBase: $pr_base, buildTimestampUtc: $build_time, bundleIdentifier: $bundle_id, version: $version, archive: {name: $archive_name, sha256: $archive_sha}, runtimeManifestSha256: $manifest_sha, workflowRunId: $run_id, workflowRunAttempt: $run_attempt}' \
             > "$artifact_dir/PlanLoop-Desktop-b33-provenance.json"
 
-      - name: Upload traceable b33 candidate artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: PlanLoop-Desktop-b33-${{ github.event.pull_request.head.sha }}-${{ github.run_id }}
-          path: ${{ runner.temp }}/desktop-release-candidate/*
-          if-no-files-found: error
-          retention-days: 7
-          compression-level: 0
+      - name: Record verified candidate summary without publishing the bundle
+        env:
+          PLANLOOP_APP_DIST_DIR: /private/tmp/planloop-desktop-b33-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          archive_dir="$RUNNER_TEMP/desktop-release-candidate"
+          archive="$(find "$archive_dir" -maxdepth 1 -type f -name 'PlanLoop-Desktop-b33-*.zip' -print -quit)"
+          test -n "$archive" && test -f "$archive"
+          archive_sha="$(/usr/bin/shasum -a 256 "$archive" | awk '{print $1}')"
+          printf 'Release candidate built and verified for source %s. Archive SHA-256: %s. Bundle remains local to this runner and is not uploaded.\n' \
+            "$(git rev-parse --verify 'HEAD^{commit}')" "$archive_sha" >> "$GITHUB_STEP_SUMMARY"
 
   repository-integrity:
     name: Repository integrity

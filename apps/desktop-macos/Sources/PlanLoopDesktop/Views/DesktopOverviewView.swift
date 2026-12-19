@@ -1,4 +1,3 @@
-import CodexUsageStatusCore
 import SwiftUI
 
 private struct GoalRepoBindingReadbackSnapshot: Equatable {
@@ -8,8 +7,8 @@ private struct GoalRepoBindingReadbackSnapshot: Equatable {
 
 struct DesktopOverviewView: View {
     @ObservedObject var store: DesktopStore
-    @ObservedObject var usageProjection: CodexUsageProjectionProvider
-    @ObservedObject var quotaSource: DesktopCodexQuotaBridgeClient
+    @ObservedObject var usageProjection: PlanLoopCodexUsageProjectionProvider
+    @ObservedObject var quotaSource: PlanLoopCodexAppServerClient
     @ObservedObject var hudController: PlanLoopFloatingHUDController
     @State private var requestedWriterAction = ""
     @State private var selectedWriterPaths = Set<String>()
@@ -573,9 +572,9 @@ struct DesktopOverviewView: View {
                                 .foregroundStyle(DesktopPalette.muted)
                         }
 
-                        Text(quotaSource.snapshotV2 == nil
-                             ? "來源數據；帳號及個別額度更新時間尚未核對。"
-                             : "來源帳號尚未與 Codex 核對；各額度更新時間分別顯示。")
+                        Text(quotaSource.hasReadback
+                             ? "來源帳號尚未與 Codex 核對；各額度更新時間分別顯示。"
+                             : "尚未取得 Codex App Server 額度讀回。")
                             .font(.caption)
                             .foregroundStyle(DesktopPalette.muted)
 
@@ -607,9 +606,9 @@ struct DesktopOverviewView: View {
                         }
                         if let snapshot = quotaSource.snapshotV2 {
                             HStack(alignment: .top, spacing: 14) {
-                                quotaWindow("5 小時", value: snapshot.fiveHour, snapshot: snapshot)
+                                quotaWindow(snapshot.fiveHour?.displayName ?? "5 小時", value: snapshot.fiveHour, snapshot: snapshot)
                                 Divider().frame(height: 44)
-                                quotaWindow("7 天", value: snapshot.sevenDay, snapshot: snapshot)
+                                quotaWindow(snapshot.sevenDay?.displayName ?? "7 天", value: snapshot.sevenDay, snapshot: snapshot)
                             }
                             if let credits = DesktopQuotaV2Presentation.credits(snapshot, now: Date()) {
                                 Text("重置券來源更新 \(credits.observedAt.formatted(date: .abbreviated, time: .shortened))")
@@ -1012,7 +1011,7 @@ struct DesktopOverviewView: View {
 }
 
 enum DesktopOverviewWorkSummary {
-    static func text(for snapshot: CodexUsageProjectionSnapshot) -> String {
+    static func text(for snapshot: PlanLoopCodexUsageSnapshot) -> String {
         switch snapshot.availability {
         case .checking: return "正在讀取 Codex 工作階段"
         case .unavailable: return "工作階段來源尚未確認"

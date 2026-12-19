@@ -1,4 +1,3 @@
-import CodexUsageStatusCore
 import Foundation
 import Testing
 @testable import PlanLoopDesktop
@@ -17,7 +16,7 @@ struct DesktopUsagePresentationTests {
 
     @Test
     func observedZeroAndActualWindowArePreserved() {
-        let snapshot = CodexUsageAccountQuotaSnapshot(
+        let snapshot = PlanLoopCodexQuotaSnapshot(
             availability: .available,
             observedAt: Date(timeIntervalSince1970: 1_800_000_000),
             rollingQuotaPercent: 0,
@@ -35,7 +34,7 @@ struct DesktopUsagePresentationTests {
 
     @Test
     func aDisplayIdentityAloneIsNotAnActiveAccountBinding() {
-        let snapshot = CodexUsageAccountQuotaSnapshot(
+        let snapshot = PlanLoopCodexQuotaSnapshot(
             availability: .available,
             observedAt: Date(timeIntervalSince1970: 1_800_000_000),
             accountDisplayIdentity: "user@example.test",
@@ -48,7 +47,7 @@ struct DesktopUsagePresentationTests {
 
     @Test
     func staleQuotaIsClearlyMarkedAndNotUsedForProgress() {
-        let snapshot = CodexUsageAccountQuotaSnapshot(
+        let snapshot = PlanLoopCodexQuotaSnapshot(
             availability: .unavailable,
             observedAt: Date(timeIntervalSince1970: 1_800_000_000),
             rollingQuotaPercent: 61,
@@ -65,7 +64,7 @@ struct DesktopUsagePresentationTests {
     func availableSourceCannotMakeAnExpiredOrFutureObservationCurrent() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         for observedAt in [now.addingTimeInterval(-121), now.addingTimeInterval(1)] {
-            let snapshot = CodexUsageAccountQuotaSnapshot(
+            let snapshot = PlanLoopCodexQuotaSnapshot(
                 availability: .available, observedAt: observedAt,
                 accountDisplayIdentity: "source@example.test", rollingQuotaPercent: 61, resetCredits: 2,
             )
@@ -82,7 +81,7 @@ struct DesktopUsagePresentationTests {
     @Test
     func resetAndCreditExpiryInvalidateOnlyTheAffectedNumbers() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
-        let snapshot = CodexUsageAccountQuotaSnapshot(
+        let snapshot = PlanLoopCodexQuotaSnapshot(
             availability: .available, observedAt: now, rollingQuotaPercent: 61,
             resetAt: now, resetCredits: 2, resetCreditExpiry: now,
         )

@@ -1,5 +1,4 @@
 import AppKit
-import CodexUsageStatusCore
 import Darwin
 import Foundation
 import SwiftUI
@@ -34,8 +33,8 @@ struct PlanLoopDesktopApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var store: DesktopStore
     @StateObject private var hudController: PlanLoopFloatingHUDController
-    @StateObject private var usageProjection: CodexUsageProjectionProvider
-    @StateObject private var quotaSource: DesktopCodexQuotaBridgeClient
+    @StateObject private var usageProjection: PlanLoopCodexUsageProjectionProvider
+    @StateObject private var quotaSource: PlanLoopCodexAppServerClient
     @StateObject private var preferences: DesktopPreferences
     @StateObject private var localRepositories: LocalRepositoryCatalog
     private let isIsolatedUIValidation: Bool
@@ -108,17 +107,17 @@ struct PlanLoopDesktopApp: App {
             scratchDirectory: profile?.directory,
         )
         _localRepositories = StateObject(wrappedValue: localRepositories)
-        let quotaSource = DesktopCodexQuotaBridgeClient(
-            socketURL: profile?.file("account-quota.sock") ?? CodexUsageAccountQuotaBridgePaths.production(),
+        let quotaSource = PlanLoopCodexAppServerClient(
+            codexExecutableURL: profile == nil
+                ? BundleRuntimeLocator(bundle: .main).codexBinaryURL
+                : nil,
+            codexHomePath: profile == nil
+                ? PlanLoopCodexUsageProjectionProvider.resolvedObservationRoot().path
+                : nil,
+            automaticallyRefresh: false,
         )
         _quotaSource = StateObject(wrappedValue: quotaSource)
-        let usageProjection = CodexUsageProjectionProvider(
-            rootURL: profile?.directory.appendingPathComponent("codex-observation", isDirectory: true)
-                ?? CodexUsageProjectionProvider.resolvedObservationRoot(),
-            cursorURL: profile?.file("observer-cursor.json") ?? DesktopUsageObserverCursorLocation.production(),
-            localLedgerURL: profile?.file("token-usage-ledger.json"),
-            accountQuotaSource: quotaSource,
-        )
+        let usageProjection = PlanLoopCodexUsageProjectionProvider(source: quotaSource)
         _usageProjection = StateObject(wrappedValue: usageProjection)
         var makeDetailsView: (DesktopMenuTab) -> AnyView = { _ in AnyView(EmptyView()) }
         let detailsWindow = PlanLoopHUDDesktopDetailsWindow(makeRootView: { tab in makeDetailsView(tab) })
@@ -128,7 +127,6 @@ struct PlanLoopDesktopApp: App {
             desktopPreferences: desktopPreferences,
             allowsComposerActions: profile == nil || allowsIsolatedComposerActions,
             defaults: preferences,
-            localLedgerURL: profile?.file("token-usage-ledger.json") ?? PlanLoopHUDLedgerTotal.productionURL(),
             openDesktopDetails: { tab in detailsWindow.show(tab: tab) },
         )
         _hudController = StateObject(wrappedValue: hudController)

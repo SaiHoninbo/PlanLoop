@@ -1,5 +1,4 @@
 import AppKit
-import CodexUsageStatusCore
 import XCTest
 @testable import PlanLoopDesktop
 
@@ -18,7 +17,7 @@ final class PlanLoopHUDComposerTests: XCTestCase {
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
         board.setString("clipboard fixture", forType: .string)
-        var calls: [CodexUsageHUDAction] = []
+        var calls: [PlanLoopHUDKeyAction] = []
         let router = PlanLoopHUDComposerRouter(pasteboard: board) { action, pid, complete in
             XCTAssertEqual(pid, 314)
             calls.append(action)
@@ -31,6 +30,14 @@ final class PlanLoopHUDComposerTests: XCTestCase {
                 XCTAssertEqual(action, .pasteAndSubmit)
                 XCTAssertEqual(board.string(forType: .string), "go on")
             }
+            if calls.count == 4 {
+                XCTAssertEqual(action, .paste)
+                XCTAssertEqual(board.string(forType: .string), PlanLoopHUDComposerAction.fixUntilDonePrompt)
+            }
+            if calls.count == 5 {
+                XCTAssertEqual(action, .paste)
+                XCTAssertEqual(board.string(forType: .string), PlanLoopHUDComposerAction.fullVerificationPrompt)
+            }
             complete(true)
         }
         for action in PlanLoopHUDComposerAction.allCases {
@@ -39,7 +46,7 @@ final class PlanLoopHUDComposerTests: XCTestCase {
             }
             XCTAssertTrue(result)
         }
-        XCTAssertEqual(calls, [.paste, .pasteAndSubmit, .pasteAndSubmit, .fixUntilDone, .fullVerification, .paste])
+        XCTAssertEqual(calls, [.paste, .pasteAndSubmit, .pasteAndSubmit, .paste, .paste, .paste])
         XCTAssertEqual(PlanLoopHUDComposerAction.allCases.filter(\.submits), [.pasteAndSubmit, .continueExecution])
         XCTAssertEqual(board.string(forType: .string), "clipboard fixture")
     }

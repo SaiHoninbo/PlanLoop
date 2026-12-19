@@ -1,5 +1,4 @@
 import CoreGraphics
-import CodexUsageStatusCore
 import Foundation
 
 enum PlanLoopHUDFocus: Equatable {
@@ -284,7 +283,7 @@ struct PlanLoopHUDSessionCardProjection: Equatable, Identifiable, Sendable {
     let etaConfidence: PlanLoopHUDEvidence<String>
     let outputSpeed: PlanLoopHUDEvidence<String>
 
-    init(_ session: CodexUsageSessionProjection, now: Date) {
+    init(_ session: PlanLoopCodexSessionProjection, now: Date) {
         let observedAt = session.lastObservedAt
         id = session.id
         self.observedAt = observedAt
@@ -306,7 +305,7 @@ struct PlanLoopHUDSessionCardProjection: Equatable, Identifiable, Sendable {
         outputSpeed = Self.evidence(session.modelOutputSpeed, observedAt: observedAt)
     }
 
-    func hasCurrentEstimate(source: CodexUsageProjectionAvailability, retention: Int, now: Date) -> Bool {
+    func hasCurrentEstimate(source: PlanLoopCodexUsageAvailability, retention: Int, now: Date) -> Bool {
         let age = now.timeIntervalSince(observedAt)
         return source == .available && completedAt == nil && age >= 0 && age <= Double(retention)
     }
@@ -324,7 +323,7 @@ struct PlanLoopHUDSessionDiagnosticsPresentation: Equatable, Sendable {
 
     static func resolve(
         session: PlanLoopHUDSessionCardProjection,
-        source: CodexUsageProjectionAvailability,
+        source: PlanLoopCodexUsageAvailability,
         retention: Int,
         now: Date
     ) -> Self {
@@ -361,7 +360,7 @@ struct PlanLoopHUDSessionDiagnosticsPresentation: Equatable, Sendable {
 }
 
 struct PlanLoopHUDUsageProjection: Equatable, Sendable {
-    let sourceAvailability: CodexUsageProjectionAvailability
+    let sourceAvailability: PlanLoopCodexUsageAvailability
     let sessions: [PlanLoopHUDSessionCardProjection]
     let lastObservedAt: Date?
     let tokenRateRetentionSeconds: Int
@@ -374,7 +373,7 @@ struct PlanLoopHUDUsageProjection: Equatable, Sendable {
     let quotaReset: PlanLoopHUDEvidence<String>
     let resetTickets: PlanLoopHUDEvidence<String>
     let resetCreditExpiry: PlanLoopHUDEvidence<String>
-    let accountQuotaAvailability: CodexUsageAccountQuotaAvailability
+    let accountQuotaAvailability: PlanLoopCodexQuotaAvailability
     let accountQuotaObservedAt: Date?
     let activeSessions: PlanLoopHUDEvidence<String>
     let model: PlanLoopHUDEvidence<String>
@@ -390,7 +389,7 @@ struct PlanLoopHUDUsageProjection: Equatable, Sendable {
     let tokenRateRetention: PlanLoopHUDEvidence<String>
 
     static func project(
-        _ snapshot: CodexUsageProjectionSnapshot,
+        _ snapshot: PlanLoopCodexUsageSnapshot,
         now: Date = Date()
     ) -> PlanLoopHUDUsageProjection {
         let sessionCards = snapshot.trackedSessions.map {
@@ -498,21 +497,21 @@ struct PlanLoopHUDUsageProjection: Equatable, Sendable {
             eta: etaValues.isEmpty ? (snapshot.availability == .unavailable ? unavailable : notProven)
                 : .available(value: etaValues.joined(separator: " · "), observedAt: observedAt),
             dailyObservedTokens: localMetric("今日累積 token", snapshot: snapshot, lastObservation: localMetricsLastObservation),
-            dailyPeakTokens: localMetric("本機單日峰值", snapshot: snapshot, lastObservation: localMetricsLastObservation),
-            longestTurn: localMetric("本機最長 Turn", snapshot: snapshot, lastObservation: localMetricsLastObservation),
-            currentStreak: localMetric("本機目前連續", snapshot: snapshot, lastObservation: localMetricsLastObservation),
-            longestStreak: localMetric("本機最長連續", snapshot: snapshot, lastObservation: localMetricsLastObservation),
+            dailyPeakTokens: localMetric("帳號單日峰值", snapshot: snapshot, lastObservation: localMetricsLastObservation),
+            longestTurn: localMetric("帳號最長 Turn", snapshot: snapshot, lastObservation: localMetricsLastObservation),
+            currentStreak: localMetric("帳號目前連續", snapshot: snapshot, lastObservation: localMetricsLastObservation),
+            longestStreak: localMetric("帳號最長連續", snapshot: snapshot, lastObservation: localMetricsLastObservation),
             tokenRateRetention: tokenRateRetention,
         )
     }
 
-    private static func sessionName(_ session: CodexUsageSessionProjection) -> String {
+    private static func sessionName(_ session: PlanLoopCodexSessionProjection) -> String {
         session.displayName ?? session.workspaceName ?? "Chat"
     }
 
     private static func localMetric(
         _ label: String,
-        snapshot: CodexUsageProjectionSnapshot,
+        snapshot: PlanLoopCodexUsageSnapshot,
         lastObservation: String?
     ) -> PlanLoopHUDEvidence<String> {
         guard let metric = snapshot.localTokenMetrics?.first(where: { $0.label == label }) else {
