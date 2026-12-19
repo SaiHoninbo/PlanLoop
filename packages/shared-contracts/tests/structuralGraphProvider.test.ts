@@ -1,16 +1,20 @@
 import { describe, expect, it } from "vitest";
 import {
   STRUCTURAL_GRAPH_PROVIDER_CONTRACT_VERSION,
+  type StructuralGraphDiagnosticCode,
   type StructuralGraphGeneration,
   type StructuralGraphProvider,
   type StructuralGraphResult,
   type StructuralGraphSymbol,
+  type StructuralGraphUnavailableReason,
 } from "../src/index.js";
 
 const identity = { providerId: "fake-structural-graph", providerVersion: "1" } as const;
 const generation: StructuralGraphGeneration = {
   generationId: "generation-1",
   sourceFingerprint: "a".repeat(64),
+  sourceFingerprintAlgorithm: "SHA256_PATH_CONTENT_V1",
+  sourceFingerprintScope: "PROJECT_INDEXED_SOURCE_SET",
   sourceRevision: "90cfd677300f91fbbfb3841cbfffc6c597e5af0a",
   generatedAt: "2026-09-28T00:00:00.000Z",
   freshness: "FRESH",
@@ -25,13 +29,15 @@ const symbol: StructuralGraphSymbol = {
 };
 const otherSymbol: StructuralGraphSymbol = { ...symbol, symbolId: "symbol-2", name: "loadContext", qualifiedName: "src.context.loadContext" };
 
-function fakeProvider(options: { available?: boolean; generation?: StructuralGraphGeneration } = {}): StructuralGraphProvider {
+function fakeProvider(options: { available?: boolean; generation?: StructuralGraphGeneration; unavailableReason?: StructuralGraphUnavailableReason } = {}): StructuralGraphProvider {
   const activeGeneration = options.generation ?? generation;
-  const snapshot = { project: { provider: identity, providerProjectId: "project-1", sourceIdentity: "repo:https://example.test/planloop" }, generation: activeGeneration, indexedSources: [source] };
+  const indexedSources = [source];
+  const coverage = { completeness: "COMPLETE" as const, indexedSourceCount: 1, excludedSourceCount: 0, parseUnusableSourceCount: 0, parsePartialSourceCount: 0 };
+  const snapshot = { project: { provider: identity, providerProjectId: "project-1", sourceIdentity: "repo:https://example.test/planloop" }, generation: activeGeneration, indexedSources, coverage };
   const result = <T>(projectId: string, value: T, requestedGenerationId?: string): StructuralGraphResult<T> => {
-    if (options.available === false) return { state: "UNAVAILABLE", provider: identity, projectId, generationId: requestedGenerationId ?? null, reason: "PROVIDER_UNAVAILABLE", retryable: true, advisoryOnly: true };
+    if (options.available === false) return { state: "UNAVAILABLE", provider: identity, projectId, generationId: requestedGenerationId ?? null, reason: options.unavailableReason ?? "PROVIDER_UNAVAILABLE", retryable: true, advisoryOnly: true };
     if (requestedGenerationId && requestedGenerationId !== activeGeneration.generationId) return { state: "UNAVAILABLE", provider: identity, projectId, generationId: requestedGenerationId, reason: "GENERATION_MISMATCH", retryable: false, advisoryOnly: true };
-    return { state: "AVAILABLE", provider: identity, projectId, generation: activeGeneration, advisoryOnly: true, value };
+    return { state: "AVAILABLE", provider: identity, projectId, generation: activeGeneration, indexedSources, coverage, advisoryOnly: true, value };
   };
   return {
     contractVersion: STRUCTURAL_GRAPH_PROVIDER_CONTRACT_VERSION,
@@ -48,6 +54,22 @@ function fakeProvider(options: { available?: boolean; generation?: StructuralGra
 }
 
 describe("provider-neutral structural graph contract", () => {
+  it("allows safe stage diagnostics on unavailable advisory results", () => {
+    const diagnosticCode: StructuralGraphDiagnosticCode = "CODEBASE_MEMORY_INDEX_METADATA_MISMATCH";
+    const result: StructuralGraphResult<readonly StructuralGraphSymbol[]> = {
+      state: "UNAVAILABLE",
+      provider: identity,
+      projectId: "planloop",
+      generationId: null,
+      reason: "PROVIDER_METADATA_GAP",
+      retryable: true,
+      diagnosticCode,
+      advisoryOnly: true,
+    };
+
+    expect(result.diagnosticCode).toBe("CODEBASE_MEMORY_INDEX_METADATA_MISMATCH");
+  });
+
   it("pins project, indexed source fingerprint, and generation identity", async () => {
     const provider = fakeProvider();
     const result = await provider.getProjectSnapshot("planloop", "generation-1");
@@ -58,6 +80,8 @@ describe("provider-neutral structural graph contract", () => {
       generation: { generationId: "generation-1", sourceFingerprint: "a".repeat(64), freshness: "FRESH" },
       advisoryOnly: true,
       value: { project: { sourceIdentity: "repo:https://example.test/planloop" }, indexedSources: [{ sourcePath: "src/service.ts", sourceFingerprint: "a".repeat(64) }] },
+      indexedSources: [{ sourcePath: "src/service.ts", sourceFingerprint: "a".repeat(64) }],
+      coverage: { completeness: "COMPLETE", indexedSourceCount: 1, parsePartialSourceCount: 0 },
     });
   });
 
@@ -84,5 +108,7 @@ describe("provider-neutral structural graph contract", () => {
       .toMatchObject({ state: "UNAVAILABLE", reason: "GENERATION_MISMATCH", retryable: false, advisoryOnly: true });
     expect(await fakeProvider({ available: false }).getProjectSnapshot("planloop"))
       .toMatchObject({ state: "UNAVAILABLE", reason: "PROVIDER_UNAVAILABLE", retryable: true, advisoryOnly: true });
+    expect(await fakeProvider({ available: false, unavailableReason: "PROVIDER_METADATA_GAP" }).getProjectSnapshot("planloop"))
+      .toMatchObject({ state: "UNAVAILABLE", reason: "PROVIDER_METADATA_GAP", retryable: true, advisoryOnly: true });
   });
 });

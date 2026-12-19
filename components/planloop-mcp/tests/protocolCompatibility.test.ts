@@ -347,7 +347,7 @@ test("legacy and modern tools/list expose the same frozen readonly contract", as
       params: {},
     });
     const legacyEvents = jsonRpcEvents(legacy.body);
-    const legacyTools = (legacyEvents[0]?.result as { tools?: Array<{ name?: string; title?: string; annotations?: Record<string, unknown>; description?: string; inputSchema?: { properties?: Record<string, { title?: string; description?: string }> } }> } | undefined)?.tools ?? [];
+    const legacyTools = (legacyEvents[0]?.result as { tools?: Array<{ name?: string; title?: string; annotations?: Record<string, unknown>; description?: string; inputSchema?: { properties?: Record<string, unknown> } }> } | undefined)?.tools ?? [];
     const legacyNames = legacyTools
       ?.map(tool => tool.name).filter((name): name is string => Boolean(name)) ?? [];
 
@@ -359,7 +359,7 @@ test("legacy and modern tools/list expose the same frozen readonly contract", as
         "mcp-method": "tools/list",
       },
     );
-    const modernPayload = JSON.parse(modern.body) as { result?: { tools?: Array<{ name?: string; title?: string; annotations?: Record<string, unknown>; description?: string; inputSchema?: { properties?: Record<string, { title?: string; description?: string }> } }> } };
+    const modernPayload = JSON.parse(modern.body) as { result?: { tools?: Array<{ name?: string; title?: string; annotations?: Record<string, unknown>; description?: string; inputSchema?: { properties?: Record<string, unknown> } }> } };
     const modernTools = modernPayload.result?.tools ?? [];
     const modernNames = modernTools
       ?.map(tool => tool.name).filter((name): name is string => Boolean(name)) ?? [];
@@ -374,6 +374,14 @@ test("legacy and modern tools/list expose the same frozen readonly contract", as
     assert.equal(legacyNames.length, FROZEN_TOOL_NAMES.length);
     assert.equal(new Set(legacyNames).size, FROZEN_TOOL_NAMES.length);
     assert.deepEqual(new Set(modernNames), new Set(legacyNames));
+    for (const tools of [legacyTools, modernTools]) {
+      const readFileProperties = tools.find(tool => tool.name === "read_file")?.inputSchema?.properties;
+      const readFilesProperties = tools.find(tool => tool.name === "read_files")?.inputSchema?.properties;
+      assert.ok(readFileProperties && "response_mode" in readFileProperties);
+      assert.ok(readFilesProperties && "deduplicate_content" in readFilesProperties);
+      const requests = readFilesProperties?.requests as { items?: { properties?: Record<string, unknown> } } | undefined;
+      assert.ok(requests?.items?.properties && "response_mode" in requests.items.properties);
+    }
     const statusResponse = await fetch(`${baseUrl}/status`);
     assert.equal(statusResponse.status, 200);
     const statusPayload = await statusResponse.json() as {

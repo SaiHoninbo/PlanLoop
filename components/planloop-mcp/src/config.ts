@@ -1,6 +1,8 @@
+import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
+import { currentSystemDataVolumeIdentitySync } from "./apfsVolumeIdentity.js";
 import {
   CLOUDFLARE_ACCESS_AUDIENCE_ENV,
   CLOUDFLARE_ACCESS_MODE,
@@ -373,6 +375,67 @@ export function isDangerousRootCandidate(rootPath: string): boolean {
   });
 }
 
+function hasExplicitPrivateDirectoryReadScope(root: RootConfig, projectTargetsFile: string | undefined): boolean {
+  if (root.alias !== "private" || root.path !== "/private" || !projectTargetsFile) return false;
+  let realPath: string;
+  let rootStat: ReturnType<typeof fs.statSync>;
+  let sidecar: unknown;
+  try {
+    realPath = fs.realpathSync.native(root.path);
+    if (realPath !== "/private") return false;
+    rootStat = fs.statSync(realPath, { bigint: true });
+    if (!rootStat.isDirectory()) return false;
+    const sidecarStat = fs.lstatSync(projectTargetsFile);
+    if (
+      !sidecarStat.isFile() ||
+      sidecarStat.isSymbolicLink() ||
+      (sidecarStat.mode & 0o077) !== 0 ||
+      sidecarStat.size > 8 * 1024 * 1024
+    ) {
+      return false;
+    }
+    sidecar = JSON.parse(fs.readFileSync(projectTargetsFile, "utf8"));
+  } catch {
+    return false;
+  }
+  if (!sidecar || typeof sidecar !== "object" || Array.isArray(sidecar)) return false;
+  const metadata = sidecar as { schemaVersion?: unknown; targets?: unknown };
+  if (metadata.schemaVersion !== 1 || !Array.isArray(metadata.targets)) return false;
+  const matchingTargets = metadata.targets.filter((target: unknown): target is Record<string, unknown> =>
+    Boolean(target) && typeof target === "object" && !Array.isArray(target) &&
+    ((target as Record<string, unknown>).alias === root.alias ||
+      (target as Record<string, unknown>).canonical_path === realPath),
+  );
+  if (matchingTargets.length !== 1) return false;
+  const target = matchingTargets[0];
+  const identityValue = target.identity;
+  if (!identityValue || typeof identityValue !== "object" || Array.isArray(identityValue)) return false;
+  const identity = identityValue as Record<string, unknown>;
+  const pathDigest = createHash("sha256").update(realPath, "utf8").digest("hex");
+  const approved = target.alias === root.alias &&
+    target.kind === "directory" &&
+    target.status === "ACTIVE" &&
+    target.canonical_path === realPath &&
+    target.canonical_path_digest === pathDigest &&
+    target.project_identity === `path:${pathDigest}` &&
+    target.classification_basis === "explicit_directory_scope" &&
+    target.reason === "EXPLICIT_DIRECTORY_SCOPE" &&
+    typeof identity.filesystem_device === "string" &&
+    /^[1-9][0-9]*$/u.test(identity.filesystem_device) &&
+    identity.filesystem_inode === rootStat.ino.toString() &&
+    typeof identity.filesystem_volume_uuid === "string" &&
+    identity.filesystem_mount === undefined &&
+    identity.remote === undefined &&
+    identity.default_branch === undefined &&
+    identity.git_dir_digest === undefined &&
+    identity.git_common_dir_digest === undefined;
+  if (!approved) return false;
+  const systemDataIdentity = currentSystemDataVolumeIdentitySync();
+  return systemDataIdentity !== undefined &&
+    rootStat.dev.toString() === systemDataIdentity.filesystem_device &&
+    identity.filesystem_volume_uuid === systemDataIdentity.filesystem_volume_uuid;
+}
+
 export function parseConfig(argv: string[]): AppConfig {
   let root = DEFAULT_ROOT;
   let port = DEFAULT_PORT;
@@ -604,7 +667,10 @@ export function parseConfig(argv: string[]): AppConfig {
     }
     seenCanonicalPaths.add(canonicalConfiguredPath);
 
-    if (isDangerousRootCandidate(configuredRoot.path)) {
+    if (
+      isDangerousRootCandidate(configuredRoot.path) &&
+      !(port === LEGACY_LOCAL_PORT && hasExplicitPrivateDirectoryReadScope(configuredRoot, projectTargetsFile))
+    ) {
       throw new Error(
         `Refusing to use dangerous root path: ${path.resolve(configuredRoot.path)}`,
       );

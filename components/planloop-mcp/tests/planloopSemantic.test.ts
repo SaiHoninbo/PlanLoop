@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs/promises";
 import http from "node:http";
@@ -273,8 +274,9 @@ test("legacy tools/list exposes the frozen readonly tool surface", async () => {
       const body = await response.text();
       const dataLine = body.split(/\r?\n/).find(line => line.startsWith("data:"));
       assert.ok(dataLine);
-      const payload = JSON.parse(dataLine.slice("data:".length).trim()) as { result?: { tools?: Array<{ name?: string }> } };
-      const names = payload.result?.tools?.map(tool => tool.name).filter((name): name is string => Boolean(name)) ?? [];
+      const payload = JSON.parse(dataLine.slice("data:".length).trim()) as { result?: { tools?: Array<{ name?: string; inputSchema?: { properties?: Record<string, unknown> } }> } };
+      const tools = payload.result?.tools ?? [];
+      const names = tools.map(tool => tool.name).filter((name): name is string => Boolean(name));
       assert.deepEqual(new Set(names), new Set([
         "list_dir",
         "read_file",
@@ -297,6 +299,13 @@ test("legacy tools/list exposes the frozen readonly tool surface", async () => {
         "planloop_source_change_summary_get",
         "repo_git_snapshot_get",
       ]));
+      const contextTool = tools.find(tool => tool.name === "planloop_context_get");
+      const contextProperties = Object.keys(contextTool?.inputSchema?.properties ?? {});
+      assert.ok(contextProperties.includes("query"), "tools/list exposes the top-level Codebase Memory query");
+      assert.ok(contextProperties.includes("source_paths"), "tools/list exposes the exact source path scope");
+      assert.ok(contextProperties.includes("structural_graph_query"), "tools/list retains the nested compatibility form");
+      assert.match(String(contextTool?.inputSchema?.properties?.query?.description), /advisory Codebase Memory symbol query/u);
+      assert.match(String(contextTool?.inputSchema?.properties?.source_paths?.description), /Exact repository-relative source files/u);
     } finally {
       await new Promise<void>(resolve => server.close(() => resolve()));
     }
@@ -382,6 +391,123 @@ test("planloop_context_get can carry an explicit request-scoped Cloud PM bootstr
     } finally {
       await new Promise<void>(resolve => server.close(() => resolve()));
     }
+  });
+});
+
+test("planloop_context_get returns the scoped Codebase Memory advisory with a nested Cloud bootstrap", async () => {
+  await withTempRoot(async worktreesRoot => {
+    const candidateRoot = path.join(worktreesRoot, "8787-compute-optimization", "PlanLoop");
+    const sourcePath = "components/planloop-mcp/src/semantic/allowed.ts";
+    const sourceFile = path.join(candidateRoot, sourcePath);
+    await fs.mkdir(path.dirname(sourceFile), { recursive: true });
+    await fs.writeFile(sourceFile, "export const allowed = true;\n", "utf8");
+    const authorizedCandidateRoot = await fs.realpath(candidateRoot);
+    git(candidateRoot, ["init", "-q"]);
+    git(candidateRoot, ["add", sourcePath]);
+    git(candidateRoot, ["-c", "user.name=PlanLoop Test", "-c", "user.email=test@example.com", "commit", "-qm", "fixture"]);
+    const head = gitOutput(candidateRoot, ["rev-parse", "HEAD"]);
+    const branch = gitOutput(candidateRoot, ["branch", "--show-current"]);
+    const sourceBytes = await fs.readFile(sourceFile);
+    const sourceDigest = createHash("sha256").update(sourceBytes).digest("hex");
+    const generation = "2026-12-18T14:24:27Z";
+    const config = parseConfig(["--root-map", `worktrees=${worktreesRoot}`, "--port", "18887"]);
+    const context = await createPolicyContext(config);
+    const bootstrap = {
+      kind: "planloop.engineering-intent-pm-bootstrap",
+      version: 1,
+      intent: { id: "intent-mcp-1", revision: 2, revisionId: "revision-mcp-2", state: "NEEDS_ENGINEERING_READBACK" },
+      authority: { executionAuthorized: false },
+    };
+    const handlers = new Map<string, (args: Record<string, unknown>) => Promise<unknown>>();
+    const definitions = new Map<string, any>();
+    const server = {
+      registerTool(name: string, definition: unknown, handler: (args: Record<string, unknown>) => Promise<unknown>) {
+        definitions.set(name, definition);
+        handlers.set(name, handler);
+      },
+    };
+    let observedRepositoryRoot = "";
+    const providerCalls: string[] = [];
+    registerPlanloopSemanticTools(server as never, { ...context, authoritativePmBootstrap: bootstrap as any }, {
+      codebaseMemoryProviderTestOverrides: {
+        cacheDirectory: candidateRoot,
+        executablePath: path.join(candidateRoot, "not-needed-by-injected-client"),
+        clientFactory: async ({ rootPath, cacheDirectory }) => {
+          observedRepositoryRoot = rootPath;
+          assert.equal(cacheDirectory, authorizedCandidateRoot);
+          return {
+            serverName: "codebase-memory-mcp",
+            serverVersion: "0.12.1",
+            async listTools() { return ["index_status", "check_index_coverage", "search_graph"]; },
+            async callTool(name, args) {
+              providerCalls.push(name);
+              if (name === "index_status") {
+                return { structuredContent: {
+                  project: "PlanLoop8787ComputeOptimization41b",
+                  status: "ready",
+                  root_path: authorizedCandidateRoot,
+                  indexed_at: generation,
+                  git: { is_git: true, is_worktree: true, worktree_root: authorizedCandidateRoot, canonical_root: path.join(worktreesRoot, "PlanLoop-main"), branch, head_sha: head },
+                  not_indexed: { files_count: 0, dirs_count: 0 },
+                  parse_unusable: { count: 0 },
+                  parse_partial: { count: 0 },
+                } };
+              }
+              if (name === "check_index_coverage") {
+                const paths = Array.isArray(args.paths) ? args.paths as string[] : [];
+                return { structuredContent: {
+                  project: "PlanLoop8787ComputeOptimization41b",
+                  metadata: { generation, recorded_at: generation, coverage_version: 9, recording_status: "complete", hash_records_complete: true, generation_matches: true },
+                  paths: paths.map(requested_path => ({ requested_path, path: requested_path, status: "no_recorded_issue", freshness: "metadata_match" })),
+                } };
+              }
+              if (name === "search_graph") {
+                return { structuredContent: { cols: ["qn", "label", "file", "lines", "rank"], rows: [["candidate.Allowed", "Function", sourcePath, "1", 1]], truncated: false, has_more: false } };
+              }
+              return { isError: true, content: [{ type: "text", text: `unsupported ${name}` }] };
+            },
+            async close() {},
+          };
+        },
+        indexReader: async ({ sourcePaths }) => ({
+          generation,
+          recordedAt: generation,
+          coverageVersion: 9,
+          indexMode: "moderate",
+          recordingStatus: "complete",
+          hashRecordsComplete: true,
+          fileHashes: sourcePaths.map(rel_path => ({ rel_path, sha256: sourceDigest, size: sourceBytes.byteLength })),
+        }),
+      },
+    });
+    const handler = handlers.get("planloop_context_get");
+    assert.ok(handler);
+    const inputSchema = definitions.get("planloop_context_get")?.inputSchema;
+    assert.ok(inputSchema);
+    assert.equal(inputSchema.safeParse({
+      intent_id: "intent-mcp-1",
+      workspace_id: "22222222-2222-4222-8222-222222222222",
+      query: "allowed",
+      source_paths: [sourcePath],
+      limit: 3,
+    }).success, true);
+    assert.equal(inputSchema.safeParse({
+      intent_id: "intent-mcp-1",
+      workspace_id: "22222222-2222-4222-8222-222222222222",
+      structural_graph_query: { query: "allowed", source_paths: [sourcePath], limit: 3 },
+    }).success, true);
+    const result = await handler({
+      intent_id: "intent-mcp-1",
+      workspace_id: "22222222-2222-4222-8222-222222222222",
+      query: "allowed",
+      source_paths: [sourcePath],
+      limit: 3,
+    }) as { structuredContent?: { data?: Record<string, any> } };
+    assert.equal(observedRepositoryRoot, authorizedCandidateRoot);
+    assert.ok(providerCalls.includes("search_graph"));
+    assert.equal(result.structuredContent?.data?.codebase_memory_advisory?.advisory_only, true);
+    assert.equal(result.structuredContent?.data?.codebase_memory_advisory?.result?.state, "AVAILABLE");
+    assert.equal(result.structuredContent?.data?.cloud_pm_context?.intent.id, "intent-mcp-1");
   });
 });
 

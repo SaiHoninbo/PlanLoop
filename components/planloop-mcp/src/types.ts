@@ -35,6 +35,16 @@ export interface DirEntryRecord {
 export interface FileReadRecord {
   path: string;
   content: string;
+  /** Present only when a caller opts into a non-default response mode. */
+  content_mode?: "FULL_CONTENT" | "TARGETED_CONTENT" | "DIGEST_ONLY" | "STRUCTURED_SUMMARY" | "METADATA_ONLY";
+  /** Distinguishes omitted content from a genuinely empty file. */
+  content_included?: boolean;
+  summary?: {
+    kind: "DETERMINISTIC_TEXT_METADATA";
+    byte_length: number;
+    line_count: number;
+    file_extension: string | null;
+  } | null;
   byte_length: number;
   returned_byte_length: number;
   /** SHA-256 of the complete bytes read from the source file. */
@@ -66,11 +76,13 @@ export interface FileReadRecord {
   } | null;
   read_observation?: {
     observed_at: string;
+    scope: "FILE_AFTER_READ" | "UNAVAILABLE";
     observation_id: string | null;
     observation_coherence: "COHERENT" | "PARTIAL" | "NOT_PROVEN";
     git_probe_status?: "COMPLETE" | "TIMED_OUT" | "FAILED" | "NOT_A_REPOSITORY" | "NOT_ATTEMPTED" | "NOT_REQUESTED";
     head_anchor: string | null;
     status_digest: string | null;
+    status_digest_scope: "TRACKED_ONLY" | "UNAVAILABLE";
     worktree_identity: {
       status: "PROVEN" | "PARTIAL" | "NOT_PROVEN";
       path_digest: string | null;

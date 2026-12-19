@@ -21,7 +21,11 @@ import {
   resolveGitStatusTimeoutMs,
   parseNameStatusZ,
   parsePorcelainStatusV1Z,
+  parseUntrackedPathsV1Z,
+  statusDerivedDiff,
   sanitizedEnvironment,
+  type RecordsProjection,
+  type StatusPathRecord,
 } from "../src/orchestrator/readonlyGitObservation.js";
 
 const execFile=promisify(execFileCallback);
@@ -59,14 +63,76 @@ test("parses porcelain v1 NUL records without decoding pathname bytes", () => {
   assert.deepEqual(records[0]?.pathBytes, Buffer.from([0xff, 0x0a]));
 });
 
+test("status-derived diffs preserve an upstream timeout instead of relabeling it invalid output", () => {
+  const status: RecordsProjection<StatusPathRecord> = {
+    primaryOutcome: "TIMED_OUT",
+    semanticOutcome: "COMMAND_TIMED_OUT",
+    elapsedMs: 15_000,
+    stdout: Buffer.alloc(0),
+    stderr: Buffer.alloc(0),
+    exitCode: null,
+    terminationSignal: "SIGTERM",
+    stdoutLimitExceeded: false,
+    stderrLimitExceeded: false,
+    timeoutTriggered: true,
+    semanticOutputUsable: false,
+    records: null,
+    source: "GIT_STATUS_AND_LS_FILES",
+  };
+
+  const derived = statusDerivedDiff(status, "worktreeStatus");
+  assert.equal(derived.source, "STATUS_DERIVED");
+  assert.equal(derived.records, null);
+  assert.equal(derived.primaryOutcome, "TIMED_OUT");
+  assert.equal(derived.semanticOutcome, "COMMAND_TIMED_OUT");
+  assert.equal(derived.timeoutTriggered, true);
+  assert.equal(derived.terminationSignal, "SIGTERM");
+});
+
+test("status-derived diffs retain invalid output when present records cannot be classified", () => {
+  const status: RecordsProjection<StatusPathRecord> = {
+    primaryOutcome: "SUCCESS",
+    semanticOutcome: "RESOLVED",
+    elapsedMs: 1,
+    stdout: Buffer.alloc(0),
+    stderr: Buffer.alloc(0),
+    exitCode: 0,
+    terminationSignal: null,
+    stdoutLimitExceeded: false,
+    stderrLimitExceeded: false,
+    timeoutTriggered: false,
+    semanticOutputUsable: true,
+    records: [{ kind: "STATUS", indexStatus: "Z", worktreeStatus: " ", pathBytes: Buffer.from("bad-status") }],
+    source: "GIT_STATUS_AND_LS_FILES",
+  };
+
+  const derived = statusDerivedDiff(status, "indexStatus");
+  assert.equal(derived.records, null);
+  assert.equal(derived.semanticOutcome, "INVALID_OUTPUT");
+  assert.equal(derived.semanticOutputUsable, false);
+});
+
+test("parses Git untracked path rollups without decoding pathname bytes", () => {
+  const records = parseUntrackedPathsV1Z(Buffer.concat([
+    Buffer.from("directory/\0"),
+    Buffer.from([0xff, 0x0a, 0]),
+  ]));
+
+  assert.equal(records.length, 2);
+  assert.deepEqual(records.map(record => [record.indexStatus, record.worktreeStatus]), [["?", "?"], ["?", "?"]]);
+  assert.deepEqual(records[0]?.pathBytes, Buffer.from("directory/"));
+  assert.deepEqual(records[1]?.pathBytes, Buffer.from([0xff, 0x0a]));
+});
+
 test("sanitizes inherited Git overrides without mutating the parent environment", () => {
-  const parent = { PATH: `/usr/bin${process.platform === "win32" ? ";" : ":"}.:relative`, HOME: "/home/test", XDG_CONFIG_HOME: "/config", GIT_DIR: "/wrong", GIT_TRACE: "1", GIT_TERMINAL_PROMPT: "1", PLANLOOP_MCP_DESKTOP_ANCHOR_BRIDGE_TOKEN: "fixture-secret" };
+  const parent = { PATH: `/usr/bin${process.platform === "win32" ? ";" : ":"}.:relative`, HOME: "/home/test", XDG_CONFIG_HOME: "/config", GIT_DIR: "/wrong", GIT_TRACE: "1", GIT_TERMINAL_PROMPT: "1", GIT_OPTIONAL_LOCKS: "1", PLANLOOP_MCP_DESKTOP_ANCHOR_BRIDGE_TOKEN: "fixture-secret" };
   const sanitized = sanitizedEnvironment(parent);
   assert.equal(sanitized.GIT_DIR, undefined);
   assert.equal(sanitized.GIT_TRACE, undefined);
   assert.equal(sanitized.HOME, "/home/test");
   assert.equal(sanitized.XDG_CONFIG_HOME, "/config");
   assert.equal(sanitized.GIT_TERMINAL_PROMPT, "0");
+  assert.equal(sanitized.GIT_OPTIONAL_LOCKS, "0");
   assert.equal(parent.GIT_DIR, "/wrong");
   assert.equal(sanitized.PLANLOOP_MCP_DESKTOP_ANCHOR_BRIDGE_TOKEN, undefined);
   assert.equal(parent.PLANLOOP_MCP_DESKTOP_ANCHOR_BRIDGE_TOKEN, "fixture-secret");
@@ -88,9 +154,9 @@ test("removes all exact and prefixed inherited overrides while preserving intend
   const parent: NodeJS.ProcessEnv = { PATH: `/usr/bin${process.platform === "win32" ? ";" : ":"}relative${process.platform === "win32" ? ";" : ":"}/bin`, HOME:"/home", XDG_CONFIG_HOME:"/xdg", GIT_TRACE2:"1", DYLD_TEST:"x", LD_PRELOAD:"x" };
   for (const name of REMOVED_GIT_ENVIRONMENT_NAMES) parent[name] = "unsafe";
   const result = sanitizedEnvironment(parent);
-  for (const name of REMOVED_GIT_ENVIRONMENT_NAMES) if (name !== "GIT_TERMINAL_PROMPT") assert.equal(result[name],undefined,name);
+  for (const name of REMOVED_GIT_ENVIRONMENT_NAMES) if (name !== "GIT_TERMINAL_PROMPT" && name !== "GIT_OPTIONAL_LOCKS") assert.equal(result[name],undefined,name);
   assert.equal(result.GIT_TRACE2,undefined); assert.equal(result.DYLD_TEST,undefined); assert.equal(result.LD_PRELOAD,undefined);
-  assert.equal(result.HOME,"/home"); assert.equal(result.XDG_CONFIG_HOME,"/xdg"); assert.equal(result.GIT_TERMINAL_PROMPT,"0"); assert.equal(result.LC_ALL,"C");
+  assert.equal(result.HOME,"/home"); assert.equal(result.XDG_CONFIG_HOME,"/xdg"); assert.equal(result.GIT_TERMINAL_PROMPT,"0"); assert.equal(result.GIT_OPTIONAL_LOCKS,"0"); assert.equal(result.LC_ALL,"C");
   assert.equal(result.PATH,process.platform === "win32" ? "/usr/bin;/bin" : "/usr/bin:/bin");
 });
 
@@ -151,6 +217,18 @@ test("content-only anchors report partial identity without spawning Git", async 
     assert.equal(observation.headAnchor, null);
     assert.equal(observation.statusDigest, null);
     assert.equal(observation.observationId, null);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Git observation distinguishes a non-repository root from an unrequested probe", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-read-anchor-not-repo-"));
+  try {
+    const observation = await observeReadAnchors(root);
+    assert.equal(observation.gitProbeStatus, "NOT_A_REPOSITORY");
+    assert.equal(observation.observationCoherence, "PARTIAL");
+    assert.equal(observation.statusDigestScope, "UNAVAILABLE");
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
@@ -265,7 +343,7 @@ test("natural signal is retained when no policy trigger fired", async () => {
 
 test("capability probe caches only success and keys by contract version", async () => {
   clearCapabilityProbeCacheForTests(); let calls=0;
-  const success=async ():Promise<any>=>{calls+=1;return {primaryOutcome:"SUCCESS",semanticOutcome:"RESOLVED",stdout:Buffer.from("git version 2.54.0\n"),stderr:Buffer.alloc(0),exitCode:0,terminationSignal:null,stdoutLimitExceeded:false,stderrLimitExceeded:false,timeoutTriggered:false,semanticOutputUsable:true};};
+  const success=async ():Promise<any>=>{calls+=1;return {primaryOutcome:"SUCCESS",semanticOutcome:"RESOLVED",elapsedMs:1,stdout:Buffer.from("git version 2.54.0\n"),stderr:Buffer.alloc(0),exitCode:0,terminationSignal:null,stdoutLimitExceeded:false,stderrLimitExceeded:false,timeoutTriggered:false,semanticOutputUsable:true};};
   await ensureGitCapability({executable:"/git",env:{},version:"v1",run:success});
   await ensureGitCapability({executable:"/git",env:{},version:"v1",run:success}); assert.equal(calls,1);
   await ensureGitCapability({executable:"/git",env:{},version:"v2",run:success}); assert.equal(calls,2);

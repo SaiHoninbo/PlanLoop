@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import { projectReadonlyGitSnapshot, renderDiffRecord, renderStatusRecord } from "../src/orchestrator/readonlyGitMarkdownProjection.js";
 import type { CommandProjection, ReadonlyGitSnapshot } from "../src/orchestrator/readonlyGitObservation.js";
 
-const success=(stdout=Buffer.alloc(0)):CommandProjection=>({primaryOutcome:"SUCCESS",semanticOutcome:"RESOLVED",stdout,stderr:Buffer.alloc(0),exitCode:0,terminationSignal:null,stdoutLimitExceeded:false,stderrLimitExceeded:false,timeoutTriggered:false,semanticOutputUsable:true});
-function snapshot(paths:Buffer[]):ReadonlyGitSnapshot { const base=success(Buffer.from("abc\n")); return {rootPath:"/repo",comparisonRef:"origin/main",branch:base,headBefore:base,comparisonBefore:base,status:{...success(),records:paths.map(pathBytes=>({kind:"STATUS" as const,indexStatus:"?",worktreeStatus:"?",pathBytes}))},unstagedDiff:{...success(),records:[]},stagedDiff:{...success(),records:[]},headAfter:base,comparisonAfter:base,completeness:"COMPLETE",cleanliness:paths.length?"DIRTY":"CLEAN",headStability:"STABLE",comparisonRefStability:"STABLE",alignment:"EQUAL"}; }
+const success=(stdout=Buffer.alloc(0)):CommandProjection=>({primaryOutcome:"SUCCESS",semanticOutcome:"RESOLVED",elapsedMs:1,stdout,stderr:Buffer.alloc(0),exitCode:0,terminationSignal:null,stdoutLimitExceeded:false,stderrLimitExceeded:false,timeoutTriggered:false,semanticOutputUsable:true});
+function snapshot(paths:Buffer[]):ReadonlyGitSnapshot { const base=success(Buffer.from("abc\n")); return {rootPath:"/repo",comparisonRef:"origin/main",branch:base,headBefore:base,comparisonBefore:base,status:{...success(),source:"GIT_STATUS_AND_LS_FILES",records:paths.map(pathBytes=>({kind:"STATUS" as const,indexStatus:"?",worktreeStatus:"?",pathBytes}))},unstagedDiff:{...success(),source:"STATUS_DERIVED",records:[]},stagedDiff:{...success(),source:"STATUS_DERIVED",records:[]},headAfter:base,comparisonAfter:base,completeness:"COMPLETE",cleanliness:paths.length?"DIRTY":"CLEAN",headStability:"STABLE",comparisonRefStability:"STABLE",alignment:"EQUAL"}; }
 
 test("renders control bytes with a role-specific reversible tag", () => {
   assert.equal(renderStatusRecord({ kind: "STATUS", indexStatus: "?", worktreeStatus: "?", pathBytes: Buffer.from([0x61, 0x0a]) }), "?? `a\\n` [path-bytes-hex:610a]");
@@ -27,7 +27,7 @@ test("snapshot collision registry tags every distinct raw member sharing display
 });
 
 test("partial and invalid sections retain command facts instead of legacy empty wording", () => {
-  const value=snapshot([]); value.unstagedDiff={...success(),semanticOutcome:"INVALID_OUTPUT",semanticOutputUsable:false,records:null}; value.stagedDiff={...success(),primaryOutcome:"TIMED_OUT",semanticOutcome:"COMMAND_TIMED_OUT",timeoutTriggered:true,semanticOutputUsable:false,records:null};
+  const value=snapshot([]); value.unstagedDiff={...success(),source:"GIT_DIFF",semanticOutcome:"INVALID_OUTPUT",semanticOutputUsable:false,records:null}; value.stagedDiff={...success(),source:"GIT_DIFF",primaryOutcome:"TIMED_OUT",semanticOutcome:"COMMAND_TIMED_OUT",timeoutTriggered:true,semanticOutputUsable:false,records:null};
   const projection=projectReadonlyGitSnapshot(value);
   assert.equal(projection.unstagedDiff.state,"INVALID"); assert.equal(projection.stagedDiff.state,"INCOMPLETE");
   assert.equal(projection.unstagedDiff.lines.length,0); assert.ok(projection.stagedDiff.commandStatus.includes("timeout_triggered: true"));

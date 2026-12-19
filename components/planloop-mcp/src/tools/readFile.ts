@@ -17,6 +17,7 @@ import {
 } from "../policy.js";
 import type { FileReadRecord, ToolEnvelope } from "../types.js";
 import { CODEX_CONFIG_DIAGNOSTICS_ALIAS, CODEX_CONFIG_DIAGNOSTICS_FILE_NAME, isCodexDiagnosticsReference, loadCodexConfigDiagnosticBinding, readMaskedCodexConfig } from "../codexConfigDiagnostics.js";
+import { outputModeForRead, readResponseModeSchema, summarizeTextFile } from "../readResponseMode.js";
 import {
   assertSourceAvailable,
   sourceAuthorityError,
@@ -35,6 +36,8 @@ export const readFileInputSchema = z.object({
   max_lines: z.number().int().positive().optional(),
   max_bytes: z.number().int().positive().optional(),
   preview: z.boolean().optional(),
+  /** Selects a smaller response without changing the read-only authority scope. */
+  response_mode: readResponseModeSchema.optional().describe("Optional response size mode: full content (default), complete-source digest only, deterministic metadata summary, or metadata only. Metadata only does not read or hash file bytes and reports integrity as unavailable."),
   /** Optional content identity supplied by a prior search observation. */
   expected_content_digest: z.string().regex(/^[a-f0-9]{64}$/iu).optional(),
 }).strict();
@@ -50,6 +53,14 @@ const readFileOutputSchema = z.object({
   data: z.object({
     path: z.string(),
     content: z.string(),
+    content_mode: z.enum(["FULL_CONTENT", "TARGETED_CONTENT", "DIGEST_ONLY", "STRUCTURED_SUMMARY", "METADATA_ONLY"]).optional(),
+    content_included: z.boolean().optional(),
+    summary: z.object({
+      kind: z.literal("DETERMINISTIC_TEXT_METADATA"),
+      byte_length: z.number(),
+      line_count: z.number(),
+      file_extension: z.string().nullable(),
+    }).nullable().optional(),
     byte_length: z.number(),
     returned_byte_length: z.number(),
     full_source_content_digest: z.string().nullable(),
@@ -78,12 +89,14 @@ const readFileOutputSchema = z.object({
       returned_end_line: z.number().nullable(),
     }).nullable(),
     read_observation: z.object({
-      observed_at: z.string(),
+      observed_at: z.string().describe("Time the file-read Git observation started; this is not a completed snapshot timestamp."),
+      scope: z.enum(["FILE_AFTER_READ", "UNAVAILABLE"]),
       observation_id: z.string().nullable(),
       observation_coherence: z.enum(["COHERENT", "PARTIAL", "NOT_PROVEN"]),
       git_probe_status: z.enum(["COMPLETE", "TIMED_OUT", "FAILED", "NOT_A_REPOSITORY", "NOT_ATTEMPTED", "NOT_REQUESTED"]),
       head_anchor: z.string().nullable(),
       status_digest: z.string().nullable(),
+      status_digest_scope: z.enum(["TRACKED_ONLY", "UNAVAILABLE"]),
       worktree_identity: z.object({
         status: z.enum(["PROVEN", "PARTIAL", "NOT_PROVEN"]),
         path_digest: z.string().nullable(),
@@ -112,8 +125,8 @@ function codexDiagnosticScope(): string {
 
 export function registerReadFileTool(server: McpServer, context: PolicyContext): void {
   const description = context.codexConfigDiagnosticsState === "VALID"
-    ? "Read a safe text file from the allowlisted root. The approved codex_config_diagnostics/config.toml virtual path returns only masked setting presence and counts, never raw Codex setting values."
-    : "Read a safe text file from the allowlisted root.";
+    ? "Read a safe text file from the allowlisted root. Use line ranges for targeted content or response_mode for smaller output. The approved codex_config_diagnostics/config.toml virtual path returns only masked setting presence and counts, never raw Codex setting values."
+    : "Read a safe text file from the allowlisted root. Use line ranges for targeted content or response_mode for smaller output.";
   server.registerTool(
     "read_file",
     {
@@ -121,7 +134,7 @@ export function registerReadFileTool(server: McpServer, context: PolicyContext):
       inputSchema: readFileInputSchema,
       outputSchema: readFileOutputSchema,
     },
-    async ({ repository_alias, relative_path, source_scope, start_line, max_lines, max_bytes, preview, expected_content_digest }) => {
+    async ({ repository_alias, relative_path, source_scope, start_line, max_lines, max_bytes, preview, response_mode, expected_content_digest }) => {
       const state = createToolState();
       let sourceAuthority: SourceAuthorityEnvelope = sourceAuthorityError(context, source_scope);
 
@@ -134,6 +147,9 @@ export function registerReadFileTool(server: McpServer, context: PolicyContext):
           throw new PolicyError("codex_diagnostics_scope_invalid", "The virtual Codex diagnostic exposes only the exact config.toml projection.");
         }
         if (codexDiagnosticRequested) {
+          if (response_mode !== undefined && response_mode !== "full") {
+            throw new PolicyError("codex_diagnostics_response_mode_unsupported", "The masked Codex diagnostics projection supports only its existing full masked response mode.");
+          }
           sourceAuthority = localMaskedFileDiagnosticAuthority();
           if (source_scope !== undefined && source_scope !== "LOCAL_ONLY") {
             throw new PolicyError("codex_diagnostics_local_scope_required", "Masked Codex config diagnostics are available only from the explicit local file authorization.");
@@ -220,11 +236,13 @@ export function registerReadFileTool(server: McpServer, context: PolicyContext):
               returned_range: range,
               read_observation: {
                 observed_at: diagnostic.observedAt,
+                scope: "UNAVAILABLE",
                 observation_id: diagnostic.observationId,
                 observation_coherence: "PARTIAL",
                 git_probe_status: "NOT_REQUESTED",
                 head_anchor: null,
                 status_digest: null,
+                status_digest_scope: "UNAVAILABLE",
                 worktree_identity: worktreeIdentity,
               },
             },
@@ -256,7 +274,15 @@ export function registerReadFileTool(server: McpServer, context: PolicyContext):
           throw new PolicyError("not_file", "Target path is not a regular file.");
         }
 
+        const mode = response_mode ?? "full";
+        const metadataOnly = mode === "metadata";
         const boundedRequest = start_line !== undefined || max_lines !== undefined || max_bytes !== undefined || preview === true;
+        if (mode !== "full" && boundedRequest) {
+          throw new PolicyError("response_mode_conflicts_with_range", "digest, summary, and metadata modes describe the complete file; use full mode with range fields for targeted content.");
+        }
+        if (metadataOnly && expected_content_digest !== undefined) {
+          throw new PolicyError("response_mode_requires_content_digest", "metadata mode cannot verify expected_content_digest because it does not read file bytes.");
+        }
         if (boundedRequest && max_bytes !== undefined && max_bytes > context.config.maxOutputBytes) {
           throw new PolicyError(
             "max_bytes_exceeds_output_limit",
@@ -268,29 +294,34 @@ export function registerReadFileTool(server: McpServer, context: PolicyContext):
           max_bytes ?? context.config.maxOutputBytes,
           preview === true ? context.config.readPreviewBytes : context.config.maxOutputBytes,
         );
-        // Large files remain unreadable through an unbounded request. Explicit
-        // range/preview requests may inspect a larger but still hard-bounded
-        // source; the returned projection remains capped by maxOutputBytes.
-        const readResult = await readTextFile(context, resolved, { allowBoundedLargeFile: boundedRequest });
-        if (expected_content_digest !== undefined && expected_content_digest.toLowerCase() !== readResult.fullSourceContentDigest) {
+        // Large sources are allowed only for a bounded projection and remain
+        // capped by the policy's separate source and response limits.
+        const readResult = metadataOnly ? undefined : await readTextFile(context, resolved, {
+          allowBoundedLargeFile: boundedRequest,
+          observeGitStatus: true,
+        });
+        if (expected_content_digest !== undefined && expected_content_digest.toLowerCase() !== readResult?.fullSourceContentDigest) {
           throw new PolicyError("OBSERVATION_DRIFT", "The file content no longer matches the prior search observation.");
         }
-        if (readResult.readObservation.gitProbeStatus === "TIMED_OUT") {
+        if (readResult?.readObservation.gitProbeStatus === "TIMED_OUT") {
           state.warnings.push({
             code: "git_probe_timeout",
             message: "File content was read under path and descriptor checks, but a bounded Git HEAD/status probe timed out; worktree coherence is partial.",
           });
-        } else if (readResult.readObservation.gitProbeStatus === "FAILED") {
+        } else if (readResult?.readObservation.gitProbeStatus === "FAILED") {
           state.warnings.push({
             code: "git_probe_failed",
             message: "File content was read under path and descriptor checks, but a Git HEAD/status probe failed; worktree coherence is partial.",
           });
         }
-        state.warnings.push({
-          code: "repository_state_not_observed",
-          message: "This content read verifies file bytes and worktree path but does not observe HEAD or repository-wide Git status; null status_digest is unobserved, not CLEAN. Use repo_git_snapshot_get for a complete fresh Git snapshot.",
-        });
-        let content = readResult.content;
+        if (readResult) {
+          state.warnings.push({
+            code: "repository_state_not_observed",
+          message: "This file read is not a full repository snapshot: its Git observation is limited to HEAD and tracked status, omits untracked paths, and may be unavailable. A null status_digest does not mean CLEAN; use repo_git_snapshot_get for a complete fresh Git snapshot.",
+          });
+        }
+        const includesContent = mode === "full";
+        let content = includesContent ? readResult?.content ?? "" : "";
         let returnedByteLength = Buffer.byteLength(content, "utf8");
         let range: {
           requested_start_line: number | null;
@@ -300,7 +331,7 @@ export function registerReadFileTool(server: McpServer, context: PolicyContext):
         } | null = null;
 
         if (boundedRequest) {
-          const projection = projectBoundedText(readResult.content, {
+          const projection = projectBoundedText(readResult?.content ?? "", {
             startLine: start_line,
             maxLines: max_lines,
             maxBytes: effectiveMaxBytes,
@@ -323,9 +354,22 @@ export function registerReadFileTool(server: McpServer, context: PolicyContext):
             });
           }
         } else {
-          content = truncateText(content, context.config.maxOutputBytes, state);
-          returnedByteLength = Buffer.byteLength(content, "utf8");
+          if (includesContent) {
+            content = truncateText(content, context.config.maxOutputBytes, state);
+            returnedByteLength = Buffer.byteLength(content, "utf8");
+          }
         }
+
+        if (metadataOnly) {
+          state.warnings.push({ code: "metadata_only_integrity_unavailable", message: "No file bytes were read; content digest and read coherence are unavailable." });
+        }
+        const observedAt = readResult?.readObservation.observedAt ?? new Date().toISOString();
+        const contentMode = response_mode === undefined ? undefined : outputModeForRead(mode, boundedRequest);
+        const summary = mode === "summary" && readResult
+          ? summarizeTextFile(resolved.relativePath, readResult.byteLength, readResult.content)
+          : undefined;
+        const unprovenIdentity = { status: "NOT_PROVEN" as const, path_digest: null, device: null, inode: null };
+        const readObservation = readResult?.readObservation;
 
         const output: ToolEnvelope<FileReadRecord> = {
           tool: "read_file",
@@ -338,35 +382,38 @@ export function registerReadFileTool(server: McpServer, context: PolicyContext):
           data: {
             path: formatScopedPath(context, resolved.alias, resolved.relativePath),
             content,
-            byte_length: readResult.byteLength,
+            ...(contentMode ? { content_mode: contentMode, content_included: includesContent, summary: summary ?? null } : {}),
+            byte_length: readResult?.byteLength ?? resolved.stat.size,
             returned_byte_length: returnedByteLength,
-            full_source_content_digest: readResult.fullSourceContentDigest,
-            digest_basis: readResult.digestBasis,
-            returned_projection_digest: sha256Text(content),
-            observed_at: readResult.readObservation.observedAt,
-            observation_id: readResult.readObservation.observationId,
-            head_anchor: readResult.readObservation.headAnchor,
-            status_digest: readResult.readObservation.statusDigest,
+            full_source_content_digest: readResult?.fullSourceContentDigest ?? null,
+            digest_basis: readResult?.digestBasis ?? "UNAVAILABLE",
+            returned_projection_digest: includesContent ? sha256Text(content) : null,
+            observed_at: observedAt,
+            observation_id: readObservation?.observationId ?? null,
+            head_anchor: readObservation?.headAnchor ?? null,
+            status_digest: readObservation?.statusDigest ?? null,
             worktree_identity: {
-              status: readResult.readObservation.worktreeIdentity.status,
-              path_digest: readResult.readObservation.worktreeIdentity.pathDigest,
-              device: readResult.readObservation.worktreeIdentity.device,
-              inode: readResult.readObservation.worktreeIdentity.inode,
+              status: readObservation?.worktreeIdentity.status ?? unprovenIdentity.status,
+              path_digest: readObservation?.worktreeIdentity.pathDigest ?? unprovenIdentity.path_digest,
+              device: readObservation?.worktreeIdentity.device ?? unprovenIdentity.device,
+              inode: readObservation?.worktreeIdentity.inode ?? unprovenIdentity.inode,
             },
             range,
             returned_range: range,
             read_observation: {
-              observed_at: readResult.readObservation.observedAt,
-              observation_id: readResult.readObservation.observationId,
-              observation_coherence: readResult.readObservation.observationCoherence,
-              git_probe_status: readResult.readObservation.gitProbeStatus,
-              head_anchor: readResult.readObservation.headAnchor,
-              status_digest: readResult.readObservation.statusDigest,
+              observed_at: readObservation?.observedAt ?? observedAt,
+              scope: readObservation?.scope === "FILE_AFTER_READ" ? "FILE_AFTER_READ" : "UNAVAILABLE",
+              observation_id: readObservation?.observationId ?? null,
+              observation_coherence: readObservation?.observationCoherence ?? "NOT_PROVEN",
+              git_probe_status: readObservation?.gitProbeStatus ?? "NOT_REQUESTED",
+              head_anchor: readObservation?.headAnchor ?? null,
+              status_digest: readObservation?.statusDigest ?? null,
+              status_digest_scope: readObservation?.statusDigestScope ?? "UNAVAILABLE",
               worktree_identity: {
-                status: readResult.readObservation.worktreeIdentity.status,
-                path_digest: readResult.readObservation.worktreeIdentity.pathDigest,
-                device: readResult.readObservation.worktreeIdentity.device,
-                inode: readResult.readObservation.worktreeIdentity.inode,
+                status: readObservation?.worktreeIdentity.status ?? unprovenIdentity.status,
+                path_digest: readObservation?.worktreeIdentity.pathDigest ?? unprovenIdentity.path_digest,
+                device: readObservation?.worktreeIdentity.device ?? unprovenIdentity.device,
+                inode: readObservation?.worktreeIdentity.inode ?? unprovenIdentity.inode,
               },
             },
           },
@@ -389,6 +436,7 @@ export function registerReadFileTool(server: McpServer, context: PolicyContext):
           data: {
             path: relative_path || ".",
             content: "",
+            ...(response_mode !== undefined ? { content_mode: outputModeForRead(response_mode, false), content_included: false, summary: null } : {}),
             byte_length: 0,
             returned_byte_length: 0,
             full_source_content_digest: null,
@@ -403,11 +451,13 @@ export function registerReadFileTool(server: McpServer, context: PolicyContext):
             returned_range: null,
             read_observation: {
               observed_at: new Date().toISOString(),
+              scope: "UNAVAILABLE",
               observation_id: null,
               observation_coherence: "NOT_PROVEN",
               git_probe_status: "NOT_ATTEMPTED",
               head_anchor: null,
               status_digest: null,
+              status_digest_scope: "UNAVAILABLE",
               worktree_identity: { status: "NOT_PROVEN", path_digest: null, device: null, inode: null },
             },
           },

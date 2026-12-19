@@ -6,6 +6,9 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/runtime-common.sh"
 
 CONFIG_PATH="${MCP_ROOTS_FILE:-$ROOT_DIR/mcp-roots.conf}"
 PROJECT_TARGETS_PATH="${MCP_PROJECT_TARGETS_FILE:-$(dirname "$CONFIG_PATH")/mcp-project-targets.json}"
+ROOTS_REGISTRY_PATH="${PLANLOOP_8787_ROOTS_CONFIG:-$CONFIG_PATH}"
+ROOT_GATE_SCRIPT="$ROOT_DIR/scripts/autostart-8787/check-roots.mjs"
+REPOSITORY_ROOTS_PATH="$RUNTIME_DIR/launch-repository-roots.conf"
 # HOST is the socket bind address. ALLOWED_HOSTS only validates the HTTP Host
 # header; it does not widen the listener or publish DNS. Keep this distinction
 # explicit so a named tunnel may address the loopback-only runtime safely.
@@ -115,6 +118,35 @@ config_has_mappings() {
   [[ -f "$CONFIG_PATH" ]] && grep -Eq '^[[:space:]]*[^#[:space:]][^=]*=[^=].*$' "$CONFIG_PATH"
 }
 
+prepare_repository_roots() {
+  if [[ ! -f "$ROOT_GATE_SCRIPT" ]]; then
+    echo "Missing all-Root Checker; refusing to start 8787 without the approved Root Gate." >&2
+    return 1
+  fi
+  if [[ -L "$RUNTIME_DIR" ]]; then
+    echo "mcp-local runtime state path is a symlink; refusing to write the validated Runtime Root projection." >&2
+    return 1
+  fi
+  local node_bin projection temporary_path
+  if ! node_bin="$(find_node_bin)"; then return 1; fi
+  if ! projection="$(MCP_ROOTS_FILE="$ROOTS_REGISTRY_PATH" MCP_PROJECT_TARGETS_FILE="$PROJECT_TARGETS_PATH" \
+    "$node_bin" "$ROOT_GATE_SCRIPT" --format runtime-roots)"; then
+    echo "All-Root Identity Gate failed; the Root Registry was not changed and 8787 was not started." >&2
+    return 1
+  fi
+  if [[ -z "$projection" ]]; then
+    echo "All-Root Identity Gate returned no readable Roots; 8787 was not started." >&2
+    return 1
+  fi
+  mkdir -p "$RUNTIME_DIR"
+  chmod 700 "$RUNTIME_DIR"
+  temporary_path="${REPOSITORY_ROOTS_PATH}.tmp.$$"
+  printf '%s\n' "$projection" > "$temporary_path"
+  chmod 600 "$temporary_path"
+  mv -f "$temporary_path" "$REPOSITORY_ROOTS_PATH"
+  CONFIG_PATH="$REPOSITORY_ROOTS_PATH"
+}
+
 if ! config_has_mappings; then
   if [[ ! -t 0 ]]; then
     echo "mcp-local 尚未設定 repo mapping：$CONFIG_PATH" >&2
@@ -135,6 +167,10 @@ if ! config_has_mappings; then
   exit 1
 fi
 
+if ! prepare_repository_roots; then
+  exit 78
+fi
+
 prepare_local_auth
 
 echo "啟動 mcp-local temporary local readonly runtime：http://$LOCAL_HOST:$LOCAL_PORT/mcp"
@@ -151,6 +187,14 @@ declare -a LOCAL_ENV=(
 # protocol.  Enable that lane only for this explicit 8787 launcher; the
 # generic runtime keeps the modern gate closed unless a caller opts in.
 LOCAL_ENV+=("PLANLOOP_MCP_MODERN_RUNTIME_ENABLED=true")
+if [[ -n "${PLANLOOP_MCP_TRACE_PATH:-}" ]]; then
+  expected_trace_path="$RUNTIME_DIR/mcp-trace.jsonl"
+  [[ "$LOCAL_PORT" == "$LEGACY_LOCAL_PORT" && "$PLANLOOP_MCP_TRACE_PATH" == "$expected_trace_path" ]] || {
+    echo "PLANLOOP_MCP_TRACE_PATH must match the managed 8787 runtime trace file." >&2
+    exit 1
+  }
+  LOCAL_ENV+=("PLANLOOP_MCP_TRACE_PATH=$expected_trace_path")
+fi
 if [[ -n "${MCP_LOCAL_AUTH_TOKEN_FILE:-}" ]]; then
   LOCAL_ENV+=("MCP_LOCAL_AUTH_TOKEN_FILE=$MCP_LOCAL_AUTH_TOKEN_FILE")
 fi
@@ -185,19 +229,12 @@ env \
   "${LOCAL_ENV[@]}" \
   bash "$ROOT_DIR/scripts/start-multi-root-from-file.sh" "$CONFIG_PATH"
 
-if [[ "${PLANLOOP_MCP_LOCAL_START_TUNNEL:-true}" != "true" ]]; then
-  echo "mcp-local tunnel 已由設定停用；只保留本機 ${LOCAL_HOST}:${LOCAL_PORT}。"
-  exit 0
+if [[ "${PLANLOOP_MCP_LOCAL_START_TUNNEL:-false}" == "true" ]]; then
+  echo "8787 Tunnel 只能由獨立 Root-Gated cloudflared LaunchAgent 啟動；mcp-local launcher 不會直接啟動 Connector。" >&2
+  exit 78
 fi
 
-if tunnel_job_running; then
-  echo "mcp-local named tunnel 已在執行；Cloudflare tunnel identity 由既有 token/config 決定。"
-elif prepare_tunnel_token_file || [[ -f "${CLOUDFLARED_CONFIG:-$ROOT_DIR/cloudflared/config.yml}" ]]; then
-  echo "啟動 mcp-local named tunnel；Cloudflare route 仍由既有 tunnel 設定管理。"
-  start_named_tunnel_job
-else
-  echo "找不到 mcp-local tunnel token/config；只啟動本機 runtime，未修改 tunnel。" >&2
-fi
+echo "8787 Tunnel lifecycle is independently managed by the Root-Gated cloudflared LaunchAgent."
 
 echo "mcp-local local endpoint: http://$LOCAL_HOST:$LOCAL_PORT/mcp"
 echo "mcp-local health: http://$LOCAL_HOST:$LOCAL_PORT/health"

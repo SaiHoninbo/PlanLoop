@@ -154,7 +154,7 @@ load_roots() {
 
 list_roots() {
   load_roots
-  echo "目前 Root 清單："
+  echo "目前 repo 清單："
   if [[ "${#ROOT_ALIASES[@]}" -eq 0 ]]; then
     echo "(空)"
   else
@@ -164,6 +164,55 @@ list_roots() {
     done
   fi
   echo
+}
+
+revalidate_root_identity() {
+  if [[ ! -f "$CONFIG_PATH" ]]; then
+    echo "Root config 不存在；拒絕重新驗證且不建立新設定。" >&2
+    return 1
+  fi
+
+  local alias_name
+  local smb_source
+  local confirmation
+  local expected_confirmation
+  local node_bin
+  local metadata_path="${MCP_PROJECT_TARGETS_FILE:-$(dirname "$CONFIG_PATH")/mcp-project-targets.json}"
+
+  read -r -p "請輸入要逐筆重新驗證的既有 alias: " alias_name || alias_name=""
+  alias_name="$(trim_line "$alias_name")"
+  if [[ -z "$alias_name" ]]; then
+    echo "Alias 不可空白；沒有變更設定。" >&2
+    return 1
+  fi
+  alias_name="$(normalize_alias "$alias_name")"
+  if [[ -z "$alias_name" ]]; then
+    echo "Alias 格式無效；沒有變更設定。" >&2
+    return 1
+  fi
+
+  read -r -p "請輸入已掛載 NAS 的 SMB 來源（smb://HOST/SHARE）: " smb_source || smb_source=""
+  smb_source="$(trim_line "$smb_source")"
+  if [[ -z "$smb_source" ]]; then
+    echo "SMB 來源不可空白；沒有變更設定。" >&2
+    return 1
+  fi
+
+  expected_confirmation="REVALIDATE_ROOT_IDENTITY ${alias_name} ${smb_source}"
+  read -r -p "確認此 Root 的既有授權來源為 ${smb_source}；將核對路徑、inode、類型及 Git/Worktree，並記錄穩定 SMB 綁定與目前 device。若已有不同 SMB 綁定，程序會拒絕。輸入「${expected_confirmation}」確認: " confirmation || confirmation=""
+  if [[ "$confirmation" != "$expected_confirmation" ]]; then
+    echo "確認文字不符；沒有變更設定。" >&2
+    return 1
+  fi
+
+  if ! node_bin="$(find_node_bin)"; then
+    echo "無法重新驗證 Root：找不到 Node.js，設定未變更。" >&2
+    return 1
+  fi
+
+  "$node_bin" "$ROOT_MUTATION_SCRIPT" revalidate "$alias_name" "$CONFIG_PATH" "$metadata_path" \
+    --confirm-root-identity-revalidation \
+    "--confirm-smb-source=$smb_source"
 }
 
 append_repo_mapping() {
@@ -184,7 +233,10 @@ append_repo_mapping() {
   fi
 
   local node_bin
-  node_bin="$(find_node_bin)"
+  if ! node_bin="$(find_node_bin)"; then
+    echo "無法新增 Root：找不到 Node.js，設定未變更。" >&2
+    return 1
+  fi
   local metadata_path="${MCP_PROJECT_TARGETS_FILE:-$(dirname "$CONFIG_PATH")/mcp-project-targets.json}"
   local mutation_output
   local mutation_status
@@ -356,8 +408,46 @@ discover_and_import_repos() {
   fi
   local metadata_path="${MCP_PROJECT_TARGETS_FILE:-$(dirname "$CONFIG_PATH")/mcp-project-targets.json}"
   local node_bin
-  node_bin="$(find_node_bin)"
+  if ! node_bin="$(find_node_bin)"; then
+    echo "無法掃描 Repo：找不到 Node.js，設定未變更。" >&2
+    return 1
+  fi
   "$node_bin" "$ROOT_DIR/scripts/discover-mcp-projects.mjs" "$parent_path" "$CONFIG_PATH" "$metadata_path"
+}
+
+authorize_parent_directory_read() {
+  local parent_path alias_name confirmation expected_confirmation metadata_path node_bin
+  read -r -p "請輸入一次授權的父資料夾路徑: " parent_path
+  parent_path="$(trim_line "$(strip_wrapping_quotes "$parent_path")")"
+  parent_path="$(expand_home_path "$parent_path")"
+  if [[ -z "$parent_path" || ! -d "$parent_path" ]]; then
+    echo "父資料夾不存在：$parent_path" >&2
+    return 1
+  fi
+  if ! parent_path="$(cd "$parent_path" 2>/dev/null && pwd -P)"; then
+    echo "無法解析父資料夾的實際路徑；沒有變更。" >&2
+    return 1
+  fi
+  read -r -p "讀取 scope alias（留空使用資料夾名稱）: " alias_name || alias_name=""
+  alias_name="$(trim_line "$alias_name")"
+  alias_name="${alias_name:-$(basename "$parent_path")}"
+  echo
+  echo "這會授權 8787 唯讀讀取：$parent_path 及其中可安全解析的子資料夾。"
+  echo "不需要 Git；Git 快照只適用於另外核准的 Repository Root。"
+  echo "拒絕指向父資料夾外的符號連結；既有 deny patterns 仍會生效。"
+  read -r -p "輸入 AUTHORIZE_DIRECTORY_READ_SCOPE 確認父資料夾授權: " confirmation || confirmation=""
+  expected_confirmation="AUTHORIZE_DIRECTORY_READ_SCOPE"
+  if [[ "$confirmation" != "$expected_confirmation" ]]; then
+    echo "確認文字不符；沒有變更。" >&2
+    return 1
+  fi
+  metadata_path="${MCP_PROJECT_TARGETS_FILE:-$(dirname "$CONFIG_PATH")/mcp-project-targets.json}"
+  if ! node_bin="$(find_node_bin)"; then
+    echo "無法新增 directory read scope：找不到 Node.js，設定未變更。" >&2
+    return 1
+  fi
+  MCP_ROOT_ALIAS="$alias_name" "$node_bin" "$ROOT_DIR/scripts/mutate-mcp-roots.mjs" \
+    add-directory "$parent_path" "$CONFIG_PATH" "$metadata_path" --confirm-directory-read
 }
 
 remove_repo() {
@@ -397,7 +487,10 @@ remove_repo() {
   fi
 
   local node_bin
-  node_bin="$(find_node_bin)"
+  if ! node_bin="$(find_node_bin)"; then
+    echo "無法移除 Repo：找不到 Node.js，設定未變更。" >&2
+    return 1
+  fi
   remove_repo_alias "$alias_name" "$node_bin"
 }
 
@@ -411,7 +504,10 @@ remove_repo_alias() {
   fi
 
   if [[ -z "$node_bin" ]]; then
-    node_bin="$(find_node_bin)"
+    if ! node_bin="$(find_node_bin)"; then
+      echo "無法移除 Repo：找不到 Node.js，設定未變更。" >&2
+      return 1
+    fi
   fi
 
   "$node_bin" "$ROOT_MUTATION_SCRIPT" remove "$alias_name" "$CONFIG_PATH" "${MCP_PROJECT_TARGETS_FILE:-$(dirname "$CONFIG_PATH")/mcp-project-targets.json}"
@@ -471,7 +567,10 @@ rename_repo_alias() {
   fi
 
   local node_bin
-  node_bin="$(find_node_bin)"
+  if ! node_bin="$(find_node_bin)"; then
+    echo "無法重新命名 Repo：找不到 Node.js，設定未變更。" >&2
+    return 1
+  fi
   "$node_bin" "$ROOT_MUTATION_SCRIPT" rename "$alias_name" "$new_alias" "$CONFIG_PATH" "${MCP_PROJECT_TARGETS_FILE:-$(dirname "$CONFIG_PATH")/mcp-project-targets.json}"
 }
 
@@ -500,7 +599,10 @@ remove_all_repos() {
   fi
 
   local node_bin
-  node_bin="$(find_node_bin)"
+  if ! node_bin="$(find_node_bin)"; then
+    echo "無法清除 Repo 清單：找不到 Node.js，設定未變更。" >&2
+    return 1
+  fi
   "$node_bin" "$ROOT_MUTATION_SCRIPT" remove-all "$CONFIG_PATH" "${MCP_PROJECT_TARGETS_FILE:-$(dirname "$CONFIG_PATH")/mcp-project-targets.json}"
 }
 
@@ -511,7 +613,10 @@ load_desktop_runtime_bridge() {
   local endpoint_identity
   local mappings_file
   local approvals_file
-  node_bin="$(find_node_bin)"
+  if ! node_bin="$(find_node_bin)"; then
+    echo "無法檢查 Desktop runtime：找不到 Node.js。" >&2
+    return 1
+  fi
   if [[ ! -f "$DESKTOP_RUNTIME_DESCRIPTOR" || -L "$DESKTOP_RUNTIME_DESCRIPTOR" ]]; then
     echo "Desktop managed runtime descriptor 尚未 materialize：$DESKTOP_RUNTIME_DESCRIPTOR" >&2
     return 1
@@ -605,9 +710,12 @@ stop_server_only() {
 open_config_in_editor() {
   local metadata_path="${MCP_PROJECT_TARGETS_FILE:-$(dirname "$CONFIG_PATH")/mcp-project-targets.json}"
   local node_bin
-  node_bin="$(find_node_bin)"
+  if ! node_bin="$(find_node_bin)"; then
+    echo "無法檢視 Root metadata：找不到 Node.js。" >&2
+    return 1
+  fi
   local sidecar_state
-  sidecar_state="$($node_bin --input-type=module -e 'const mod=await import(process.argv[1]); const result=mod.loadSidecar(process.argv[2]); process.stdout.write(result.state)' "$ROOT_DIR/scripts/mcp-root-materialization.mjs" "$metadata_path" 2>/dev/null || printf INVALID)"
+  sidecar_state="$("$node_bin" --input-type=module -e 'const mod=await import(process.argv[1]); const result=mod.loadSidecar(process.argv[2]); process.stdout.write(result.state)' "$ROOT_DIR/scripts/mcp-root-materialization.mjs" "$metadata_path" 2>/dev/null || printf INVALID)"
   if [[ "$sidecar_state" == "VALID" ]]; then
     echo "mcp-project-targets.json 為 VALID；已停用直接編輯 mcp-roots.conf。請使用 Root Manager 的 atomic add/remove 或 Desktop declaration 流程。"
     return 0

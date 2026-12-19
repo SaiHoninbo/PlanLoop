@@ -3,9 +3,12 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { engineeringEvidenceApplicabilityDigest, reconcileEngineeringRealityGovernance, type AuthoritativeGoalRepoBindingReadback, type EngineeringEvidenceApplicabilityResult, type EngineeringIntentBootstrapContext, type EngineeringRealityGovernanceRuntimeInput, type FormalRuntimeObservation } from "@planloop/shared-contracts";
+import type { StructuralGraphResult, StructuralGraphSymbol, StructuralGraphUnavailableReason } from "@planloop/shared-contracts";
 import type { ControlPlaneClient, McpTraceContext } from "../controlPlaneClient.js";
 import type { PolicyContext, RootPolicyContext } from "../policy.js";
-import { PolicyError, requireRepositoryAlias } from "../policy.js";
+import { normalizeRelativePath, PolicyError, readTextFile, requireRepositoryAlias, resolveScopedPath, scopePathForRepositoryAlias } from "../policy.js";
+import { observeReadonlyGitSourceScope } from "../orchestrator/readonlyGitObservation.js";
+import { CodebaseMemoryProviderError, withCodebaseMemoryStructuralGraphProvider, type CodebaseMemoryGitObservation, type CodebaseMemoryStructuralGraphProviderOptions } from "../semantic/codebaseMemoryStructuralGraphProvider.js";
 import {
   LocalArtifactSemanticProvider,
   type EvidenceState,
@@ -35,11 +38,21 @@ function materialGateObservation(
 const emptyInputSchema = z.object({
   repository_alias: z.string().optional(),
 }).strict();
+const structuralGraphQuerySchema = z.object({
+  query: z.string().trim().min(1).max(512),
+  source_paths: z.array(z.string().min(1).max(512)).min(1).max(20),
+  limit: z.number().int().min(1).max(20).optional(),
+}).strict();
 const contextInputSchema = z.object({
   repository_alias: z.string().optional(),
   intent_id: z.string().trim().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u).optional(),
   workspace_id: z.string().uuid().optional(),
-}).strict();
+  query: z.string().trim().min(1).max(512).optional().describe("Optional advisory Codebase Memory symbol query; pair with source_paths."),
+  source_paths: z.array(z.string().min(1).max(512)).min(1).max(20).optional().describe("Exact repository-relative source files for the advisory Codebase Memory query."),
+  limit: z.number().int().min(1).max(20).optional(),
+  structural_graph_query: structuralGraphQuerySchema.optional().describe("Backward-compatible nested form of the scoped advisory Codebase Memory query."),
+});
+type StructuralGraphQueryInput = z.infer<typeof structuralGraphQuerySchema>;
 const limitInputSchema = z.object({
   repository_alias: z.string().optional(),
   limit: z.number().int().min(1).max(100).optional(),
@@ -103,6 +116,112 @@ function errorEnvelope(error: unknown): { code: string; message: string } {
     code: "SEMANTIC_PROVIDER_ERROR",
     message: "Semantic projection is unavailable.",
   };
+}
+
+const CODEBASE_MEMORY_CANDIDATE_ROOT_RELATIVE = "8787-compute-optimization/PlanLoop";
+const CODEBASE_MEMORY_CANDIDATE_PROJECT_ID = "PlanLoop8787ComputeOptimization41b";
+
+function unavailableStructuralGraph(reason: StructuralGraphUnavailableReason, retryable = false): StructuralGraphResult<readonly StructuralGraphSymbol[]> {
+  return {
+    state: "UNAVAILABLE",
+    provider: { providerId: "codebase-memory-mcp", providerVersion: "UNKNOWN" },
+    projectId: CODEBASE_MEMORY_CANDIDATE_PROJECT_ID,
+    generationId: null,
+    reason,
+    retryable,
+    advisoryOnly: true,
+  };
+}
+
+async function codebaseMemoryAdvisory(
+  context: PolicyContext,
+  input: StructuralGraphQueryInput,
+  dependencies: PlanloopSemanticRuntimeDependencies,
+): Promise<{ source: "codebase-memory-mcp-local-index"; advisory_only: true; result: StructuralGraphResult<readonly StructuralGraphSymbol[]> }> {
+  try {
+    const worktreesRoot = context.rootByAlias.get("worktrees");
+    if (!worktreesRoot) {
+      return { source: "codebase-memory-mcp-local-index", advisory_only: true, result: unavailableStructuralGraph("LIVE_REPOSITORY_EVIDENCE_UNAVAILABLE", true) };
+    }
+    const candidateScopedPath = scopePathForRepositoryAlias(context, "worktrees", CODEBASE_MEMORY_CANDIDATE_ROOT_RELATIVE);
+    const candidateRoot = await resolveScopedPath(context, candidateScopedPath);
+    const expectedCandidateRoot = path.resolve(worktreesRoot.rootRealPath, CODEBASE_MEMORY_CANDIDATE_ROOT_RELATIVE);
+    if (!candidateRoot.stat.isDirectory() || candidateRoot.realPath !== expectedCandidateRoot) {
+      return { source: "codebase-memory-mcp-local-index", advisory_only: true, result: unavailableStructuralGraph("PROJECT_BINDING_AMBIGUOUS", false) };
+    }
+    const sourcePaths = [...new Set(input.source_paths.map(normalizeRelativePath))];
+    if (sourcePaths.length === 0 || sourcePaths.length > 20 || sourcePaths.some(sourcePath => sourcePath === "." || /[\u0000\r\n]/u.test(sourcePath))) {
+      return { source: "codebase-memory-mcp-local-index", advisory_only: true, result: unavailableStructuralGraph("PROVIDER_SCOPE_VIOLATION", false) };
+    }
+    const resolvedSources = new Map<string, Awaited<ReturnType<typeof resolveScopedPath>>>();
+    for (const sourcePath of sourcePaths) {
+      const rawScopedPath = scopePathForRepositoryAlias(context, "worktrees", `${CODEBASE_MEMORY_CANDIDATE_ROOT_RELATIVE}/${sourcePath}`);
+      const resolved = await resolveScopedPath(context, rawScopedPath);
+      const relative = path.relative(candidateRoot.realPath, resolved.realPath);
+      if (!resolved.stat.isFile() || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+        return { source: "codebase-memory-mcp-local-index", advisory_only: true, result: unavailableStructuralGraph("PROVIDER_SCOPE_VIOLATION", false) };
+      }
+      resolvedSources.set(sourcePath, resolved);
+    }
+
+    const graphQuery = await withCodebaseMemoryStructuralGraphProvider({
+          ...(dependencies.codebaseMemoryProviderTestOverrides ?? {}),
+          rootPath: candidateRoot.realPath,
+          projectId: CODEBASE_MEMORY_CANDIDATE_PROJECT_ID,
+          sourcePaths,
+          resolveSource: async sourcePath => {
+            const resolved = resolvedSources.get(sourcePath);
+            if (!resolved) throw new PolicyError("PROVIDER_SCOPE_VIOLATION", "The graph source is outside the selected worktree.");
+            return resolved;
+          },
+          readSource: async resolved => {
+            const value = await readTextFile(context, resolved, { deferReadObservation: true });
+            return { byteLength: value.byteLength, fullSourceContentDigest: value.fullSourceContentDigest };
+          },
+          isDeniedPath: relativePath => context.denyMatchers.some(matcher => matcher.match(relativePath)),
+          observeGit: async (rootPath, sourcePaths): Promise<CodebaseMemoryGitObservation> => {
+            const observed = await observeReadonlyGitSourceScope({ rootPath, sourcePaths });
+            return {
+              rootPath: observed.rootPath,
+              head: observed.head,
+              branch: observed.branch,
+              statusDigest: observed.statusDigest,
+              statusDigestScope: observed.statusDigestScope,
+              coherence: observed.observationCoherence,
+              worktreeIdentityStatus: observed.worktreeIdentity.status,
+              worktreePathDigest: observed.worktreeIdentity.pathDigest,
+              observedSourcePaths: observed.observedSourcePaths,
+            gitPhaseTimings: observed.gitPhaseTimings.map(phase => ({
+              phase: phase.phase,
+              primaryOutcome: phase.primaryOutcome,
+              semanticOutcome: phase.semanticOutcome,
+              timeoutTriggered: phase.timeoutTriggered,
+            })),
+            };
+          },
+        }, provider => provider.searchSymbols({
+          projectId: CODEBASE_MEMORY_CANDIDATE_PROJECT_ID,
+          query: input.query,
+          sourcePaths,
+          limit: input.limit ?? 10,
+        }));
+    return { source: "codebase-memory-mcp-local-index", advisory_only: true, result: graphQuery };
+  } catch (error) {
+    const reason: StructuralGraphUnavailableReason = error instanceof PolicyError
+      ? "PROVIDER_SCOPE_VIOLATION"
+      : error instanceof CodebaseMemoryProviderError ? error.reason : "PROVIDER_UNAVAILABLE";
+    const diagnosticCode = error instanceof CodebaseMemoryProviderError ? error.diagnosticCode : error instanceof PolicyError ? undefined : "CODEBASE_MEMORY_UNEXPECTED_ERROR";
+    const diagnosticPhase = error instanceof CodebaseMemoryProviderError ? error.diagnosticPhase : undefined;
+    return {
+      source: "codebase-memory-mcp-local-index",
+      advisory_only: true,
+      result: {
+        ...unavailableStructuralGraph(reason, error instanceof CodebaseMemoryProviderError ? error.retryable : true),
+        ...(diagnosticCode ? { diagnosticCode } : {}),
+        ...(diagnosticPhase ? { diagnosticPhase } : {}),
+      },
+    };
+  }
 }
 
 function providerFor(
@@ -345,6 +464,8 @@ export interface PlanloopSemanticRuntimeDependencies {
   readonly controlPlaneClient?: ControlPlaneClient;
   readonly capabilityToken?: string;
   readonly traceContext?: McpTraceContext;
+  /** Adapter-level stdio/hash fixtures for tests; provider scope and freshness checks still run. */
+  readonly codebaseMemoryProviderTestOverrides?: Pick<CodebaseMemoryStructuralGraphProviderOptions, "cacheDirectory" | "executablePath" | "clientFactory" | "indexReader">;
   /** Optional bounded claim/lifecycle readbacks; absent inputs remain NOT_PROVEN. */
   readonly engineeringRealityGovernance?: EngineeringRealityGovernanceRuntimeInput;
   /** Optional authoritative runtime observations; omitted facts stay fail-closed. */
@@ -391,7 +512,7 @@ export function registerPlanloopSemanticTools(server: McpServer, context: Policy
   server.registerTool(
     "planloop_context_get",
     {
-      description: "Get bounded local PlanLoop semantic context, or an explicitly requested nested Cloud PM bootstrap. Cloud PM data remains request-scoped and never grants execution permission.",
+      description: "Get bounded local PlanLoop semantic context or a request-scoped Cloud PM bootstrap. For a read-only Codebase Memory advisory, pass top-level query and source_paths; the nested structural_graph_query form remains compatible. Cloud PM data never grants execution permission.",
       inputSchema: contextInputSchema,
       outputSchema: envelopeSchema,
       annotations: {
@@ -401,12 +522,22 @@ export function registerPlanloopSemanticTools(server: McpServer, context: Policy
         openWorldHint: false,
       },
     },
-    async ({ repository_alias, intent_id, workspace_id }) => {
+    async ({ repository_alias, intent_id, workspace_id, structural_graph_query, query, source_paths, limit }) => {
+      const topLevelQueryProvided = query !== undefined || source_paths !== undefined || limit !== undefined;
+      if (topLevelQueryProvided && (query === undefined || source_paths === undefined || structural_graph_query !== undefined)) {
+        return response(failure("planloop_context_get", context.config.rootLabel, new PolicyError("INVALID_ARGUMENT", "Provide query and source_paths together, using either the top-level or nested query form.")), true);
+      }
+      const resolvedStructuralGraphQuery = structural_graph_query ?? (topLevelQueryProvided
+        ? { query: query!, source_paths: source_paths!, ...(limit !== undefined ? { limit } : {}) }
+        : undefined);
       if (intent_id !== undefined || workspace_id !== undefined) {
         let rootLabel = context.config.rootLabel;
         if (!intent_id || !workspace_id || !context.authoritativePmBootstrap || context.authoritativePmBootstrap.intent.id !== intent_id) {
           return response(failure("planloop_context_get", rootLabel, new PolicyError("PM_BOOTSTRAP_UNAVAILABLE", "The request-scoped Cloud PM bootstrap is unavailable.")), true);
         }
+        const codebaseMemoryAdvisoryResult = resolvedStructuralGraphQuery
+          ? await codebaseMemoryAdvisory(context, resolvedStructuralGraphQuery, dependencies)
+          : undefined;
 
         // The explicit PM bootstrap is request-scoped Cloud context.  Compose
         // it with a local matrix, but deliberately omit any ambient
@@ -414,6 +545,7 @@ export function registerPlanloopSemanticTools(server: McpServer, context: Policy
         // into this request's identity.
         let engineeringContextMatrix: unknown = null;
         let engineeringGoalStateDelivery: unknown = null;
+        let boundedCodebaseMemoryAdvisory: unknown = codebaseMemoryAdvisoryResult;
         let matrixTruncated = false;
         let matrixWarning: { code: string; message: string } | null = null;
         try {
@@ -476,10 +608,15 @@ export function registerPlanloopSemanticTools(server: McpServer, context: Policy
             engineeringRealityGovernance: engineeringRealityGovernanceProjection(dependencies.engineeringRealityGovernance),
             mcpRuntime: dependencies.mcpRuntime ?? defaultMcpRuntimeObservation(context),
           });
-          const bounded = boundedData(provider, { engineering_context_matrix: matrix, engineering_goal_state_delivery: delivery });
-          const boundedProjection = bounded.data as { engineering_context_matrix?: unknown; engineering_goal_state_delivery?: unknown } | null;
+          const bounded = boundedData(provider, {
+            engineering_context_matrix: matrix,
+            engineering_goal_state_delivery: delivery,
+            ...(codebaseMemoryAdvisoryResult ? { codebase_memory_advisory: codebaseMemoryAdvisoryResult } : {}),
+          });
+          const boundedProjection = bounded.data as { engineering_context_matrix?: unknown; engineering_goal_state_delivery?: unknown; codebase_memory_advisory?: unknown } | null;
           engineeringContextMatrix = boundedProjection?.engineering_context_matrix ?? null;
           engineeringGoalStateDelivery = boundedProjection?.engineering_goal_state_delivery ?? null;
+          boundedCodebaseMemoryAdvisory = boundedProjection?.codebase_memory_advisory;
           matrixTruncated = bounded.truncated;
         } catch {
           // A local projection problem must not erase an otherwise valid
@@ -489,6 +626,11 @@ export function registerPlanloopSemanticTools(server: McpServer, context: Policy
             code: "local_engineering_context_unavailable",
             message: "The local Engineering Context Matrix is unavailable for this request; the nested Cloud PM bootstrap remains available.",
           };
+          if (codebaseMemoryAdvisoryResult) {
+            const bounded = clampData(codebaseMemoryAdvisoryResult, Math.max(256, context.config.maxStructuredContentBytes - 1_024));
+            boundedCodebaseMemoryAdvisory = bounded.value;
+            matrixTruncated ||= bounded.truncated;
+          }
         }
 
         const warnings = [
@@ -497,6 +639,7 @@ export function registerPlanloopSemanticTools(server: McpServer, context: Policy
             message: "Cloud PM bootstrap is authoritative only inside the nested cloud_pm_context field; the MCP tool remains readonly and non-authoritative for execution.",
           },
           ...(matrixWarning ? [matrixWarning] : []),
+          ...(codebaseMemoryAdvisoryResult?.result.state === "UNAVAILABLE" ? [{ code: codebaseMemoryAdvisoryResult.result.reason, message: "The local Codebase Memory graph is unavailable for this scoped request; continue with live readonly file tools." }] : []),
           ...(matrixTruncated ? [{ code: "truncated_output", message: "Semantic output was bounded to the configured limit." }] : []),
         ];
         return response({
@@ -505,6 +648,7 @@ export function registerPlanloopSemanticTools(server: McpServer, context: Policy
             engineering_context_matrix: engineeringContextMatrix,
             engineering_goal_state_delivery: engineeringGoalStateDelivery,
             cloud_pm_context: context.authoritativePmBootstrap,
+            ...(boundedCodebaseMemoryAdvisory ? { codebase_memory_advisory: boundedCodebaseMemoryAdvisory } : {}),
           }),
           root_label: rootLabel,
           truncated: matrixTruncated,
@@ -530,6 +674,7 @@ export function registerPlanloopSemanticTools(server: McpServer, context: Policy
             mcpRuntime: dependencies.mcpRuntime ?? defaultMcpRuntimeObservation(context),
           }),
           google_account_authorization: googleAccountAuthorization,
+          ...(resolvedStructuralGraphQuery ? { codebase_memory_advisory: await codebaseMemoryAdvisory(context, resolvedStructuralGraphQuery, dependencies) } : {}),
         };
       });
     },

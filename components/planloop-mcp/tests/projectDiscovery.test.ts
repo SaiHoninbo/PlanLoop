@@ -17,6 +17,8 @@ import {
   canonicalPathDigest,
   projectTargetToRoot,
   aliasesNear,
+  type ProjectIdentity,
+  type ProjectTargetRecord,
 } from "../src/projectDiscovery.js";
 
 const execFileAsync = promisify(execFile);
@@ -502,6 +504,105 @@ test("project target loader distinguishes absent, valid and invalid sidecars", a
     await fs.writeFile(invalidMaterialization, "not-json\n");
     await assert.rejects(() => materializeApprovedTargets(invalidMaterialization, discovered, []), /PROJECT_TARGETS_INVALID/);
     assert.equal(await fs.readFile(invalidMaterialization, "utf8"), "not-json\n");
+  } finally {
+    await fs.rm(parent, { recursive: true, force: true });
+  }
+});
+
+test("project target loader accepts current SMB and explicit directory scope metadata without treating directories as repos", async () => {
+  const parent = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-target-schema-compat-"));
+  try {
+    const makeTarget = (
+      canonicalPath: string,
+      alias: string,
+      kind: ProjectTargetRecord["kind"],
+      classificationBasis: NonNullable<ProjectTargetRecord["classification_basis"]>,
+      identity?: ProjectIdentity,
+      reason?: string,
+    ): ProjectTargetRecord => {
+      const pathDigest = canonicalPathDigest(canonicalPath);
+      return {
+        project_identity: identity?.remote ? `remote:${canonicalPathDigest(identity.remote)}` : `path:${pathDigest}`,
+        display_name: alias,
+        selected_parent: path.dirname(canonicalPath),
+        alias,
+        kind,
+        status: "ACTIVE",
+        canonical_path: canonicalPath,
+        canonical_path_digest: pathDigest,
+        scan_depth: 1,
+        scan_status: "SCANNED",
+        classification_basis: classificationBasis,
+        ...(identity ? { identity } : {}),
+        ...(reason ? { reason } : {}),
+        discovered_at: new Date(0).toISOString(),
+      };
+    };
+    const repositoryPath = path.join(parent, "idin_pos");
+    const repository = makeTarget(repositoryPath, "idin_pos", "repository", "git_top_level", {
+      remote: "https://example.invalid/foodie/idin-pos.git",
+      default_branch: "main",
+      filesystem_device: "1",
+      filesystem_inode: "2",
+      filesystem_mount: "smb://nas.example.invalid/share",
+      git_dir_digest: "a".repeat(64),
+      git_common_dir_digest: "b".repeat(64),
+    });
+    const evidence = makeTarget(path.join(parent, "verification-evidence"), "verification_evidence", "evidence", "explicit_local_root", {
+      filesystem_device: "1",
+      filesystem_inode: "3",
+      filesystem_mount: "smb://nas.example.invalid/share",
+    }, "EXPLICIT_LOCAL_ROOT");
+    const worktrees = makeTarget("/Volumes/Home/Worktrees", "worktrees", "directory", "explicit_directory_scope", {
+      filesystem_device: "1",
+      filesystem_inode: "4",
+      filesystem_mount: "smb://nas.example.invalid/home",
+    }, "EXPLICIT_DIRECTORY_SCOPE");
+    const privateDirectory = makeTarget("/private", "private", "directory", "explicit_directory_scope", {
+      filesystem_device: "1",
+      filesystem_inode: "5",
+      filesystem_volume_uuid: "01234567-89AB-CDEF-0123-456789ABCDEF",
+    }, "EXPLICIT_DIRECTORY_SCOPE");
+    const targets = [repository, evidence, worktrees, privateDirectory];
+    const metadataPath = path.join(parent, "mcp-project-targets.json");
+    const writeSidecar = async (records: ProjectTargetRecord[]) => {
+      await fs.writeFile(metadataPath, `${JSON.stringify({ schemaVersion: 1, targets: records })}\n`);
+    };
+
+    await writeSidecar(targets);
+    const loaded = await loadProjectTargetsState(metadataPath);
+    assert.equal(loaded.state, "VALID");
+    assert.deepEqual(loaded.targets?.targets.map(target => [target.alias, target.kind]), [
+      ["idin_pos", "repository"],
+      ["verification_evidence", "evidence"],
+      ["worktrees", "directory"],
+      ["private", "directory"],
+    ]);
+    const exactRoots = targets.map(target => target.canonical_path);
+    assert.equal((await loadProjectTargetsState(metadataPath, { expectedRootPaths: exactRoots })).state, "VALID");
+    const runtimeRoots = exactRoots.filter(rootPath => rootPath !== evidence.canonical_path);
+    const runtimeView = await loadProjectTargetsState(metadataPath, { expectedRootPaths: runtimeRoots });
+    assert.equal(runtimeView.state, "VALID");
+    assert.equal(runtimeView.targets?.targets.some(target => target.kind === "evidence"), false);
+    assert.equal(runtimeView.targets?.targets.length, 3);
+    assert.equal((await loadProjectTargetsState(metadataPath, { expectedRootPaths: [repositoryPath] })).state, "INVALID");
+
+    const invalidPrivateIdentity: ProjectIdentity = {
+      ...privateDirectory.identity,
+      filesystem_volume_uuid: "not-an-apfs-uuid",
+    };
+    await writeSidecar([...targets.slice(0, -1), { ...privateDirectory, identity: invalidPrivateIdentity }]);
+    assert.equal((await loadProjectTargetsState(metadataPath)).state, "INVALID");
+
+    const invalidSmbRepository: ProjectIdentity = {
+      ...repository.identity,
+      git_common_dir_digest: "not-a-sha256-digest",
+    };
+    await writeSidecar([{ ...repository, identity: invalidSmbRepository }, ...targets.slice(1)]);
+    assert.equal((await loadProjectTargetsState(metadataPath)).state, "INVALID");
+
+    await writeSidecar([{ ...worktrees, classification_basis: "unknown" }, ...targets.filter(target => target !== worktrees)]);
+    assert.equal((await loadProjectTargetsState(metadataPath)).state, "INVALID");
   } finally {
     await fs.rm(parent, { recursive: true, force: true });
   }

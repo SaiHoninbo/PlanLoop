@@ -113,7 +113,8 @@ const INPUT_FIELD_DESCRIPTIONS: Readonly<Record<string, string>> = Object.freeze
   repository_alias: "Repository alias returned by list_repositories or resolve_repository.",
   relative_path: "Path relative to the selected repository root; use . for its root.",
   source_scope: "Source scope: LOCAL_ONLY uses classified local repositories; omit for the default discovery route.",
-  query: "Explicit repository alias or safe metadata query; ambiguous matches fail closed.",
+  query: "Search, symbol lookup, or repository resolution text for the selected tool's documented operation.",
+  source_paths: "Exact repository-relative source files that bound a read-only Codebase Memory advisory query.",
   start_line: "Optional one-based starting line for a bounded read.",
   max_lines: "Optional positive line limit for a bounded read.",
   max_bytes: "Optional positive byte limit for a bounded read.",
@@ -178,7 +179,10 @@ function enrichInputSchema(schema: unknown): unknown {
     if (!field || typeof field !== "object") continue;
     const meta = (field as { meta?: unknown }).meta;
     if (typeof meta !== "function") continue;
-    const description = INPUT_FIELD_DESCRIPTIONS[name] ?? `Input value for ${humanizeFieldName(name)}.`;
+    const explicitDescription = (field as { description?: unknown }).description;
+    const description = typeof explicitDescription === "string" && explicitDescription.trim().length > 0
+      ? explicitDescription
+      : INPUT_FIELD_DESCRIPTIONS[name] ?? `Input value for ${humanizeFieldName(name)}.`;
     additions[name] = (meta as (value: Record<string, string>) => unknown).call(field, {
       title: humanizeFieldName(name),
       description,

@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 
@@ -27,6 +27,7 @@ export interface DiffPathRecord {
 export interface CommandProjection {
   primaryOutcome: PrimaryOutcome;
   semanticOutcome: CommandSemanticOutcome;
+  elapsedMs: number;
   stdout: Buffer;
   stderr: Buffer;
   exitCode: number | null;
@@ -37,24 +38,58 @@ export interface CommandProjection {
   semanticOutputUsable: boolean;
 }
 
+export interface GitCommandComponentOutcome {
+  phase: string;
+  primaryOutcome: PrimaryOutcome;
+  semanticOutcome: CommandSemanticOutcome;
+  elapsedMs: number;
+  timeoutTriggered: boolean;
+  terminationSignal: NodeJS.Signals | null;
+  semanticOutputUsable: boolean;
+}
+
+export type GitSnapshotPhaseName =
+  | "git_worktree_check"
+  | "git_top_level"
+  | "branch"
+  | "head_before"
+  | "comparison_ref_before"
+  | "head_after"
+  | "comparison_ref_after"
+  | "commit_relationship";
+
+export type ReadonlyGitSourcePhaseName = GitSnapshotPhaseName | "source_status" | "source_index_paths";
+
+export type GitSnapshotPhaseTiming = GitCommandComponentOutcome & { phase: GitSnapshotPhaseName };
+
+export type RecordsProjection<T> = CommandProjection & {
+  records: T[] | null;
+  source: "GIT_STATUS" | "GIT_STATUS_AND_LS_FILES" | "STATUS_DERIVED" | "GIT_DIFF";
+  componentOutcomes?: GitCommandComponentOutcome[];
+};
+
 export interface ReadonlyGitSnapshot {
   rootPath: string;
   comparisonRef: string;
   branch: CommandProjection;
   headBefore: CommandProjection;
   comparisonBefore: CommandProjection;
-  status: CommandProjection & { records: StatusPathRecord[] | null };
-  unstagedDiff: CommandProjection & { records: DiffPathRecord[] | null };
-  stagedDiff: CommandProjection & { records: DiffPathRecord[] | null };
+  status: RecordsProjection<StatusPathRecord>;
+  unstagedDiff: RecordsProjection<DiffPathRecord>;
+  stagedDiff: RecordsProjection<DiffPathRecord>;
   headAfter: CommandProjection;
   comparisonAfter: CommandProjection;
+  relationship?: CommandProjection | null;
   completeness: "COMPLETE" | "PARTIAL";
+  untrackedStatusGranularity: "FILE_LEVEL" | "DIRECTORY_ROLLUP" | "UNAVAILABLE";
   cleanliness: "CLEAN" | "DIRTY" | "UNKNOWN";
   headStability: "STABLE" | "CHANGED" | "UNKNOWN";
   comparisonRefStability: "STABLE" | "CHANGED" | "UNKNOWN";
   alignment: "EQUAL" | "DIFFERENT" | "UNKNOWN";
   observationId?: string;
   observedAt?: string;
+  observationElapsedMs?: number;
+  gitPhaseTimings?: GitSnapshotPhaseTiming[];
   observationSource?: "LOCAL_READONLY_GIT";
   observationCoherence?: "COHERENT" | "PARTIAL" | "NOT_PROVEN";
   statusDigest?: string | null;
@@ -62,16 +97,27 @@ export interface ReadonlyGitSnapshot {
   worktreeIdentity?: { status: "PROVEN" | "PARTIAL" | "NOT_PROVEN"; pathDigest: string | null; device: string | null; inode: string | null; locationRevision?: number | null };
 }
 
+export class GitObservationPhaseError extends Error {
+  constructor(readonly phase: GitSnapshotPhaseName, readonly result: CommandProjection, readonly observationElapsedMs?: number) {
+    super(`${phase} did not produce a complete Git result.`);
+    this.name = "GitObservationPhaseError";
+  }
+}
+
 /**
  * A small repository observation used by decision-grade file reads.  This is
  * deliberately narrower than ReadonlyGitSnapshot: it anchors a read to the
- * observed worktree/HEAD/status without claiming an immutable filesystem
- * snapshot or source-revision identity.
+ * observed worktree/HEAD/tracked-status without claiming an immutable
+ * filesystem snapshot or source-revision identity. The target file's bytes
+ * are independently protected by the same-descriptor read and digest.
  */
 export interface ReadObservationAnchors {
+  /** Timestamp when this observation attempt begins, not when its Git probes complete. */
   readonly observedAt: string;
+  readonly scope: "FILE_AFTER_READ" | "BATCH_AFTER_READ";
   readonly headAnchor: string | null;
   readonly statusDigest: string | null;
+  readonly statusDigestScope: "TRACKED_ONLY" | "UNAVAILABLE";
   readonly observationId: string | null;
   readonly observationCoherence: "COHERENT" | "PARTIAL" | "NOT_PROVEN";
   readonly gitProbeStatus: "COMPLETE" | "TIMED_OUT" | "FAILED" | "NOT_A_REPOSITORY" | "NOT_REQUESTED";
@@ -84,6 +130,18 @@ export interface ReadObservationAnchors {
 }
 
 function invalid(): never { throw new Error("INVALID_OUTPUT"); }
+
+function gitPhaseOutcome<P extends string>(phase: P, result: CommandProjection): GitCommandComponentOutcome & { phase: P } {
+  return {
+    phase,
+    primaryOutcome: result.primaryOutcome,
+    semanticOutcome: result.semanticOutcome,
+    elapsedMs: result.elapsedMs,
+    timeoutTriggered: result.timeoutTriggered,
+    terminationSignal: result.terminationSignal,
+    semanticOutputUsable: result.semanticOutputUsable,
+  };
+}
 
 function splitNul(buffer: Buffer): Buffer[] {
   if (buffer.length === 0) return [];
@@ -126,6 +184,13 @@ export function parsePorcelainStatusV1Z(stdout: Buffer): StatusPathRecord[] {
   return records;
 }
 
+export function parseUntrackedPathsV1Z(stdout: Buffer): StatusPathRecord[] {
+  return splitNul(stdout).map(pathBytes => {
+    if (pathBytes.length === 0) invalid();
+    return { kind: "STATUS", indexStatus: "?", worktreeStatus: "?", pathBytes };
+  });
+}
+
 export function parseNameStatusZ(stdout: Buffer): DiffPathRecord[] {
   const fields = splitNul(stdout);
   const records: DiffPathRecord[] = [];
@@ -151,6 +216,63 @@ export function parseNameStatusZ(stdout: Buffer): DiffPathRecord[] {
   return records;
 }
 
+function deriveDiffRecordsFromStatus(
+  records: StatusPathRecord[] | null,
+  side: "indexStatus" | "worktreeStatus",
+): DiffPathRecord[] | null {
+  if (records === null) return null;
+  const changes: DiffPathRecord[] = [];
+  for (const record of records) {
+    const status = record[side];
+    if (status === " " || status === "?") continue;
+    if (!("ADMTUXCR".includes(status))) return null;
+    const diffStatus = status as DiffPathRecord["status"];
+    if (diffStatus === "R" || diffStatus === "C") {
+      if (!record.sourcePathBytes) return null;
+      changes.push({ kind: "DIFF", status: diffStatus, sourcePathBytes: record.sourcePathBytes, destinationPathBytes: record.pathBytes });
+    } else {
+      changes.push({ kind: "DIFF", status: diffStatus, pathBytes: record.pathBytes });
+    }
+  }
+  return changes;
+}
+
+const CONFLICT_STATUS_PAIRS = new Set(["DD", "AU", "UD", "UA", "DU", "AA", "UU"]);
+
+function statusNeedsExactDiff(records: StatusPathRecord[] | null, side: "indexStatus" | "worktreeStatus"): boolean {
+  return records?.some(record =>
+    record[side] === "R" || record[side] === "C" || record[side] === "U" ||
+    CONFLICT_STATUS_PAIRS.has(`${record.indexStatus}${record.worktreeStatus}`),
+  ) ?? false;
+}
+
+function containsUntrackedDirectoryRollup(records: StatusPathRecord[] | null): boolean {
+  return records?.some(record =>
+    record.indexStatus === "?" && record.worktreeStatus === "?" && record.pathBytes.at(-1) === 0x2f,
+  ) ?? false;
+}
+
+export function statusDerivedDiff(
+  status: RecordsProjection<StatusPathRecord>,
+  side: "indexStatus" | "worktreeStatus",
+): RecordsProjection<DiffPathRecord> {
+  const records = deriveDiffRecordsFromStatus(status.records, side);
+  const semanticOutcome = status.records === null
+    ? status.semanticOutcome
+    : records === null
+      ? "INVALID_OUTPUT"
+      : status.semanticOutcome;
+  return {
+    ...status,
+    stdout: Buffer.alloc(0),
+    stderr: Buffer.alloc(0),
+    records,
+    source: "STATUS_DERIVED",
+    semanticOutcome,
+    semanticOutputUsable: records !== null && status.semanticOutputUsable,
+  };
+}
+
 export const REMOVED_GIT_ENVIRONMENT_NAMES = [
   "GIT_CONFIG", "GIT_REPLACE_REF_BASE", "GIT_NO_REPLACE_OBJECTS", "GIT_OPTIONAL_LOCKS", "GIT_NO_LAZY_FETCH",
   "GIT_TERMINAL_PROMPT", "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_IMPLICIT_WORK_TREE",
@@ -173,6 +295,9 @@ export function sanitizedEnvironment(parent: NodeJS.ProcessEnv = process.env): N
   }
   env.PATH = (env.PATH ?? "").split(path.delimiter).filter(entry => entry !== "" && entry !== "." && path.isAbsolute(entry)).join(path.delimiter);
   env.GIT_TERMINAL_PROMPT = "0";
+  // `git status` is used as an observation only; do not let Git refresh the
+  // caller's index or write optional locks while collecting a snapshot.
+  env.GIT_OPTIONAL_LOCKS = "0";
   env.LC_ALL = "C";
   return env;
 }
@@ -282,6 +407,8 @@ type SpawnGit = (executable: string, argv: readonly string[], options: { env: No
 const productionSpawn: SpawnGit = (executable, argv, options) => spawn(executable, [...argv], { env: options.env, stdio: ["ignore", "pipe", "pipe"] });
 
 export async function runBoundedProcess(input: { executable: string; argv: readonly string[]; env: NodeJS.ProcessEnv; budget: ProcessBudget; spawnProcess?: SpawnGit }): Promise<CommandProjection> {
+  const startedAt = performance.now();
+  const elapsedMs = (): number => Math.max(0, Math.round(performance.now() - startedAt));
   return new Promise(resolve => {
     let stdout = Buffer.alloc(0), stderr = Buffer.alloc(0), terminal: PrimaryOutcome | null = null;
     let stdoutLimitExceeded = false, stderrLimitExceeded = false, timeoutTriggered = false, settled = false;
@@ -289,7 +416,7 @@ export async function runBoundedProcess(input: { executable: string; argv: reado
     const latch = (outcome: PrimaryOutcome): void => { terminal ??= outcome; };
     let child: ChildProcess;
     try { child = (input.spawnProcess ?? productionSpawn)(input.executable, input.argv, { env: input.env }); }
-    catch { resolve({ primaryOutcome:"SPAWN_FAILED", semanticOutcome:"COMMAND_FAILED", stdout, stderr, exitCode:null, terminationSignal:null, stdoutLimitExceeded:false, stderrLimitExceeded:false, timeoutTriggered:false, semanticOutputUsable:false }); return; }
+    catch { resolve({ primaryOutcome:"SPAWN_FAILED", semanticOutcome:"COMMAND_FAILED", elapsedMs:elapsedMs(), stdout, stderr, exitCode:null, terminationSignal:null, stdoutLimitExceeded:false, stderrLimitExceeded:false, timeoutTriggered:false, semanticOutputUsable:false }); return; }
     let killTimer: NodeJS.Timeout | null = null;
     let stopTimer: NodeJS.Timeout | null = null;
     let timer: NodeJS.Timeout;
@@ -302,7 +429,7 @@ export async function runBoundedProcess(input: { executable: string; argv: reado
       const primaryOutcome = terminal ?? (signal ? "TERMINATED_BY_SIGNAL" : code === 0 ? "SUCCESS" : "NONZERO_EXIT");
       const semanticOutputUsable = primaryOutcome === "SUCCESS" && !stdoutLimitExceeded && !stderrLimitExceeded && !timeoutTriggered;
       const semanticOutcome: CommandSemanticOutcome = stdoutLimitExceeded || stderrLimitExceeded ? "OUTPUT_LIMIT_EXCEEDED" : timeoutTriggered ? "COMMAND_TIMED_OUT" : primaryOutcome === "SUCCESS" ? "RESOLVED" : "COMMAND_FAILED";
-      resolve({ primaryOutcome, semanticOutcome, stdout, stderr, exitCode: code, terminationSignal: signal, stdoutLimitExceeded, stderrLimitExceeded, timeoutTriggered, semanticOutputUsable });
+      resolve({ primaryOutcome, semanticOutcome, elapsedMs: elapsedMs(), stdout, stderr, exitCode: code, terminationSignal: signal, stdoutLimitExceeded, stderrLimitExceeded, timeoutTriggered, semanticOutputUsable });
     };
     const forceStop = (): void => {
       if (settled) return;
@@ -382,21 +509,24 @@ export async function readReadonlyGitValue(input: {
 }
 
 /**
- * Read only the bounded Git anchors needed to describe a source-read
- * observation.  The status bytes are hashed exactly as returned by Git; the
- * digest is an observation anchor, not a content revision.
+ * Read bounded Git anchors for a source-read observation. The target file is
+ * protected independently by descriptor identity and its complete-byte hash.
+ * `includeGitStatus:false` is a content-only observation and never implies a
+ * clean worktree. Batch observations use tracked status only; the explicit
+ * full snapshot tool remains responsible for tracked plus untracked coverage.
  */
+type ReadObservationOptions = { runGit?: typeof runGit; includeGitStatus?: boolean; coalesce?: boolean };
+const readAnchorFlights = new Map<string, Promise<ReadObservationAnchors>>();
+
 async function observeReadAnchorsAtCanonicalRoot(
   canonicalRoot: string,
+  scope: ReadObservationAnchors["scope"],
   run: typeof runGit,
-  includeGitStatus = true,
+  includeGitStatus: boolean,
 ): Promise<ReadObservationAnchors> {
   const observedAt = new Date().toISOString();
   let worktreeIdentity: ReadObservationAnchors["worktreeIdentity"] = {
-    status: "NOT_PROVEN",
-    pathDigest: null,
-    device: null,
-    inode: null,
+    status: "NOT_PROVEN", pathDigest: null, device: null, inode: null,
   };
   try {
     const stat = await fs.stat(canonicalRoot, { bigint: true });
@@ -408,120 +538,92 @@ async function observeReadAnchorsAtCanonicalRoot(
       inode: String(stat.ino),
     };
   } catch {
-    return { observedAt, headAnchor: null, statusDigest: null, observationId: null, observationCoherence: "NOT_PROVEN", gitProbeStatus: "FAILED", worktreeIdentity };
-  }
-
-  // Content reads can request byte/path identity without launching Git.
-  // Keep the omitted HEAD/status anchors explicit and partial; this is never
-  // a clean-state claim or an authority decision.
-  if (!includeGitStatus) {
     return {
-      observedAt,
-      headAnchor: null,
-      statusDigest: null,
-      observationId: null,
-      observationCoherence: "PARTIAL",
-      gitProbeStatus: "NOT_REQUESTED",
-      worktreeIdentity,
+      observedAt, scope, headAnchor: null, statusDigest: null, statusDigestScope: "UNAVAILABLE",
+      observationId: null, observationCoherence: "NOT_PROVEN", gitProbeStatus: "FAILED", worktreeIdentity,
     };
   }
 
-  // Avoid spawning Git for ordinary non-repository roots.  A linked
-  // worktree still has a `.git` entry (usually a file), so this remains a
-  // conservative preflight rather than an authority decision.
+  const unavailable = (
+    gitProbeStatus: ReadObservationAnchors["gitProbeStatus"],
+    observationCoherence: ReadObservationAnchors["observationCoherence"] = "NOT_PROVEN",
+  ): ReadObservationAnchors => ({
+    observedAt, scope, headAnchor: null, statusDigest: null, statusDigestScope: "UNAVAILABLE",
+    observationId: null, observationCoherence, gitProbeStatus, worktreeIdentity,
+  });
+  if (!includeGitStatus) return unavailable("NOT_REQUESTED", "PARTIAL");
+  // This is only a conservative preflight, not an authority decision.
   try {
     await fs.lstat(path.join(canonicalRoot, ".git"));
-  } catch {
-    return { observedAt, headAnchor: null, statusDigest: null, observationId: null, observationCoherence: "NOT_PROVEN", gitProbeStatus: "NOT_A_REPOSITORY", worktreeIdentity };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT") return unavailable("NOT_A_REPOSITORY", "PARTIAL");
+    return unavailable("FAILED", "PARTIAL");
   }
 
   try {
+    // Keep the HEAD bracket sequential so a moving ref cannot look coherent.
     const headBefore = await run(canonicalRoot, ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"], SCALAR_BUDGET);
-    const status = await run(canonicalRoot, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], READ_ANCHOR_STATUS_BUDGET);
+    const status = await run(canonicalRoot, ["status", "--porcelain=v1", "-z", "--untracked-files=no"], READ_ANCHOR_STATUS_BUDGET);
     const headAfter = await run(canonicalRoot, ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"], SCALAR_BUDGET);
     const headBeforeValue = validScalar(headBefore);
     const headAfterValue = validScalar(headAfter);
     const statusDigest = status.semanticOutputUsable ? genesisInheritedStatusDigest(status.stdout) : null;
-    const coherent = headBeforeValue !== null && headAfterValue !== null && headBeforeValue === headAfterValue && statusDigest !== null;
+    const statusDigestScope = statusDigest ? "TRACKED_ONLY" as const : "UNAVAILABLE" as const;
     const gitProbeStatus: ReadObservationAnchors["gitProbeStatus"] =
       [headBefore, status, headAfter].some(result => result.timeoutTriggered || result.primaryOutcome === "TIMED_OUT")
         ? "TIMED_OUT"
         : [headBefore, status, headAfter].every(result => result.semanticOutputUsable)
           ? "COMPLETE"
           : "FAILED";
+    const coherent = headBeforeValue !== null && headAfterValue !== null && headBeforeValue === headAfterValue && statusDigest !== null;
     const observationId = coherent
       ? createHash("sha256")
-        .update(canonicalRoot, "utf8")
-        .update("\0")
-        .update(headBeforeValue, "utf8")
-        .update("\0")
-        .update(status.stdout)
-        .update("\0")
-        .update(observedAt, "utf8")
-        .digest("hex")
+        .update(canonicalRoot, "utf8").update("\0").update(scope, "utf8").update("\0")
+        .update(headBeforeValue, "utf8").update("\0").update(statusDigestScope, "utf8").update("\0")
+        .update(status.stdout).update("\0").update(observedAt, "utf8").update("\0")
+        .update(randomUUID(), "utf8").digest("hex")
       : null;
     return {
-      observedAt,
-      headAnchor: coherent ? headBeforeValue : headBeforeValue,
-      statusDigest,
-      observationId,
-      observationCoherence: coherent ? "COHERENT" : "PARTIAL",
-      gitProbeStatus,
-      worktreeIdentity,
+      observedAt, scope, headAnchor: headBeforeValue, statusDigest, statusDigestScope, observationId,
+      observationCoherence: coherent ? "COHERENT" : "PARTIAL", gitProbeStatus, worktreeIdentity,
     };
   } catch {
-    return { observedAt, headAnchor: null, statusDigest: null, observationId: null, observationCoherence: "PARTIAL", gitProbeStatus: "FAILED", worktreeIdentity };
+    return unavailable("FAILED", "PARTIAL");
   }
 }
 
-const readAnchorFlights = new Map<string, Promise<ReadObservationAnchors>>();
-
-/**
- * Coalesce overlapping reads of one canonical worktree into one live Git
- * observation. This is in-flight deduplication only: no status or HEAD result
- * is cached after completion, so a later request always rechecks current
- * identity and dirty state.
- */
 export async function observeReadAnchors(
   rootPath: string,
-  options: { runGit?: typeof runGit; includeGitStatus?: boolean } = {},
+  scopeOrOptions?: ReadObservationAnchors["scope"] | ReadObservationOptions,
 ): Promise<ReadObservationAnchors> {
+  const options = typeof scopeOrOptions === "object" && scopeOrOptions !== null ? scopeOrOptions : {};
+  const scope = typeof scopeOrOptions === "string" ? scopeOrOptions : "FILE_AFTER_READ";
   const run = options.runGit ?? runGit;
-  const includeGitStatus = options.includeGitStatus !== false;
   let canonicalRoot: string;
-  try {
-    canonicalRoot = await fs.realpath(rootPath);
-  } catch {
+  try { canonicalRoot = await fs.realpath(rootPath); } catch {
     return {
-      observedAt: new Date().toISOString(),
-      headAnchor: null,
-      statusDigest: null,
-      observationId: null,
-      observationCoherence: "NOT_PROVEN",
-      gitProbeStatus: "FAILED",
-      worktreeIdentity: { status: "NOT_PROVEN", pathDigest: null, device: null, inode: null },
+      observedAt: new Date().toISOString(), scope, headAnchor: null, statusDigest: null,
+      statusDigestScope: "UNAVAILABLE", observationId: null, observationCoherence: "NOT_PROVEN",
+      gitProbeStatus: "FAILED", worktreeIdentity: { status: "NOT_PROVEN", pathDigest: null, device: null, inode: null },
     };
   }
 
-  // Custom runners are used by deterministic tests; keep their calls isolated.
-  if (options.runGit) return observeReadAnchorsAtCanonicalRoot(canonicalRoot, run, includeGitStatus);
-  const flightKey = `${canonicalRoot}\0${includeGitStatus ? "git" : "content"}`;
+  // Single-flight applies only to the implicit legacy call. Explicit FILE or
+  // BATCH reads receive independent observation IDs; no result is reused
+  // across tool calls or batches.
+  const shouldCoalesce = options.coalesce ?? (scopeOrOptions === undefined && options.runGit === undefined);
+  const includeGitStatus = options.includeGitStatus !== false;
+  if (!shouldCoalesce) return observeReadAnchorsAtCanonicalRoot(canonicalRoot, scope, run, includeGitStatus);
+  const flightKey = `${canonicalRoot}\0${scope}\0${includeGitStatus ? "git" : "content"}`;
   const active = readAnchorFlights.get(flightKey);
   if (active) return active;
-  const pending = observeReadAnchorsAtCanonicalRoot(canonicalRoot, run, includeGitStatus);
+  const pending = observeReadAnchorsAtCanonicalRoot(canonicalRoot, scope, run, includeGitStatus);
   readAnchorFlights.set(flightKey, pending);
-  try {
-    return await pending;
-  } finally {
-    if (readAnchorFlights.get(flightKey) === pending) readAnchorFlights.delete(flightKey);
-  }
+  try { return await pending; }
+  finally { if (readAnchorFlights.get(flightKey) === pending) readAnchorFlights.delete(flightKey); }
 }
 
-/**
- * Observe only the registered worktree identified by Desktop's active lease.
- * The caller supplies an identity, never a filesystem path. Git supplies the
- * paths, and only the matching entry is resolved or inspected.
- */
 async function desktopStatusProbeIsSafe(root: string): Promise<boolean> {
   // Git status can invoke clean filters or inspect submodules. A Desktop
   // anchor request grants neither external execution nor recursion.
@@ -645,6 +747,215 @@ export async function observeRegisteredWriterReadAnchors(input: {
   }
 }
 
+export interface ReadonlyGitSourceScopeRecord {
+  readonly path: string;
+  readonly tracked: boolean;
+  readonly indexStatus: string | null;
+  readonly worktreeStatus: string | null;
+}
+
+/**
+ * Observe Git identity and status only for an explicit bounded source-file
+ * set. This is useful when a parent worktree has unrelated untracked
+ * directory rollups on a network share: the observer proves the requested
+ * source files without claiming the entire worktree status is complete.
+ */
+export interface ReadonlyGitSourceScopeSnapshot {
+  readonly rootPath: string;
+  readonly sourcePaths: readonly string[];
+  readonly branch: string | null;
+  readonly head: string | null;
+  readonly sourceRecords: readonly ReadonlyGitSourceScopeRecord[];
+  readonly observedSourcePaths: readonly string[];
+  readonly completeness: "COMPLETE" | "PARTIAL";
+  readonly observationCoherence: "COHERENT" | "PARTIAL" | "NOT_PROVEN";
+  readonly statusDigest: string | null;
+  readonly statusDigestScope: "EXACT_SOURCE_PATH_SET" | "UNAVAILABLE";
+  readonly worktreeIdentity: ReadObservationAnchors["worktreeIdentity"];
+  readonly observationId: string | null;
+  readonly observedAt: string;
+  readonly observationElapsedMs: number;
+  readonly gitPhaseTimings: Array<GitCommandComponentOutcome & { phase: ReadonlyGitSourcePhaseName }>;
+}
+
+function parseLsFilesStagePaths(stdout: Buffer): { paths: Set<string>; stages: Map<string, Set<string>> } | null {
+  const paths = new Set<string>();
+  const stages = new Map<string, Set<string>>();
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  try {
+    for (const field of splitNul(stdout)) {
+      const tab = field.indexOf(0x09);
+      if (tab <= 0 || tab === field.length - 1) return null;
+      const metadata = field.subarray(0, tab).toString("ascii").split(" ");
+      if (metadata.length !== 3 || !/^[0-7]{6}$/u.test(metadata[0] ?? "") || !/^[a-f0-9]+$/iu.test(metadata[1] ?? "") || !/^[0-3]$/u.test(metadata[2] ?? "")) return null;
+      const sourcePath = decoder.decode(field.subarray(tab + 1));
+      const stageSet = stages.get(sourcePath) ?? new Set<string>();
+      stageSet.add(metadata[2]!);
+      stages.set(sourcePath, stageSet);
+      if (metadata[2] === "0") paths.add(sourcePath);
+    }
+  } catch {
+    return null;
+  }
+  return { paths, stages };
+}
+
+export async function observeReadonlyGitSourceScope(input: {
+  rootPath: string;
+  sourcePaths: readonly string[];
+}): Promise<ReadonlyGitSourceScopeSnapshot> {
+  const observationStartedAt = performance.now();
+  const observedAt = new Date().toISOString();
+  let rootPath: string;
+  let worktreeIdentity: ReadObservationAnchors["worktreeIdentity"] = { status: "NOT_PROVEN", pathDigest: null, device: null, inode: null };
+  try {
+    rootPath = await fs.realpath(input.rootPath);
+    const stat = await fs.stat(rootPath, { bigint: true });
+    if (!stat.isDirectory()) throw new Error("ROOT_NOT_DIRECTORY");
+    worktreeIdentity = {
+      status: "PROVEN",
+      pathDigest: createHash("sha256").update(rootPath, "utf8").digest("hex"),
+      device: String(stat.dev),
+      inode: String(stat.ino),
+    };
+  } catch {
+    return {
+      rootPath: input.rootPath,
+      sourcePaths: [],
+      branch: null,
+      head: null,
+      sourceRecords: [],
+      observedSourcePaths: [],
+      completeness: "PARTIAL",
+      observationCoherence: "NOT_PROVEN",
+      statusDigest: null,
+      statusDigestScope: "UNAVAILABLE",
+      worktreeIdentity,
+      observationId: null,
+      observedAt,
+      observationElapsedMs: Math.round(performance.now() - observationStartedAt),
+      gitPhaseTimings: [],
+    };
+  }
+
+  const sourcePaths = [...new Set(input.sourcePaths)];
+  const validPaths = sourcePaths.length > 0 && sourcePaths.length <= 20 && sourcePaths.every(sourcePath => {
+    const normalized = sourcePath.replaceAll("\\", "/");
+    return normalized === sourcePath
+      && !path.posix.isAbsolute(normalized)
+      && normalized !== "."
+      && !normalized.split("/").some(segment => segment === "" || segment === "." || segment === "..")
+      && !/[\u0000\r\n]/u.test(normalized);
+  });
+  if (!validPaths) {
+    return {
+      rootPath,
+      sourcePaths,
+      branch: null,
+      head: null,
+      sourceRecords: [],
+      observedSourcePaths: [],
+      completeness: "PARTIAL",
+      observationCoherence: "NOT_PROVEN",
+      statusDigest: null,
+      statusDigestScope: "UNAVAILABLE",
+      worktreeIdentity,
+      observationId: null,
+      observedAt,
+      observationElapsedMs: Math.round(performance.now() - observationStartedAt),
+      gitPhaseTimings: [],
+    };
+  }
+
+  const literalPathspecs = sourcePaths.map(sourcePath => `:(literal)${sourcePath}`);
+  const [inside, top, branch, headBefore, status, indexPaths, headAfter] = await Promise.all([
+    runGit(rootPath, ["rev-parse", "--is-inside-work-tree"], SCALAR_BUDGET),
+    runGit(rootPath, ["rev-parse", "--show-toplevel"], SCALAR_BUDGET),
+    runGit(rootPath, ["branch", "--show-current"], SCALAR_BUDGET),
+    runGit(rootPath, ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"], SCALAR_BUDGET),
+    runGit(rootPath, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", ...literalPathspecs], PATH_SET_BUDGET),
+    runGit(rootPath, ["ls-files", "--stage", "-z", "--", ...literalPathspecs], PATH_SET_BUDGET),
+    runGit(rootPath, ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"], SCALAR_BUDGET),
+  ]);
+  const rootTop = validScalar(top);
+  const branchValue = validScalar(branch);
+  const headBeforeValue = validScalar(headBefore);
+  const headAfterValue = validScalar(headAfter);
+  let canonicalTop: string | null = null;
+  if (rootTop) canonicalTop = await fs.realpath(rootTop).catch(() => null);
+  const statusRecords = status.semanticOutputUsable ? parsePorcelainStatusV1Z(status.stdout) : null;
+  const indexRecords = indexPaths.semanticOutputUsable ? parseLsFilesStagePaths(indexPaths.stdout) : null;
+  const statusByPath = new Map<string, StatusPathRecord>();
+  if (statusRecords) {
+    for (const record of statusRecords) {
+      try {
+        statusByPath.set(new TextDecoder("utf-8", { fatal: true }).decode(record.pathBytes), record);
+      } catch {
+        // An undecodable requested path cannot be safely bound.
+      }
+    }
+  }
+  const sourceRecords: ReadonlyGitSourceScopeRecord[] = sourcePaths.map(sourcePath => {
+    const tracked = indexRecords?.paths.has(sourcePath) === true;
+    const record = statusByPath.get(sourcePath);
+    const isUntracked = record?.indexStatus === "?" && record.worktreeStatus === "?";
+    return {
+      path: sourcePath,
+      tracked: tracked || isUntracked,
+      indexStatus: record?.indexStatus ?? (tracked ? " " : null),
+      worktreeStatus: record?.worktreeStatus ?? (tracked ? " " : null),
+    };
+  });
+  const observedSourcePaths = sourceRecords.filter(record => record.tracked || record.indexStatus !== null || record.worktreeStatus !== null).map(record => record.path);
+  const allSourcesObserved = sourcePaths.every(sourcePath => observedSourcePaths.includes(sourcePath));
+  const complete = validScalar(inside) === "true"
+    && canonicalTop === rootPath
+    && branchValue !== null
+    && headBeforeValue !== null
+    && headAfterValue === headBeforeValue
+    && status.semanticOutcome === "RESOLVED"
+    && status.semanticOutputUsable
+    && indexPaths.semanticOutcome === "RESOLVED"
+    && indexPaths.semanticOutputUsable
+    && indexRecords !== null
+    && allSourcesObserved;
+  const statusDigest = status.semanticOutputUsable
+    ? createHash("sha256").update("readonly-git-source-scope-v1\0").update(rootPath).update("\0").update(sourcePaths.slice().sort().join("\0")).update("\0").update(status.stdout).digest("hex")
+    : null;
+  const coherent = complete && statusDigest !== null && worktreeIdentity.status === "PROVEN";
+  const observationId = coherent
+    ? createHash("sha256")
+      .update(rootPath).update("\0").update(branchValue).update("\0")
+      .update(headBeforeValue).update("\0").update(statusDigest).update("\0")
+      .update(observedAt).update("\0").update(randomUUID()).digest("hex")
+    : null;
+  return {
+    rootPath,
+    sourcePaths,
+    branch: branchValue,
+    head: headBeforeValue,
+    sourceRecords,
+    observedSourcePaths,
+    completeness: complete ? "COMPLETE" : "PARTIAL",
+    observationCoherence: coherent ? "COHERENT" : complete ? "PARTIAL" : "NOT_PROVEN",
+    statusDigest,
+    statusDigestScope: statusDigest ? "EXACT_SOURCE_PATH_SET" : "UNAVAILABLE",
+    worktreeIdentity,
+    observationId,
+    observedAt,
+    observationElapsedMs: Math.round(performance.now() - observationStartedAt),
+    gitPhaseTimings: [
+      gitPhaseOutcome("git_worktree_check", inside),
+      gitPhaseOutcome("git_top_level", top),
+      gitPhaseOutcome("branch", branch),
+      gitPhaseOutcome("head_before", headBefore),
+      gitPhaseOutcome("head_after", headAfter),
+      gitPhaseOutcome("source_status", status),
+      gitPhaseOutcome("source_index_paths", indexPaths),
+    ],
+  };
+}
+
 /** Freeze the Genesis inherited-status claim at the raw-byte boundary. */
 export function genesisInheritedStatusDigest(rawPorcelainBytes: Uint8Array): string {
   return createHash("sha256").update(rawPorcelainBytes).digest("hex");
@@ -676,14 +987,78 @@ function comparisonResult(result: CommandProjection): CommandProjection {
   if (result.semanticOutputUsable && validScalar(result) === null) return { ...result, semanticOutcome:"INVALID_OUTPUT", semanticOutputUsable:false };
   return result;
 }
-function parseRecords<T>(result: CommandProjection, parser: (bytes: Buffer) => T[]): CommandProjection & { records: T[] | null } {
-  if (!result.semanticOutputUsable) return { ...result, records:null };
-  try { return { ...result, records:parser(result.stdout) }; }
-  catch { return { ...result, semanticOutcome:"INVALID_OUTPUT", semanticOutputUsable:false, records:null }; }
+function parseRecords<T>(
+  result: CommandProjection,
+  parser: (bytes: Buffer) => T[],
+  source: RecordsProjection<T>["source"] = "GIT_DIFF",
+): RecordsProjection<T> {
+  if (!result.semanticOutputUsable) return { ...result, records: null, source };
+  try { return { ...result, records: parser(result.stdout), source }; }
+  catch { return { ...result, semanticOutcome: "INVALID_OUTPUT", semanticOutputUsable: false, records: null, source }; }
+}
+
+function combineStatusComponents(trackedResult: CommandProjection, untrackedResult: CommandProjection): RecordsProjection<StatusPathRecord> {
+  const tracked = parseRecords(trackedResult, parsePorcelainStatusV1Z, "GIT_STATUS");
+  let untrackedRecords: StatusPathRecord[] | null = null;
+  let untrackedParseFailed = false;
+  if (untrackedResult.semanticOutputUsable) {
+    try { untrackedRecords = parseUntrackedPathsV1Z(untrackedResult.stdout); }
+    catch { untrackedParseFailed = true; }
+  }
+  const semanticOutputUsable = tracked.semanticOutputUsable && tracked.records !== null &&
+    untrackedResult.semanticOutputUsable && !untrackedParseFailed && untrackedRecords !== null;
+  const failedComponent = !tracked.semanticOutputUsable || tracked.records === null ? tracked : untrackedResult;
+  const semanticOutcome = semanticOutputUsable
+    ? "RESOLVED"
+    : untrackedParseFailed
+      ? "INVALID_OUTPUT"
+      : !tracked.semanticOutputUsable || tracked.records === null
+        ? tracked.semanticOutcome
+        : untrackedResult.semanticOutcome;
+  const combinedEvidence = Buffer.concat([
+    Buffer.from("PLANLOOP_GIT_STATUS_COMPONENTS_V1\0TRACKED\0", "utf8"),
+    trackedResult.stdout,
+    Buffer.from("\0UNTRACKED\0", "utf8"),
+    untrackedResult.stdout,
+  ]);
+  const records = semanticOutputUsable
+    ? [...tracked.records!, ...untrackedRecords!].sort((left, right) => {
+      const byPath = Buffer.compare(left.pathBytes, right.pathBytes);
+      if (byPath !== 0) return byPath;
+      const leftStatus = `${left.indexStatus}${left.worktreeStatus}`;
+      const rightStatus = `${right.indexStatus}${right.worktreeStatus}`;
+      return leftStatus < rightStatus ? -1 : leftStatus > rightStatus ? 1 : 0;
+    })
+    : null;
+  const componentOutcomes = [
+    gitPhaseOutcome("tracked_status", tracked),
+    gitPhaseOutcome("untracked_paths", {
+      ...untrackedResult,
+      semanticOutcome: untrackedParseFailed ? "INVALID_OUTPUT" : untrackedResult.semanticOutcome,
+      semanticOutputUsable: untrackedResult.semanticOutputUsable && !untrackedParseFailed,
+    }),
+  ];
+  return {
+    primaryOutcome: semanticOutputUsable ? "SUCCESS" : failedComponent.primaryOutcome,
+    semanticOutcome,
+    elapsedMs: Math.max(trackedResult.elapsedMs, untrackedResult.elapsedMs),
+    stdout: combinedEvidence,
+    stderr: Buffer.concat([trackedResult.stderr, untrackedResult.stderr]),
+    exitCode: semanticOutputUsable ? 0 : failedComponent.exitCode,
+    terminationSignal: failedComponent.terminationSignal,
+    stdoutLimitExceeded: trackedResult.stdoutLimitExceeded || untrackedResult.stdoutLimitExceeded,
+    stderrLimitExceeded: trackedResult.stderrLimitExceeded || untrackedResult.stderrLimitExceeded,
+    timeoutTriggered: trackedResult.timeoutTriggered || untrackedResult.timeoutTriggered,
+    semanticOutputUsable,
+    records,
+    source: "GIT_STATUS_AND_LS_FILES",
+    componentOutcomes,
+  };
 }
 
 export async function observeReadonlyGit(input: { rootPath: string; comparisonRef: string }): Promise<ReadonlyGitSnapshot> {
   if (!input.comparisonRef?.trim()) throw new Error("COMPARISON_REF_REQUIRED");
+  const observationStartedAt = performance.now();
   let rootPath: string;
   try { rootPath = await fs.realpath(input.rootPath); } catch { throw new Error("REQUESTED_ROOT_REALPATH_FAILED"); }
   const stat = await fs.stat(rootPath).catch(() => null); if (!stat?.isDirectory()) throw new Error("REQUESTED_ROOT_NOT_DIRECTORY");
@@ -697,44 +1072,82 @@ export async function observeReadonlyGit(input: { rootPath: string; comparisonRe
   const worktree = await runGit(rootPath,["rev-parse","--is-inside-work-tree"],SCALAR_BUDGET);
   const worktreeText = validScalar(worktree);
   if (worktree.primaryOutcome === "NONZERO_EXIT") throw new Error("NOT_GIT_REPOSITORY");
-  if (worktree.primaryOutcome !== "SUCCESS") throw new Error("GIT_WORKTREE_CHECK_FAILED");
-  if (worktreeText !== "true") throw new Error(worktreeText === "false" ? "NOT_GIT_WORKTREE" : "GIT_WORKTREE_CHECK_INVALID_OUTPUT");
+  if (worktree.primaryOutcome !== "SUCCESS" || !worktree.semanticOutputUsable) throw new GitObservationPhaseError("git_worktree_check", worktree, Math.round(performance.now() - observationStartedAt));
+  if (worktreeText === null) throw new GitObservationPhaseError("git_worktree_check", { ...worktree, semanticOutcome: "INVALID_OUTPUT", semanticOutputUsable: false }, Math.round(performance.now() - observationStartedAt));
+  if (worktreeText === "false") throw new Error("NOT_GIT_WORKTREE");
+  if (worktreeText !== "true") throw new GitObservationPhaseError("git_worktree_check", { ...worktree, semanticOutcome: "INVALID_OUTPUT", semanticOutputUsable: false }, Math.round(performance.now() - observationStartedAt));
   const top = await runGit(rootPath,["rev-parse","--show-toplevel"],SCALAR_BUDGET); const topText=validScalar(top);
-  if (!topText) throw new Error("GIT_TOP_LEVEL_UNAVAILABLE");
+  if (!topText) throw new GitObservationPhaseError("git_top_level", top.semanticOutputUsable ? { ...top, semanticOutcome: "INVALID_OUTPUT", semanticOutputUsable: false } : top, Math.round(performance.now() - observationStartedAt));
   let canonicalTop: string; try { canonicalTop=await fs.realpath(topText); } catch { throw new Error("GIT_TOP_LEVEL_REALPATH_FAILED"); }
   if (canonicalTop !== rootPath) throw new Error("REQUESTED_ROOT_NOT_GIT_TOP_LEVEL");
+  const comparisonRefIsHead = input.comparisonRef === "HEAD";
   const refArgs=["rev-parse","--verify","--end-of-options",`${input.comparisonRef}^{commit}`] as const;
-  const [branch,headBefore,comparisonBeforeRaw,statusBase,unstagedBase,stagedBase]=await Promise.all([
-    runGit(rootPath,["branch","--show-current"],SCALAR_BUDGET),runGit(rootPath,["rev-parse","--verify","--end-of-options","HEAD^{commit}"],SCALAR_BUDGET),runGit(rootPath,refArgs,SCALAR_BUDGET),
-    runGit(rootPath,["status","--porcelain=v1","-z","--untracked-files=all"],GIT_STATUS_BUDGET),runGit(rootPath,["diff","--no-ext-diff","--no-textconv","--no-color","--name-status","-z"],PATH_SET_BUDGET),runGit(rootPath,["diff","--cached","--no-ext-diff","--no-textconv","--no-color","--name-status","-z"],PATH_SET_BUDGET),
+const [branch,headBefore,comparisonBeforeRaw,trackedStatusBase,untrackedBase]=await Promise.all([
+    runGit(rootPath,["branch","--show-current"],SCALAR_BUDGET),runGit(rootPath,["rev-parse","--verify","--end-of-options","HEAD^{commit}"],SCALAR_BUDGET),
+    comparisonRefIsHead ? Promise.resolve(null) : runGit(rootPath,refArgs,SCALAR_BUDGET),
+    runGit(rootPath,["status","--porcelain=v1","-z","--untracked-files=no"],PATH_SET_BUDGET),
+    runGit(rootPath,["ls-files","--others","--exclude-standard","--directory","--no-empty-directory","-z"],PATH_SET_BUDGET),
   ]);
+  const status=combineStatusComponents(trackedStatusBase,untrackedBase);
+  const stagedNeedsExactDiff=statusNeedsExactDiff(status.records,"indexStatus");
+  const unstagedNeedsExactDiff=statusNeedsExactDiff(status.records,"worktreeStatus");
+  const [unstagedBase,stagedBase]=await Promise.all([
+    unstagedNeedsExactDiff?runGit(rootPath,["diff","--no-ext-diff","--no-textconv","--no-color","--name-status","-z"],PATH_SET_BUDGET):Promise.resolve(null),
+    stagedNeedsExactDiff?runGit(rootPath,["diff","--cached","--no-ext-diff","--no-textconv","--no-color","--name-status","-z"],PATH_SET_BUDGET):Promise.resolve(null),
+  ]);
+  const unstagedDiff=unstagedNeedsExactDiff&&unstagedBase
+    ?parseRecords(unstagedBase,parseNameStatusZ,"GIT_DIFF")
+    :statusDerivedDiff(status,"worktreeStatus");
+  const stagedDiff=stagedNeedsExactDiff&&stagedBase
+    ?parseRecords(stagedBase,parseNameStatusZ,"GIT_DIFF")
+    :statusDerivedDiff(status,"indexStatus");
   const [headAfter,comparisonAfterRaw,relationship]=await Promise.all([
     runGit(rootPath,["rev-parse","--verify","--end-of-options","HEAD^{commit}"],SCALAR_BUDGET),
-    runGit(rootPath,refArgs,SCALAR_BUDGET),
-    runGit(rootPath,["rev-list","--left-right","--count","--end-of-options",`HEAD...${input.comparisonRef}`],SCALAR_BUDGET),
+    comparisonRefIsHead ? Promise.resolve(null) : runGit(rootPath,refArgs,SCALAR_BUDGET),
+    comparisonRefIsHead ? Promise.resolve(null) : runGit(rootPath,["rev-list","--left-right","--count","--end-of-options",`HEAD...${input.comparisonRef}`],SCALAR_BUDGET),
   ]);
-  const comparisonBefore=comparisonResult(comparisonBeforeRaw), comparisonAfter=comparisonResult(comparisonAfterRaw);
-  const status=parseRecords(statusBase,parsePorcelainStatusV1Z), unstagedDiff=parseRecords(unstagedBase,parseNameStatusZ), stagedDiff=parseRecords(stagedBase,parseNameStatusZ);
+  const comparisonBefore=comparisonResult(comparisonBeforeRaw ?? headBefore), comparisonAfter=comparisonResult(comparisonAfterRaw ?? headAfter);
   const observationComplete=[status,unstagedDiff,stagedDiff].every(item=>item.records!==null);
+  const untrackedStatusGranularity=status.records===null?"UNAVAILABLE" as const:containsUntrackedDirectoryRollup(status.records)?"DIRECTORY_ROLLUP" as const:"FILE_LEVEL" as const;
   const anchorsComplete=[headBefore,headAfter,comparisonBefore,comparisonAfter].every(item=>item.semanticOutcome==="RESOLVED"&&validScalar(item)!==null);
   const branchComplete=branch.semanticOutcome==="RESOLVED"&&branch.semanticOutputUsable;
-  const complete=observationComplete&&anchorsComplete&&branchComplete;
+  const relationshipComplete=relationship===null||relationship.semanticOutcome==="RESOLVED"&&relationship.semanticOutputUsable;
+  const complete=observationComplete&&anchorsComplete&&branchComplete&&relationshipComplete&&untrackedStatusGranularity==="FILE_LEVEL";
   const dirty=observationComplete&&[status,unstagedDiff,stagedDiff].some(item=>item.records!.length>0);
   const head=validScalar(headBefore), comparison=validScalar(comparisonBefore);
   const observedAt = new Date().toISOString();
-  const statusDigest = statusBase.semanticOutputUsable ? genesisInheritedStatusDigest(statusBase.stdout) : null;
+  // This versioned composite is built from tracked porcelain plus Git's
+  // exclude-standard untracked-path list, which may contain directory rollups.
+  const statusDigest = status.semanticOutputUsable
+    ? createHash("sha256").update(status.stdout).digest("hex")
+    : null;
   const observationCoherence = complete && stability(headBefore, headAfter) === "STABLE" && stability(comparisonBefore, comparisonAfter) === "STABLE"
     ? "COHERENT" as const
     : complete ? "PARTIAL" as const : "NOT_PROVEN" as const;
   const observationId = createHash("sha256")
     .update(rootPath).update("\0").update(input.comparisonRef).update("\0")
     .update(headBefore.stdout).update("\0").update(comparisonBefore.stdout).update("\0")
-    .update(statusBase.stdout).update("\0").update(unstagedBase.stdout).update("\0").update(stagedBase.stdout)
+    .update(status.stdout).update("\0")
+    .update(unstagedDiff.source).update("\0").update(unstagedBase?.stdout ?? Buffer.alloc(0)).update("\0")
+    .update(stagedDiff.source).update("\0").update(stagedBase?.stdout ?? Buffer.alloc(0))
     .update("\0").update(headAfter.stdout).update("\0").update(comparisonAfter.stdout).update("\0").update(observedAt)
     .digest("hex");
+  const localVsComparisonRef = comparisonRefIsHead ? "ALIGNED" as const : localVsComparison(relationship!);
+  const gitPhaseTimings = [
+    gitPhaseOutcome("git_worktree_check", worktree),
+    gitPhaseOutcome("git_top_level", top),
+    gitPhaseOutcome("branch", branch),
+    gitPhaseOutcome("head_before", headBefore),
+    ...(comparisonBeforeRaw ? [gitPhaseOutcome("comparison_ref_before", comparisonBeforeRaw)] : []),
+    gitPhaseOutcome("head_after", headAfter),
+    ...(comparisonAfterRaw ? [gitPhaseOutcome("comparison_ref_after", comparisonAfterRaw)] : []),
+    ...(relationship ? [gitPhaseOutcome("commit_relationship", relationship)] : []),
+  ];
   return { rootPath,comparisonRef:input.comparisonRef,branch,headBefore,comparisonBefore,status,unstagedDiff,stagedDiff,headAfter,comparisonAfter,
-    completeness:complete?"COMPLETE":"PARTIAL",cleanliness:observationCoherence==="COHERENT"?(dirty?"DIRTY":"CLEAN"):"UNKNOWN",
+    relationship, completeness:complete?"COMPLETE":"PARTIAL",untrackedStatusGranularity,
+    cleanliness:dirty&&anchorsComplete&&branchComplete&&relationshipComplete?"DIRTY":observationCoherence==="COHERENT"?"CLEAN":"UNKNOWN",
     headStability:stability(headBefore,headAfter),comparisonRefStability:stability(comparisonBefore,comparisonAfter),alignment:head&&comparison?head===comparison?"EQUAL":"DIFFERENT":"UNKNOWN",
-    observationId, observedAt, observationSource:"LOCAL_READONLY_GIT", observationCoherence, statusDigest,
-    localVsComparisonRef: localVsComparison(relationship), worktreeIdentity };
+    observationId, observedAt, observationElapsedMs:Math.round(performance.now() - observationStartedAt), gitPhaseTimings,
+    observationSource:"LOCAL_READONLY_GIT", observationCoherence, statusDigest,
+    localVsComparisonRef, worktreeIdentity };
 }

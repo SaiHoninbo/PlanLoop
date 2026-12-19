@@ -214,9 +214,53 @@ LAUNCHCTL_SCOPE_SUFFIX="$(launchctl_scope_suffix)"
 SERVER_LAUNCHD_LABEL="tech.foodiebro.readonly-filesystem-mcp.${LAUNCHCTL_SCOPE_SUFFIX}.server"
 TUNNEL_LAUNCHD_LABEL="tech.foodiebro.readonly-filesystem-mcp.${LAUNCHCTL_SCOPE_SUFFIX}.tunnel"
 
+mcp_normalize_dependency_root_self_link() {
+  local dependency_root="$1"
+  local staged_modules_root="$2"
+  [[ -d "$dependency_root" && ! -L "$dependency_root" ]] || {
+    echo "Dependency root must be a regular directory." >&2
+    return 1
+  }
+  [[ -d "$staged_modules_root" && ! -L "$staged_modules_root" ]] || {
+    echo "Staged dependency root must be a regular directory." >&2
+    return 1
+  }
+
+  local source_link="$dependency_root/node_modules"
+  [[ -L "$source_link" ]] || { printf 'NONE\n'; return 0; }
+
+  local dependency_realpath source_link_realpath staged_link staged_link_realpath
+  dependency_realpath="$(realpath "$dependency_root" 2>/dev/null || true)"
+  source_link_realpath="$(realpath "$source_link" 2>/dev/null || true)"
+  [[ -n "$dependency_realpath" && "$source_link_realpath" == "$dependency_realpath" ]] || {
+    echo "Dependency node_modules link is not an exact self-reference; refusing to normalize it." >&2
+    return 1
+  }
+
+  staged_link="$staged_modules_root/node_modules"
+  if [[ -L "$staged_link" ]]; then
+    staged_link_realpath="$(realpath "$staged_link" 2>/dev/null || true)"
+    [[ "$staged_link_realpath" == "$dependency_realpath" ]] || {
+      echo "Staged dependency node_modules link does not match the verified source self-reference." >&2
+      return 1
+    }
+    rm -f "$staged_link" || return 1
+  elif [[ -e "$staged_link" ]]; then
+    echo "Unexpected materialized path at the staged dependency self-link." >&2
+    return 1
+  fi
+
+  printf 'SELF_REFERENCE_NODE_MODULES_LINK_OMITTED\n'
+}
+
 find_node_bin() {
   local candidate
-  for candidate in "${NODE_BIN:-}" "$(command -v node 2>/dev/null || true)" /opt/homebrew/bin/node /usr/local/bin/node; do
+  for candidate in \
+    "${NODE_BIN:-}" \
+    "$(command -v node 2>/dev/null || true)" \
+    "$HOME/Library/Application Support/PlanLoopMCP/toolchain/node/bin/node" \
+    /opt/homebrew/bin/node \
+    /usr/local/bin/node; do
     if [[ -n "$candidate" && -x "$candidate" ]]; then
       printf '%s\n' "$candidate"
       return 0
@@ -224,7 +268,7 @@ find_node_bin() {
   done
 
   echo "Missing required command: node" >&2
-  exit 1
+  return 1
 }
 
 # A present dist/index.js is not sufficient evidence that the launcher is
@@ -236,6 +280,113 @@ mcp_build_provenance_readback() {
   local mode="$1"
   local node_bin
   node_bin="$(find_node_bin)"
+  if [[ "$mode" == "verify" && -f "$ROOT_DIR/source-install-manifest.json" && ! -d "$ROOT_DIR/src" ]]; then
+    "$node_bin" --input-type=module - "$ROOT_DIR" <<'NODE'
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+
+const root = path.resolve(process.argv[2]);
+const fail = message => { process.stderr.write(`${message}\n`); process.exit(1); };
+const sha = value => crypto.createHash("sha256").update(value).digest("hex");
+const fileSha = file => sha(fs.readFileSync(file));
+const safeFile = (relative, label) => {
+  if (typeof relative !== "string" || !relative || path.isAbsolute(relative) || relative.split(/[\\/]/u).some(part => part === ".." || part === "")) fail(`${label}:unsafe-path`);
+  const absolute = path.resolve(root, relative);
+  if (!absolute.startsWith(`${root}${path.sep}`)) fail(`${label}:path-escape`);
+  const stat = fs.lstatSync(absolute);
+  if (!stat.isFile() || stat.isSymbolicLink()) fail(`${label}:not-regular-file`);
+  return { absolute, mode: stat.mode & 0o777 };
+};
+const treeEntries = directory => {
+  const records = [];
+  const visit = current => {
+    for (const name of fs.readdirSync(current).sort()) {
+      if (name.startsWith("._") || name === "__MACOSX") continue;
+      const target = path.join(current, name);
+      const stat = fs.lstatSync(target);
+      if (stat.isSymbolicLink()) fail(`PACKAGED_DIST_SYMLINK_REJECTED:${path.relative(root, target)}`);
+      if (stat.isDirectory()) visit(target);
+      else if (stat.isFile()) records.push([path.relative(directory, target), fileSha(target), stat.mode & 0o777]);
+      else fail(`PACKAGED_DIST_SPECIAL_FILE_REJECTED:${path.relative(root, target)}`);
+    }
+  };
+  visit(directory);
+  return records;
+};
+const dependencyTreeEntries = directory => {
+  const records = [];
+  const rootReal = fs.realpathSync.native(directory);
+  const visit = current => {
+    for (const name of fs.readdirSync(current).sort()) {
+      const target = path.join(current, name);
+      const relative = path.relative(directory, target);
+      const stat = fs.lstatSync(target);
+      if (stat.isSymbolicLink()) {
+        const linkTarget = fs.readlinkSync(target);
+        const resolved = fs.realpathSync.native(target);
+        const withinRoot = path.relative(rootReal, resolved);
+        if (withinRoot === ".." || withinRoot.startsWith(`..${path.sep}`) || path.isAbsolute(withinRoot)) fail(`PACKAGED_DEPENDENCY_SYMLINK_ESCAPES_BUNDLE:${relative}`);
+        records.push([relative, "symlink", linkTarget, stat.mode & 0o777]);
+      } else if (stat.isDirectory()) {
+        records.push([relative, "directory", stat.mode & 0o777]);
+        visit(target);
+      } else if (stat.isFile()) records.push([relative, "file", fileSha(target), stat.mode & 0o777]);
+      else fail(`PACKAGED_DEPENDENCY_SPECIAL_FILE_REJECTED:${relative}`);
+    }
+  };
+  visit(directory);
+  return records;
+};
+
+let manifest;
+try { manifest = JSON.parse(fs.readFileSync(path.join(root, "source-install-manifest.json"), "utf8")); }
+catch { fail("PACKAGED_SOURCE_MANIFEST_INVALID"); }
+const { bundle_id: bundleId, ...payload } = manifest ?? {};
+if (manifest?.schema_version !== 1 || typeof bundleId !== "string" || !/^[a-f0-9]{64}$/u.test(bundleId) ||
+    bundleId !== sha(JSON.stringify(payload)) || path.basename(root) !== bundleId) fail("PACKAGED_SOURCE_MANIFEST_IDENTITY_MISMATCH");
+if (!Array.isArray(manifest.files) || manifest.files.length === 0 ||
+    !/^[a-f0-9]{64}$/u.test(manifest.source_dist_sha256 || "") ||
+    manifest.source_dist_sha256 !== manifest.staged_dist_sha256 ||
+    !/^[a-f0-9]{40,64}$/u.test(manifest.source_head || "")) fail("PACKAGED_SOURCE_MANIFEST_INVALID");
+for (const entry of manifest.files) {
+  if (!entry || entry.source_sha256 !== entry.staged_sha256 || entry.source_mode !== entry.staged_mode || !/^[a-f0-9]{64}$/u.test(entry.source_sha256 || "")) fail("PACKAGED_SOURCE_FILE_MANIFEST_INVALID");
+  const { absolute, mode } = safeFile(entry.path, "PACKAGED_SOURCE_FILE");
+  if (fileSha(absolute) !== entry.staged_sha256 || mode !== entry.staged_mode) fail(`PACKAGED_SOURCE_FILE_MISMATCH:${entry.path}`);
+}
+for (const [name, expected] of [["package.json", manifest.package_manifest_sha256], ["package-lock.json", manifest.package_lock_sha256]]) {
+  if (typeof expected !== "string" || !/^[a-f0-9]{64}$/u.test(expected) || fileSha(safeFile(name, "PACKAGED_MANIFEST").absolute) !== expected) fail(`PACKAGED_MANIFEST_MISMATCH:${name}`);
+}
+const distEntries = treeEntries(path.join(root, "dist"));
+if (sha(JSON.stringify(distEntries)) !== manifest.staged_dist_sha256) fail("PACKAGED_DIST_DIGEST_MISMATCH");
+const provenancePath = path.join(root, "dist", ".planloop-build-provenance.json");
+let provenance;
+try { provenance = JSON.parse(fs.readFileSync(provenancePath, "utf8")); } catch { fail("PACKAGED_BUILD_PROVENANCE_INVALID"); }
+if (provenance?.schemaVersion !== 1 || provenance.algorithm !== "PLANLOOP_MCP_BUILD_FRESHNESS_V1" ||
+    !/^[a-f0-9]{64}$/u.test(provenance.sourceSnapshotDigest || "") ||
+    provenance.artifactSha256 !== fileSha(path.join(root, "dist", "index.js"))) fail("PACKAGED_BUILD_PROVENANCE_MISMATCH");
+
+const dependencyRoot = manifest.dependency_root;
+if (typeof dependencyRoot !== "string" || !path.isAbsolute(dependencyRoot) || dependencyRoot.startsWith("/Volumes/")) fail("PACKAGED_DEPENDENCY_ROOT_INVALID");
+if (manifest.dependency_tree_normalization !== undefined &&
+    !["NONE", "SELF_REFERENCE_NODE_MODULES_LINK_OMITTED"].includes(manifest.dependency_tree_normalization)) fail("PACKAGED_DEPENDENCY_NORMALIZATION_INVALID");
+const modulesPath = path.join(root, "node_modules");
+try {
+  const modulesStat = fs.lstatSync(modulesPath);
+  if (!modulesStat.isDirectory() || modulesStat.isSymbolicLink()) fail("PACKAGED_NODE_MODULES_NOT_LOCAL_DIRECTORY");
+} catch { fail("PACKAGED_NODE_MODULES_BINDING_MISSING"); }
+const dependencyLock = path.join(modulesPath, ".package-lock.json");
+if (manifest.dependency_lock_sha256 === null) {
+  if (fs.existsSync(dependencyLock)) fail("PACKAGED_DEPENDENCY_LOCK_UNEXPECTED");
+} else if (typeof manifest.dependency_lock_sha256 !== "string" || !/^[a-f0-9]{64}$/u.test(manifest.dependency_lock_sha256) || fileSha(dependencyLock) !== manifest.dependency_lock_sha256) {
+  fail("PACKAGED_DEPENDENCY_LOCK_MISMATCH");
+}
+if (typeof manifest.dependency_tree_sha256 !== "string" || !/^[a-f0-9]{64}$/u.test(manifest.dependency_tree_sha256) ||
+    sha(JSON.stringify(dependencyTreeEntries(modulesPath))) !== manifest.dependency_tree_sha256) fail("PACKAGED_DEPENDENCY_TREE_MISMATCH");
+process.stdout.write(`PACKAGED_BUILD_PROVENANCE=PASS bundle_id=${bundleId} source_head=${manifest.source_head}\n`);
+NODE
+    return $?
+  fi
   "$node_bin" --input-type=module - "$ROOT_DIR" "$MCP_BUILD_PROVENANCE_FILE" "$mode" <<'NODE'
 import fs from "node:fs";
 import path from "node:path";
@@ -259,6 +410,10 @@ const walk = (directory, relative = "") => {
     fail(`Unable to read MCP source directory: ${directory}`);
   }
   for (const entry of entries) {
+    // AppleDouble/resource-fork files are filesystem metadata, not compiler
+    // inputs. Excluding them keeps the source digest aligned with the files
+    // TypeScript actually consumes on SMB-backed worktrees.
+    if (entry.name.startsWith("._") || entry.name === ".DS_Store" || entry.name === "__MACOSX") continue;
     const entryRelative = relative ? path.join(relative, entry.name) : entry.name;
     const entryPath = path.join(directory, entry.name);
     if (entry.isSymbolicLink()) fail(`MCP source freshness does not accept symlinked inputs: ${entryRelative}`);
@@ -403,8 +558,63 @@ ensure_persistent_shared_contracts_dependency() {
   local dependency_link="$ROOT_DIR/node_modules/@planloop/shared-contracts"
   local repo_root durable_source durable_target resolved_target
 
-  repo_root="$(cd "$ROOT_DIR/../.." && pwd -P)"
+  repo_root="${PLANLOOP_CANONICAL_ROOT:-$(cd "$ROOT_DIR/../.." && pwd -P)}"
+  repo_root="$(cd "$repo_root" && pwd -P)"
   durable_source="$repo_root/packages/shared-contracts"
+
+  if [[ -f "$ROOT_DIR/source-install-manifest.json" && ! -d "$ROOT_DIR/src" ]]; then
+    [[ -d "$durable_source" && ! -L "$durable_source" ]] || {
+      echo "Packaged 8787 runtime cannot resolve the durable Shared Contracts source: $durable_source" >&2
+      return 1
+    }
+    durable_target="$(realpath "$durable_source" 2>/dev/null || true)"
+    [[ -n "$durable_target" ]] || { echo "Packaged 8787 runtime cannot canonicalize the Shared Contracts source." >&2; return 1; }
+    if [[ -L "$dependency_link" ]]; then
+      if [[ "$(realpath "$dependency_link" 2>/dev/null || true)" != "$durable_target" ]]; then
+        echo "Packaged 8787 runtime Shared Contracts link differs from the durable Repo source." >&2
+        return 1
+      fi
+      return 0
+    fi
+    if [[ ! -d "$dependency_link" || -L "$dependency_link" ]]; then
+      echo "Packaged 8787 runtime Shared Contracts package is missing or has an unsupported filesystem type." >&2
+      return 1
+    fi
+    local node_bin
+    node_bin="$(find_node_bin)" || return 1
+    if ! "$node_bin" --input-type=module - "$durable_target" "$dependency_link" <<'NODE'
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+const [sourceRoot, installedRoot] = process.argv.slice(2);
+const fail = code => { process.stderr.write(`${code}\n`); process.exit(1); };
+const shaFile = file => crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+let sourceManifest, installedManifest;
+try {
+  sourceManifest = JSON.parse(fs.readFileSync(path.join(sourceRoot, "package.json"), "utf8"));
+  installedManifest = JSON.parse(fs.readFileSync(path.join(installedRoot, "package.json"), "utf8"));
+} catch { fail("PACKAGED_SHARED_CONTRACTS_MANIFEST_UNREADABLE"); }
+if (JSON.stringify(sourceManifest) !== JSON.stringify(installedManifest) ||
+    sourceManifest?.name !== "@planloop/shared-contracts" ||
+    Object.keys(sourceManifest?.exports ?? {}).some(key => key !== ".") ||
+    sourceManifest?.exports?.["."]?.import !== "./dist/index.js" ||
+    sourceManifest?.exports?.["."]?.types !== "./dist/index.d.ts") fail("PACKAGED_SHARED_CONTRACTS_MANIFEST_MISMATCH");
+for (const relative of ["dist/index.js", "dist/index.d.ts"]) {
+  const sourceFile = path.join(sourceRoot, relative);
+  const installedFile = path.join(installedRoot, relative);
+  for (const file of [sourceFile, installedFile]) {
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.isSymbolicLink()) fail(`PACKAGED_SHARED_CONTRACTS_FILE_INVALID:${relative}`);
+  }
+  if (shaFile(sourceFile) !== shaFile(installedFile)) fail(`PACKAGED_SHARED_CONTRACTS_FILE_MISMATCH:${relative}`);
+}
+NODE
+    then
+      echo "Packaged 8787 runtime Shared Contracts copy differs from the durable Repo source; dependencies were not changed." >&2
+      return 1
+    fi
+    return 0
+  fi
 
   if [[ ! -d "$durable_source" || -L "$durable_source" ]]; then
     echo "Persistent 8787 runtime requires the durable Shared Contracts source: $durable_source" >&2
@@ -442,6 +652,23 @@ ensure_persistent_shared_contracts_dependency() {
     echo "Persistent 8787 Shared Contracts link verification failed." >&2
     return 1
   fi
+}
+
+ensure_8787_runtime_ready() {
+  if [[ -f "$ROOT_DIR/source-install-manifest.json" && ! -d "$ROOT_DIR/src" ]]; then
+    ensure_persistent_shared_contracts_dependency || return 1
+    mcp_build_provenance_readback verify || {
+      echo "Packaged 8787 build provenance failed; refusing to build from an incomplete runtime bundle." >&2
+      return 1
+    }
+    return 0
+  fi
+
+  if [[ "${PORT:-}" == "$LEGACY_LOCAL_PORT" ]]; then
+    ensure_shared_contracts_build || return 1
+    ensure_persistent_shared_contracts_dependency || return 1
+  fi
+  ensure_fresh_build
 }
 
 launchctl_remove_quiet() {
@@ -494,7 +721,7 @@ submit_mcp_server_job() {
   local node_bin="$4"
   shift 4
 
-  local ripgrep_bin
+  local ripgrep_bin expected_trace_path
   local ripgrep_dir
   local -a launch_env
   ripgrep_bin="$(find_ripgrep_bin)"
@@ -510,11 +737,25 @@ submit_mcp_server_job() {
   if [[ "${PORT:-}" == "$LEGACY_LOCAL_PORT" && "${PLANLOOP_MCP_MODERN_RUNTIME_ENABLED:-}" == "true" ]]; then
     launch_env+=("PLANLOOP_MCP_MODERN_RUNTIME_ENABLED=true")
   fi
+  if [[ "${PORT:-}" == "$LEGACY_LOCAL_PORT" && -n "${PLANLOOP_MCP_TRACE_PATH:-}" ]]; then
+    expected_trace_path="$RUNTIME_DIR/mcp-trace.jsonl"
+    [[ "$PLANLOOP_MCP_TRACE_PATH" == "$expected_trace_path" ]] || {
+      echo "PLANLOOP_MCP_TRACE_PATH must match the managed 8787 runtime trace file." >&2
+      return 1
+    }
+    launch_env+=("PLANLOOP_MCP_TRACE_PATH=$expected_trace_path")
+  fi
   # The sidecar is advisory metadata only, but the local lane must retain its
   # explicit path across launchd's scrubbed environment so LOCAL_ONLY can
   # filter classified active targets. Managed 8888 never relies on it.
   if [[ -n "${MCP_PROJECT_TARGETS_FILE:-}" ]]; then
     launch_env+=("MCP_PROJECT_TARGETS_FILE=$MCP_PROJECT_TARGETS_FILE")
+  fi
+  if [[ -n "${PLANLOOP_CANONICAL_ROOT:-}" ]]; then
+    launch_env+=("PLANLOOP_CANONICAL_ROOT=$PLANLOOP_CANONICAL_ROOT")
+  fi
+  if [[ -n "${PLANLOOP_CANONICAL_ROOT:-}" ]]; then
+    launch_env+=("PLANLOOP_CANONICAL_ROOT=$PLANLOOP_CANONICAL_ROOT")
   fi
   # Optional 8787 mcp-local bearer guard.  Pass only the owner-readable token
   # file path; the secret itself is read by the Node process and is never put
