@@ -1,6 +1,23 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { requestedReadModeCounts, summarizeMcpToolResponsePayload } from "../src/mcpTraceMetrics.js";
+import { createHash } from "node:crypto";
+import { requestedReadModeCounts, requestedTaskCorrelationDigests, summarizeMcpToolResponsePayload } from "../src/mcpTraceMetrics.js";
+
+test("MCP trace hashes only explicit intent and run ids for local grouping", () => {
+  const ids = requestedTaskCorrelationDigests({
+    intent_id: "intent-123",
+    run_id: "run-456",
+    query: "private source text",
+    relative_path: "private/path.ts",
+  });
+  assert.deepEqual(ids, {
+    requestedIntentIdSha256: createHash("sha256").update("planloop:mcp-trace:intent_id:v1\0intent-123", "utf8").digest("hex"),
+    requestedRunIdSha256: createHash("sha256").update("planloop:mcp-trace:run_id:v1\0run-456", "utf8").digest("hex"),
+  });
+  assert.doesNotMatch(JSON.stringify(ids), /intent-123|run-456|private\/path\.ts|private source text/);
+  assert.deepEqual(requestedTaskCorrelationDigests({ intent_id: "../secret", run_id: "x".repeat(129) }), {});
+  assert.deepEqual(requestedTaskCorrelationDigests({ intent_id: "", run_id: 123 }), {});
+});
 
 test("MCP trace counts requested read modes without retaining request paths", () => {
   assert.deepEqual(requestedReadModeCounts("read_files", {

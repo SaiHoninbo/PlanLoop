@@ -59,7 +59,7 @@ import { ENGINEERING_INTENT_TOOL_NAMES, PLUGIN_PM_DRAFT_CREATE_OPERATION, PLUGIN
 import { mountEngineeringIntentRoutes } from "./pm/engineeringIntentHttp.js";
 import { resolveEngineeringIntentMcpOAuth, type EngineeringIntentMcpOAuthConfig } from "./pm/engineeringIntentOAuth.js";
 import { createLegacyProtocolAdapter } from "./protocolAdapter.js";
-import { requestedReadModeCounts, summarizeMcpToolResponsePayload, type McpReadModeCounts, type McpToolResponseMetrics } from "./mcpTraceMetrics.js";
+import { requestedReadModeCounts, requestedTaskCorrelationDigests, summarizeMcpToolResponsePayload, type McpReadModeCounts, type McpToolResponseMetrics, type RequestedTaskCorrelationDigests } from "./mcpTraceMetrics.js";
 import {
   createModernProtocolHandler,
   isModernProtocolRequest,
@@ -123,7 +123,7 @@ function extractToolRepositoryAlias(body: unknown): string | undefined {
   return parseRequestedRepositoryAlias(raw);
 }
 
-function extractToolCallTraceContext(body: unknown): { callId?: string; toolName?: string; readModeCounts?: McpReadModeCounts } {
+function extractToolCallTraceContext(body: unknown): { callId?: string; toolName?: string; readModeCounts?: McpReadModeCounts } & RequestedTaskCorrelationDigests {
   if (!body || typeof body !== "object" || Array.isArray(body)) return {};
   const request = body as { id?: unknown; method?: unknown; params?: unknown };
   if (request.method !== "tools/call" || !request.params || typeof request.params !== "object" || Array.isArray(request.params)) return {};
@@ -138,7 +138,8 @@ function extractToolCallTraceContext(body: unknown): { callId?: string; toolName
     ? rawName
     : undefined;
   const readModeCounts = requestedReadModeCounts(toolName, params.arguments);
-  return { callId, toolName, ...(readModeCounts ? { readModeCounts } : {}) };
+  const correlationDigests = requestedTaskCorrelationDigests(params.arguments);
+  return { callId, toolName, ...(readModeCounts ? { readModeCounts } : {}), ...correlationDigests };
 }
 
 function responseChunkByteLength(chunk: unknown, encoding: unknown): number {
@@ -1244,6 +1245,8 @@ export function createReadonlyApp(
         ...event,
         ...(toolCallTrace.callId ? { call_id: toolCallTrace.callId } : {}),
         ...(toolCallTrace.toolName ? { tool_name: toolCallTrace.toolName } : {}),
+        ...(toolCallTrace.requestedIntentIdSha256 ? { requested_intent_id_sha256: toolCallTrace.requestedIntentIdSha256 } : {}),
+        ...(toolCallTrace.requestedRunIdSha256 ? { requested_run_id_sha256: toolCallTrace.requestedRunIdSha256 } : {}),
       }),
       flush: traceChannel.flush.bind(traceChannel),
       close: traceChannel.close.bind(traceChannel),
@@ -1302,6 +1305,8 @@ export function createReadonlyApp(
       method: "POST",
       ...(toolCallTrace.callId ? { call_id: toolCallTrace.callId } : {}),
       ...(toolCallTrace.toolName ? { tool_name: toolCallTrace.toolName } : {}),
+      ...(toolCallTrace.requestedIntentIdSha256 ? { requested_intent_id_sha256: toolCallTrace.requestedIntentIdSha256 } : {}),
+      ...(toolCallTrace.requestedRunIdSha256 ? { requested_run_id_sha256: toolCallTrace.requestedRunIdSha256 } : {}),
       assertion_present: assertionPresent,
       assertion_three_segment_shape: assertionThreeSegmentShape,
     });
@@ -1344,6 +1349,8 @@ export function createReadonlyApp(
         request_id: requestId,
         stage: "mcp.transport.response",
         ...(toolCallTrace.callId ? { call_id: toolCallTrace.callId } : {}),
+        ...(toolCallTrace.requestedIntentIdSha256 ? { requested_intent_id_sha256: toolCallTrace.requestedIntentIdSha256 } : {}),
+        ...(toolCallTrace.requestedRunIdSha256 ? { requested_run_id_sha256: toolCallTrace.requestedRunIdSha256 } : {}),
         response_status: res.statusCode,
         response_completed: true,
         ...measured,
@@ -1354,6 +1361,8 @@ export function createReadonlyApp(
           call_id: toolCallTrace.callId,
           stage: "tool.call.result",
           ...(toolCallTrace.toolName ? { tool_name: toolCallTrace.toolName } : {}),
+          ...(toolCallTrace.requestedIntentIdSha256 ? { requested_intent_id_sha256: toolCallTrace.requestedIntentIdSha256 } : {}),
+          ...(toolCallTrace.requestedRunIdSha256 ? { requested_run_id_sha256: toolCallTrace.requestedRunIdSha256 } : {}),
           result_kind: observedToolResultKind ?? (res.statusCode >= 400 ? "error" : "success"),
           response_status: res.statusCode,
           ...measured,

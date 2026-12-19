@@ -1,9 +1,18 @@
+import { createHash } from "node:crypto";
+
 export interface McpReadModeCounts {
   full: number;
   targeted: number;
   digest: number;
   summary: number;
   metadata: number;
+}
+
+export interface RequestedTaskCorrelationDigests {
+  /** Deterministic linkable pseudonym of a supplied intent id; not authority or a Web-turn id. */
+  requestedIntentIdSha256?: string;
+  /** Deterministic linkable pseudonym of a supplied run id; not proof of a complete task boundary. */
+  requestedRunIdSha256?: string;
 }
 
 export interface McpToolResponseMetrics {
@@ -19,6 +28,33 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value)
     ? value as Record<string, unknown>
     : undefined;
+}
+
+const EXPLICIT_CORRELATION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u;
+
+function correlationDigest(kind: "intent_id" | "run_id", value: unknown): string | undefined {
+  if (typeof value !== "string" || !EXPLICIT_CORRELATION_ID.test(value)) return undefined;
+  return createHash("sha256")
+    .update(`planloop:mcp-trace:${kind}:v1\0`, "utf8")
+    .update(value, "utf8")
+    .digest("hex");
+}
+
+/**
+ * Hash only explicitly supplied engineering ids for local call grouping.
+ * These client-declared keys are not authenticated task or Web-turn ids.
+ * Digests are linkable pseudonyms rather than anonymous data; trace files are
+ * owner-only and callers must not export these values as anonymous telemetry.
+ */
+export function requestedTaskCorrelationDigests(argumentsValue: unknown): RequestedTaskCorrelationDigests {
+  const args = asRecord(argumentsValue);
+  if (!args) return {};
+  const intentId = correlationDigest("intent_id", args.intent_id);
+  const runId = correlationDigest("run_id", args.run_id);
+  return {
+    ...(intentId ? { requestedIntentIdSha256: intentId } : {}),
+    ...(runId ? { requestedRunIdSha256: runId } : {}),
+  };
 }
 
 function isTargetedRead(value: Record<string, unknown>): boolean {

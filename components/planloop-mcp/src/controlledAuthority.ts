@@ -108,6 +108,8 @@ export function sanitizeTraceErrorCode(value: unknown): string {
 export type McpTraceEvent = {
   request_id: string;
   call_id?: string;
+  requested_intent_id_sha256?: string;
+  requested_run_id_sha256?: string;
   stage: string;
   route?: "/mcp";
   method?: "POST";
@@ -173,6 +175,12 @@ function sanitizeTraceEvent(event: McpTraceEvent): McpTraceEvent | undefined {
 
   const safe: McpTraceEvent = { request_id: event.request_id, stage: event.stage };
   if (typeof event.call_id === "string" && /^[A-Za-z0-9._:-]{1,128}$/u.test(event.call_id)) safe.call_id = event.call_id;
+  if (typeof event.requested_intent_id_sha256 === "string" && /^[a-f0-9]{64}$/u.test(event.requested_intent_id_sha256)) {
+    safe.requested_intent_id_sha256 = event.requested_intent_id_sha256;
+  }
+  if (typeof event.requested_run_id_sha256 === "string" && /^[a-f0-9]{64}$/u.test(event.requested_run_id_sha256)) {
+    safe.requested_run_id_sha256 = event.requested_run_id_sha256;
+  }
   if (event.route === "/mcp") safe.route = "/mcp";
   if (event.method === "POST") safe.method = "POST";
   if (typeof event.assertion_present === "boolean") safe.assertion_present = event.assertion_present;

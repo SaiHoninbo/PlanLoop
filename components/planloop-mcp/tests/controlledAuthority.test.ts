@@ -154,6 +154,8 @@ test("MCP trace channel writes only allowlisted metadata with restricted permiss
     channel.write({
       request_id: TRACE_REQUEST_ID,
       call_id: "mcp-call-42",
+      requested_intent_id_sha256: "a".repeat(64),
+      requested_run_id_sha256: "b".repeat(64),
       stage: "request.received",
       tool_name: "read_file",
       route: "/mcp",
@@ -168,7 +170,7 @@ test("MCP trace channel writes only allowlisted metadata with restricted permiss
       request_body_normalized_json_basis: "JSON_STRINGIFY_PARSED_BODY_UTF8",
       duration_scope: "MCP_HTTP_REQUEST",
       tool_call_count: 1,
-      ...( { assertion: "header.payload.signature", token: "capability-secret", response_content: "private source text" } as unknown as Record<string, unknown>),
+      ...( { assertion: "header.payload.signature", token: "capability-secret", response_content: "private source text", intent_id: "raw-intent-id", run_id: "raw-run-id" } as unknown as Record<string, unknown>),
     } as never);
     channel.write({
       request_id: TRACE_REQUEST_ID,
@@ -194,6 +196,8 @@ test("MCP trace channel writes only allowlisted metadata with restricted permiss
     const content = await fs.readFile(tracePath, "utf8");
     assert.match(content, /"route":"\/mcp"/);
     assert.match(content, /"call_id":"mcp-call-42"/);
+    assert.match(content, /"requested_intent_id_sha256":"a{64}"/);
+    assert.match(content, /"requested_run_id_sha256":"b{64}"/);
     assert.match(content, /"stage":"tool.call.result"/);
     assert.match(content, /"tool_name":"read_file"/);
     assert.match(content, /"response_body_bytes":4321/);
@@ -203,7 +207,7 @@ test("MCP trace channel writes only allowlisted metadata with restricted permiss
     assert.match(content, /"tool_call_count":1/);
     assert.match(content, /"duration_scope":"MCP_HTTP_REQUEST"/);
     assert.match(content, /"error_code":"UNPARSEABLE"/);
-    assert.doesNotMatch(content, /header\.payload\.signature|capability-secret|UNKNOWN_SECRET_ERROR|private source text|assertion"|token"/);
+    assert.doesNotMatch(content, /header\.payload\.signature|capability-secret|UNKNOWN_SECRET_ERROR|private source text|raw-intent-id|raw-run-id|assertion"|token"/);
     await channel.close();
   });
 });
@@ -222,7 +226,7 @@ test("MCP tool-call trace correlates JSON-RPC id and preserves isError result ki
     try {
       const address = server.address();
       assert.ok(address && typeof address !== "string");
-      const requestBody = JSON.stringify({ jsonrpc: "2.0", id: "call-1", method: "tools/call", params: { name: "read_file", arguments: { repository_alias: "default", relative_path: "missing", source_scope: "LOCAL_ONLY", response_mode: "summary" } } });
+      const requestBody = JSON.stringify({ jsonrpc: "2.0", id: "call-1", method: "tools/call", params: { name: "read_file", arguments: { repository_alias: "default", relative_path: "missing", source_scope: "LOCAL_ONLY", response_mode: "summary", intent_id: "intent-mcp-123", run_id: "run-mcp-456" } } });
       const response = await fetch(`http://127.0.0.1:${address.port}/mcp`, {
         method: "POST",
         headers: { accept: "application/json, text/event-stream", "content-type": "application/json" },
@@ -240,6 +244,9 @@ test("MCP tool-call trace correlates JSON-RPC id and preserves isError result ki
         tool_name: "read_file",
         result_kind: "error",
       });
+      assert.equal(result?.requested_intent_id_sha256, createHash("sha256").update("planloop:mcp-trace:intent_id:v1\0intent-mcp-123", "utf8").digest("hex"));
+      assert.equal(result?.requested_run_id_sha256, createHash("sha256").update("planloop:mcp-trace:run_id:v1\0run-mcp-456", "utf8").digest("hex"));
+      assert.doesNotMatch(await fs.readFile(tracePath, "utf8"), /intent-mcp-123|run-mcp-456/);
       assert.equal(result?.response_body_bytes, Buffer.byteLength(body, "utf8"));
       assert.equal(result?.response_body_bytes_basis, "NODE_HTTP_RESPONSE_CHUNKS");
       assert.equal(result?.duration_scope, "MCP_HTTP_REQUEST");
