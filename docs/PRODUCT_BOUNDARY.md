@@ -66,6 +66,15 @@ PLANLOOP_DESKTOP:
   local_development_build: DEBUG_ADHOC
   internal_acceptance_build: RELEASE_CONFIG_ADHOC_CODEX_NOT_INCLUDED
   distribution_state: DEFERRED_RELEASE
+  engineering_history:
+    authority: PLANLOOP_CLOUD_CONTROL_PLANE
+    scope: EXACT_WORKSPACE_GOAL_SESSION
+    placement: OVERVIEW_SECONDARY_VIEW
+    primary_tabs: [Overview, Repository, Account, Settings]
+    includes: [GOAL, JOB, RUN, RECOVERY, ACCEPTANCE, TRACEABLE_ENGINEERING_EVIDENCE]
+    codex_conversation_history: NOT_INCLUDED
+    usage_and_hud: SEPARATE
+    missing_or_truncated_evidence: NOT_PROVEN
 
 PLANLOOP_CLOUD:
   architecture_docs: PARTIALLY_CONFIRMED_IN_PLANLOOP_MCP
@@ -196,3 +205,12 @@ pixiu:
   establish Cloud authority, Writer permission, or PM review. Any change to
   formal M2-C acceptance semantics must use the existing GoalVersion revision
   procedure.
+- Desktop engineering History is a read-only secondary view within Overview;
+  it does not add a fifth primary tab or read local Codex conversation history.
+  It shows only Cloud-returned Goal/Job/Run, Recovery, acceptance and evidence
+  within the exact authorized Workspace/Goal/Session scope, separately from
+  Usage and the live HUD. The current Admin diagnostics projection is bounded
+  and can report `NOT_PROVEN` or truncated coverage; omitted records must never
+  be interpreted as successful acceptance, terminal execution, or absence of
+  activity. Display available fields progressively and preserve each source's
+  authority and coverage labels.

@@ -33,6 +33,7 @@ struct DesktopOverviewView: View {
     @State private var recoverableGoalAuthorityDiagnostics: GoalAuthorityLocationHistoryEnvelope?
     @State private var recoverableGoalAuthorityDiagnosticsNotice: String?
     @State private var recoverableGoalAuthorityDiagnosticsNoticeIsError = false
+    @State private var isEngineeringHistoryExpanded = false
 
     private var usage: DesktopUsagePresentation {
         DesktopUsagePresentation(snapshot: usageProjection.snapshot.accountQuotaSnapshot)
@@ -801,39 +802,230 @@ struct DesktopOverviewView: View {
     }
 
     private var goalAuthorityDiagnosticsContent: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Owner／Admin 權威診斷").font(.subheadline.weight(.semibold))
-            Text("使用目前合法的 Cloud Owner／Admin 身分，唯讀取得 GoalVersion、完整綁定診斷、位置歷史與執行權摘要。結果只供診斷，不會建立 Session、授予執行權或修改 Cloud。")
-                .font(.callout).foregroundStyle(DesktopPalette.muted)
-                .fixedSize(horizontal: false, vertical: true)
-            Button(isReadingRecoverableGoalAuthorityDiagnostics ? "正在讀取管理者診斷…" : "唯讀讀取 Goal／Repo 權威診斷") {
-                readRecoverableGoalAuthorityDiagnostics()
-            }
-            .disabled(isReadingRecoverableGoalAuthorityDiagnostics)
-            .accessibilityIdentifier("planloop.overview.recoverable-goal-authority-diagnostics.read")
-
-            if let recoverableGoalAuthorityDiagnosticsNotice {
-                Label(
-                    recoverableGoalAuthorityDiagnosticsNotice,
-                    systemImage: recoverableGoalAuthorityDiagnosticsNoticeIsError ? "exclamationmark.circle" : "info.circle",
-                )
-                .font(.callout)
-                .foregroundStyle(recoverableGoalAuthorityDiagnosticsNoticeIsError ? DesktopPalette.warning : DesktopPalette.muted)
-                .textSelection(.enabled)
-                .accessibilityIdentifier("planloop.overview.recoverable-goal-authority-diagnostics.notice")
-            }
-            if let diagnostics = recoverableGoalAuthorityDiagnostics {
-                VStack(alignment: .leading, spacing: 5) {
-                    ForEach(Self.authorityDiagnosticsLines(diagnostics), id: \.self) { line in
-                        Text(line)
-                            .font(.caption)
-                            .textSelection(.enabled)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+        DisclosureGroup(isExpanded: $isEngineeringHistoryExpanded) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("依目前合法的 PlanLoop Cloud Owner／Admin 身分，讀取精確 Workspace 與 Session 範圍內可取得的 Goal、Job、Run、Recovery 與工程證據。這是唯讀次級檢視，不建立 Session、不授予執行權，也不修改 Cloud。")
+                    .font(.callout).foregroundStyle(DesktopPalette.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("此處顯示 PlanLoop Cloud 工程歷史；Codex 使用量與 HUD 分開顯示。本階段不讀取本機 Codex 對話。")
+                    .font(.caption).foregroundStyle(DesktopPalette.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button(isReadingRecoverableGoalAuthorityDiagnostics ? "正在讀取 Cloud 工程歷史…" : "唯讀讀取 Goal／Job／Run 歷史") {
+                    readRecoverableGoalAuthorityDiagnostics()
                 }
-                .accessibilityIdentifier("planloop.overview.recoverable-goal-authority-diagnostics.readback")
+                .disabled(isReadingRecoverableGoalAuthorityDiagnostics || !canReadCloudEngineeringHistory)
+                .accessibilityIdentifier("planloop.overview.engineering-history.read")
+
+                if !canReadCloudEngineeringHistory {
+                    Label("目前沒有可用的 PlanLoop Cloud Session locator；完成正常登入後才能依精確範圍讀取。", systemImage: "lock.circle")
+                        .font(.callout)
+                        .foregroundStyle(DesktopPalette.muted)
+                }
+
+                if let recoverableGoalAuthorityDiagnosticsNotice {
+                    Label(
+                        recoverableGoalAuthorityDiagnosticsNotice,
+                        systemImage: recoverableGoalAuthorityDiagnosticsNoticeIsError ? "exclamationmark.circle" : "info.circle",
+                    )
+                    .font(.callout)
+                    .foregroundStyle(recoverableGoalAuthorityDiagnosticsNoticeIsError ? DesktopPalette.warning : DesktopPalette.muted)
+                    .textSelection(.enabled)
+                    .accessibilityIdentifier("planloop.overview.recoverable-goal-authority-diagnostics.notice")
+                }
+                if let diagnostics = recoverableGoalAuthorityDiagnostics {
+                    engineeringHistoryReadback(diagnostics)
+                        .accessibilityIdentifier("planloop.overview.engineering-history.readback")
+
+                    DisclosureGroup("原始權威診斷明細") {
+                        VStack(alignment: .leading, spacing: 5) {
+                            ForEach(Self.authorityDiagnosticsLines(diagnostics), id: \.self) { line in
+                                Text(line)
+                                    .font(.caption)
+                                    .textSelection(.enabled)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .padding(.top, 6)
+                    }
+                    .font(.caption.weight(.medium))
+                    .accessibilityIdentifier("planloop.overview.recoverable-goal-authority-diagnostics.readback")
+                }
+            }
+            .padding(.top, 10)
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                Label("工程歷史", systemImage: "clock.arrow.circlepath")
+                    .font(.subheadline.weight(.semibold))
+                Text("PlanLoop Cloud · Goal／Job／Run · 唯讀次級檢視")
+                    .font(.caption).foregroundStyle(DesktopPalette.muted)
             }
         }
+        .accessibilityIdentifier("planloop.overview.engineering-history")
+    }
+
+    private var canReadCloudEngineeringHistory: Bool {
+        store.identityLifecycleService.currentAuthority != nil
+            || DesktopRecoverableSessionBinding(configuration: store.configuration) != nil
+    }
+
+    @ViewBuilder
+    private func engineeringHistoryReadback(_ envelope: GoalAuthorityLocationHistoryEnvelope) -> some View {
+        let readback = envelope.readback
+        let detailed = readback.staleBindingDiagnostics ?? envelope.staleBindingDiagnostics
+        let historyScope = DesktopEngineeringHistoryProjection(envelope: envelope)
+        let historyGoalId = historyScope.goalId
+        let allSessionJobs = detailed?.jobs ?? []
+        let exactGoalJobs = historyScope.jobs
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text("Cloud 回傳與權威等級").font(.subheadline.weight(.semibold))
+                historyEvidenceRow("來源", readback.source)
+                historyEvidenceRow("Authority", readback.authority)
+                historyEvidenceRow("Workspace", readback.workspaceId ?? detailed?.session?.currentGoalRepoBindingWorkspaceId ?? "未提供")
+                historyEvidenceRow("Session", detailed?.session?.id ?? readback.session?.sessionId ?? "未提供")
+                historyEvidenceRow("精確 Goal", historyGoalId ?? "未提供 · NOT_PROVEN")
+                historyEvidenceRow("Goal 狀態", readback.goal?.status ?? "未提供")
+                historyEvidenceRow("工程進度／Disposition", readback.goal?.planloopDisposition ?? "Cloud 未回傳 · NOT_PROVEN")
+                historyEvidenceRow("GoalVersion", readback.goalVersion.map { "v\($0.goalVersion ?? 0) · \($0.goalVersionId ?? "ID 未提供")" } ?? "Cloud 未回傳 · NOT_PROVEN")
+                historyEvidenceRow("Current Binding", readback.binding?.bindingId ?? detailed?.currentBinding?.id ?? "未提供 · NOT_PROVEN")
+                historyEvidenceRow("執行授權", readback.executionAuthority.map { $0 ? "Cloud 回報 true" : "Cloud 回報 false" } ?? "未提供 · NOT_PROVEN")
+            }
+
+            Divider().overlay(DesktopPalette.stroke)
+
+            VStack(alignment: .leading, spacing: 7) {
+                Text("Jobs 與 Runs").font(.subheadline.weight(.semibold))
+                if detailed?.jobs != nil {
+                    Text("Session／Repo 範圍回傳 \(allSessionJobs.count) 筆 · 精確 Goal 顯示 \(exactGoalJobs.count) 筆 · Cloud 截斷：\(Self.flag(detailed?.coverage?.jobsTruncated))")
+                        .font(.caption).foregroundStyle(DesktopPalette.muted)
+                    if exactGoalJobs.count < allSessionJobs.count {
+                        Text("隱藏 \(allSessionJobs.count - exactGoalJobs.count) 筆無法精確匹配此 Goal 的 Job；不將其他 Goal 或缺少 Goal ID 的資料帶入此歷史。")
+                            .font(.caption).foregroundStyle(DesktopPalette.muted)
+                    }
+                    if historyGoalId == nil {
+                        Text("Cloud 未提供可核對的 Goal ID，因此不顯示 Job／Run 明細；狀態維持 NOT_PROVEN。")
+                            .font(.caption).foregroundStyle(DesktopPalette.muted)
+                    } else if exactGoalJobs.isEmpty {
+                        Text("此 Session／Goal 範圍沒有回傳可精確匹配的 Job 記錄；這不證明其他範圍或歷史不存在工作。")
+                            .font(.caption).foregroundStyle(DesktopPalette.muted)
+                    }
+                    ForEach(Array(exactGoalJobs.enumerated()), id: \.offset) { row in
+                        let job = row.element
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Job \(job.id ?? "ID 未提供") · \(job.status ?? "狀態未提供")")
+                                .font(.callout.weight(.semibold))
+                                .textSelection(.enabled)
+                            historyEvidenceRow("Goal／Intent", "\(job.goalId ?? "未提供") · \(job.intentId ?? "未提供")")
+                            historyEvidenceRow("GoalVersion／Binding", "\(job.goalVersionId ?? "未提供") · \(job.repositoryBindingId ?? "未提供")")
+                            historyEvidenceRow("Run／Writer Lease", "\(job.executionRunId ?? "未提供") · \(job.writerLeaseId ?? "未提供")")
+                            historyEvidenceRow("建立／開始／結束", "\(job.createdAt ?? "未提供") · \(job.startedAt ?? "未提供") · \(job.terminalAt ?? "未提供")")
+                        }
+                        .padding(10)
+                        .background(DesktopPalette.stroke.opacity(0.16), in: RoundedRectangle(cornerRadius: 8))
+                    }
+                } else {
+                    Text("Cloud 此次未提供 Job 歷史；狀態維持 NOT_PROVEN。")
+                        .font(.caption).foregroundStyle(DesktopPalette.muted)
+                }
+            }
+
+            Divider().overlay(DesktopPalette.stroke)
+
+            VStack(alignment: .leading, spacing: 7) {
+                Text("Recovery 與驗收").font(.subheadline.weight(.semibold))
+                if let recovery = detailed?.historicalRunRecovery {
+                    historyEvidenceRow("Recovery 權威等級", recovery.authority ?? "未提供 · NOT_PROVEN")
+                    historyEvidenceRow("Recovery disposition", "\(recovery.disposition ?? "未提供") · 範圍：\(recovery.coverage?.bindingScope ?? "未提供")")
+                    historyEvidenceRow("執行授權／自動接續", "\(recovery.executionAuthority.map { $0 ? "true" : "false" } ?? "未提供") · \(recovery.automaticContinuation.map { $0 ? "true" : "false" } ?? "未提供")")
+                    historyEvidenceRow("程序終止觀察", recovery.processTermination ?? "未提供 · NOT_PROVEN")
+                    if let runs = recovery.runs {
+                        let exactRuns = historyScope.recoveryRuns
+                        Text("Recovery Run：此 Goal 可精確匹配 \(exactRuns.count) 筆 · Session／Repo 範圍回傳 \(runs.count) 筆 · 截斷：\(Self.flag(recovery.coverage?.runningJobsTruncated))")
+                            .font(.caption).foregroundStyle(DesktopPalette.muted)
+                        if exactRuns.count < runs.count {
+                            Text("未顯示無法精確匹配此 Goal、Binding 與 Job 的 Recovery 列；不由缺列推論終止或結案。")
+                                .font(.caption).foregroundStyle(DesktopPalette.muted)
+                        }
+                        ForEach(Array(exactRuns.prefix(8).enumerated()), id: \.offset) { row in
+                            let run = row.element
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Run \(run.job?.executionRunId ?? "ID 未提供") · Job \(run.job?.id ?? "ID 未提供") · \(run.job?.status ?? "狀態未提供")")
+                                    .font(.callout.weight(.semibold)).textSelection(.enabled)
+                                historyEvidenceRow("Admission／Writer custody", "\(Self.flag(run.admission?.recordMatchesOriginalJob)) · \(run.custody?.resolutionStatus ?? "未提供")／\(run.custody?.writerAuthority ?? "未提供")")
+                                historyEvidenceRow("Run 證據／終止事件", "\(Self.flag(run.evidence?.dispatchedRunEvidenceClear)) · \(Self.number(run.evidence?.terminalLedgerEventCount))")
+                            }
+                            .padding(10)
+                            .background(DesktopPalette.stroke.opacity(0.16), in: RoundedRectangle(cornerRadius: 8))
+                        }
+                    } else {
+                        Text("Cloud 未回傳 Recovery Run 列表；不能推論歷史 Run 已終止或結案。")
+                            .font(.caption).foregroundStyle(DesktopPalette.muted)
+                    }
+                } else {
+                    Text("Cloud 此次未提供 Recovery 記錄；狀態維持 NOT_PROVEN。")
+                        .font(.caption).foregroundStyle(DesktopPalette.muted)
+                }
+                Text("本讀回未提供獨立 PM acceptance record；驗收結果維持 NOT_PROVEN。缺欄位、查無資料或截斷均不代表成功或終止。")
+                    .font(.caption).foregroundStyle(DesktopPalette.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Divider().overlay(DesktopPalette.stroke)
+            VStack(alignment: .leading, spacing: 7) {
+                Text("綁定、Attestation 與可追溯證據").font(.subheadline.weight(.semibold))
+                if let bindingHistory = detailed?.bindingHistory {
+                    let exactBindings = historyScope.bindings
+                    Text("Binding 歷史：此 Goal \(exactBindings.count) 筆／總回傳 \(bindingHistory.count) 筆 · 截斷：\(Self.flag(detailed?.coverage?.bindingHistoryTruncated))")
+                        .font(.caption).foregroundStyle(DesktopPalette.muted)
+                    ForEach(Array(exactBindings.prefix(8).enumerated()), id: \.offset) { row in
+                        let binding = row.element
+                        historyEvidenceRow("Binding \(binding.id) · revision \(binding.authorityRevision)", "Goal \(binding.goalId) · GoalVersion v\(binding.goalVersion) · \(binding.boundAt)")
+                    }
+                } else {
+                    Text("Cloud 未提供 Binding 歷史；狀態維持 NOT_PROVEN。")
+                        .font(.caption).foregroundStyle(DesktopPalette.muted)
+                }
+                if let locationHistory = readback.diagnostics?.locationHistory ?? detailed?.locationHistory {
+                    historyEvidenceRow("Repository 位置歷史", Self.locationHistoryLine(locationHistory))
+                }
+                if let attestation = readback.diagnostics?.attestation {
+                    historyEvidenceRow("Attestation", "\(attestation.status ?? "未提供") · fresh：\(Self.flag(attestation.observationFresh)) · expiry：\(Self.flag(attestation.expiryValid))")
+                    historyEvidenceRow("Binding／Session／Device", "\(Self.flag(attestation.bindingMatches)) · \(Self.flag(attestation.sessionMatches)) · \(Self.flag(attestation.deviceMatches))")
+                } else {
+                    Text("Cloud 未提供 Attestation 結果；狀態維持 NOT_PROVEN。")
+                        .font(.caption).foregroundStyle(DesktopPalette.muted)
+                }
+                if let events = detailed?.audit {
+                    let exactEvents = historyScope.auditEvents
+                    Text("Cloud binding audit：此 Goal \(exactEvents.count) 筆／session-readback 回傳 \(events.count) 筆 · 截斷：\(Self.flag(detailed?.coverage?.auditTruncated))")
+                        .font(.caption).foregroundStyle(DesktopPalette.muted)
+                    if exactEvents.count < events.count {
+                        Text("隱藏未能精確連結至此 Goal Binding 的 session audit event。")
+                            .font(.caption).foregroundStyle(DesktopPalette.muted)
+                    }
+                    ForEach(Array(exactEvents.prefix(12).enumerated()), id: \.offset) { row in
+                        let event = row.element
+                        historyEvidenceRow("\(event.createdAt ?? "未提供時間") · \(event.action ?? "事件未提供")", "\(event.resourceType ?? "資源未提供") · \(event.resourceId ?? "ID 未提供")")
+                    }
+                } else {
+                    Text("Cloud 未提供 Audit 事件；狀態維持 NOT_PROVEN。")
+                        .font(.caption).foregroundStyle(DesktopPalette.muted)
+                }
+            }
+        }
+        .font(.caption)
+        .textSelection(.enabled)
+    }
+
+    private func historyEvidenceRow(_ title: String, _ value: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Text(title).foregroundStyle(DesktopPalette.muted)
+            Spacer(minLength: 8)
+            Text(value).multilineTextAlignment(.trailing)
+        }
+        .font(.caption)
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityElement(children: .combine)
     }
 
     private static func authorityDiagnosticsLines(
@@ -841,6 +1033,8 @@ struct DesktopOverviewView: View {
     ) -> [String] {
         let readback = envelope.readback
         let detailed = readback.staleBindingDiagnostics ?? envelope.staleBindingDiagnostics
+        let historyScope = DesktopEngineeringHistoryProjection(envelope: envelope)
+        let exactGoalJobs = historyScope.jobs
         var lines = [
             "Authority：\(readback.authority) · bindingAuthority：\(readback.bindingAuthority ?? "未提供") · executionAuthority：\(readback.executionAuthority.map { String(describing: $0) } ?? "未提供")",
             "Source：\(readback.source) · scope：\(readback.scope ?? "未提供") · reason：\(readback.reason ?? "未提供")",
@@ -902,14 +1096,16 @@ struct DesktopOverviewView: View {
                 lines.append("相鄰位置變更分類：\(change)")
             }
             if let bindings = detailed.bindingHistory {
-                lines.append("Binding history：rows=\(bindings.count) · truncated=\(flag(detailed.coverage?.bindingHistoryTruncated))")
-                for binding in bindings.prefix(8) {
+                let exactBindings = historyScope.bindings
+                lines.append("Binding history：此 Goal rows=\(exactBindings.count)／returned=\(bindings.count) · truncated=\(flag(detailed.coverage?.bindingHistoryTruncated))")
+                for binding in exactBindings.prefix(8) {
                     lines.append("Binding \(binding.id)：revision=\(binding.authorityRevision) · Goal=\(binding.goalId) · GoalVersion=\(binding.goalVersionId) v\(binding.goalVersion) · boundAt=\(binding.boundAt)")
                 }
             }
             if let events = detailed.audit {
-                lines.append("Authority audit：rows=\(events.count) · truncated=\(flag(detailed.coverage?.auditTruncated))")
-                for event in events.prefix(12) {
+                let exactEvents = historyScope.auditEvents
+                lines.append("Goal Binding audit：rows=\(exactEvents.count)／session-readback-returned=\(events.count) · truncated=\(flag(detailed.coverage?.auditTruncated))")
+                for event in exactEvents.prefix(12) {
                     let revision = event.revisions
                     let revisionParts = [
                         revision?.authorityRevisionBefore.map { "authorityBefore=\($0)" },
@@ -925,20 +1121,23 @@ struct DesktopOverviewView: View {
                 }
             }
             if let jobs = detailed.jobs {
-                lines.append("Execution Jobs：rows=\(jobs.count) · truncated=\(flag(detailed.coverage?.jobsTruncated))")
-                for job in jobs.prefix(12) {
-                    lines.append("Job \(job.id ?? "未提供")：status=\(job.status ?? "未提供") · GoalVersion=\(job.goalVersionId ?? "未提供") · Binding=\(job.repositoryBindingId ?? "未提供") · Run=\(job.executionRunId ?? "未提供") · Lease=\(job.writerLeaseId ?? "未提供")")
+                lines.append("Execution Jobs：此 Goal rows=\(exactGoalJobs.count)／session-repo-returned=\(jobs.count) · truncated=\(flag(detailed.coverage?.jobsTruncated))")
+                for job in exactGoalJobs.prefix(12) {
+                    lines.append("Job \(job.id ?? "未提供")：status=\(job.status ?? "未提供") · created=\(job.createdAt ?? "未提供") · started=\(job.startedAt ?? "未提供") · terminal=\(job.terminalAt ?? "未提供") · GoalVersion=\(job.goalVersionId ?? "未提供") · Binding=\(job.repositoryBindingId ?? "未提供") · Run=\(job.executionRunId ?? "未提供") · Lease=\(job.writerLeaseId ?? "未提供")")
                 }
             }
             if let custody = detailed.writerCustody {
-                lines.append("Writer custody：rows=\(custody.count) · scope=\(detailed.coverage?.writerScope ?? "未提供")")
-                for entry in custody.prefix(12) {
+                let exactCustody = historyScope.writerCustody
+                lines.append("Writer custody：此 Goal rows=\(exactCustody.count)／session-repo-scope-returned=\(custody.count) · scope=\(detailed.coverage?.writerScope ?? "未提供")")
+                for entry in exactCustody.prefix(12) {
                     lines.append("Custody \(entry.repositoryBindingId ?? "未提供")：scope=\(entry.authorityScope ?? "未提供") · resolution=\(entry.resolutionStatus ?? "未提供") · writer=\(entry.writerAuthority ?? "未提供") · reason=\(entry.reason ?? "未提供") · lease=\(entry.leaseId ?? "未提供") · expires=\(entry.expiresAt ?? "未提供") · epoch=\(number(entry.currentEpoch))")
                 }
             }
             if let recovery = detailed.historicalRunRecovery {
                 lines.append("Historical run recovery：authority=\(recovery.authority ?? "未提供") · executionAuthority=\(recovery.executionAuthority.map { String(describing: $0) } ?? "未提供") · automaticContinuation=\(recovery.automaticContinuation.map { String(describing: $0) } ?? "未提供") · processTermination=\(recovery.processTermination ?? "未提供") · disposition=\(recovery.disposition ?? "未提供")")
-                for run in (recovery.runs ?? []).prefix(4) {
+                let exactRuns = historyScope.recoveryRuns
+                lines.append("Goal-scoped Recovery Runs：rows=\(exactRuns.count)／session-repo-scope-returned=\(recovery.runs?.count ?? 0)")
+                for run in exactRuns.prefix(4) {
                     let job = run.job
                     lines.append("Historical Run：job=\(job?.id ?? "未提供") · status=\(job?.status ?? "未提供") · run=\(job?.executionRunId ?? "未提供") · lease=\(job?.writerLeaseId ?? "未提供") · admissionMatches=\(flag(run.admission?.recordMatchesOriginalJob)) · custody=\(run.custody?.resolutionStatus ?? "未提供")/\(run.custody?.writerAuthority ?? "未提供") · custodyReason=\(run.custody?.reason ?? "未提供") · custodyMatchesJob=\(flag(run.custody?.matchesJob)) · custodyMatchesAdmission=\(flag(run.custody?.matchesOriginalAdmission)) · runEvidenceClear=\(flag(run.evidence?.dispatchedRunEvidenceClear)) · terminalEvents=\(number(run.evidence?.terminalLedgerEventCount)) · competingJob=\(run.evidence?.competingRunningJobId ?? "無")")
                 }
