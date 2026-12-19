@@ -47,14 +47,19 @@ function correlationDigest(kind: "intent_id" | "run_id", value: unknown): string
  * owner-only and callers must not export these values as anonymous telemetry.
  */
 export function requestedTaskCorrelationDigests(argumentsValue: unknown): RequestedTaskCorrelationDigests {
-  const args = asRecord(argumentsValue);
-  if (!args) return {};
-  const intentId = correlationDigest("intent_id", args.intent_id);
-  const runId = correlationDigest("run_id", args.run_id);
-  return {
-    ...(intentId ? { requestedIntentIdSha256: intentId } : {}),
-    ...(runId ? { requestedRunIdSha256: runId } : {}),
-  };
+  try {
+    const args = asRecord(argumentsValue);
+    if (!args) return {};
+    const intentId = correlationDigest("intent_id", args.intent_id);
+    const runId = correlationDigest("run_id", args.run_id);
+    return {
+      ...(intentId ? { requestedIntentIdSha256: intentId } : {}),
+      ...(runId ? { requestedRunIdSha256: runId } : {}),
+    };
+  } catch {
+    // Observability must fail open: an unavailable digest must not reject an MCP call.
+    return {};
+  }
 }
 
 function isTargetedRead(value: Record<string, unknown>): boolean {

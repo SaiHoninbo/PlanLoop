@@ -17,6 +17,10 @@ test("MCP trace hashes only explicit intent and run ids for local grouping", () 
   assert.doesNotMatch(JSON.stringify(ids), /intent-123|run-456|private\/path\.ts|private source text/);
   assert.deepEqual(requestedTaskCorrelationDigests({ intent_id: "../secret", run_id: "x".repeat(129) }), {});
   assert.deepEqual(requestedTaskCorrelationDigests({ intent_id: "", run_id: 123 }), {});
+  const throwingArguments = Object.defineProperty({}, "intent_id", {
+    get: () => { throw new Error("unavailable metrics input"); },
+  });
+  assert.deepEqual(requestedTaskCorrelationDigests(throwingArguments), {});
 });
 
 test("MCP trace counts requested read modes without retaining request paths", () => {

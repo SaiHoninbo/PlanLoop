@@ -147,7 +147,7 @@ function authoritativeGoalReadback(): AuthoritativeGoalRepoBindingReadback {
   };
 }
 
-test("MCP trace channel writes only allowlisted metadata with restricted permissions", async () => {
+test("MCP trace channel sanitizes caller IDs and keeps transport and tool measurements separate", async () => {
   await withTempDir(async tempDir => {
     const tracePath = path.join(tempDir, "trace", "events.ndjson");
     const channel = createMcpTraceChannel(tracePath);
@@ -174,11 +174,34 @@ test("MCP trace channel writes only allowlisted metadata with restricted permiss
     } as never);
     channel.write({
       request_id: TRACE_REQUEST_ID,
-      call_id: "mcp-call-42",
+      stage: "mcp.transport.response",
+      requested_intent_id_sha256: "a".repeat(64),
+      requested_run_id_sha256: "b".repeat(64),
+      response_status: 200,
+      response_completed: true,
+      response_body_bytes: 4321,
+      response_body_bytes_basis: "NODE_HTTP_RESPONSE_CHUNKS",
+      request_content_length_bytes: 98,
+      request_body_bytes_basis: "CONTENT_LENGTH_HEADER",
+      request_body_normalized_json_bytes: 98,
+      request_body_normalized_json_basis: "JSON_STRINGIFY_PARSED_BODY_UTF8",
+      mcp_request_json_token_estimate: 25,
+      elapsed_ms: 12,
+      duration_scope: "MCP_HTTP_REQUEST",
+    });
+    channel.write({
+      request_id: TRACE_REQUEST_ID,
       stage: "tool.call.result",
       tool_name: "read_file",
       result_kind: "success",
-      response_status: 200,
+      requested_intent_id_sha256: "a".repeat(64),
+      requested_run_id_sha256: "b".repeat(64),
+      tool_call_count: 1,
+      mcp_read_mode_summary_requested_count: 1,
+      mcp_result_content_text_bytes: 16,
+      mcp_result_content_token_estimate: 4,
+      mcp_content_token_estimate_basis: "ESTIMATED_UTF8_BYTES_DIV_4",
+      ...( { call_id: "mcp-call-42", response_status: 200, response_body_bytes: 4321, elapsed_ms: 12, duration_scope: "MCP_HTTP_REQUEST" } as unknown as Record<string, unknown>),
     });
     channel.write({
       request_id: TRACE_REQUEST_ID,
@@ -195,24 +218,71 @@ test("MCP trace channel writes only allowlisted metadata with restricted permiss
     assert.equal(fileStat.mode & 0o777, 0o600);
     const content = await fs.readFile(tracePath, "utf8");
     assert.match(content, /"route":"\/mcp"/);
-    assert.match(content, /"call_id":"mcp-call-42"/);
     assert.match(content, /"requested_intent_id_sha256":"a{64}"/);
     assert.match(content, /"requested_run_id_sha256":"b{64}"/);
     assert.match(content, /"stage":"tool.call.result"/);
     assert.match(content, /"tool_name":"read_file"/);
-    assert.match(content, /"response_body_bytes":4321/);
-    assert.match(content, /"request_content_length_bytes":98/);
-    assert.match(content, /"request_body_normalized_json_bytes":98/);
-    assert.match(content, /"request_body_normalized_json_basis":"JSON_STRINGIFY_PARSED_BODY_UTF8"/);
-    assert.match(content, /"tool_call_count":1/);
-    assert.match(content, /"duration_scope":"MCP_HTTP_REQUEST"/);
     assert.match(content, /"error_code":"UNPARSEABLE"/);
-    assert.doesNotMatch(content, /header\.payload\.signature|capability-secret|UNKNOWN_SECRET_ERROR|private source text|raw-intent-id|raw-run-id|assertion"|token"/);
+    assert.doesNotMatch(content, /call_id|header\.payload\.signature|capability-secret|UNKNOWN_SECRET_ERROR|private source text|raw-intent-id|raw-run-id|assertion"|token"/);
+    const events = content.trim().split(/\r?\n/u).map(line => JSON.parse(line) as Record<string, unknown>);
+    const request = events.find(event => event.stage === "request.received");
+    const transport = events.find(event => event.stage === "mcp.transport.response");
+    const result = events.find(event => event.stage === "tool.call.result");
+    assert.ok(request && transport && result);
+    assert.equal(request.request_content_length_bytes, undefined);
+    assert.equal(request.response_body_bytes, undefined);
+    assert.equal(transport.request_content_length_bytes, 98);
+    assert.equal(transport.request_body_normalized_json_bytes, 98);
+    assert.equal(transport.mcp_request_json_token_estimate, 25);
+    assert.equal(transport.response_body_bytes, 4321);
+    assert.equal(transport.elapsed_ms, 12);
+    assert.equal(transport.tool_call_count, undefined);
+    assert.equal(transport.mcp_result_content_text_bytes, undefined);
+    assert.equal(result.tool_call_count, 1);
+    assert.equal(result.mcp_read_mode_summary_requested_count, 1);
+    assert.equal(result.mcp_result_content_text_bytes, 16);
+    assert.equal(result.mcp_request_json_token_estimate, undefined);
+    assert.equal(result.response_body_bytes, undefined);
+    assert.equal(result.elapsed_ms, undefined);
+    assert.equal(result.duration_scope, undefined);
+    assert.equal(result.response_status, undefined);
     await channel.close();
   });
 });
 
-test("MCP tool-call trace correlates JSON-RPC id and preserves isError result kind", async () => {
+test("MCP trace rotation keeps one bounded previous file and caps a legacy oversized file", async () => {
+  await withTempDir(async tempDir => {
+    const tracePath = path.join(tempDir, "trace", "events.ndjson");
+    const traceDir = path.dirname(tracePath);
+    const maxBytes = 8 * 1024 * 1024;
+    await fs.mkdir(traceDir, { recursive: true });
+    await fs.writeFile(tracePath, Buffer.alloc(maxBytes, 0x61), { mode: 0o600 });
+
+    const channel = createMcpTraceChannel(tracePath);
+    channel.write({ request_id: TRACE_REQUEST_ID, stage: "request.received" });
+    await channel.flush();
+    assert.equal((await fs.stat(`${tracePath}.1`)).size, maxBytes);
+    assert.equal((await fs.stat(`${tracePath}.1`)).mode & 0o777, 0o600);
+    assert.match(await fs.readFile(tracePath, "utf8"), /"stage":"request.received"/);
+
+    await fs.writeFile(tracePath, Buffer.alloc(maxBytes, 0x62), { mode: 0o600 });
+    channel.write({ request_id: TRACE_REQUEST_ID, stage: "authority.exchange.result" });
+    await channel.flush();
+    assert.equal((await fs.stat(`${tracePath}.1`)).size, maxBytes);
+    assert.match(await fs.readFile(tracePath, "utf8"), /"stage":"authority.exchange.result"/);
+    assert.deepEqual((await fs.readdir(traceDir)).sort(), ["events.ndjson", "events.ndjson.1"]);
+
+    await fs.writeFile(tracePath, Buffer.alloc(maxBytes + 1, 0x63), { mode: 0o600 });
+    channel.write({ request_id: TRACE_REQUEST_ID, stage: "mcp.transport.entered" });
+    await channel.flush();
+    assert.equal(await fs.stat(`${tracePath}.1`).then(() => true, () => false), false);
+    assert.match(await fs.readFile(tracePath, "utf8"), /"stage":"mcp.transport.entered"/);
+    assert.ok((await fs.stat(tracePath)).size <= maxBytes);
+    await channel.close();
+  });
+});
+
+test("MCP tool-call trace uses request correlation, omits raw IDs, and assigns measurements once", async () => {
   await withTempDir(async tempDir => {
     const root = path.join(tempDir, "repo");
     await fs.mkdir(root);
@@ -237,34 +307,37 @@ test("MCP tool-call trace correlates JSON-RPC id and preserves isError result ki
       assert.match(body, /isError/);
       await channel.flush();
       const events = (await fs.readFile(tracePath, "utf8")).trim().split(/\r?\n/).map(line => JSON.parse(line) as Record<string, unknown>);
-      const result = events.find(event => event.stage === "tool.call.result" && event.call_id === "call-1");
-      assert.deepEqual(result && { request_id: result.request_id, call_id: result.call_id, tool_name: result.tool_name, result_kind: result.result_kind }, {
+      const result = events.find(event => event.stage === "tool.call.result");
+      const transport = events.find(event => event.stage === "mcp.transport.response");
+      assert.ok(result && transport);
+      assert.deepEqual({ request_id: result.request_id, tool_name: result.tool_name, result_kind: result.result_kind }, {
         request_id: result?.request_id,
-        call_id: "call-1",
         tool_name: "read_file",
         result_kind: "error",
       });
+      assert.equal(transport.request_id, result.request_id);
       assert.equal(result?.requested_intent_id_sha256, createHash("sha256").update("planloop:mcp-trace:intent_id:v1\0intent-mcp-123", "utf8").digest("hex"));
       assert.equal(result?.requested_run_id_sha256, createHash("sha256").update("planloop:mcp-trace:run_id:v1\0run-mcp-456", "utf8").digest("hex"));
-      assert.doesNotMatch(await fs.readFile(tracePath, "utf8"), /intent-mcp-123|run-mcp-456/);
-      assert.equal(result?.response_body_bytes, Buffer.byteLength(body, "utf8"));
-      assert.equal(result?.response_body_bytes_basis, "NODE_HTTP_RESPONSE_CHUNKS");
-      assert.equal(result?.duration_scope, "MCP_HTTP_REQUEST");
+      assert.doesNotMatch(await fs.readFile(tracePath, "utf8"), /call-1|intent-mcp-123|run-mcp-456/);
+      assert.equal(transport.response_body_bytes, Buffer.byteLength(body, "utf8"));
+      assert.equal(transport.response_body_bytes_basis, "NODE_HTTP_RESPONSE_CHUNKS");
+      assert.equal(transport.duration_scope, "MCP_HTTP_REQUEST");
       assert.ok(Number.isSafeInteger(result?.mcp_result_content_text_bytes));
       assert.equal(result?.mcp_result_content_token_estimate, Math.ceil(Number(result?.mcp_result_content_text_bytes) / 4));
       assert.equal(result?.mcp_content_token_estimate_basis, "ESTIMATED_UTF8_BYTES_DIV_4");
-      assert.equal(result?.mcp_request_json_token_estimate, Math.ceil(Buffer.byteLength(requestBody, "utf8") / 4));
+      assert.equal(transport.mcp_request_json_token_estimate, Math.ceil(Buffer.byteLength(requestBody, "utf8") / 4));
       assert.equal(result?.mcp_read_mode_summary_requested_count, 1);
       assert.equal(result?.tool_call_count, 1);
-      assert.equal(typeof result?.elapsed_ms, "number");
-      assert.ok(Number(result?.elapsed_ms) >= 0);
-      if (typeof result?.request_content_length_bytes === "number") {
-        assert.equal(result.request_content_length_bytes, Buffer.byteLength(requestBody, "utf8"));
-        assert.equal(result.request_body_bytes_basis, "CONTENT_LENGTH_HEADER");
+      assert.equal(typeof transport.elapsed_ms, "number");
+      assert.ok(Number(transport.elapsed_ms) >= 0);
+      if (typeof transport.request_content_length_bytes === "number") {
+        assert.equal(transport.request_content_length_bytes, Buffer.byteLength(requestBody, "utf8"));
+        assert.equal(transport.request_body_bytes_basis, "CONTENT_LENGTH_HEADER");
       }
-      assert.equal(result?.request_body_normalized_json_bytes, Buffer.byteLength(requestBody, "utf8"));
-      assert.equal(result?.request_body_normalized_json_basis, "JSON_STRINGIFY_PARSED_BODY_UTF8");
-      assert.ok(events.some(event => event.stage === "mcp.transport.response" && event.call_id === "call-1"));
+      assert.equal(transport.request_body_normalized_json_bytes, Buffer.byteLength(requestBody, "utf8"));
+      assert.equal(transport.request_body_normalized_json_basis, "JSON_STRINGIFY_PARSED_BODY_UTF8");
+      assert.equal(result?.response_body_bytes, undefined);
+      assert.equal(transport.tool_call_count, undefined);
     } finally {
       await new Promise<void>(resolve => server.close(() => resolve()));
       await channel.close();
