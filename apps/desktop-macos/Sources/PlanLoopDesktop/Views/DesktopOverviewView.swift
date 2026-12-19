@@ -247,9 +247,6 @@ struct DesktopOverviewView: View {
                                 .accessibilityIdentifier("planloop.overview.recoverable-goal-repo-binding.readback")
                             }
 
-                            Divider().overlay(DesktopPalette.stroke)
-
-                            goalAuthorityDiagnosticsContent
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(18)
@@ -257,14 +254,12 @@ struct DesktopOverviewView: View {
                     .accessibilityIdentifier("planloop.overview.recoverable-goal-repo-binding.card")
                 }
 
-                if store.identityLifecycleService.currentAuthority != nil {
-                    DesktopCard {
-                        goalAuthorityDiagnosticsContent
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(18)
-                    }
-                    .accessibilityIdentifier("planloop.overview.active-goal-authority-diagnostics.card")
+                DesktopCard {
+                    goalAuthorityDiagnosticsContent
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(18)
                 }
+                .accessibilityIdentifier("planloop.overview.engineering-history.card")
 
                 if let authority = store.identityLifecycleService.currentAuthority,
                    authority.repositoryId != nil,
@@ -881,8 +876,10 @@ struct DesktopOverviewView: View {
                 Text("Cloud 回傳與權威等級").font(.subheadline.weight(.semibold))
                 historyEvidenceRow("來源", readback.source)
                 historyEvidenceRow("Authority", readback.authority)
+                historyEvidenceRow("Organization", readback.organizationId ?? "未提供 · NOT_PROVEN")
                 historyEvidenceRow("Workspace", readback.workspaceId ?? detailed?.session?.currentGoalRepoBindingWorkspaceId ?? "未提供")
                 historyEvidenceRow("Session", detailed?.session?.id ?? readback.session?.sessionId ?? "未提供")
+                historyEvidenceRow("Readback scope", readback.scope ?? detailed?.scope ?? "未提供")
                 historyEvidenceRow("精確 Goal", historyGoalId ?? "未提供 · NOT_PROVEN")
                 historyEvidenceRow("Goal 狀態", readback.goal?.status ?? "未提供")
                 historyEvidenceRow("工程進度／Disposition", readback.goal?.planloopDisposition ?? "Cloud 未回傳 · NOT_PROVEN")
@@ -896,7 +893,7 @@ struct DesktopOverviewView: View {
             VStack(alignment: .leading, spacing: 7) {
                 Text("Jobs 與 Runs").font(.subheadline.weight(.semibold))
                 if detailed?.jobs != nil {
-                    Text("Session／Repo 範圍回傳 \(allSessionJobs.count) 筆 · 精確 Goal 顯示 \(exactGoalJobs.count) 筆 · Cloud 截斷：\(Self.flag(detailed?.coverage?.jobsTruncated))")
+                    Text("Session／Repo 範圍回傳 \(allSessionJobs.count) 筆 · 精確 Goal 顯示 \(exactGoalJobs.count) 筆 · Cloud 截斷：\(Self.flag(detailed?.coverage?.jobsTruncated)) · Projection scope：\(detailed?.coverage?.writerScope ?? "未提供")")
                         .font(.caption).foregroundStyle(DesktopPalette.muted)
                     if exactGoalJobs.count < allSessionJobs.count {
                         Text("隱藏 \(allSessionJobs.count - exactGoalJobs.count) 筆無法精確匹配此 Goal 的 Job；不將其他 Goal 或缺少 Goal ID 的資料帶入此歷史。")
