@@ -37,7 +37,7 @@ jobs:
           PLANLOOP_NPM_OFFLINE: "false"
           PLANLOOP_SWIFT_BUILD_PATH: /private/tmp/planloop-swift-internal-${{ github.run_id }}-${{ github.run_attempt }}
           PLANLOOP_APP_DIST_DIR: /private/tmp/planloop-desktop-internal-${{ github.run_id }}-${{ github.run_attempt }}
-          TMPDIR: /private/tmp/planloop-internal-temp-${{ github.run_id }}-${{ github.run_attempt }}
+          TMPDIR: /private/tmp/pla-tmp-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -euo pipefail
           mkdir -m 700 "$TMPDIR"

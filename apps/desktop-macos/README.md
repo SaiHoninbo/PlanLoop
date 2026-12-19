@@ -54,20 +54,26 @@ Use the existing package mode for an optimized, local-only package check. It
 does not launch the app, install it, or upload the bundle:
 
 ```bash
-acceptance_root="$(mktemp -d /private/tmp/planloop-desktop-internal.XXXXXX)"
-mkdir -m 700 "$acceptance_root/tmp"
+acceptance_root="$(mktemp -d /private/tmp/pla-ia.XXXXXX)"
+tmp_root="$(mktemp -d /private/tmp/pla-tmp.XXXXXX)"
+mkdir -m 700 "$acceptance_root/module-cache"
+# Set these three inputs to the locally verified, pinned files under /private/tmp.
+: "${PLANLOOP_NODE_RUNTIME_ARCHIVE:?set the pinned Node archive}"
+: "${PLANLOOP_CLOUDFLARED_BIN:?set the pinned cloudflared binary}"
+: "${PLANLOOP_RIPGREP_ARCHIVE:?set the pinned ripgrep archive}"
 PLANLOOP_SWIFT_CONFIGURATION=release \
 PLANLOOP_DESKTOP_SOURCE_IDENTITY_MODE=GIT_EXACT_HEAD \
 PLANLOOP_SWIFT_BUILD_PATH="$acceptance_root/swift-build" \
 PLANLOOP_APP_DIST_DIR="$acceptance_root/dist" \
-TMPDIR="$acceptance_root/tmp" \
+TMPDIR="$tmp_root" \
   ./script/build_and_run.sh package
 ```
 
-The canonical Desktop runtime manifest declares Codex `NOT_INCLUDED`, matching
-the product boundary. Any future build that changes it to `INCLUDED` must still
-provide both pinned official signed-binaries and signing-report ZIPs and pass
-the script's strict runtime signature checks.
+Use a short `TMPDIR` under `/private/tmp`; Companion test socket paths have a
+103-byte limit. The canonical Desktop runtime manifest declares Codex
+`NOT_INCLUDED`, matching the product boundary. Any future build that changes it
+to `INCLUDED` must still provide both pinned official signed-binaries and
+signing-report ZIPs and pass the script's strict runtime signature checks.
 
 ### Production Distribution Release
 
