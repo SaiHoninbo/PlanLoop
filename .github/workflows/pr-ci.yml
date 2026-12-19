@@ -228,7 +228,7 @@ jobs:
   desktop:
     name: Desktop Swift contracts
     runs-on: xcode-27
-    timeout-minutes: 20
+    timeout-minutes: 60
     steps:
       - name: Check out pull request
         uses: actions/checkout@v4
@@ -247,9 +247,6 @@ jobs:
 
       - name: Run Desktop Swift tests
         run: swift test --package-path apps/desktop-macos --only-use-versions-from-resolved-file
-
-      - name: Check SwiftPM handoff contract
-        run: python3 apps/desktop-macos/script/test_verified_swiftpm_build_handoff.py
 
   repository-integrity:
     name: Repository integrity

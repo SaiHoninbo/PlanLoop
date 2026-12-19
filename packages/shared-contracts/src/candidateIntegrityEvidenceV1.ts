@@ -93,6 +93,8 @@ export interface CandidateIntegrityRunEvidenceV1 {
   readonly verifierVersion: string;
   readonly verifierPolicyVersion: string;
   readonly candidateContentDigest: string;
+  /** Exact signed terminal proof that produced this evidence; absent only in legacy readbacks. */
+  readonly terminalProofDigest?: string;
   readonly payloadDigest: string;
   readonly eventStartedAt: string;
   readonly eventCompletedAt: string;
@@ -251,10 +253,11 @@ export function parseCandidateVerifierPostWriteGoalCoverageReadbackV1(value: unk
   return Object.freeze({ schemaVersion: 1, state: "PROJECTED", scope: normalizedScope, goalVersionDigest, semanticRevision, readbackAt, sourceSnapshotDigest, coverage });
 }
 
-function object(value: unknown, keys: readonly string[]): Record<string, unknown> {
+function object(value: unknown, keys: readonly string[], optionalKeys: readonly string[] = []): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("invalid candidate integrity object");
   const root = value as Record<string, unknown>;
-  if (Object.keys(root).length !== keys.length || Object.keys(root).some(key => !keys.includes(key))) throw new Error("invalid candidate integrity fields");
+  const allowedKeys = new Set([...keys, ...optionalKeys]);
+  if (keys.some(key => !Object.hasOwn(root, key)) || Object.keys(root).some(key => !allowedKeys.has(key))) throw new Error("invalid candidate integrity fields");
   return root;
 }
 function text(value: unknown, name = "identity"): string {
@@ -295,7 +298,7 @@ export function parseCandidateIntegrityRunEvidenceReadbackV1(value: unknown): Ca
   const readbackAt = time(raw.readbackAt);
   if (!Array.isArray(raw.evidence) || raw.evidence.length > 1_024) throw new Error("invalid Candidate Integrity Run evidence list");
   const evidence = raw.evidence.map(input => {
-    const item = object(input, ["evidenceId", "requestId", "laneId", "obligationId", "claimId", "verifierId", "verifierVersion", "verifierPolicyVersion", "candidateContentDigest", "payloadDigest", "eventStartedAt", "eventCompletedAt", "cloudAcceptedAt", "readbackAt", "sourceRef", "freshnessExpiresAt", "applicability", "applicabilityReasons", "applicabilityDigest", "attemptAttribution"]);
+    const item = object(input, ["evidenceId", "requestId", "laneId", "obligationId", "claimId", "verifierId", "verifierVersion", "verifierPolicyVersion", "candidateContentDigest", "payloadDigest", "eventStartedAt", "eventCompletedAt", "cloudAcceptedAt", "readbackAt", "sourceRef", "freshnessExpiresAt", "applicability", "applicabilityReasons", "applicabilityDigest", "attemptAttribution"], ["terminalProofDigest"]);
     const evidenceId = text(item.evidenceId);
     if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[1-5][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/iu.test(evidenceId)) throw new Error("invalid Candidate Integrity Run evidence ID");
     const obligationId = text(item.obligationId);
@@ -322,6 +325,7 @@ export function parseCandidateIntegrityRunEvidenceReadbackV1(value: unknown): Ca
       verifierVersion: text(item.verifierVersion),
       verifierPolicyVersion: text(item.verifierPolicyVersion),
       candidateContentDigest: hash(item.candidateContentDigest),
+      ...(item.terminalProofDigest === undefined ? {} : { terminalProofDigest: hash(item.terminalProofDigest, "terminalProofDigest") }),
       payloadDigest: hash(item.payloadDigest),
       eventStartedAt,
       eventCompletedAt,

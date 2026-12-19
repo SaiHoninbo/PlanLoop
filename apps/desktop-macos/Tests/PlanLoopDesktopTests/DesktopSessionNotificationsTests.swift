@@ -1,4 +1,3 @@
-import CodexUsageStatusCore
 import Foundation
 import Testing
 @testable import PlanLoopDesktop
@@ -143,10 +142,10 @@ struct DesktopSessionNotificationsTests {
     }
 
     private func snapshot(
-        _ sessions: [CodexUsageSessionProjection],
-        availability: CodexUsageProjectionAvailability = .available,
-    ) -> CodexUsageProjectionSnapshot {
-        CodexUsageProjectionSnapshot(
+        _ sessions: [PlanLoopCodexSessionProjection],
+        availability: PlanLoopCodexUsageAvailability = .available,
+    ) -> PlanLoopCodexUsageSnapshot {
+        PlanLoopCodexUsageSnapshot(
             availability: availability,
             trackedSessions: sessions,
             lastObservedAt: Date(timeIntervalSince1970: 1_000),
@@ -159,8 +158,8 @@ struct DesktopSessionNotificationsTests {
         name: String? = nil,
         state: String,
         completed: Bool = false,
-    ) -> CodexUsageSessionProjection {
-        CodexUsageSessionProjection(
+    ) -> PlanLoopCodexSessionProjection {
+        PlanLoopCodexSessionProjection(
             id: id,
             displayName: name,
             workspaceName: nil,

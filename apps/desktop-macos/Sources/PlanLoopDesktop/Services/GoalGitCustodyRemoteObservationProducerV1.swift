@@ -52,7 +52,12 @@ struct GoalGitCustodyRemoteObservationV1: Equatable, Sendable {
     let remoteContainment: GoalGitCustodyContainmentV1
     let integrationContainment: GoalGitCustodyContainmentV1
 
-    func applying(to facts: GoalGitCustodyObservationV1Facts) throws -> GoalGitCustodyObservationV1Facts {
+    func applying(
+        to facts: GoalGitCustodyObservationV1Facts,
+        requestId: String? = nil,
+        nonce: String? = nil,
+        issuedAt: String? = nil,
+    ) throws -> GoalGitCustodyObservationV1Facts {
         guard facts.branch == registeredBranch,
               facts.observation.currentHead?.caseInsensitiveCompare(canonicalHead) == .orderedSame,
               facts.observation.committedSha != nil,
@@ -101,9 +106,9 @@ struct GoalGitCustodyRemoteObservationV1: Equatable, Sendable {
             head: facts.head,
             statusDigest: facts.statusDigest,
             worktreeIdentity: facts.worktreeIdentity,
-            requestId: facts.requestId,
-            nonce: facts.nonce,
-            issuedAt: facts.issuedAt,
+            requestId: requestId ?? facts.requestId,
+            nonce: nonce ?? facts.nonce,
+            issuedAt: issuedAt ?? facts.issuedAt,
             engineeringExecutionJobId: facts.engineeringExecutionJobId,
             executionRunId: facts.executionRunId,
             writerLeaseId: facts.writerLeaseId,
@@ -256,7 +261,7 @@ enum GoalGitCustodyRemoteObservationProducerV1 {
             runner: commandRunner,
         )
         let canonicalAncestors = try commitList(
-            ["-C", observationRoot.path, "rev-list", "--max-count=\(maximumAncestryCount + 1)", canonicalHeadBefore],
+            ["-C", observationRoot.path, "rev-list", "--max-count=\(maximumAncestryCount)", canonicalHeadBefore],
             maximumCount: maximumAncestryCount,
             stage: .readCanonicalIdentity,
             runner: commandRunner,
@@ -334,7 +339,7 @@ enum GoalGitCustodyRemoteObservationProducerV1 {
             runner: commandRunner,
         )
         let remoteAncestors = try commitList(
-            ["-C", scratchRepository.path, "rev-list", "--max-count=\(maximumAncestryCount + 1)", fetchedRemoteHead],
+            ["-C", scratchRepository.path, "rev-list", "--max-count=\(maximumAncestryCount)", fetchedRemoteHead],
             maximumCount: maximumAncestryCount,
             stage: .readRemoteAncestry,
             runner: commandRunner,

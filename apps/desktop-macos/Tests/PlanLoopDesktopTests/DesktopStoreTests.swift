@@ -25,6 +25,33 @@ struct DesktopStoreTests {
         #expect(store.configuration.activeSessionId.isEmpty)
     }
 
+    @Test(arguments: [true, false])
+    func stopEverythingPreservesRestoreLocatorOnlyForApplicationTermination(preservingLocator: Bool) throws {
+        let configurationURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopDesktopStopRestoreLocator-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: configurationURL) }
+
+        var configuration = DesktopConfiguration.cleanInstallBootstrap()
+        configuration.organizationId = "10000000-0000-4000-8000-000000000001"
+        configuration.workspaceId = "20000000-0000-4000-8000-000000000002"
+        configuration.membershipId = "30000000-0000-4000-8000-000000000003"
+        configuration.projectRef = "m2c-internal-acceptance-20261119"
+        configuration.enrolledDeviceId = "40000000-0000-4000-8000-000000000004"
+        configuration.activeSessionId = "50000000-0000-4000-8000-000000000005"
+        try JSONEncoder().encode(configuration).write(to: configurationURL)
+
+        let store = DesktopStore(configurationURL: configurationURL)
+        store.stopEverything(preservingRecoverableSessionBinding: preservingLocator)
+
+        let persisted = try JSONDecoder().decode(DesktopConfiguration.self, from: Data(contentsOf: configurationURL))
+        #expect(store.identityLifecycleService.snapshot.state == .stopped)
+        #expect(store.authorityBrokerService.snapshot.state != .ready)
+        #expect(store.runtimeService.snapshot.state != .running)
+        #expect(store.tunnelService.snapshot.state != .connected)
+        #expect(persisted.enrolledDeviceId.isEmpty == !preservingLocator)
+        #expect(persisted.activeSessionId.isEmpty == !preservingLocator)
+    }
+
     @Test
     func desktopBuildIdentityRequiresExactCommitAndTree() throws {
         let sourceCommit = String(repeating: "a", count: 40)

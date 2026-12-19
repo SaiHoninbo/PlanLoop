@@ -1,7 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { Prisma, type PrismaClient } from "@prisma/client";
 import { EXECUTION_COMPANION_BRIDGE_CONTRACT_VERSION, engineeringIntentDigest, parseEngineeringIntent } from "@planloop/shared-contracts";
-import type { WriterLeaseLedgerEvent } from "../src/writerLeaseRecoveryService.js";
+import { PrismaWriterLeaseCustodyStore, type WriterLeaseLedgerEvent, type WriterLeaseLedgerStore } from "../src/writerLeaseRecoveryService.js";
 import {
   bindEngineeringExecutionJobToAdmission,
   assertEngineeringExecutionJobAdmissionEligible,
@@ -734,12 +734,14 @@ describe("EngineeringExecutionJob persistence", () => {
     let persisted: Record<string, unknown> | undefined;
     let persistedWhere: Record<string, unknown> | undefined;
     let updateCount = 0;
+    let scopeLocked = false;
     const tx = {
       $queryRaw: async () => [],
       engineeringExecutionJob: {
         findUnique: async () => job,
         updateMany: async ({ where, data }: { where: Record<string, unknown>; data: Record<string, unknown> }) => {
           persistedWhere = where;
+          expect(scopeLocked).toBe(true);
           persisted = data;
           updateCount += 1;
           const terminalResult = data.terminalResult as Record<string, unknown>;
@@ -759,10 +761,19 @@ describe("EngineeringExecutionJob persistence", () => {
     };
     const prisma = { $transaction: async (work: (value: unknown) => Promise<unknown>) => work(tx) } as unknown as PrismaClient;
     const events: WriterLeaseLedgerEvent[] = [issuedEvent, event];
-    const writerLeaseCustody = {
-      listEvents: async () => events,
-      appendEvent: async () => undefined,
-    };
+    function lockedCustody(rows: readonly WriterLeaseLedgerEvent[]): WriterLeaseLedgerStore {
+      const store: WriterLeaseLedgerStore = {
+        listEvents: async () => { expect(scopeLocked).toBe(true); return rows; },
+        appendEvent: async () => undefined,
+        async withScopeLock(scope, work) {
+          expect(scope).toEqual({ organizationId, workspaceId, repositoryBindingId });
+          scopeLocked = true;
+          try { return await work(store); } finally { scopeLocked = false; }
+        },
+      };
+      return store;
+    }
+    const writerLeaseCustody = lockedCustody(events);
     const input = {
       prisma,
       writerLeaseCustody,
@@ -801,15 +812,32 @@ describe("EngineeringExecutionJob persistence", () => {
 
     await expect(persistEngineeringExecutionTerminalResult({
       ...input,
-      writerLeaseCustody: {
-        listEvents: async () => [issuedEvent, { ...event, terminal: { ...event.terminal!, executionStatus: "failed" } }],
-        appendEvent: async () => undefined,
-      },
+      writerLeaseCustody: lockedCustody([issuedEvent, { ...event, terminal: { ...event.terminal!, executionStatus: "failed" } }]),
     })).rejects.toMatchObject({ code: "EXECUTION_JOB_TERMINAL_PROOF_UNPROVEN" });
+
+    const { withScopeLock: _withScopeLock, ...unlockedCustody } = writerLeaseCustody;
+    await expect(persistEngineeringExecutionTerminalResult({ ...input, writerLeaseCustody: unlockedCustody }))
+      .rejects.toMatchObject({ code: "WRITER_LEASE_SERIALIZATION_REQUIRED" });
     await expect(persistEngineeringExecutionTerminalResult({
       ...input,
       result: { ...input.result, testSummary: "Observed a different test result." },
     })).rejects.toMatchObject({ code: "EXECUTION_JOB_TERMINAL_PROOF_UNPROVEN" });
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(input.now);
+      const waitedForJob = {
+        $transaction: async (work: (value: unknown) => Promise<unknown>) => work({
+          ...tx,
+          $queryRaw: async () => { vi.setSystemTime(new Date(lease.expiresAt)); return []; },
+        }),
+      } as unknown as PrismaClient;
+      await expect(persistEngineeringExecutionTerminalResult({ ...input, prisma: waitedForJob, now: undefined }))
+        .rejects.toMatchObject({ code: "EXECUTION_JOB_TERMINAL_WRITER_NOT_ACTIVE" });
+      expect(updateCount).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
 
     await expect(persistEngineeringExecutionTerminalResult(input)).resolves.toMatchObject({
       id: job.id,
@@ -839,6 +867,67 @@ describe("EngineeringExecutionJob persistence", () => {
       status: "COMPLETED",
       terminalResult: persisted?.terminalResult,
     });
+    expect(updateCount).toBe(1);
+
+    const released: WriterLeaseLedgerEvent = {
+      ...event,
+      action: "WRITER_LEASE_RELEASED",
+      occurredAt: "2026-09-30T00:03:00.000Z",
+      currentEpoch: lease.epoch + 1,
+      currentFencingToken: lease.fencingToken + 1,
+    };
+    const afterRelease = {
+      ...input,
+      now: new Date("2026-09-30T00:11:00.000Z"),
+      writerLeaseCustody: lockedCustody([issuedEvent, event, released]),
+    };
+    await expect(persistEngineeringExecutionTerminalResult(afterRelease)).resolves.toMatchObject({
+      status: "COMPLETED", terminalResult: persisted?.terminalResult,
+    });
+    expect(updateCount).toBe(1);
+
+    // The same release evidence cannot authorize a new write.
+    const unsettledJob = { ...job, status: "RUNNING", terminalResult: null };
+    const unsettledTx = { ...tx, engineeringExecutionJob: { ...tx.engineeringExecutionJob, findUnique: async () => unsettledJob } };
+    const unsettledPrisma = { $transaction: async (work: (value: unknown) => Promise<unknown>) => work(unsettledTx) } as unknown as PrismaClient;
+    await expect(persistEngineeringExecutionTerminalResult({ ...afterRelease, prisma: unsettledPrisma }))
+      .rejects.toMatchObject({ code: "EXECUTION_JOB_TERMINAL_WRITER_NOT_ACTIVE" });
+    expect(updateCount).toBe(1);
+
+    // An existing terminal row never substitutes for validating its ledger.
+    const conflictingRelease = { ...released, terminal: { ...released.terminal!, terminalAt: released.occurredAt } };
+    await expect(persistEngineeringExecutionTerminalResult({
+      ...afterRelease,
+      writerLeaseCustody: lockedCustody([issuedEvent, event, conflictingRelease]),
+    })).rejects.toMatchObject({ code: "WRITER_LEASE_LEDGER_INTEGRITY_FAILURE" });
+
+    // A production adapter must read the ledger through the transaction that
+    // holds the scope and Job locks. No read on the outer client is valid.
+    const lockedTables: string[] = [];
+    const productionTx = {
+      $queryRaw: async (sql: TemplateStringsArray) => { lockedTables.push(sql[0].match(/FROM "(\w+)"/)![1]!); return []; },
+      organization: { findUnique: async () => ({ id: organizationId, active: true }) },
+      workspace: { findUnique: async () => ({ id: workspaceId, organizationId, active: true }) },
+      engineeringExecutionJob: unsettledTx.engineeringExecutionJob,
+      auditEvent: { findMany: async () => {
+        expect(lockedTables).toEqual(["Organization", "Workspace", "EngineeringExecutionJob"]);
+        return [issuedEvent, event, released].map((entry, index) => ({
+          id: `audit-${index}`, organizationId, resourceId: repositoryBindingId,
+          action: entry.action, actorUserId: null, createdAt: new Date(entry.occurredAt),
+          metadata: { ...entry, schemaVersion: 5 },
+        }));
+      } },
+    };
+    const productionPrisma = {
+      auditEvent: { findMany: async () => { throw new Error("ledger read escaped the Job transaction"); } },
+      $transaction: async (work: (value: unknown) => Promise<unknown>, options: { isolationLevel: string }) => {
+        expect(options.isolationLevel).toBe("ReadCommitted");
+        return work(productionTx);
+      },
+    } as unknown as PrismaClient;
+    await expect(persistEngineeringExecutionTerminalResult({
+      ...afterRelease, prisma: productionPrisma, writerLeaseCustody: new PrismaWriterLeaseCustodyStore(productionPrisma),
+    })).rejects.toMatchObject({ code: "EXECUTION_JOB_TERMINAL_WRITER_NOT_ACTIVE" });
     expect(updateCount).toBe(1);
   });
 });

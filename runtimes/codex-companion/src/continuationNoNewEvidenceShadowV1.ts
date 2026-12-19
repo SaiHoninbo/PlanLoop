@@ -29,7 +29,8 @@ export function createContinuationProgressAttemptBufferV1(): ContinuationProgres
   return { attempts: [], eventOrdinal: 0, truncated: false, incomplete: false };
 }
 
-const PROGRESS_READ_TIMEOUT_MS = 250;
+/** Shared bounded timeout for the owner stdio request and its Shadow observer. */
+export const CONTINUATION_PROGRESS_READ_TIMEOUT_MS_V1 = 8_000;
 const IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u;
 
 /** Invoked only after Normal evaluation and checkpointing have finished. */
@@ -74,7 +75,7 @@ export async function observeContinuationNoNewEvidenceShadowV1(
         new Promise<readonly NoNewEvidenceReadbackV1[]>(resolve => {
           timeout = setTimeout(() => resolve(attempts.map(attempt => Object.freeze({
             attempt, observation: null, observedThrough: attempt.completedAt, failureReason: "PROGRESS_PROVIDER_TIMEOUT" as const,
-          }))), PROGRESS_READ_TIMEOUT_MS);
+          }))), CONTINUATION_PROGRESS_READ_TIMEOUT_MS_V1);
         }),
       ]);
       return evaluateNoNewEvidenceShadowV1("SHADOW", readbacks);

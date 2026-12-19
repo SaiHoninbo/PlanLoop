@@ -1,6 +1,5 @@
 import AppKit
 import ApplicationServices
-import CodexUsageStatusCore
 
 enum PlanLoopHUDComposerAction: String, CaseIterable {
     case paste
@@ -10,13 +9,12 @@ enum PlanLoopHUDComposerAction: String, CaseIterable {
     case fullVerification
     case commitAndPush
 
-    var coreAction: CodexUsageHUDAction? {
+    var coreAction: PlanLoopHUDKeyAction? {
         switch self {
         case .paste: .paste
         case .pasteAndSubmit: .pasteAndSubmit
         case .continueExecution: nil
-        case .fixUntilDone: .fixUntilDone
-        case .fullVerification: .fullVerification
+        case .fixUntilDone, .fullVerification: nil
         case .commitAndPush: nil
         }
     }
@@ -25,6 +23,8 @@ enum PlanLoopHUDComposerAction: String, CaseIterable {
         switch self {
         case .continueExecution: "繼續執行"
         case .commitAndPush: "提交並推送"
+        case .fixUntilDone: "修復至完成"
+        case .fullVerification: "完整驗證"
         default: coreAction?.title ?? rawValue
         }
     }
@@ -33,6 +33,8 @@ enum PlanLoopHUDComposerAction: String, CaseIterable {
         switch self {
         case .continueExecution: "arrow.clockwise"
         case .commitAndPush: "arrow.up.circle.fill"
+        case .fixUntilDone: "checkmark.circle"
+        case .fullVerification: "checkmark.shield"
         default: coreAction?.systemImage ?? "arrow.up.circle.fill"
         }
     }
@@ -51,6 +53,12 @@ enum PlanLoopHUDComposerAction: String, CaseIterable {
         }
     }
 
+    static let fixUntilDonePrompt = """
+        請沿用目前 Goal 與驗收契約，完成所有合法且已就緒的工作。從第一個失敗邊界修復，只重驗受影響範圍並重用仍有效的證據；局部阻塞時繼續其他已就緒工作。不得降低安全或授權要求。
+        """
+    static let fullVerificationPrompt = """
+        請依目前 Repo 的正式驗收契約完成完整驗證。重用來源未變的有效證據，只重驗變更影響；每項結果須有實際執行證據，未執行項目不得標記為通過。回報完整驗收狀態與第一個剩餘阻塞。
+        """
     static let commitAndPushPrompt = """
         請檢查目前 Repo、分支、working tree、diff、驗證狀態與敏感內容風險。若變更安全、驗證充分，且符合此工作線的授權，建立適當的 commit。推送前須取得此工作線要求的明確授權，且只推送到既有 upstream。若 Repo、分支、遠端或範圍不符，或涉及秘密外洩或破壞性 Git 操作，請停止並回報。
         """
@@ -59,7 +67,7 @@ enum PlanLoopHUDComposerAction: String, CaseIterable {
 
 @MainActor
 struct PlanLoopHUDComposerRouter {
-    typealias CoreRoute = (CodexUsageHUDAction, pid_t, @escaping (Bool) -> Void) -> Void
+    typealias CoreRoute = (PlanLoopHUDKeyAction, pid_t, @escaping (Bool) -> Void) -> Void
 
     private let pasteboard: NSPasteboard
     private let route: CoreRoute
@@ -67,7 +75,7 @@ struct PlanLoopHUDComposerRouter {
     init(
         pasteboard: NSPasteboard = .general,
         route: @escaping CoreRoute = { action, pid, completion in
-            CodexUsageHUDActionRouter.perform(action, processID: pid, completion: completion)
+            PlanLoopHUDKeyRouter.perform(action, processID: pid, completion: completion)
         }
     ) {
         self.pasteboard = pasteboard
@@ -84,8 +92,7 @@ struct PlanLoopHUDComposerRouter {
                 PlanLoopHUDComposerAction.continuePrompt,
                 through: .pasteAndSubmit,
                 processID: processID,
-                // Match the donor's short plain-text clipboard settle before
-                // restoring the user's pasteboard after Cmd+V and Return.
+                // Wait for the paste before restoring the user's pasteboard.
                 settle: 0.03,
                 completion: completion,
             )
@@ -94,6 +101,26 @@ struct PlanLoopHUDComposerRouter {
         if action == .commitAndPush {
             performTemporaryText(
                 PlanLoopHUDComposerAction.commitAndPushPrompt,
+                through: .paste,
+                processID: processID,
+                settle: 0.18,
+                completion: completion,
+            )
+            return
+        }
+        if action == .fixUntilDone {
+            performTemporaryText(
+                PlanLoopHUDComposerAction.fixUntilDonePrompt,
+                through: .paste,
+                processID: processID,
+                settle: 0.18,
+                completion: completion,
+            )
+            return
+        }
+        if action == .fullVerification {
+            performTemporaryText(
+                PlanLoopHUDComposerAction.fullVerificationPrompt,
                 through: .paste,
                 processID: processID,
                 settle: 0.18,
@@ -110,13 +137,13 @@ struct PlanLoopHUDComposerRouter {
 
     private func performTemporaryText(
         _ text: String,
-        through coreAction: CodexUsageHUDAction,
+        through coreAction: PlanLoopHUDKeyAction,
         processID: pid_t,
         settle: TimeInterval,
         completion: @escaping (Bool) -> Void
     ) {
         // Keep the user's clipboard contents and every representation while
-        // seeding a guarded Core paste operation with known text.
+        // seeding a guarded PlanLoop paste operation with known text.
         let originalChangeCount = pasteboard.changeCount
         var originalItems: [NSPasteboardItem] = []
         for item in pasteboard.pasteboardItems ?? [] {

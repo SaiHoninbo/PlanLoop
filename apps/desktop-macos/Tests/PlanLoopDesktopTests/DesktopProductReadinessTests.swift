@@ -36,13 +36,82 @@ struct DesktopProductReadinessTests {
 
     @Test
     func signedInEmptyWorkspaceOffersRefreshBeforeRepositorySetup() {
-        let identity = DesktopIdentityLifecycleSnapshot(state: .awaitingFirstWork)
+        let identity = DesktopIdentityLifecycleSnapshot(
+            state: .awaitingFirstWork,
+            hasRetainedPlanLoopCredential: true,
+        )
         let snapshot = resolve(roots: [], identity: identity, tunnel: TunnelSnapshot(state: .notConfigured))
 
         #expect(identity.isAccountSignedIn)
         #expect(snapshot.state == .needsFirstWork)
         #expect(snapshot.title == "尚無工作")
         #expect(snapshot.primaryActionTitle == "更新工作狀態")
+    }
+
+    @Test
+    func enrollmentDoesNotShowCloudConnectionReadyBeforeSessionBootstrapCompletes() {
+        let enrollment = DesktopIdentityLifecycleSnapshot(
+            state: .enrolling,
+            hasRetainedPlanLoopCredential: true,
+        )
+
+        #expect(enrollment.isAccountSignedIn)
+        #expect(!enrollment.isAccountConnectionReady)
+        #expect(!enrollment.canManuallyRecheckConnection)
+        #expect(enrollment.accountStatusLabel == "登入憑證已取得，正在建立 Cloud 連線")
+        #expect(enrollment.state.cloudConnectionHealth == .unknown)
+
+        let interrupted = DesktopIdentityLifecycleSnapshot(
+            state: .connectionInterrupted,
+            hasRetainedPlanLoopCredential: true,
+        )
+        #expect(interrupted.canManuallyRecheckConnection)
+    }
+
+    @Test
+    func activeCloudWithUnusableCredentialOffersRefreshWithoutMarkingCloudDisconnected() {
+        let credentialNeedsRefresh = DesktopIdentityLifecycleSnapshot(
+            state: .active,
+            hasRetainedPlanLoopCredential: true,
+            credentialReusable: false,
+        )
+        #expect(credentialNeedsRefresh.isAccountSignedIn)
+        #expect(!credentialNeedsRefresh.isAccountConnectionReady)
+        #expect(credentialNeedsRefresh.canManuallyRecheckConnection)
+        #expect(credentialNeedsRefresh.accountStatusLabel == "登入憑證需重新驗證")
+        #expect(credentialNeedsRefresh.state.cloudConnectionHealth == .connected)
+        #expect(credentialNeedsRefresh.state.overviewCloudStatus == "已連線")
+
+        let reusableCredential = DesktopIdentityLifecycleSnapshot(
+            state: .active,
+            hasRetainedPlanLoopCredential: true,
+            credentialReusable: true,
+        )
+        #expect(reusableCredential.isAccountConnectionReady)
+        #expect(!reusableCredential.canManuallyRecheckConnection)
+        #expect(reusableCredential.state.cloudConnectionHealth == .connected)
+    }
+
+    @Test
+    func cloudConnectionHealthDoesNotTreatRetainedCredentialsAsConnected() {
+        let interrupted = DesktopIdentityLifecycleSnapshot(
+            state: .connectionInterrupted,
+            hasRetainedPlanLoopCredential: true,
+        )
+
+        #expect(interrupted.isAccountSignedIn)
+        #expect(interrupted.state.cloudConnectionHealth == .attention)
+        #expect(interrupted.state.overviewCloudStatus == "連線中斷")
+        #expect(DesktopIdentityLifecycleState.awaitingFirstWork.cloudConnectionHealth == .connected)
+        #expect(DesktopIdentityLifecycleState.awaitingFirstWork.overviewCloudStatus == "已登入，尚無工作")
+        #expect(DesktopIdentityLifecycleState.active.cloudConnectionHealth == .connected)
+        #expect(DesktopIdentityLifecycleState.active.overviewCloudStatus == "已連線")
+        #expect(DesktopIdentityLifecycleState.revoked.cloudConnectionHealth == .attention)
+        #expect(DesktopIdentityLifecycleState.revoked.overviewCloudStatus == "授權已撤銷")
+        #expect(DesktopIdentityLifecycleState.failed.cloudConnectionHealth == .attention)
+        #expect(DesktopIdentityLifecycleState.failed.overviewCloudStatus == "Cloud 狀態需核對")
+        #expect(DesktopIdentityLifecycleState.stopped.cloudConnectionHealth == .unknown)
+        #expect(DesktopIdentityLifecycleState.stopped.overviewCloudStatus == "本機身分服務已停止")
     }
 
     @Test

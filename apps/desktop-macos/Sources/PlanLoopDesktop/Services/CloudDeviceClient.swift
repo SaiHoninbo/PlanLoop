@@ -21,6 +21,11 @@ struct OAuthProviderMetadata: Equatable, Sendable {
     let scopes: [String]
     let pkceMethod: String
     let redirectUri: String
+
+    var revocationEndpoint: URL? {
+        guard clientId == "planloop-desktop" else { return nil }
+        return URL(string: "/v1/auth/human/revoke", relativeTo: authorizationEndpoint)?.absoluteURL
+    }
 }
 
 struct ExecutionAdmissionObservationV1WorktreeIdentity: Codable, Equatable, Sendable {
@@ -866,10 +871,17 @@ struct GoalGitCustodyPushAuthorityV1Readback: Decodable, Sendable {
               committedReadback.decisionDigest.caseInsensitiveCompare(receipt.decisionDigest) == .orderedSame,
               UUID(uuidString: committedReadback.revisionId) != nil,
               commit.sha.caseInsensitiveCompare(facts.observation.committedSha ?? "") == .orderedSame,
+              commit.sha.caseInsensitiveCompare(facts.observation.currentHead ?? "") == .orderedSame,
+              commit.sha.caseInsensitiveCompare(facts.observation.canonicalHead ?? "") == .orderedSame,
               commit.tree.caseInsensitiveCompare(facts.observation.commitTree ?? "") == .orderedSame,
+              commit.tree.caseInsensitiveCompare(facts.expectedCommitTreeOid) == .orderedSame,
               commit.expectedParent.caseInsensitiveCompare(facts.baselineCommit) == .orderedSame,
-              commit.sha.caseInsensitiveCompare(terminalContext.canonicalHead) == .orderedSame,
-              target.ref == facts.observation.branchRef,
+              commit.expectedParent.caseInsensitiveCompare(facts.observation.expectedParent ?? "") == .orderedSame,
+              commit.expectedParent.caseInsensitiveCompare(terminalContext.expectedHead) == .orderedSame,
+              commit.expectedParent.caseInsensitiveCompare(terminalContext.canonicalHead) == .orderedSame,
+              let worktreeBranch = terminalContext.workspaceObservation?.branchRef,
+              facts.observation.branchRef == worktreeBranch,
+              target.ref == "refs/heads/\(facts.branch)",
               target.remoteIdentity == target.remoteIdentity.trimmingCharacters(in: .whitespacesAndNewlines),
               !target.remoteIdentity.isEmpty,
               target.expectedRemoteHead.caseInsensitiveCompare(facts.observation.remoteHead ?? "") == .orderedSame,
@@ -1126,6 +1138,23 @@ struct ExecutionAdmissionWriterLease: Decodable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey, CaseIterable {
         case contractVersion, messageType, leaseId, ownerId, repositoryBindingId, executionRunId,
              scopeDigest, expectedHead, allowedRelativePaths, issuedAt, expiresAt, renewBy, epoch, fencingToken
+    }
+
+    init(custodyLease lease: DesktopWriterLeaseCustodyReadback.Lease) {
+        contractVersion = 1
+        messageType = "writer.lease"
+        leaseId = lease.leaseId
+        ownerId = lease.ownerId
+        repositoryBindingId = lease.repositoryBindingId
+        executionRunId = lease.executionRunId
+        scopeDigest = lease.scopeDigest
+        expectedHead = lease.expectedHead
+        allowedRelativePaths = lease.allowedRelativePaths
+        issuedAt = lease.issuedAt
+        expiresAt = lease.expiresAt
+        renewBy = lease.renewBy
+        epoch = lease.epoch
+        fencingToken = lease.fencingToken
     }
 
     init(from decoder: Decoder) throws {
@@ -1915,18 +1944,20 @@ enum CloudDeviceClientError: LocalizedError {
     case invalidResponse
     case rejected(Int)
     case rejectedWithCode(Int, String)
+    case goalRepoBindingReadbackProjectionRejected(String)
 
     var errorDescription: String? {
         switch self {
         case .invalidResponse: return "Cloud 回應格式無效"
         case .rejected(let status): return "Cloud request 被拒絕（HTTP \(status)）"
         case .rejectedWithCode(let status, let code): return "Cloud request 被拒絕（HTTP \(status)，\(code)）"
+        case .goalRepoBindingReadbackProjectionRejected(let reason): return "Cloud Goal／Repo 位置歷史讀回不符合契約（\(reason)）"
         }
     }
 
     var statusCode: Int? {
         switch self {
-        case .invalidResponse: return nil
+        case .invalidResponse, .goalRepoBindingReadbackProjectionRejected(_): return nil
         case .rejected(let status), .rejectedWithCode(let status, _): return status
         }
     }
@@ -1968,7 +1999,9 @@ private enum CloudRequestOperation {
     case goalGitCustodyPushAuthorityReadback
     case trustedExecutionIntent
     case writerLeaseAuthority
+    case writerLeaseRenewal
     case dispatchedRunReconciliation
+    case executionRunRecovery
     case writerLeaseTerminal
     case writerLeaseNoChangeClosure
     case writerLeaseRelease
@@ -1986,14 +2019,18 @@ private enum CloudRequestOperation {
     case repositoryDeclaration
     case repositoryDiscovery
     case currentGoalRepoBinding
+    case goalRepoBindingLocationHistory
     case goalRepoBindingSuccessor
     case candidateVerifierAuthority
     case candidateIntegrityEvidence
+    case acc2ShadowAttemptReport
+    case acc2ShadowAttemptReportReadback
     case repositoryBinding
     case providerGoalAdoption
     case providerGoalAttestation
     case genesisAdmission
     case engineeringWorkStatus
+    case goalClaimGraph
     case freshSessionWorkContextDiscovery
 
     var name: String {
@@ -2020,7 +2057,9 @@ private enum CloudRequestOperation {
         case .goalGitCustodyPushAuthorityReadback: return "goalGitCustodyPushAuthorityReadback"
         case .trustedExecutionIntent: return "trustedExecutionIntent"
         case .writerLeaseAuthority: return "writerLeaseAuthority"
+        case .writerLeaseRenewal: return "writerLeaseRenewal"
         case .dispatchedRunReconciliation: return "dispatchedRunReconciliation"
+        case .executionRunRecovery: return "executionRunRecovery"
         case .writerLeaseTerminal: return "writerLeaseTerminal"
         case .writerLeaseNoChangeClosure: return "writerLeaseNoChangeClosure"
         case .writerLeaseRelease: return "writerLeaseRelease"
@@ -2038,14 +2077,18 @@ private enum CloudRequestOperation {
         case .repositoryDeclaration: return "repositoryDeclaration"
         case .repositoryDiscovery: return "repositoryDiscovery"
         case .currentGoalRepoBinding: return "currentGoalRepoBinding"
+        case .goalRepoBindingLocationHistory: return "goalRepoBindingLocationHistory"
         case .goalRepoBindingSuccessor: return "goalRepoBindingSuccessor"
         case .candidateVerifierAuthority: return "candidateVerifierAuthority"
         case .candidateIntegrityEvidence: return "candidateIntegrityEvidence"
+        case .acc2ShadowAttemptReport: return "acc2ShadowAttemptReport"
+        case .acc2ShadowAttemptReportReadback: return "acc2ShadowAttemptReportReadback"
         case .repositoryBinding: return "repositoryBinding"
         case .providerGoalAdoption: return "providerGoalAdoption"
         case .providerGoalAttestation: return "providerGoalAttestation"
         case .genesisAdmission: return "genesisAdmission"
         case .engineeringWorkStatus: return "engineeringWorkStatus"
+        case .goalClaimGraph: return "goalClaimGraph"
         case .freshSessionWorkContextDiscovery: return "freshSessionWorkContextDiscovery"
         }
     }
@@ -2073,7 +2116,9 @@ private enum CloudRequestOperation {
         case .goalGitCustodyPushAuthorityReadback: return "/v1/goals/:goalId/git-custody/push-authority"
         case .trustedExecutionIntent: return "/v1/execution-admissions/:requestId/trusted-intent"
         case .writerLeaseAuthority: return "/v1/writer-leases/authority"
+        case .writerLeaseRenewal: return "/v1/writer-leases/renew"
         case .dispatchedRunReconciliation: return "/v1/engineering-execution-jobs/:jobId/recovery-readback"
+        case .executionRunRecovery: return "/v1/engineering-execution-jobs/:jobId/recovery-readback"
         case .writerLeaseTerminal: return "/v1/writer-leases/terminal"
         case .writerLeaseNoChangeClosure: return "/v1/goals/:goalId/writer-lease/no-change-closures"
         case .writerLeaseRelease: return "/v1/writer-leases/release"
@@ -2092,14 +2137,18 @@ private enum CloudRequestOperation {
         case .repositoryDeclaration: return "/v1/repositories/declarations"
         case .repositoryDiscovery: return "/v1/repositories/discovery"
         case .currentGoalRepoBinding: return "/v1/goal-repo-bindings/current/:sessionId"
+        case .goalRepoBindingLocationHistory: return "/v1/admin/sessions/:sessionId/goal-authority-readback"
         case .goalRepoBindingSuccessor: return "/v1/goal-repo-bindings"
         case .candidateVerifierAuthority: return "/v1/control-capabilities/goal-repo-bindings/current/:sessionId/candidate-verifier"
         case .candidateIntegrityEvidence: return "/v1/goals/:goalId/candidate-integrity-evidence"
+        case .acc2ShadowAttemptReport: return "/v1/goals/:goalId/acc2-shadow-attempt-reports"
+        case .acc2ShadowAttemptReportReadback: return "/v1/goals/:goalId/acc2-shadow-attempt-reports"
         case .repositoryBinding: return "/v1/repositories/bind"
         case .providerGoalAdoption: return "/v1/provider-goals/adoption"
         case .providerGoalAttestation: return "/v1/provider-goal-binding-attestations"
         case .genesisAdmission: return "/v1/genesis"
         case .engineeringWorkStatus: return "/v1/engineering-work-status"
+        case .goalClaimGraph: return "/v1/goals/:goalId/claim-graph"
         case .freshSessionWorkContextDiscovery: return "/v1/fresh-session-work-context"
         }
     }
@@ -2107,6 +2156,58 @@ private enum CloudRequestOperation {
 
 private struct CloudErrorResponse: Decodable {
     let error: String
+}
+
+private struct CloudGoalClaimGraphReadbackDTO: Decodable {
+    let goalId: String
+    let claims: [CloudJSONValue]
+    let evidenceItems: [CloudJSONValue]
+    let verifications: [CloudJSONValue]
+    let edges: [CloudJSONValue]
+    let goalClaimCoverage: CloudJSONValue
+    let contradictionSearch: CloudJSONValue
+    let goalGovernanceConvergence: CloudJSONValue
+    let evidenceDependencyApplicability: [CloudJSONValue]
+    let claimEvidenceApplicability: [CloudJSONValue]
+}
+
+private indirect enum CloudJSONValue: Decodable {
+    case object([String: CloudJSONValue])
+    case array([CloudJSONValue])
+    case string(String)
+    case integer(Int64)
+    case number(Double)
+    case bool(Bool)
+    case null
+
+    init(from decoder: Decoder) throws {
+        let single = try decoder.singleValueContainer()
+        if single.decodeNil() { self = .null; return }
+        if let value = try? single.decode(Bool.self) { self = .bool(value); return }
+        if let value = try? single.decode(Int64.self) { self = .integer(value); return }
+        if let value = try? single.decode(Double.self) { self = .number(value); return }
+        if let value = try? single.decode(String.self) { self = .string(value); return }
+        if var values = try? decoder.unkeyedContainer() {
+            var result: [CloudJSONValue] = []
+            while !values.isAtEnd { result.append(try values.decode(CloudJSONValue.self)) }
+            self = .array(result)
+            return
+        }
+        if let values = try? decoder.container(keyedBy: CloudJSONDynamicCodingKey.self) {
+            var result: [String: CloudJSONValue] = [:]
+            for key in values.allKeys { result[key.stringValue] = try values.decode(CloudJSONValue.self, forKey: key) }
+            self = .object(result)
+            return
+        }
+        throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "unsupported Cloud JSON value"))
+    }
+}
+
+private struct CloudJSONDynamicCodingKey: CodingKey {
+    let stringValue: String
+    let intValue: Int? = nil
+    init?(stringValue: String) { self.stringValue = stringValue }
+    init?(intValue: Int) { return nil }
 }
 
 private final class CloudNoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
@@ -2179,8 +2280,9 @@ private struct AcceptedCandidateEscrowAuthorityComposeBody: Encodable {
     let idempotencyKey: String
 }
 
-final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadonlyCapabilityIssuanceCloudAPI, DesktopMaterialAuthorizationCloudAPI, DesktopMaterialApprovalCloudAPI, DesktopWriterLeaseAuthorityCloudAPI, DesktopDispatchedRunReconciliationCloudAPI, DesktopEngineeringExecutionJobCloudAPI, DesktopCandidateVerifierCloudAPI, DesktopCandidateIntegrityEvidenceCloudAPI, @unchecked Sendable {
+final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadonlyCapabilityIssuanceCloudAPI, DesktopMaterialAuthorizationCloudAPI, DesktopMaterialApprovalCloudAPI, DesktopWriterLeaseAuthorityCloudAPI, DesktopDispatchedRunReconciliationCloudAPI, DesktopExecutionRunRecoveryCloudAPI, DesktopEngineeringExecutionJobCloudAPI, DesktopCandidateVerifierCloudAPI, DesktopCandidateIntegrityEvidenceCloudAPI, DesktopAcc2ShadowAttemptCloudAPI, DesktopWorkspaceAdminGoalAuthorityReadbackCloudAPI, @unchecked Sendable {
     private static let desktopOAuthRedirectURI = "com.planloop.desktop://oauth/callback"
+    private static let maximumGoalClaimGraphReadbackBytes = 256 * 1024
     private let baseURL: URL
     private let session: URLSession
     private let noRedirectDelegate: CloudNoRedirectSessionDelegate?
@@ -2224,7 +2326,7 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
             authorizationEndpoint: authorizationEndpoint,
             tokenEndpoint: tokenEndpoint,
             clientId: "planloop-desktop",
-            scopes: ["openid"],
+            scopes: ["openid", "offline_access"],
             pkceMethod: "S256",
             redirectUri: Self.desktopOAuthRedirectURI,
         )
@@ -2258,8 +2360,47 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
         nonce: String,
         issuedAt: String,
     ) async throws -> EnrollmentResponse {
+        try await enroll(
+            accessToken: accessToken,
+            deviceId: deviceId,
+            organizationId: organizationId,
+            workspaceId: workspaceId,
+            membershipId: membershipId,
+            idempotencyKey: idempotencyKey,
+            challengeId: challengeId,
+            nonce: nonce,
+            issuedAt: issuedAt,
+            proofSigner: nil,
+        )
+    }
+
+    func enroll(
+        accessToken: String,
+        deviceId: String,
+        organizationId: String,
+        workspaceId: String,
+        membershipId: String,
+        idempotencyKey: String,
+        challengeId: String,
+        nonce: String,
+        issuedAt: String,
+        proofSigner: (any AsyncDeviceProofSigner)?,
+    ) async throws -> EnrollmentResponse {
         let request: URLRequest
-        if let asyncIdentity = identity as? any AsyncDeviceProofSigner {
+        if let proofSigner {
+            request = try await makeEnrollmentRequestAsync(
+                accessToken: accessToken,
+                deviceId: deviceId,
+                organizationId: organizationId,
+                workspaceId: workspaceId,
+                membershipId: membershipId,
+                idempotencyKey: idempotencyKey,
+                challengeId: challengeId,
+                nonce: nonce,
+                issuedAt: issuedAt,
+                identity: proofSigner,
+            )
+        } else if let asyncIdentity = identity as? any AsyncDeviceProofSigner {
             request = try await makeEnrollmentRequestAsync(
                 accessToken: accessToken,
                 deviceId: deviceId,
@@ -2314,14 +2455,50 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
         workspaceId: String,
         projectRef: String,
     ) async throws -> ControlSessionResponse {
+        try await postControlSession(
+            accessToken: accessToken,
+            body: ControlSessionBody(
+                deviceId: deviceId,
+                workspaceId: workspaceId,
+                projectRef: projectRef,
+                expectedSessionId: nil,
+            ),
+        )
+    }
+
+    func resumeControlSession(
+        accessToken: String,
+        deviceId: String,
+        workspaceId: String,
+        projectRef: String,
+        expectedSessionId: String,
+    ) async throws -> ControlSessionResponse {
+        guard UUID(uuidString: expectedSessionId) != nil else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        let response = try await postControlSession(
+            accessToken: accessToken,
+            body: ControlSessionBody(
+                deviceId: deviceId,
+                workspaceId: workspaceId,
+                projectRef: projectRef,
+                expectedSessionId: expectedSessionId,
+            ),
+        )
+        guard response.sessionId.caseInsensitiveCompare(expectedSessionId) == .orderedSame else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        return response
+    }
+
+    private func postControlSession(
+        accessToken: String,
+        body: ControlSessionBody,
+    ) async throws -> ControlSessionResponse {
         var request = bearerRequest(path: "v1/control-sessions", accessToken: accessToken)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONEncoder().encode(ControlSessionBody(
-            deviceId: deviceId,
-            workspaceId: workspaceId,
-            projectRef: projectRef,
-        ))
+        request.httpBody = try JSONEncoder().encode(body)
         return try await execute(request, operation: .controlSession)
     }
 
@@ -2649,10 +2826,94 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        if let approvalDigest = prepared.expectedApprovalDigest {
+            request.setValue("\"\(approvalDigest)\"", forHTTPHeaderField: "If-Match")
+        }
         request.httpBody = prepared.encodedBody
         let receipt: CandidateIntegrityEvidenceCloudReceiptV1 = try await execute(request, operation: .candidateIntegrityEvidence)
-        guard receipt.matches(prepared.envelope.facts) else { throw CloudDeviceClientError.invalidResponse }
+        guard receipt.matches(prepared.envelope.facts),
+              prepared.expectedApprovalDigest.map({ $0 == receipt.approvalDigest }) ?? true else {
+            throw CloudDeviceClientError.invalidResponse
+        }
         return receipt
+    }
+
+    func renewWriterLease(
+        accessToken: String,
+        request requestBody: DesktopWriterLeaseRenewalRequest,
+    ) async throws -> DesktopWriterLeaseCustodyReadback {
+        guard UUID(uuidString: requestBody.organizationId) != nil,
+              UUID(uuidString: requestBody.workspaceId) != nil,
+              UUID(uuidString: requestBody.sessionId) != nil,
+              UUID(uuidString: requestBody.deviceId) != nil,
+              UUID(uuidString: requestBody.goalId) != nil,
+              UUID(uuidString: requestBody.goalVersionId) != nil,
+              UUID(uuidString: requestBody.repositoryId) != nil,
+              UUID(uuidString: requestBody.repositoryBindingId) != nil,
+              UUID(uuidString: requestBody.jobId) != nil,
+              UUID(uuidString: requestBody.executionRunId) != nil,
+              requestBody.leaseId.range(of: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$", options: .regularExpression) != nil,
+              requestBody.expectedEpoch > 0, requestBody.expectedFencingToken > 0,
+              requestBody.locationRevision > 0,
+              requestBody.locationPathDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              isBoundedOpaqueValue(accessToken, maximumUTF8Length: 4_096) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+
+        let requestId = UUID().uuidString.lowercased()
+        let nonce = UUID().uuidString.lowercased()
+        let issuedAtFormatter = ISO8601DateFormatter()
+        issuedAtFormatter.timeZone = TimeZone(secondsFromGMT: 0)
+        issuedAtFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let issuedAt = issuedAtFormatter.string(from: Date())
+        let facts = DesktopWriterLeaseRenewalProofFactsV1(
+            organizationId: requestBody.organizationId,
+            workspaceId: requestBody.workspaceId,
+            sessionId: requestBody.sessionId,
+            deviceId: requestBody.deviceId,
+            goalId: requestBody.goalId,
+            goalVersionId: requestBody.goalVersionId,
+            repositoryId: requestBody.repositoryId,
+            repositoryBindingId: requestBody.repositoryBindingId,
+            jobId: requestBody.jobId,
+            executionRunId: requestBody.executionRunId,
+            leaseId: requestBody.leaseId,
+            expectedEpoch: requestBody.expectedEpoch,
+            expectedFencingToken: requestBody.expectedFencingToken,
+            expectedExpiresAt: requestBody.expectedExpiresAt,
+            expectedRenewBy: requestBody.expectedRenewBy,
+            requestId: requestId,
+            nonce: nonce,
+            issuedAt: issuedAt,
+            locationRevision: requestBody.locationRevision,
+            locationPathDigest: requestBody.locationPathDigest,
+        )
+        let proofBytes = ProviderContractV11.writerLeaseRenewalProofV1Bytes(facts: facts)
+        let signature: String
+        if let asyncIdentity = identity as? any AsyncDeviceProofSigner {
+            signature = try await asyncIdentity.signAsync(proofBytes)
+        } else {
+            signature = try identity.sign(proofBytes)
+        }
+        guard signature.range(of: "^[A-Za-z0-9_-]{86}$", options: .regularExpression) != nil else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        let deviceProof = DesktopWriterLeaseRenewalDeviceProofV1(
+            requestId: requestId,
+            nonce: nonce,
+            issuedAt: issuedAt,
+            locationRevision: requestBody.locationRevision,
+            locationPathDigest: requestBody.locationPathDigest,
+            deviceKeySignature: signature,
+        )
+        let wireBody = DesktopWriterLeaseRenewalWireRequestV1(request: requestBody, deviceProof: deviceProof)
+        var urlRequest = URLRequest(url: baseURL.appendingPathComponent("v1/writer-leases/renew"))
+        urlRequest.httpMethod = "POST"
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        urlRequest.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        urlRequest.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        urlRequest.httpBody = try JSONEncoder().encode(wireBody)
+        return try await execute(urlRequest, operation: .writerLeaseRenewal, redactingCredential: accessToken)
     }
 
     func fetchWriterLeaseAuthority(
@@ -2720,6 +2981,58 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
         )
         guard readback.isValid, readback.sessionId == sessionId, readback.jobId == jobId,
               readback.executionRunId == executionRunId else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        return readback
+    }
+
+    func fetchExecutionRunRecovery(
+        accessToken: String,
+        workspaceId: String,
+        sessionId: String,
+        jobId: String,
+        executionRunId: String,
+    ) async throws -> DesktopExecutionRunRecoveryReadback {
+        guard [workspaceId, sessionId, jobId, executionRunId].allSatisfy({ UUID(uuidString: $0) != nil }),
+              isBoundedOpaqueValue(accessToken, maximumUTF8Length: 4_096),
+              var components = URLComponents(
+                url: baseURL.appendingPathComponent("v1/engineering-execution-jobs/\(jobId)/recovery-readback"),
+                resolvingAgainstBaseURL: false,
+              ) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        components.queryItems = [
+            URLQueryItem(name: "workspaceId", value: workspaceId),
+            URLQueryItem(name: "sessionId", value: sessionId),
+            URLQueryItem(name: "executionRunId", value: executionRunId),
+        ]
+        guard let url = components.url else { throw CloudDeviceClientError.invalidResponse }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        let readback: DesktopExecutionRunRecoveryReadback = try await execute(
+            request,
+            operation: .executionRunRecovery,
+            redactingCredential: accessToken,
+        )
+        guard readback.contractVersion == 1, readback.messageType == "execution.run.recovery.readback",
+              readback.status == "RECOVERABLE", !readback.executionAuthority,
+              !readback.automaticContinuation, readback.noRunOrLeaseCreated,
+              readback.identity.workspaceId == workspaceId, readback.identity.sessionId == sessionId,
+              readback.job.jobId == jobId, readback.job.executionRunId == executionRunId,
+              readback.admission.executionRunId == executionRunId,
+              readback.admission.engineeringExecutionJobId == jobId,
+              let original = readback.originalRepositoryObservation,
+              original.isValid, let dispatchPaths = readback.automaticDispatchPaths,
+              !dispatchPaths.isEmpty,
+              DesktopTrustedExecutionPathSelection.canonicalSubset(dispatchPaths, of: readback.admission.writerLease.allowedRelativePaths) == dispatchPaths else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let date = formatter.date(from: readback.observedAt)
+        guard let date, date <= Date(), Date().timeIntervalSince(date) <= 30 else {
             throw CloudDeviceClientError.invalidResponse
         }
         return readback
@@ -3204,6 +3517,14 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
         let commitPattern = "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
         let timestampFormatter = ISO8601DateFormatter()
         timestampFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let claimCeilings = [
+            "NO_LOCAL_REPO_CLAIM", "IDENTIFIED_ONLY", "PARTIAL_REPO_EVIDENCE",
+            "FRESH_REPO_EVIDENCE", "VERIFIED_EVIDENCE", "EXECUTION_EVIDENCE",
+        ]
+        let acceptanceCeilingIsValid = response.acceptedClaimCeiling.map(claimCeilings.contains) ?? false
+        let decisionCeilingIsValid = response.decision == "NOT_ACCEPTED"
+            ? response.acceptedClaimCeiling == nil
+            : acceptanceCeilingIsValid
         guard UUID(uuidString: response.id) != nil,
               UUID(uuidString: response.organizationId) != nil,
               response.workspaceId == workspaceId,
@@ -3216,6 +3537,7 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
               UUID(uuidString: response.deviceId) != nil,
               UUID(uuidString: response.auditEventId) != nil,
               ["ACCEPTED", "ACCEPTED_WITH_DECLARED_LIMITS", "NOT_ACCEPTED"].contains(response.decision),
+              decisionCeilingIsValid,
               candidateIdentityIsValid,
               digests.allSatisfy({ $0.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil }),
               response.reviewedCandidate.custodyRevision > 0,
@@ -4653,6 +4975,63 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
         return try await execute(request, operation: .repositoryDiscovery)
     }
 
+    func fetchGoalRepoBindingLocationHistory(
+        accessToken: String,
+        expectation: GoalRepoSessionBindingLocationHistoryExpectation,
+    ) async throws -> GoalRepoSessionBindingLocationHistoryReadback {
+        guard expectation.isValid,
+              !accessToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        let envelope = try await fetchWorkspaceAdminGoalAuthorityReadback(
+            accessToken: accessToken,
+            sessionId: expectation.sessionId,
+            workspaceId: expectation.workspaceId,
+        )
+        switch GoalRepoSessionBindingLocationHistoryReadback.projectCloudReadback(
+            envelope,
+            expected: expectation,
+        ) {
+        case .success(let projection):
+            return projection
+        case .failure(let reason):
+            throw CloudDeviceClientError.goalRepoBindingReadbackProjectionRejected(reason.rawValue)
+        }
+    }
+
+    func fetchWorkspaceAdminGoalAuthorityReadback(
+        accessToken: String,
+        sessionId: String,
+        workspaceId: String,
+    ) async throws -> GoalAuthorityLocationHistoryEnvelope {
+        guard UUID(uuidString: sessionId) != nil,
+              UUID(uuidString: workspaceId) != nil,
+              !accessToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        var request = bearerRequest(
+            path: "v1/admin/sessions/\(sessionId)/goal-authority-readback",
+            accessToken: accessToken,
+        )
+        guard let requestURL = request.url,
+              var components = URLComponents(url: requestURL, resolvingAgainstBaseURL: false) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        components.queryItems = [
+            URLQueryItem(name: "workspaceId", value: workspaceId),
+            URLQueryItem(name: "diagnostics", value: "1"),
+        ]
+        guard let url = components.url else { throw CloudDeviceClientError.invalidResponse }
+        request.url = url
+        request.httpMethod = "GET"
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        return try await execute(
+            request,
+            operation: .goalRepoBindingLocationHistory,
+            redactingCredential: accessToken,
+        )
+    }
+
     func fetchCurrentGoalRepoBinding(
         accessToken: String,
         sessionId: String,
@@ -5129,6 +5508,110 @@ final class CloudDeviceClient: CloudDeviceClientTraceConfigurable, DesktopReadon
             currentStatusDigest: currentStatusDigest,
             v2Context: v2Context,
         ).readback
+    }
+
+    func fetchGoalClaimGraphWithRawBody(
+        accessToken: String,
+        workspaceId: String,
+        sessionId: String,
+        goalId: String,
+        jobId: String,
+        executionRunId: String,
+    ) async throws -> DesktopRawGoalClaimGraphCloudReadback {
+        guard [workspaceId, sessionId, goalId, jobId, executionRunId].allSatisfy({ UUID(uuidString: $0) != nil }),
+              var components = URLComponents(
+                url: baseURL.appendingPathComponent("v1/goals/\(goalId)/claim-graph"),
+                resolvingAgainstBaseURL: false,
+              ) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        components.queryItems = [
+            URLQueryItem(name: "workspaceId", value: workspaceId),
+            URLQueryItem(name: "sessionId", value: sessionId),
+            URLQueryItem(name: "jobId", value: jobId),
+            URLQueryItem(name: "executionRunId", value: executionRunId),
+        ]
+        guard let url = components.url else { throw CloudDeviceClientError.invalidResponse }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        let (readback, rawBody): (CloudGoalClaimGraphReadbackDTO, Data) = try await executeWithBody(
+            request,
+            operation: .goalClaimGraph,
+            redactingCredential: accessToken,
+        )
+        guard rawBody.count <= Self.maximumGoalClaimGraphReadbackBytes,
+              readback.goalId == goalId,
+              readback.claims.count <= 2_048,
+              readback.evidenceItems.count <= 2_048,
+              readback.verifications.count <= 2_048,
+              readback.edges.count <= 4_096,
+              readback.evidenceDependencyApplicability.count <= 2_048,
+              readback.claimEvidenceApplicability.count <= 2_048 else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        return DesktopRawGoalClaimGraphCloudReadback(goalId: readback.goalId, rawBody: rawBody)
+    }
+
+    func submitAcc2ShadowAttemptReport(
+        accessToken: String,
+        membershipId: String,
+        envelope: DesktopAcc2ShadowAttemptReportEnvelopeV1,
+    ) async throws -> DesktopAcc2ShadowAttemptReportReceiptV1 {
+        let facts = envelope.facts
+        guard !accessToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              UUID(uuidString: membershipId) != nil,
+              facts.isValid else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        let request = URLRequest(url: baseURL.appendingPathComponent("v1/goals/\(facts.goalId)/acc2-shadow-attempt-reports"))
+        var signedRequest = request
+        signedRequest.httpMethod = "POST"
+        signedRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        signedRequest.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        signedRequest.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        signedRequest.httpBody = try JSONEncoder().encode(envelope)
+        let receipt: DesktopAcc2ShadowAttemptReportReceiptV1 = try await execute(
+            signedRequest,
+            operation: .acc2ShadowAttemptReport,
+            redactingCredential: accessToken,
+        )
+        guard receipt.matches(facts, deviceKeySignature: envelope.deviceKeySignature, membershipId: membershipId) else { throw CloudDeviceClientError.invalidResponse }
+        return receipt
+    }
+
+    func readAcc2ShadowAttemptReports(
+        accessToken: String,
+        workspaceId: String,
+        sessionId: String,
+        goalId: String,
+        beforeSequence: Int?,
+    ) async throws -> DesktopAcc2ShadowAttemptReportReadbackV1 {
+        guard !accessToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              [workspaceId, sessionId, goalId].allSatisfy({ UUID(uuidString: $0) != nil }),
+              beforeSequence.map({ $0 > 0 }) ?? true,
+              var components = URLComponents(url: baseURL.appendingPathComponent("v1/goals/\(goalId)/acc2-shadow-attempt-reports"), resolvingAgainstBaseURL: false) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        components.queryItems = [
+            URLQueryItem(name: "workspaceId", value: workspaceId),
+            URLQueryItem(name: "sessionId", value: sessionId),
+            URLQueryItem(name: "limit", value: "64"),
+        ]
+        if let beforeSequence { components.queryItems?.append(URLQueryItem(name: "beforeSequence", value: String(beforeSequence))) }
+        guard let url = components.url else { throw CloudDeviceClientError.invalidResponse }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        let response: DesktopAcc2ShadowAttemptReportReadbackV1 = try await execute(request, operation: .acc2ShadowAttemptReportReadback, redactingCredential: accessToken)
+        guard response.scope.workspaceId == workspaceId,
+              response.scope.sessionId == sessionId,
+              response.scope.goalId == goalId,
+              response.isValid(expectedScope: response.scope) else {
+            throw CloudDeviceClientError.invalidResponse
+        }
+        return response
     }
 
     func fetchEngineeringWorkStatusWithRawBody(
@@ -5894,6 +6377,7 @@ private struct ControlSessionBody: Encodable {
     let deviceId: String
     let workspaceId: String
     let projectRef: String
+    let expectedSessionId: String?
 }
 
 private struct ReadonlyCapabilityIssueResponse: Decodable {

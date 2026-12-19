@@ -223,9 +223,34 @@ enum DesktopIdentityLifecycleState: String {
     case enrolling = "ENROLLING"
     case awaitingApproval = "AWAITING_APPROVAL"
     case active = "ACTIVE"
+    case connectionInterrupted = "CONNECTION_INTERRUPTED"
     case stopped = "STOPPED"
     case failed = "FAILED"
     case revoked = "REVOKED"
+
+    var cloudConnectionHealth: DesktopCloudConnectionHealth {
+        switch self {
+        case .active, .awaitingFirstWork:
+            .connected
+        case .connectionInterrupted, .failed, .revoked:
+            .attention
+        default:
+            .unknown
+        }
+    }
+
+    var overviewCloudStatus: String {
+        switch self {
+        case .active: "已連線"
+        case .awaitingFirstWork: "已登入，尚無工作"
+        case .authenticating, .enrolling, .awaitingApproval: title
+        case .connectionInterrupted: "連線中斷"
+        case .stopped: "本機身分服務已停止"
+        case .failed: "Cloud 狀態需核對"
+        case .revoked: "授權已撤銷"
+        case .notConfigured: "尚未連線"
+        }
+    }
 
     var title: String {
         switch self {
@@ -235,6 +260,7 @@ enum DesktopIdentityLifecycleState: String {
         case .enrolling: return "裝置註冊中"
         case .awaitingApproval: return "等待 Cloud 核准"
         case .active: return "Cloud authority active"
+        case .connectionInterrupted: return "Cloud 連線中斷，登入憑證保留"
         case .stopped: return "已停止"
         case .failed: return "失敗"
         case .revoked: return "已撤銷"
@@ -242,17 +268,55 @@ enum DesktopIdentityLifecycleState: String {
     }
 }
 
+enum DesktopCloudConnectionHealth: Equatable {
+    case connected
+    case attention
+    case unknown
+}
+
 struct DesktopIdentityLifecycleSnapshot {
     var state: DesktopIdentityLifecycleState = .notConfigured
+    var hasRetainedPlanLoopCredential = false
+    var credentialReusable: Bool? = nil
     var deviceId: String = ""
     var sessionId: String = ""
     var lastHeartbeatAt: Date?
     var message: String = "尚未建立 Desktop identity lifecycle"
 
     var isAccountSignedIn: Bool {
+        hasRetainedPlanLoopCredential
+    }
+
+    var isCloudAuthorityActive: Bool { state == .active }
+
+    var isAccountConnectionReady: Bool {
+        isAccountSignedIn && credentialReusable != false
+            && [.awaitingFirstWork, .awaitingApproval, .active].contains(state)
+    }
+
+    var canManuallyRecheckConnection: Bool {
+        isAccountSignedIn && !isAccountConnectionReady && ![.authenticating, .enrolling].contains(state)
+    }
+
+    var accountStatusLabel: String {
+        if isAccountSignedIn, credentialReusable == false {
+            return "登入憑證需重新驗證"
+        }
         switch state {
-        case .awaitingFirstWork, .enrolling, .awaitingApproval, .active: return true
-        default: return false
+        case .connectionInterrupted:
+            return isAccountSignedIn ? "登入憑證保留，Cloud 連線中斷" : "Cloud 連線中斷，尚未登入"
+        case .revoked:
+            return "登入憑證保留，裝置授權已撤銷"
+        case .authenticating:
+            return isAccountSignedIn ? "登入憑證保留，正在重新驗證" : "登入中"
+        case .enrolling:
+            return isAccountSignedIn ? "登入憑證已取得，正在建立 Cloud 連線" : "正在建立 Cloud 連線"
+        case .failed:
+            return isAccountSignedIn ? "登入憑證保留，Cloud 狀態需核對" : "尚未登入"
+        case .stopped:
+            return isAccountSignedIn ? "登入憑證保留，Desktop 服務已停止" : "尚未登入"
+        default:
+            return isAccountSignedIn ? "已登入" : "尚未登入"
         }
     }
 }

@@ -521,6 +521,7 @@ describe("Goal Git custody observation composition", () => {
       matchingCommitObserved: true,
       expectedParentMatches: true,
       commitTreeMatchesAcceptedRevision: false,
+      exactCandidateCommit: false,
     });
 
     const staleParent = {
@@ -531,6 +532,7 @@ describe("Goal Git custody observation composition", () => {
       matchingCommitObserved: true,
       expectedParentMatches: false,
       commitTreeMatchesAcceptedRevision: false,
+      exactCandidateCommit: false,
     });
 
     const absentCommit = {
@@ -541,7 +543,66 @@ describe("Goal Git custody observation composition", () => {
       matchingCommitObserved: false,
       expectedParentMatches: true,
       commitTreeMatchesAcceptedRevision: false,
+      exactCandidateCommit: false,
     });
+  });
+
+  it("recognizes only a sole clean candidate commit as an expected advance from the terminal baseline", () => {
+    const facts = externalDurableFacts();
+    const committedSha = "a".repeat(40);
+    const observed = {
+      ...facts.observation,
+      currentHead: committedSha,
+      canonicalHead: committedSha,
+      committedSha,
+      expectedParent: facts.baselineCommit,
+      commitTree: facts.expectedCommitTreeOid,
+      canonicalAncestors: [committedSha, facts.baselineCommit],
+      uniqueCommits: [committedSha],
+      worktreeState: "CLEAN" as const,
+      indexState: "EMPTY" as const,
+    };
+    const postCommit = { ...facts, observation: observed };
+    expect(deriveGoalGitCustodyCommitProofs(postCommit, facts.expectedCommitTreeOid))
+      .toMatchObject({ exactCandidateCommit: true });
+    expect(deriveGoalGitCustodyCommitProofs(postCommit)).toMatchObject({ exactCandidateCommit: false });
+    for (const observation of [
+      { ...observed, currentHead: facts.baselineCommit },
+      { ...observed, canonicalHead: facts.baselineCommit },
+      { ...observed, committedSha: facts.baselineCommit },
+      { ...observed, expectedParent: committedSha },
+      { ...observed, canonicalAncestors: [committedSha] },
+      { ...observed, uniqueCommits: [] },
+      { ...observed, uniqueCommits: [committedSha, "b".repeat(40)] },
+      { ...observed, worktreeState: "DIRTY" as const },
+      { ...observed, indexState: "CONTAMINATED" as const },
+      { ...observed, commitTree: "c".repeat(40) },
+    ]) {
+      expect(deriveGoalGitCustodyCommitProofs({ ...postCommit, observation }, facts.expectedCommitTreeOid))
+        .toMatchObject({ exactCandidateCommit: false });
+    }
+
+    const integrated = {
+      ...observed,
+      uniqueCommits: [],
+      remoteHead: committedSha,
+      remoteObservedAt: "2026-09-05T23:59:00.000Z",
+      remoteAncestors: [committedSha, facts.baselineCommit],
+      integrationContainment: "PROVEN" as const,
+      remoteContainment: "PROVEN" as const,
+    };
+    expect(deriveGoalGitCustodyCommitProofs({ ...postCommit, observation: integrated }, facts.expectedCommitTreeOid))
+      .toMatchObject({ exactCandidateCommit: true });
+    for (const observation of [
+      { ...integrated, remoteHead: null },
+      { ...integrated, remoteObservedAt: null },
+      { ...integrated, remoteAncestors: [facts.baselineCommit, committedSha] },
+      { ...integrated, remoteContainment: "NOT_PROVEN" as const },
+      { ...integrated, integrationContainment: "NOT_PROVEN" as const },
+    ]) {
+      expect(deriveGoalGitCustodyCommitProofs({ ...postCommit, observation }, facts.expectedCommitTreeOid))
+        .toMatchObject({ exactCandidateCommit: false });
+    }
   });
 
   it("accepts only the exact 0032 admission joined to candidate, manifest, lease, terminal and accepted authority", () => {

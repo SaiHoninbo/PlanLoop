@@ -271,7 +271,34 @@ enum GoalGitCustodyObservationV1FactsProducer {
                 nonce: facts.nonce,
                 now: issuedAt,
               ) else { return false }
-        return expected == facts
+        if expected == facts { return true }
+        let observed = facts.observation
+        guard CloudDeviceClient.isValidGoalGitCustodyObservation(facts),
+              let remoteHead = observed.remoteHead,
+              let remoteObservedAt = observed.remoteObservedAt,
+              formatter.date(from: remoteObservedAt) != nil,
+              observed.remoteAncestors.first == remoteHead,
+              observed.canonicalAncestors == expected.observation.canonicalAncestors,
+              observed.uniqueCommits == expected.observation.uniqueCommits else { return false }
+
+        let containment: GoalGitCustodyContainmentV1 = observed.remoteAncestors.contains(readback.committedSha.lowercased())
+            ? .proven : .notProven
+        // Rebuild the projection for comparison only. The retained signature
+        // and original request identity are rechecked by Cloud on submit.
+        let remote = GoalGitCustodyRemoteObservationV1(
+            registeredRemoteIdentity: "",
+            registeredBranch: original.branch,
+            registeredRef: "refs/heads/\(original.branch)",
+            canonicalHead: readback.committedSha.lowercased(),
+            remoteHead: remoteHead,
+            remoteObservedAt: remoteObservedAt,
+            canonicalAncestors: expected.observation.canonicalAncestors,
+            remoteAncestors: observed.remoteAncestors,
+            uniqueCommits: expected.observation.uniqueCommits,
+            remoteContainment: containment,
+            integrationContainment: containment,
+        )
+        return (try? remote.applying(to: expected)) == facts
     }
 
     private static func makePostCommitFacts(

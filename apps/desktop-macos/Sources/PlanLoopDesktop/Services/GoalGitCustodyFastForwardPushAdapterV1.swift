@@ -115,9 +115,8 @@ final class GoalGitCustodyPushAuthorityConsumptionV1: @unchecked Sendable {
 enum GoalGitCustodyFastForwardPushAdapterV1 {
     private static let commitPattern = "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
 
-    /// Performs one exact non-force push. It has no API for arbitrary remote
-    /// URLs, source revisions, refspecs, or force flags. No production caller
-    /// invokes this adapter in the current source lane.
+    /// Pushes one verified fast-forward commit with an exact expected remote
+    /// ref value. The registered repository and Cloud grant bind the destination.
     static func pushExactCommit(
         registeredRepository: RepoRoot,
         managedWorkspacesRoot: URL,
@@ -152,11 +151,13 @@ enum GoalGitCustodyFastForwardPushAdapterV1 {
               context.terminalContext == terminalContext,
               context.receipt.state == "COMMITTED",
               context.facts.observation.committedSha?.caseInsensitiveCompare(postCommit.committedSha) == .orderedSame,
+              context.facts.observation.currentHead?.caseInsensitiveCompare(postCommit.committedSha) == .orderedSame,
+              context.facts.observation.canonicalHead?.caseInsensitiveCompare(postCommit.committedSha) == .orderedSame,
               context.facts.observation.commitTree?.caseInsensitiveCompare(postCommit.commitTree) == .orderedSame,
               postCommit.committedSha.range(of: commitPattern, options: .regularExpression) != nil,
               postCommit.commitTree.range(of: commitPattern, options: .regularExpression) != nil,
               postCommit.expectedParent.caseInsensitiveCompare(terminalContext.expectedHead) == .orderedSame,
-              postCommit.committedSha.caseInsensitiveCompare(terminalContext.canonicalHead) == .orderedSame,
+              postCommit.expectedParent.caseInsensitiveCompare(terminalContext.canonicalHead) == .orderedSame,
               postCommit.uniqueCommits == [postCommit.committedSha],
               postCommit.indexState == "EMPTY",
               postCommit.worktreeState == "CLEAN",
@@ -185,7 +186,8 @@ enum GoalGitCustodyFastForwardPushAdapterV1 {
             expectedTree: grant.commitTree,
         )
 
-        guard let workspaceIdentity = terminalContext.workspaceObservation?.workspaceIdentity else {
+        guard let workspaceIdentity = terminalContext.workspaceObservation?.workspaceIdentity,
+              let expectedBranchRef = GoalGitCustodyLocalCommitAdapterV1.terminalWorktreeRef(terminalContext) else {
             throw GoalGitCustodyFastForwardPushAdapterV1Error.identityMismatch
         }
         let canonicalRoot = try GoalGitCustodyLocalCommitAdapterV1.canonicalDirectory(registeredRepository.path)
@@ -217,6 +219,12 @@ enum GoalGitCustodyFastForwardPushAdapterV1 {
             registeredRepository: canonicalRoot,
             commandRunner: GoalGitCustodyLocalGitProcessRunnerV1(),
         )
+        guard try GoalGitCustodyLocalCommitAdapterV1.outputString(
+            ["-C", worktree.path, "symbolic-ref", "--quiet", "HEAD"],
+            runner: GoalGitCustodyLocalGitProcessRunnerV1(),
+        ) == expectedBranchRef else {
+            throw GoalGitCustodyFastForwardPushAdapterV1Error.identityMismatch
+        }
         let worktreeRemoteURLs = try GoalGitCustodyLocalCommitAdapterV1.outputString(
             ["-C", worktree.path, "config", "--local", "--get-all", "remote.origin.url"],
             runner: GoalGitCustodyLocalGitProcessRunnerV1(),
@@ -248,17 +256,31 @@ enum GoalGitCustodyFastForwardPushAdapterV1 {
         )
         try validateLocalCommit(actualSha: localHead, actualTree: localTree, expectedSha: grant.commitSha, expectedTree: grant.commitTree)
 
-        // Observe after all local checks and immediately before invoking Git.
-        let observed = try remoteObservation()
-        try validateRemoteObservation(observed, grant: grant, now: instant)
-
-        // Exact source SHA and registered destination ref. No '+' refspec and
-        // no force option: Git itself rejects a non-fast-forward update.
-        try executeExactPush(
-            commitSha: grant.commitSha,
-            ref: grant.ref,
-            workingDirectory: worktree,
-            commandRunner: commandRunner,
+        // Re-sample authority time after the awaited remote observation. A
+        // grant that expires during local checks or observation must never
+        // reach the Git process.
+        let observed = try executeAuthorizedPushAfterFreshRemoteObservation(
+            grant: grant,
+            now: now,
+            remoteObservation: remoteObservation,
+            executePush: { _, pushInstant in
+                guard materialAuthorization.authorizes(
+                    identity: authorizationIdentity,
+                    goalId: terminalContext.goalId,
+                    authorityRevision: terminalContext.authorityRevision,
+                    grant: grant,
+                    now: pushInstant,
+                ) else {
+                    throw GoalGitCustodyFastForwardPushAdapterV1Error.authorityExpired
+                }
+                try executeExactPush(
+                    commitSha: grant.commitSha,
+                    ref: grant.ref,
+                    expectedRemoteHead: grant.expectedRemoteHead,
+                    workingDirectory: worktree,
+                    commandRunner: commandRunner,
+                )
+            },
         )
         return GoalGitCustodyPushResultV1(
             authorityId: grant.authorityId,
@@ -271,23 +293,43 @@ enum GoalGitCustodyFastForwardPushAdapterV1 {
         )
     }
 
-    static func exactPushArguments(commitSha: String, ref: String) throws -> [String] {
+    static func exactPushArguments(commitSha: String, ref: String, expectedRemoteHead: String) throws -> [String] {
         guard commitSha.range(of: commitPattern, options: .regularExpression) != nil,
+              expectedRemoteHead.range(of: commitPattern, options: .regularExpression) != nil,
+              commitSha.count == expectedRemoteHead.count,
               ref.range(of: "^refs/heads/[A-Za-z0-9._/-]{1,240}$", options: .regularExpression) != nil,
               !ref.contains(".."), !ref.contains("@{") else {
             throw GoalGitCustodyFastForwardPushAdapterV1Error.repositoryMismatch
         }
-        return ["push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no", "origin", "\(commitSha.lowercased()):\(ref)"]
+        // The caller proves the fast-forward ancestry before the exact remote
+        // preimage is enforced by Git at ref update time.
+        return ["push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no",
+                "--force-with-lease=\(ref):\(expectedRemoteHead.lowercased())", "origin", "\(commitSha.lowercased()):\(ref)"]
+    }
+
+    static func executeAuthorizedPushAfterFreshRemoteObservation(
+        grant: any GoalGitCustodyPushGrantV1,
+        now: () -> Date,
+        remoteObservation: () throws -> GoalGitCustodyRemoteObservationV1,
+        executePush: (GoalGitCustodyRemoteObservationV1, Date) throws -> Void,
+    ) throws -> GoalGitCustodyRemoteObservationV1 {
+        let observed = try remoteObservation()
+        let pushInstant = now()
+        try validateExpiry(grant.expiresAt, now: pushInstant)
+        try validateRemoteObservation(observed, grant: grant, now: pushInstant)
+        try executePush(observed, pushInstant)
+        return observed
     }
 
     static func executeExactPush(
         commitSha: String,
         ref: String,
+        expectedRemoteHead: String,
         workingDirectory: URL,
         commandRunner: any GoalGitCustodyPushGitCommandRunningV1,
     ) throws {
         let result = try commandRunner.run(
-            arguments: try exactPushArguments(commitSha: commitSha, ref: ref),
+            arguments: try exactPushArguments(commitSha: commitSha, ref: ref, expectedRemoteHead: expectedRemoteHead),
             workingDirectory: workingDirectory,
         )
         guard result.exitStatus == 0 else { throw GoalGitCustodyFastForwardPushAdapterV1Error.gitCommandFailed }

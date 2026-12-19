@@ -1,5 +1,4 @@
 import XCTest
-import CodexUsageStatusCore
 @testable import PlanLoopDesktop
 
 final class PlanLoopHUDTokenOdometerTests: XCTestCase {

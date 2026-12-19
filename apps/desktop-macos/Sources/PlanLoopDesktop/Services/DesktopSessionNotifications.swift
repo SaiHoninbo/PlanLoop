@@ -1,4 +1,3 @@
-import CodexUsageStatusCore
 import Combine
 import CryptoKit
 import Foundation
@@ -118,7 +117,7 @@ final class DesktopSessionNotifications {
         self.preferences = preferences
     }
 
-    func startObserving(_ provider: CodexUsageProjectionProvider) {
+    func startObserving(_ provider: PlanLoopCodexUsageProjectionProvider) {
         guard subscription == nil else { return }
         subscription = provider.$snapshot.sink { [weak self] snapshot in
             self?.consume(snapshot)
@@ -135,7 +134,7 @@ final class DesktopSessionNotifications {
         hasBaseline = false
     }
 
-    func consume(_ snapshot: CodexUsageProjectionSnapshot) {
+    func consume(_ snapshot: PlanLoopCodexUsageSnapshot) {
         guard snapshot.availability == .available else {
             // An offline interval can hide a transition. Require a fresh
             // active observation before reporting a later completion.
@@ -178,7 +177,7 @@ final class DesktopSessionNotifications {
         }
     }
 
-    private static func state(of session: CodexUsageSessionProjection) -> State {
+    private static func state(of session: PlanLoopCodexSessionProjection) -> State {
         switch session.state {
         case "執行中", "等待中", "工具執行中": return .active
         case "已完成" where session.completedAt != nil: return .completed

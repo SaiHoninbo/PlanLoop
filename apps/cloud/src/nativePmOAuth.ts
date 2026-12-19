@@ -2,6 +2,10 @@ import { CloudDomainError } from "./errors.js";
 
 export const CHATGPT_PM_CLIENT_ID = "https://chatgpt.com/oauth/client.json";
 export const CHATGPT_PM_REDIRECT_URI = "https://chatgpt.com/connector_platform_oauth_redirect";
+export const CODEX_PM_CLIENT_ID = "https://chatgpt.com/oauth/codex/client.json";
+export const CODEX_PM_REGISTERED_REDIRECT_URI = "http://127.0.0.1/callback";
+export const NATIVE_PM_CLIENT_IDS = [CHATGPT_PM_CLIENT_ID, CODEX_PM_CLIENT_ID] as const;
+export type NativePmClientId = typeof NATIVE_PM_CLIENT_IDS[number];
 export const NATIVE_PM_OAUTH_SCOPE = "planloop.pm";
 export const WORKSPACE_MCP_OAUTH_SCOPE = "planloop.workspace";
 export const NATIVE_PM_OFFLINE_SCOPE = "offline_access";
@@ -58,18 +62,50 @@ export function nativePmAuthorizationServerMetadata(issuer: string, scopes: read
   };
 }
 
-export function nativePmAuthorizationCallback(issuer: string, state: string, result: { code: string } | { error: string }): string {
-  const url = new URL(CHATGPT_PM_REDIRECT_URI);
+export function isNativePmClientId(value: unknown): value is NativePmClientId {
+  return typeof value === "string" && (NATIVE_PM_CLIENT_IDS as readonly string[]).includes(value);
+}
+
+/** Codex uses the stable CIMD /callback with a port selected for this authorization. */
+export function isNativePmClientRedirect(clientId: string, redirectUri: string): boolean {
+  if (clientId === CHATGPT_PM_CLIENT_ID) return redirectUri === CHATGPT_PM_REDIRECT_URI;
+  if (clientId !== CODEX_PM_CLIENT_ID) return false;
+  const match = /^http:\/\/127\.0\.0\.1:([0-9]{1,5})\/callback$/u.exec(redirectUri);
+  if (!match) return false;
+  const port = Number(match[1]);
+  if (!Number.isInteger(port) || port < 1 || port > 65_535) return false;
+  try {
+    const url = new URL(redirectUri);
+    return url.protocol === "http:" && url.hostname === "127.0.0.1" && url.pathname === "/callback"
+      && !url.username && !url.password && !url.search && !url.hash && url.href === redirectUri;
+  } catch {
+    return false;
+  }
+}
+
+export function nativePmAuthorizationCallback(issuer: string, redirectUri: string, state: string, result: { code: string } | { error: string }): string {
+  if (!isNativePmClientRedirect(CHATGPT_PM_CLIENT_ID, redirectUri)
+      && !isNativePmClientRedirect(CODEX_PM_CLIENT_ID, redirectUri)) {
+    throw new CloudDomainError("HUMAN_AUTH_REQUEST_INVALID", "the PM OAuth redirect is not registered", 400);
+  }
+  const url = new URL(redirectUri);
   url.searchParams.set("iss", issuer);
   url.searchParams.set("state", state);
   for (const [key, value] of Object.entries(result)) url.searchParams.set(key, value);
   return url.toString();
 }
 
-/** The deployment accepts only the pinned ChatGPT document. A request cannot select a fetch target. */
-export async function verifyChatGptPmClientMetadata(fetchClient: typeof fetch = fetch): Promise<void> {
+/** Fetches only a pinned first-party metadata document; a request never selects a fetch target. */
+export async function verifyNativePmClientMetadata(
+  clientId: string,
+  redirectUri: string,
+  fetchClient: typeof fetch = fetch,
+): Promise<void> {
+  if (!isNativePmClientId(clientId) || !isNativePmClientRedirect(clientId, redirectUri)) {
+    throw new CloudDomainError("PM_OAUTH_CLIENT_METADATA_UNAVAILABLE", "the MCP OAuth client is not registered", 400);
+  }
   try {
-    const response = await fetchClient(CHATGPT_PM_CLIENT_ID, {
+    const response = await fetchClient(clientId, {
       headers: { accept: "application/json" },
       redirect: "error",
       credentials: "omit",
@@ -94,12 +130,19 @@ export async function verifyChatGptPmClientMetadata(fetchClient: typeof fetch = 
     }
     const client = JSON.parse(body);
     const includes = (values: unknown, value: string) => Array.isArray(values) && values.includes(value);
-    if (client?.client_id !== CHATGPT_PM_CLIENT_ID || !includes(client.redirect_uris, CHATGPT_PM_REDIRECT_URI)
+    const registeredRedirect = clientId === CHATGPT_PM_CLIENT_ID ? CHATGPT_PM_REDIRECT_URI : CODEX_PM_REGISTERED_REDIRECT_URI;
+    if (client?.client_id !== clientId || !includes(client.redirect_uris, registeredRedirect)
         || !includes(client.grant_types, "authorization_code") || !includes(client.response_types, "code")
-        || !includes(client.token_endpoint_auth_methods_supported, "none")) {
+        || !includes(client.token_endpoint_auth_methods_supported, "none")
+        || (clientId === CODEX_PM_CLIENT_ID && (!includes(client.grant_types, "refresh_token") || client.application_type !== "native"))) {
       throw new Error("client metadata incompatible");
     }
   } catch {
-    throw new CloudDomainError("PM_OAUTH_CLIENT_METADATA_UNAVAILABLE", "ChatGPT client metadata could not be verified", 503);
+    throw new CloudDomainError("PM_OAUTH_CLIENT_METADATA_UNAVAILABLE", "MCP OAuth client metadata could not be verified", 503);
   }
+}
+
+/** Backward-compatible helper for callers that only validate the ChatGPT connector. */
+export function verifyChatGptPmClientMetadata(fetchClient: typeof fetch = fetch): Promise<void> {
+  return verifyNativePmClientMetadata(CHATGPT_PM_CLIENT_ID, CHATGPT_PM_REDIRECT_URI, fetchClient);
 }

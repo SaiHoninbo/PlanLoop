@@ -21,6 +21,34 @@ struct DesktopCompanionOwnerBinding: Equatable, Sendable {
     let issuedAt: Date
     let expiresAt: Date
 
+    /// Stable Cloud owner/lease identity. Local envelope timestamps are
+    /// refreshed with each readback and must not masquerade as an authority change.
+    func hasSameAuthorityIdentity(as other: Self) -> Bool {
+        bindingId == other.bindingId
+            && organizationId == other.organizationId
+            && workspaceId == other.workspaceId
+            && sessionId == other.sessionId
+            && deviceId == other.deviceId
+            && repositoryId == other.repositoryId
+            && goalId == other.goalId
+            && goalVersionId == other.goalVersionId
+            && goalRepoBindingId == other.goalRepoBindingId
+            && expectedHead == other.expectedHead
+            && authorityRevision == other.authorityRevision
+            && writerLeaseId == other.writerLeaseId
+            && writerEpoch == other.writerEpoch
+            && writerFencingToken == other.writerFencingToken
+    }
+
+    /// Exact owner envelope identity for expiry timers.
+    func hasSameLocalEnvelope(as other: Self) -> Bool {
+        hasSameAuthorityIdentity(as: other) && issuedAt == other.issuedAt && expiresAt == other.expiresAt
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.hasSameAuthorityIdentity(as: rhs)
+    }
+
     init?(
         authority: DesktopIdentityAuthority,
         readback: EngineeringWorkStatusCloudReadback,

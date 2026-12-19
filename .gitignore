@@ -1,5 +1,6 @@
 # Operating-system and editor files
 .DS_Store
+._*
 .idea/
 .vscode/
 *.swp
@@ -7,6 +8,7 @@
 
 # Dependencies and generated outputs
 node_modules/
+.build/
 dist/
 build/
 out/

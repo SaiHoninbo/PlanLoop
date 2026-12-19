@@ -34,6 +34,43 @@ struct OAuthPKCEClientTests {
     }
 
     @Test
+    func desktopAuthorizationRequestsExplicitBoundOfflineAccess() {
+        let config = OAuthConfiguration(
+            authorizationEndpoint: URL(string: "https://cloud.example/v1/auth/human/authorize")!,
+            tokenEndpoint: URL(string: "https://cloud.example/v1/auth/human/token")!,
+            revocationEndpoint: URL(string: "https://cloud.example/v1/auth/human/revoke")!,
+            clientId: "planloop-desktop",
+            audience: "planloop-desktop",
+            redirectURI: "com.planloop.desktop://oauth/callback",
+            scopes: ["openid", "offline_access"],
+        )
+        let request = OAuthPKCEClient(configuration: config).authorizationRequest(
+            state: "state-1", pkce: PKCEPair(verifier: "verifier-1"),
+        )
+        let query = URLComponents(url: request.url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        #expect(query.first(where: { $0.name == "scope" })?.value == "openid offline_access")
+        #expect(config.requiresRefreshTokenRotation)
+        #expect(config.revocationEndpoint?.absoluteString == "https://cloud.example/v1/auth/human/revoke")
+    }
+
+    @Test
+    func pendingRefreshRequestIdSurvivesCredentialCodableRoundTrip() throws {
+        let id = UUID().uuidString.lowercased()
+        let tokens = OAuthTokens(
+            accessToken: "access-fixture",
+            tokenType: "Bearer",
+            expiresIn: 900,
+            refreshToken: "refresh-fixture",
+            pendingRefreshRequestId: id,
+        )
+
+        let decoded = try JSONDecoder().decode(OAuthTokens.self, from: JSONEncoder().encode(tokens))
+
+        #expect(decoded.pendingRefreshRequestId == id)
+        #expect(decoded.refreshToken == tokens.refreshToken)
+    }
+
+    @Test
     func authorizeUsesRealAnchorAndStartsExactlyOnce() async throws {
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 320, height: 200),
@@ -249,6 +286,24 @@ struct OAuthPKCEClientTests {
         #expect(!details.contains("token"))
     }
 
+    @Test
+    func desktopRefreshSendsPersistedIdempotencyKeyAsHeader() async throws {
+        let sessionConfiguration = URLSessionConfiguration.ephemeral
+        sessionConfiguration.protocolClasses = [RefreshIdempotencyURLProtocol.self]
+        let session = URLSession(configuration: sessionConfiguration)
+        defer { session.invalidateAndCancel() }
+        let idempotencyKey = UUID().uuidString.lowercased()
+        let client = OAuthPKCEClient(configuration: makeConfiguration(), session: session)
+
+        let tokens = try await client.refreshAccessToken("refresh-fixture", idempotencyKey: idempotencyKey)
+
+        let request = try #require(RefreshIdempotencyURLProtocol.capturedRequest)
+        #expect(request.value(forHTTPHeaderField: "Idempotency-Key") == idempotencyKey)
+        let requestBody = request.httpBody.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        #expect(!requestBody.contains(idempotencyKey))
+        #expect(tokens.refreshToken == "rotated-refresh-fixture")
+    }
+
     private func makeConfiguration() -> OAuthConfiguration {
         OAuthConfiguration(
             authorizationEndpoint: URL(string: "https://idp.example/authorize")!,
@@ -259,6 +314,36 @@ struct OAuthPKCEClientTests {
             scopes: ["openid", "profile"],
         )
     }
+}
+
+private final class RefreshIdempotencyURLProtocol: URLProtocol {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var storedRequest: URLRequest?
+
+    static var capturedRequest: URLRequest? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedRequest
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        Self.lock.lock()
+        Self.storedRequest = request
+        Self.lock.unlock()
+        let responseBody = Data(#"{"access_token":"access-fixture","token_type":"Bearer","expires_in":900,"refresh_token":"rotated-refresh-fixture"}"#.utf8)
+        let response = HTTPURLResponse(
+            url: request.url!, statusCode: 200, httpVersion: nil,
+            headerFields: ["Content-Type": "application/json"],
+        )!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: responseBody)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }
 
 @MainActor

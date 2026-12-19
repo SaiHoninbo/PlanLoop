@@ -389,7 +389,7 @@ describe("successor Job lineage revalidation (in-memory fixture)", () => {
         controlPlaneStore: { getSession: async () => session } as any,
         engineeringIntentPrisma: prisma as any,
         writerLeaseCustody: ledger,
-        desktopConcurrencyStore: { listDevices: async () => [{ deviceId: session.deviceId, status: "ACTIVE", leaseActive: true }] } as any,
+        desktopConcurrencyStore: { listDevices: async () => [{ deviceId: session.deviceId, status: "ACTIVE", leaseActive: true, desktopLeaseExpiresAt: Date.now() + 60_000 }] } as any,
         resolveMembership: async () => ({ membershipActive: true, membershipId, userId: actorUserId, role: "workspace_member" }),
       } as any);
       const token = await issueNativeApiTestBearer(organizationId, actorUserId, { membershipId });

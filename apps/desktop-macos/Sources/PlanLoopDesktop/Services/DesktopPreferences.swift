@@ -16,6 +16,10 @@ enum DesktopAppearance: String, CaseIterable, Identifiable {
         case .light: return "淺色"
         }
     }
+
+    static func resolvedSystemAppearance(isDark: Bool) -> Self {
+        isDark ? .dark : .light
+    }
 }
 
 protocol DesktopPreferenceStorage {

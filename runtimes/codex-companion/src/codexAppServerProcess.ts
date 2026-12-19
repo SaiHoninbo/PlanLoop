@@ -4,6 +4,7 @@ import { createInterface, type Interface } from "node:readline";
 import { validateExecutorProcessIdentityV1, type ExecutorProcessIdentityV1 } from "./orphanDispositionEvidence.js";
 import {
   readLocalExecutorProcessIdentityV1,
+  hasExactLocalExecutorProcessIdentityV1,
   signalLocalExecutorProcessGroupV1,
   verifyLocalExecutorProcessGroupStoppedV1,
   type LocalExecutorProcessIdentityV1,
@@ -172,14 +173,7 @@ export class CodexAppServerProcess implements CodexAppServerTransport {
     const child = this.child;
     if (!child) return;
     const identity = this.localProcessIdentity;
-    if (!this.exited) {
-      if (identity) {
-        const result = await signalLocalExecutorProcessGroupV1(identity, "SIGTERM");
-        if (result === "NOT_PROVEN") throw new Error("CODEX_PROCESS_GROUP_IDENTITY_NOT_PROVEN");
-      } else {
-        this.close();
-      }
-    }
+    const exactIdentity = identity && hasExactLocalExecutorProcessIdentityV1(identity) ? identity : null;
     const waitForExit = async (milliseconds: number): Promise<void> => {
       if (this.exited || child.exitCode !== null) return;
       await Promise.race([
@@ -187,14 +181,24 @@ export class CodexAppServerProcess implements CodexAppServerTransport {
         new Promise<void>(resolve => setTimeout(resolve, milliseconds)),
       ]);
     };
+    if (!this.exited) {
+      if (exactIdentity) {
+        const result = await signalLocalExecutorProcessGroupV1(exactIdentity, "SIGTERM");
+        if (result === "NOT_PROVEN") child.kill("SIGTERM");
+      } else {
+        // We own this direct child handle but cannot safely claim its process
+        // group. Stop the child; recovery remains fail-closed without proof.
+        child.kill("SIGTERM");
+      }
+    }
     await waitForExit(1_500);
-    if (identity) {
-      let state = await verifyLocalExecutorProcessGroupStoppedV1(identity);
+    if (exactIdentity) {
+      let state = await verifyLocalExecutorProcessGroupStoppedV1(exactIdentity);
       if (state !== "SAFE_TO_RESUME" && !this.exited) {
-        const result = await signalLocalExecutorProcessGroupV1(identity, "SIGKILL");
-        if (result === "NOT_PROVEN") throw new Error("CODEX_PROCESS_GROUP_TERMINATION_NOT_PROVEN");
+        const result = await signalLocalExecutorProcessGroupV1(exactIdentity, "SIGKILL");
+        if (result === "NOT_PROVEN") child.kill("SIGKILL");
         await waitForExit(1_500);
-        state = await verifyLocalExecutorProcessGroupStoppedV1(identity);
+        state = await verifyLocalExecutorProcessGroupStoppedV1(exactIdentity);
       }
       if (state !== "SAFE_TO_RESUME") throw new Error("CODEX_PROCESS_GROUP_TERMINATION_NOT_PROVEN");
       return;

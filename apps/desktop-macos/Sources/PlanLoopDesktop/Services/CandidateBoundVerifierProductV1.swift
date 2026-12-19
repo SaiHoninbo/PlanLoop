@@ -385,6 +385,25 @@ struct CandidateVerifierPendingContextsV1 {
     private var pending: [DesktopVerifiedTerminalExecutionContext] = []
     private var active: DesktopVerifiedTerminalExecutionContext?
 
+    func contains(_ context: DesktopVerifiedTerminalExecutionContext) -> Bool {
+        active == context || pending.contains(where: { $0 == context })
+    }
+
+    @MainActor
+    static func waitForCompletion(
+        until deadline: Date,
+        whilePending isPending: () -> Bool,
+    ) async -> Bool {
+        while isPending() {
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else { return false }
+            let sleepNanoseconds = UInt64(min(remaining, 0.05) * 1_000_000_000)
+            do { try await Task.sleep(nanoseconds: sleepNanoseconds) }
+            catch { return false }
+        }
+        return true
+    }
+
     mutating func enqueue(_ context: DesktopVerifiedTerminalExecutionContext) -> Bool {
         guard context.isValid, context.candidateContentDigest != nil else { return false }
         if let existing = ([active].compactMap { $0 } + pending).first(where: { $0.key == context.key }) {
@@ -423,6 +442,8 @@ final class CandidateBoundVerifierProductV1 {
         candidateBytesRoot: URL,
         scratchRoot: URL,
         readAuthority: () async throws -> CandidateVerifierCloudAuthorityV1,
+        /// Preserves same-Run dedupe once any selected verifier process launches.
+        onVerifierProcessStarted: (() -> Void)? = nil,
     ) async throws -> CandidateBoundVerifierProductRunV1 {
         let authority = try await readAuthority()
         guard authority.matches(context, repository: repository) else { throw CandidateBoundVerifierProductV1Error.authorityMismatch }
@@ -431,7 +452,8 @@ final class CandidateBoundVerifierProductV1 {
         let criteria = authority.contractSchemaVersion == 2 ? authority.verificationCriteria
             : authority.verificationCriteria.filter { $0.verification.verifierId == RegisteredVerifierV1.qemuReadonlyCandidateId }
         guard !criteria.isEmpty, criteria.count <= 16 else { throw CandidateBoundVerifierProductV1Error.verificationContractUnavailable }
-        for criterion in criteria { try execution.validateContract(criterion.verification) }
+        let runtimeApproval = authority.candidateIntegrityApprovedRuntimeV1
+        for criterion in criteria { try execution.validateContract(criterion.verification, runtimeApproval: runtimeApproval) }
         let run = try await AcceptedCandidateEscrowLocalReadbackV1.withVerifiedBytes(
             rootURL: candidateBytesRoot, terminalContext: context,
             expectedCandidateContentDigest: authority.candidateContentDigest,
@@ -459,6 +481,7 @@ final class CandidateBoundVerifierProductV1 {
                     registeredRepository: repository,
                     scratchRoot: scratchRoot,
                     verification: criterion.verification,
+                    runtimeApproval: runtimeApproval,
                    ),
                    localIdentity == offeredReuse[0].runtimeIdentity {
                     let evidence = offeredReuse[0]
@@ -473,11 +496,16 @@ final class CandidateBoundVerifierProductV1 {
                     var currentAuthority: CandidateVerifierCloudAuthorityV1?
                     do {
                         let current = try await readAuthority()
+                        guard current.candidateIntegrityApprovedRuntimeV1 == runtimeApproval else {
+                            throw QemuReadonlyVerifierRunnerV1Error.runtimeApprovalMismatch
+                        }
                         if authority.hasSameExecutionAuthority(as: current), current.matches(context, repository: repository) {
                             currentAuthority = current
                         }
                     } catch is CancellationError {
                         throw CancellationError()
+                    } catch QemuReadonlyVerifierRunnerV1Error.runtimeApprovalMismatch {
+                        throw QemuReadonlyVerifierRunnerV1Error.runtimeApprovalMismatch
                     } catch {
                         // Fresh readback failure disables reuse and retains
                         // Normal QEMU verification.
@@ -496,7 +524,14 @@ final class CandidateBoundVerifierProductV1 {
                         reviews.append(review)
                     }
                 }
-                let result = try await self.execution.execute(candidate: candidate, registeredRepository: repository, scratchRoot: scratchRoot, verification: criterion.verification)
+                let result = try await self.execution.execute(
+                    candidate: candidate,
+                    registeredRepository: repository,
+                    scratchRoot: scratchRoot,
+                    verification: criterion.verification,
+                    runtimeApproval: runtimeApproval,
+                    onVerifierProcessStarted: onVerifierProcessStarted,
+                )
                 results.append(CandidateBoundVerifierProductResultV1(
                     authority: authority,
                     jobId: authority.jobId, executionRunId: authority.executionRunId,

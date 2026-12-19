@@ -1,5 +1,12 @@
 import { createHash } from "node:crypto";
-import type { DispatchedRunReconciliationReadbackV1 } from "@planloop/shared-contracts";
+import {
+  engineeringIntentDigest,
+  isRelativePathWithinAllowedPath,
+  parseEngineeringIntentByVersion,
+  type DispatchedRunReconciliationReadbackV1,
+} from "@planloop/shared-contracts";
+import { canonicalRequestedPaths } from "./engineeringExecutionJobService.js";
+import type { WriterLeaseAdmissionReceipt, WriterLeaseAdmissionRepositoryObservation } from "./writerLeaseRecoveryService.js";
 
 export interface RecoveryWriterLease {
   contractVersion: 1;
@@ -40,7 +47,7 @@ export interface ExecutionRunRecoverySnapshot {
     goalId: string; goalVersionId: string; goalVersion: number; branch: string; authorityRevision: number;
   };
   intent: { id: string; organizationId: string; workspaceId: string; goalId: string | null; currentRevision: number; currentState: string };
-  intentRevision: { id: string; intentId: string; revisionNumber: number };
+  intentRevision: { id: string; intentId: string; revisionNumber: number; payload?: unknown; payloadDigest?: string };
   goal: { id: string; organizationId: string; workspaceId: string; status: string };
   goalVersion: { id: string; organizationId: string; workspaceId: string; goalId: string; version: number; status: string };
   scopeApproval: {
@@ -55,7 +62,7 @@ export interface ExecutionRunRecoverySnapshot {
   admissionEvent: {
     action: string; organizationId: string; workspaceId: string; repositoryBindingId: string; actorUserId: string | null;
     lease: RecoveryWriterLease;
-    admission?: { requestId: string; requestDigest: string; scopeApprovalId: string; scopeDigest: string; sessionId?: string };
+    admission?: WriterLeaseAdmissionReceipt;
   } | null;
   custody: {
     resolutionStatus: string; writerAuthority: string; lease: RecoveryWriterLease | null;
@@ -79,6 +86,7 @@ export interface ExecutionRunRecoveryReadback {
     goalId: string; goalVersionId: string; repositoryId: string; repositoryBindingId: string;
     authorityRevision: number;
   };
+  rootIntentId: string;
   job: {
     jobId: string; intentId: string; intentRevisionId: string; executionRunId: string;
     repositoryId: string; repositoryBindingId: string; deviceId: string; status: "RUNNING";
@@ -100,6 +108,10 @@ export interface ExecutionRunRecoveryReadback {
     scopeDigest: string;
     reused: true;
   };
+  /** Recorded at admission. The caller must compare it with a fresh local observation. */
+  originalRepositoryObservation?: WriterLeaseAdmissionRepositoryObservation;
+  /** The current automatic dispatch projection. Match it against the prior local dispatch before resuming. */
+  automaticDispatchPaths?: readonly string[];
   executionAuthority: false;
   automaticContinuation: false;
   noRunOrLeaseCreated: true;
@@ -241,6 +253,37 @@ export function buildExecutionRunRecoveryReadback(
   }
 
   if (custody.resolutionStatus !== "ACTIVE" || custody.writerAuthority !== "ACTIVE" || !custody.lease) return fail("RECOVERY_LEASE_NOT_ACTIVE");
+  const original = receipt.repositoryObservation;
+  if (original && (original.branch !== job.repositoryObservationBranch
+    || original.head.toLowerCase() !== job.repositoryObservationHead.toLowerCase())) {
+    return fail("RECOVERY_ORIGINAL_REPOSITORY_OBSERVATION_MISMATCH");
+  }
+  let automaticDispatchPaths: string[] | undefined;
+  if (original) {
+    try {
+      const payload = parseEngineeringIntentByVersion(intentRevision.payload);
+      if (payload.intentId !== job.intentId || payload.revisionIdentity.revisionId !== intentRevision.id
+        || payload.revisionIdentity.revisionNumber !== intentRevision.revisionNumber
+        || engineeringIntentDigest(payload) !== intentRevision.payloadDigest || !payload.requestedPaths) {
+        return fail("RECOVERY_AUTOMATIC_DISPATCH_PATHS_UNPROVEN");
+      }
+      const requestedPaths = canonicalRequestedPaths(payload.requestedPaths);
+      // Match Desktop's automatic admission policy for root and successor Jobs.
+      if (snapshot.verifiedSuccessorRootIntentId) {
+        if (!requestedPaths.every(path => issuedLease.allowedRelativePaths.some(allowed => isRelativePathWithinAllowedPath(path, allowed)))) {
+          return fail("RECOVERY_AUTOMATIC_DISPATCH_PATHS_UNPROVEN");
+        }
+        automaticDispatchPaths = requestedPaths;
+      } else {
+        if (!issuedLease.allowedRelativePaths.every(path => requestedPaths.includes(path))) {
+          return fail("RECOVERY_AUTOMATIC_DISPATCH_PATHS_UNPROVEN");
+        }
+        automaticDispatchPaths = [...issuedLease.allowedRelativePaths];
+      }
+    } catch {
+      return fail("RECOVERY_AUTOMATIC_DISPATCH_PATHS_UNPROVEN");
+    }
+  }
   const currentLease = custody.lease;
   if (currentLease.leaseId !== issuedLease.leaseId || currentLease.executionRunId !== issuedLease.executionRunId
     || currentLease.ownerId !== issuedLease.ownerId || currentLease.repositoryBindingId !== issuedLease.repositoryBindingId
@@ -289,6 +332,7 @@ export function buildExecutionRunRecoveryReadback(
         repositoryObservationBranch: job.repositoryObservationBranch,
         writerLeaseId: job.writerLeaseId,
       },
+      rootIntentId: snapshot.verifiedSuccessorRootIntentId ?? job.intentId,
       scopeApproval: {
         id: scopeApproval.id,
         planVersionId: scopeApproval.planVersionId,
@@ -309,6 +353,13 @@ export function buildExecutionRunRecoveryReadback(
         scopeDigest: receipt.scopeDigest,
         reused: true,
       },
+      ...(original ? { originalRepositoryObservation: {
+        branch: original.branch,
+        head: original.head,
+        statusDigest: original.statusDigest,
+        worktreeIdentity: { ...original.worktreeIdentity },
+      } } : {}),
+      ...(automaticDispatchPaths ? { automaticDispatchPaths } : {}),
       executionAuthority: false,
       automaticContinuation: false,
       noRunOrLeaseCreated: true,

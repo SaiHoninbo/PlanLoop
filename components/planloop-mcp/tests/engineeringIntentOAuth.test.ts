@@ -141,7 +141,7 @@ test("PM MCP publishes path-specific protected-resource metadata with a fixed re
   });
 });
 
-test("PM MCP advertises two authoritative reads and two OAuth write tools with matching scopes", async () => {
+test("PM MCP advertises four read-only Cloud reads and two OAuth write tools with matching scopes", async () => {
   await withApp(availableClient, async baseUrl => {
     const response = await post(baseUrl, { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }, "Bearer pm-oauth-test");
     assert.equal(response.status, 200);
@@ -149,11 +149,18 @@ test("PM MCP advertises two authoritative reads and two OAuth write tools with m
     assert.deepEqual(tools.map(tool => tool.name), ENGINEERING_INTENT_TOOL_NAMES);
     assert.deepEqual(tools[0]?.annotations, { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
     assert.deepEqual(tools[1]?.annotations, { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
+    assert.deepEqual(tools[2]?.annotations, { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
+    assert.deepEqual(tools[3]?.annotations, { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
     const expectedSchemes = buildEngineeringIntentToolSecuritySchemes(oauth.oauthScopes);
     for (const tool of tools) {
       assert.deepEqual(tool.securitySchemes, expectedSchemes);
       assert.deepEqual((tool._meta as Record<string, unknown> | undefined)?.securitySchemes, expectedSchemes);
-      if (tool.name !== "planloop_pm_context_get" && tool.name !== "planloop_goal_lifecycle_get") {
+      if (![
+        "planloop_pm_context_get",
+        "planloop_goal_lifecycle_get",
+        "planloop_goal_authority_readback_get",
+        "planloop_acc2_shadow_attempt_reports_get",
+      ].includes(String(tool.name))) {
         assert.deepEqual(tool.annotations, { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false });
       }
     }

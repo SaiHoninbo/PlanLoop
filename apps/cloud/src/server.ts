@@ -111,39 +111,67 @@ export function createNativeHumanAuthProductionWiring(
 ): NativeHumanAuthRuntime {
   const apiToken = env.PLANLOOP_CLOUDFLARE_EMAIL_API_TOKEN?.trim();
   if (apiToken && !deliveryConfig) throw new Error("Cloudflare Email Service configuration is required when its API token is set");
+  const tokenRevocations = (authority: "HUMAN" | "PM") => ({
+    async isRevoked(tokenId: string): Promise<boolean> {
+      return (await prisma.auditEvent.findUnique({ where: { id: tokenId }, select: { id: true } })) !== null;
+    },
+    async revoke({ tokenId, organizationId, userId, kind }: { tokenId: string; organizationId: string; userId: string; kind?: "grant" }) {
+      await prisma.auditEvent.upsert({
+        where: { id: tokenId },
+        create: {
+          id: tokenId, organizationId, actorUserId: userId,
+          action: `NATIVE_${authority}_OAUTH_REVOKED`,
+          resourceType: kind === "grant" ? "OAUTH_REFRESH_GRANT" : "OAUTH_ACCESS_TOKEN",
+          resourceId: tokenId, metadata: {},
+        },
+        update: {},
+      });
+    },
+    async consumeRefresh({ tokenId, grantId, organizationId, userId }: { tokenId: string; grantId: string; organizationId: string; userId: string }) {
+      const result = await prisma.auditEvent.createMany({
+        data: {
+          id: tokenId, organizationId, actorUserId: userId,
+          action: `NATIVE_${authority}_OAUTH_REFRESH_CONSUMED`, resourceType: "OAUTH_REFRESH_GRANT",
+          resourceId: grantId, metadata: {},
+        },
+        skipDuplicates: true,
+      });
+      return result.count === 1;
+    },
+    async consumeRefreshWithReceipt({ tokenId, grantId, organizationId, userId, requestDigest, receiptCiphertext }: {
+      tokenId: string;
+      grantId: string;
+      organizationId: string;
+      userId: string;
+      requestDigest: string | null;
+      receiptCiphertext: string | null;
+    }) {
+      const metadata = requestDigest && receiptCiphertext
+        ? { schemaVersion: 1, requestDigest, receiptCiphertext }
+        : {};
+      const result = await prisma.auditEvent.createMany({
+        data: {
+          id: tokenId, organizationId, actorUserId: userId,
+          action: `NATIVE_${authority}_OAUTH_REFRESH_CONSUMED`, resourceType: "OAUTH_REFRESH_GRANT",
+          resourceId: grantId, metadata,
+        },
+        skipDuplicates: true,
+      });
+      if (result.count === 1) return { created: true };
+      const receipt = await prisma.auditEvent.findUnique({
+        where: { id: tokenId },
+        select: { action: true, organizationId: true, actorUserId: true, resourceType: true, resourceId: true, metadata: true },
+      });
+      return { created: false, receipt };
+    },
+  });
   return {
     config,
     store: new PrismaNativeHumanAuthStore(prisma),
     identityStore: new PrismaNativeHumanAuthIdentityStore(prisma),
+    humanTokenRevocations: tokenRevocations("HUMAN"),
     ...(config.pmOAuthResource || config.workspaceMcpOAuthResource ? {
-      pmTokenRevocations: {
-        async isRevoked(tokenId: string): Promise<boolean> {
-          return (await prisma.auditEvent.findUnique({ where: { id: tokenId }, select: { id: true } })) !== null;
-        },
-        async revoke({ tokenId, organizationId, userId, kind }) {
-          await prisma.auditEvent.upsert({
-            where: { id: tokenId },
-            create: {
-              id: tokenId, organizationId, actorUserId: userId,
-              action: "NATIVE_PM_OAUTH_REVOKED",
-              resourceType: kind === "grant" ? "OAUTH_REFRESH_GRANT" : "OAUTH_ACCESS_TOKEN",
-              resourceId: tokenId, metadata: {},
-            },
-            update: {},
-          });
-        },
-        async consumeRefresh({ tokenId, grantId, organizationId, userId }) {
-          const result = await prisma.auditEvent.createMany({
-            data: {
-              id: tokenId, organizationId, actorUserId: userId,
-              action: "NATIVE_PM_OAUTH_REFRESH_CONSUMED", resourceType: "OAUTH_REFRESH_GRANT",
-              resourceId: grantId, metadata: {},
-            },
-            skipDuplicates: true,
-          });
-          return result.count === 1;
-        },
-      },
+      pmTokenRevocations: tokenRevocations("PM"),
     } : {}),
     ...(passwordConfig ? (() => {
       const passwordStore = new PrismaPasswordCredentialStore(prisma);

@@ -33,6 +33,7 @@ import {
   validateAuthorityEnvelope,
   type AuthoritySatisfactionRecord,
   type ContinuationLane,
+  type ContinuationExecutionRunBindingV1,
   type ContinuationCoordinatorInput,
   type ContinuationCapability,
   type ExecutionResilienceState,
@@ -378,6 +379,38 @@ test("continuation checkpoint survives restart with exact lane and criterion sta
     };
     await store.write(checkpoint);
     assert.deepEqual(await store.read(), checkpoint);
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("checkpoint reader rejects symlinked, group-readable, and oversized checkpoint files", async () => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-continuation-checkpoint-file-safety-"));
+  try {
+    const targetPath = path.join(tempDir, "target.json");
+    const symlinkPath = path.join(tempDir, "checkpoint.json");
+    await fs.writeFile(targetPath, "{}\n", { mode: 0o600 });
+    await fs.symlink(targetPath, symlinkPath);
+    await assert.rejects(() => new FileContinuationCheckpointStore(symlinkPath).read(), /CONTINUATION_CHECKPOINT_FILE_INSECURE/u);
+
+    await fs.rm(symlinkPath);
+    const store = new FileContinuationCheckpointStore(symlinkPath);
+    await store.write({
+      checkpointVersion: 1,
+      goalId: "goal-1",
+      repositoryId: "repo-1",
+      authorityRecordId: "authority-record-1",
+      lanes: [lane()],
+      criteria: [],
+      lastOutcome: "CONTINUE_READY_LANES",
+      updatedAt: "2026-09-18T12:00:00.000Z",
+    });
+    await fs.chmod(symlinkPath, 0o644);
+    await assert.rejects(() => store.read(), /CONTINUATION_CHECKPOINT_FILE_INSECURE/u);
+
+    await fs.chmod(symlinkPath, 0o600);
+    await fs.writeFile(symlinkPath, "x".repeat(1_048_577), { mode: 0o600 });
+    await assert.rejects(() => store.read(), /CONTINUATION_CHECKPOINT_FILE_INSECURE/u);
   } finally {
     await fs.rm(tempDir, { recursive: true, force: true });
   }
@@ -985,6 +1018,72 @@ test("resumeFromCheckpoint rebinds exact Goal/repository/authority and rechecks 
   const expired = await coordinator.resumeFromCheckpoint(checkpoint, authority(), request(), async current => ({ laneId: current.laneId, status: "PASS" }), new Date("2026-09-20T00:00:00.000Z"));
   assert.equal(expired.before.outcome, "FAIL_CLOSED");
   await assert.rejects(() => coordinator.resumeFromCheckpoint(checkpoint, authority(), { ...request(), goalId: "wrong-goal" }, async current => ({ laneId: current.laneId, status: "PASS" })), /REBIND_MISMATCH/);
+});
+
+test("V2 continuation checkpoint resumes only the exact owner-bound Job/Run from fresh state", async () => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "planloop-checkpoint-run-binding-"));
+  try {
+    const store = new FileContinuationCheckpointStore(path.join(tempDir, "checkpoint.json"));
+    const savedBinding: ContinuationExecutionRunBindingV1 = {
+      contractVersion: 1,
+      organizationId: "org-1",
+      workspaceId: "workspace-1",
+      sessionId: "session-1",
+      deviceId: "device-1",
+      goalId: "goal-1",
+      goalVersionId: "goal-version-1",
+      goalVersionDigest: DIGEST("goal-version"),
+      repositoryId: "repo-1",
+      repositoryBindingId: "binding-1",
+      jobId: "job-1",
+      executionRunId: "run-1",
+      scopeDigest: DIGEST("approved-scope"),
+      semanticRevision: 0,
+      authorityRevision: 3,
+    };
+    const checkpoint = {
+      checkpointVersion: 2 as const,
+      goalId: "goal-1",
+      repositoryId: "repo-1",
+      authorityRecordId: "authority-record-1",
+      executionRunBindingV1: savedBinding,
+      lanes: [lane({ laneId: "blocked-read", status: "WAITING" })],
+      criteria: [{ criterionId: "c1", status: "PENDING" as const, required: true }],
+      lastOutcome: "WAIT_FOR_DEPENDENCY" as const,
+      updatedAt: "2026-09-18T12:00:00.000Z",
+    };
+    await store.write(checkpoint);
+    assert.deepEqual((await store.read())?.executionRunBindingV1, savedBinding);
+
+    const currentBinding = { ...savedBinding, authorityRevision: 4 };
+    let executed = 0;
+    const coordinator = new ContinuationCoordinator(store);
+    const resumed = await coordinator.resumeFromCheckpoint(
+      { ...checkpoint, lanes: [lane({ laneId: "fresh-ready", status: "READY" })] },
+      authority({ authorityRevision: 4, executionContextId: "run-1" }),
+      request({ authorityRevision: 4, executionContextId: "run-1" }),
+      async current => { executed += 1; return { laneId: current.laneId, status: "PASS" }; },
+      new Date("2026-09-18T12:00:00.000Z"),
+      undefined,
+      currentBinding,
+      "run-1",
+    );
+    assert.equal(executed, 1);
+    assert.equal(resumed.results[0]?.laneId, "fresh-ready", "resume evaluates newly compiled lanes, not stale saved lane status");
+
+    await assert.rejects(() => coordinator.resumeFromCheckpoint(
+      checkpoint,
+      authority({ authorityRevision: 4, executionContextId: "run-1" }),
+      request({ authorityRevision: 4, executionContextId: "run-1" }),
+      async current => ({ laneId: current.laneId, status: "PASS" }),
+      new Date("2026-09-18T12:00:00.000Z"),
+      undefined,
+      { ...currentBinding, executionRunId: "run-2" },
+      "run-2",
+    ), /CHECKPOINT_EXECUTION_RUN_BINDING_MISMATCH/u);
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
 });
 
 test("invalid duplicate, missing, self, and cyclic scheduler state fails closed", () => {

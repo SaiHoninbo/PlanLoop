@@ -164,7 +164,17 @@ final class TestKeychainSecurityAPI: KeychainSecurityAPI, @unchecked Sendable {
     private(set) var copyCount = 0
     private(set) var copyAuthenticationContextCount = 0
     private(set) var lastCopyAuthenticationContext: KeychainAuthenticationContext?
+    private(set) var addAttempts: [String] = []
+    private(set) var deleteAttempts: [String] = []
     private var values: [String: Data] = [:]
+
+    func seedData(_ data: Data, service: String, account: String) {
+        values[key(service: service, account: account)] = data
+    }
+
+    func storedData(service: String, account: String) -> Data? {
+        values[key(service: service, account: account)]
+    }
 
     func update(
         data: Data,
@@ -190,6 +200,7 @@ final class TestKeychainSecurityAPI: KeychainSecurityAPI, @unchecked Sendable {
     ) -> OSStatus {
         addCount += 1
         let itemKey = key(service: service, account: account)
+        addAttempts.append(itemKey)
         let status = addStatuses.isEmpty
             ? (values[itemKey] == nil ? errSecSuccess : errSecDuplicateItem)
             : addStatuses.removeFirst()
@@ -222,6 +233,7 @@ final class TestKeychainSecurityAPI: KeychainSecurityAPI, @unchecked Sendable {
         authenticationContext: KeychainAuthenticationContext?,
     ) -> OSStatus {
         let itemKey = key(service: service, account: account)
+        deleteAttempts.append(itemKey)
         let status = deleteStatuses.isEmpty
             ? (values[itemKey] == nil ? errSecItemNotFound : errSecSuccess)
             : deleteStatuses.removeFirst()

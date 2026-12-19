@@ -1,8 +1,168 @@
 import Foundation
 
+struct DesktopWriterLeaseRenewalProofFactsV1: Equatable, Sendable {
+    let organizationId: String
+    let workspaceId: String
+    let sessionId: String
+    let deviceId: String
+    let goalId: String
+    let goalVersionId: String
+    let repositoryId: String
+    let repositoryBindingId: String
+    let jobId: String
+    let executionRunId: String
+    let leaseId: String
+    let expectedEpoch: Int
+    let expectedFencingToken: Int
+    let expectedExpiresAt: String
+    let expectedRenewBy: String
+    let requestId: String
+    let nonce: String
+    let issuedAt: String
+    let locationRevision: Int
+    let locationPathDigest: String
+}
+
+struct DesktopWriterLeaseRenewalDeviceProofV1: Encodable, Equatable, Sendable {
+    let requestId: String
+    let nonce: String
+    let issuedAt: String
+    let locationRevision: Int
+    let locationPathDigest: String
+    let deviceKeySignature: String
+}
+
 /// Cloud's existing writer-lease authority endpoint is a custody readback,
 /// not an execution admission. This mirror deliberately preserves that ceiling.
+struct DesktopWriterLeaseRenewalRequest: Equatable, Sendable {
+    let organizationId: String
+    let workspaceId: String
+    let sessionId: String
+    let deviceId: String
+    let goalId: String
+    let goalVersionId: String
+    let repositoryId: String
+    let repositoryBindingId: String
+    let jobId: String
+    let executionRunId: String
+    let leaseId: String
+    let expectedEpoch: Int
+    let expectedFencingToken: Int
+    let expectedExpiresAt: String
+    let expectedRenewBy: String
+    let locationRevision: Int
+    let locationPathDigest: String
+
+    init(
+        organizationId: String,
+        workspaceId: String,
+        sessionId: String,
+        deviceId: String,
+        goalId: String,
+        goalVersionId: String,
+        repositoryId: String,
+        repositoryBindingId: String,
+        jobId: String,
+        executionRunId: String,
+        leaseId: String,
+        expectedEpoch: Int,
+        expectedFencingToken: Int,
+        expectedExpiresAt: String,
+        expectedRenewBy: String,
+        locationRevision: Int,
+        locationPathDigest: String,
+    ) {
+        self.organizationId = organizationId
+        self.workspaceId = workspaceId
+        self.sessionId = sessionId
+        self.deviceId = deviceId
+        self.goalId = goalId
+        self.goalVersionId = goalVersionId
+        self.repositoryId = repositoryId
+        self.repositoryBindingId = repositoryBindingId
+        self.jobId = jobId
+        self.executionRunId = executionRunId
+        self.leaseId = leaseId
+        self.expectedEpoch = expectedEpoch
+        self.expectedFencingToken = expectedFencingToken
+        self.expectedExpiresAt = expectedExpiresAt
+        self.expectedRenewBy = expectedRenewBy
+        self.locationRevision = locationRevision
+        self.locationPathDigest = locationPathDigest
+    }
+
+    init?(
+        admission: DesktopExecutionAdmissionBinding,
+        organizationId: String,
+        locationRevision: Int,
+        locationPathDigest: String,
+    ) {
+        guard let jobId = admission.engineeringExecutionJobId else { return nil }
+        self.organizationId = organizationId
+        workspaceId = admission.workspaceId
+        sessionId = admission.sessionId
+        deviceId = admission.deviceId
+        goalId = admission.goalId
+        goalVersionId = admission.goalVersionId
+        repositoryId = admission.repositoryId
+        repositoryBindingId = admission.repositoryBindingId
+        self.jobId = jobId
+        executionRunId = admission.writerLease.executionRunId
+        leaseId = admission.writerLease.leaseId
+        expectedEpoch = admission.writerLease.epoch
+        expectedFencingToken = admission.writerLease.fencingToken
+        expectedExpiresAt = admission.writerLease.expiresAt
+        expectedRenewBy = admission.writerLease.renewBy
+        self.locationRevision = locationRevision
+        self.locationPathDigest = locationPathDigest
+    }
+}
+
+struct DesktopWriterLeaseRenewalWireRequestV1: Encodable, Equatable, Sendable {
+    let workspaceId: String
+    let sessionId: String
+    let deviceId: String
+    let goalId: String
+    let goalVersionId: String
+    let repositoryId: String
+    let repositoryBindingId: String
+    let jobId: String
+    let executionRunId: String
+    let leaseId: String
+    let expectedEpoch: Int
+    let expectedFencingToken: Int
+    let expectedExpiresAt: String
+    let expectedRenewBy: String
+    let deviceProof: DesktopWriterLeaseRenewalDeviceProofV1
+
+    init(
+        request: DesktopWriterLeaseRenewalRequest,
+        deviceProof: DesktopWriterLeaseRenewalDeviceProofV1,
+    ) {
+        workspaceId = request.workspaceId
+        sessionId = request.sessionId
+        deviceId = request.deviceId
+        goalId = request.goalId
+        goalVersionId = request.goalVersionId
+        repositoryId = request.repositoryId
+        repositoryBindingId = request.repositoryBindingId
+        jobId = request.jobId
+        executionRunId = request.executionRunId
+        leaseId = request.leaseId
+        expectedEpoch = request.expectedEpoch
+        expectedFencingToken = request.expectedFencingToken
+        expectedExpiresAt = request.expectedExpiresAt
+        expectedRenewBy = request.expectedRenewBy
+        self.deviceProof = deviceProof
+    }
+}
+
 protocol DesktopWriterLeaseAuthorityCloudAPI: Sendable {
+    func renewWriterLease(
+        accessToken: String,
+        request: DesktopWriterLeaseRenewalRequest,
+    ) async throws -> DesktopWriterLeaseCustodyReadback
+
     func fetchWriterLeaseAuthority(
         accessToken: String,
         workspaceId: String,
@@ -57,6 +217,16 @@ extension DesktopWriterLeaseAuthorityCloudAPI {
     func closeNoChangeWriterLease(
         accessToken: String,
         facts: WriterLeaseNoChangeObservationFactsV1,
+    ) async throws -> DesktopWriterLeaseCustodyReadback {
+        throw CloudDeviceClientError.invalidResponse
+    }
+}
+
+
+extension DesktopWriterLeaseAuthorityCloudAPI {
+    func renewWriterLease(
+        accessToken: String,
+        request: DesktopWriterLeaseRenewalRequest,
     ) async throws -> DesktopWriterLeaseCustodyReadback {
         throw CloudDeviceClientError.invalidResponse
     }
@@ -159,9 +329,13 @@ struct EngineeringExecutionPmAcceptanceReadback: Decodable, Equatable, Sendable 
     let terminalProofDigest: String
     let reviewedCandidate: EngineeringExecutionPmAcceptanceCandidateReadback
     let decision: String
+    let acceptedClaimCeiling: String?
     let decisionDigest: String
     let auditEventId: String
     let decidedAt: String
+    let verifierId: String
+    let verifierVersion: String
+    let evidenceDigest: String
 }
 
 struct AcceptedCandidateEscrowFileIdentityV1: Codable, Equatable, Sendable {
@@ -261,6 +435,13 @@ struct DesktopVerifiedTerminalExecutionContext: Codable, Equatable, Sendable {
     var companionInventoryStatus: DesktopCompanionInventoryStatusV2? = nil
     var readObservationAnchors: DesktopMCPReadObservationAnchorsV2? = nil
     let retainedAt: String
+    // Optional for backward-compatible decoding of older retained terminal
+    // records. New records carry these exact owner facts for read-only
+    // Candidate Integrity readback after the Writer admission is released.
+    var ownerBindingId: String? = nil
+    var admissionRequestId: String? = nil
+    var planVersionId: String? = nil
+    var scopeDigest: String? = nil
 
     var key: String { "\(engineeringExecutionJobId.lowercased()):\(executionRunId.lowercased())" }
 
@@ -362,6 +543,10 @@ struct DesktopVerifiedTerminalExecutionContext: Codable, Equatable, Sendable {
                 && observation.currentHead.range(of: commit, options: .regularExpression) != nil
                 && observation.currentHead.caseInsensitiveCompare(canonicalHead) == .orderedSame
         } ?? true
+        let readbackIdentityValid = (ownerBindingId.map { $0.range(of: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$", options: .regularExpression) != nil } ?? true)
+            && (admissionRequestId.map { UUID(uuidString: $0) != nil } ?? true)
+            && (planVersionId.map { UUID(uuidString: $0) != nil } ?? true)
+            && (scopeDigest.map { $0.range(of: digest, options: .regularExpression) != nil } ?? true)
         let timestampFormatter = ISO8601DateFormatter()
         timestampFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return uuids.allSatisfy { UUID(uuidString: $0) != nil }
@@ -375,13 +560,63 @@ struct DesktopVerifiedTerminalExecutionContext: Codable, Equatable, Sendable {
             && (candidateContentDigest == nil || candidateContentDigest?.range(of: digest, options: .regularExpression) != nil)
             && repositoryObservationValid
             && workspaceObservationValid
+            && readbackIdentityValid
             && terminalStatus == "COMPLETED"
             && timestampFormatter.date(from: retainedAt) != nil
     }
 }
 
+struct DesktopCloseoutReadbackCheckpointV1: Codable, Equatable, Sendable {
+    let evidenceDigest: String
+    let readbackFingerprint: String?
+
+    var isValid: Bool {
+        evidenceDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil
+            && readbackFingerprint.map { $0.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil } != false
+    }
+}
+
+/// The release endpoint compares these facts with the immutable Cloud terminal
+/// event. Provider thread/turn IDs and raw output are unnecessary for release.
+struct DesktopWriterLeaseReleaseFacts: Codable, Equatable, Sendable {
+    let expectedLeaseDigest: String
+    let terminalProofDigest: String
+    let testSummary: String?
+    let buildSummary: String?
+
+    init?(
+        proof: DesktopExecutionOwnerProtocolV2.TerminalProof,
+        context: DesktopVerifiedTerminalExecutionContext,
+    ) {
+        guard proof.status == "completed",
+              proof.canonicalHead.caseInsensitiveCompare(context.canonicalHead) == .orderedSame,
+              proof.changedPathsDigest.caseInsensitiveCompare(context.changedPathsDigest) == .orderedSame,
+              let candidateDigest = proof.candidateContentDigest,
+              candidateDigest.caseInsensitiveCompare(context.candidateContentDigest ?? "") == .orderedSame else { return nil }
+        expectedLeaseDigest = proof.expectedLeaseDigest
+        terminalProofDigest = proof.terminalProofDigest
+        testSummary = proof.testSummary
+        buildSummary = proof.buildSummary
+        guard matches(context) else { return nil }
+    }
+
+    func matches(_ context: DesktopVerifiedTerminalExecutionContext) -> Bool {
+        context.isValid
+            && context.candidateContentDigest != nil
+            && CandidateIntegrityEvidenceFactsV1.isDigest(expectedLeaseDigest)
+            && terminalProofDigest == context.terminalProofDigest
+            && [testSummary, buildSummary].compactMap { $0 }.allSatisfy {
+                !$0.isEmpty && $0.utf16.count <= 512
+            }
+    }
+}
+
 struct DesktopPendingGoalGitCustodyReadback: Codable, Equatable, Sendable {
     let terminalContext: DesktopVerifiedTerminalExecutionContext
+    /// Evidence signal for the completed Run and the last Cloud snapshot read.
+    /// A missing fingerprint keeps the pending read recoverable after restart.
+    var closeoutReadbackCheckpoint: DesktopCloseoutReadbackCheckpointV1? = nil
+    var writerLeaseReleaseFacts: DesktopWriterLeaseReleaseFacts? = nil
     var preparedCustodyObservationRequest: PreparedGoalGitCustodyObservationRequest? = nil
     var custodyObservationReceipt: GoalGitCustodyObservationCloudReadback? = nil
     /// V2 retains its own exact request and receipt. A separately verified

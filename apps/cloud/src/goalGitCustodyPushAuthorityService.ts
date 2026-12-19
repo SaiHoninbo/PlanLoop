@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { PrismaClient } from "@prisma/client";
 import {
   evaluateGoalGitCustody,
+  GOAL_GIT_CUSTODY_PUSH_AUTHORITY_V1_MAX_TTL_MS,
   normalizeRepositoryRemoteIdentity,
   parseGoalGitCustodyPushAuthorityV1,
   type GoalGitCustodyPushAuthorityV1,
@@ -15,7 +16,6 @@ import { CloudDomainError } from "./errors.js";
 import { readWriterLeaseCustody, withWriterLeaseScopeLockInTransaction } from "./writerLeaseRecoveryService.js";
 
 const MAX_REMOTE_OBSERVATION_AGE_MS = 5 * 60_000;
-const AUTHORITY_TTL_MS = 15_000;
 const COMMIT = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
 const DIGEST = /^[a-f0-9]{64}$/i;
 const PUSH_GRANT_ACTION = "GOAL_GIT_CUSTODY_PUSH_AUTHORITY_ISSUED";
@@ -46,6 +46,8 @@ export async function persistGoalGitCustodyPushAuthority(input: {
   registeredRemoteIdentity: string;
   registeredDefaultBranch: string;
   actorUserId: string;
+  writerLeaseExpiresAt: string;
+  desktopLeaseExpiresAt: number;
 }): Promise<GoalGitCustodyPushAuthorityV1> {
   return input.prisma.$transaction(async raw => {
     const tx = raw as any;
@@ -84,6 +86,7 @@ export async function persistGoalGitCustodyPushAuthority(input: {
     const acceptedLease = verified.evaluation.acceptedIdentity.writerLease;
     if (lease.resolutionStatus !== "ACTIVE" || lease.writerAuthority !== "ACTIVE"
       || lease.lease?.leaseId !== acceptedLease.leaseId || !lease.lease
+      || lease.lease.expiresAt !== input.writerLeaseExpiresAt
       || computeWriterLeaseDigest(lease.lease) !== acceptedLease.leaseDigest
       || lease.lease.ownerId !== verified.signedObservationBinding.signedObservation.facts.deviceId
       || lease.currentEpoch !== acceptedLease.epoch
@@ -110,7 +113,10 @@ export async function persistGoalGitCustodyPushAuthority(input: {
     }
     const grant = issueGoalGitCustodyPushAuthorityV1({
       readback: verified, registeredRemoteIdentity: input.registeredRemoteIdentity,
-      registeredDefaultBranch: input.registeredDefaultBranch, now,
+      registeredDefaultBranch: input.registeredDefaultBranch,
+      writerLeaseExpiresAt: input.writerLeaseExpiresAt,
+      desktopLeaseExpiresAt: input.desktopLeaseExpiresAt,
+      now,
     });
     await tx.auditEvent.create({ data: {
       id: grant.authorityId, organizationId: grant.organizationId, actorUserId: input.actorUserId,
@@ -213,6 +219,8 @@ export function issueGoalGitCustodyPushAuthorityV1(input: {
   readback: GoalGitCustodyReadback;
   registeredRemoteIdentity: string;
   registeredDefaultBranch: string;
+  writerLeaseExpiresAt: string;
+  desktopLeaseExpiresAt: number;
   now?: number;
   makeId?: () => string;
 }): GoalGitCustodyPushAuthorityV1 {
@@ -223,6 +231,13 @@ export function issueGoalGitCustodyPushAuthorityV1(input: {
     || readback.mode !== "SOURCE_CHANGE" || !readback.signedObservationBinding) {
     reject("GOAL_GIT_CUSTODY_PUSH_AUTHORITY_NOT_READY", "a current signed COMMITTED custody readback is required");
   }
+  const writerLeaseExpiresAt = Date.parse(input.writerLeaseExpiresAt);
+  if (!Number.isSafeInteger(writerLeaseExpiresAt) || writerLeaseExpiresAt <= now) {
+    reject("GOAL_GIT_CUSTODY_PUSH_AUTHORITY_WRITER_INVALID", "the exact WriterLease has expired or has no valid deadline");
+  }
+  if (!Number.isSafeInteger(input.desktopLeaseExpiresAt) || input.desktopLeaseExpiresAt <= now) {
+    reject("DESKTOP_LEASE_REQUIRED", "an active desktop lease is required");
+  }
 
   const evaluation = readback.evaluation;
   if (evaluation.mode !== "SOURCE_CHANGE") reject("GOAL_GIT_CUSTODY_PUSH_AUTHORITY_NOT_READY", "source-change custody is required");
@@ -231,6 +246,11 @@ export function issueGoalGitCustodyPushAuthorityV1(input: {
   const observation = facts.observation;
   const remoteObservedAt = observation.remoteObservedAt === null ? Number.NaN : Date.parse(observation.remoteObservedAt);
   const expectedRef = `refs/heads/${input.registeredDefaultBranch}`;
+  const managedWorktreeBranch = `codex/planloop-run-${facts.executionRunId}`;
+  const worktreeBranchMatches = observation.branchRef === managedWorktreeBranch
+    || observation.branchRef === `refs/heads/${managedWorktreeBranch}`
+    || observation.branchRef === expectedRef
+    || observation.branchRef === input.registeredDefaultBranch;
   let remoteIdentity: string;
   try {
     remoteIdentity = normalizeRepositoryRemoteIdentity(input.registeredRemoteIdentity);
@@ -249,7 +269,7 @@ export function issueGoalGitCustodyPushAuthorityV1(input: {
     || facts.executionRunId !== attestation.facts.executionRunId
     || facts.terminalProofDigest !== attestation.facts.terminalProofDigest
     || facts.branch !== input.registeredDefaultBranch
-    || (observation.branchRef !== expectedRef && observation.branchRef !== input.registeredDefaultBranch)
+    || !worktreeBranchMatches
     || !COMMIT.test(observation.committedSha ?? "") || !COMMIT.test(observation.commitTree ?? "")
     || !COMMIT.test(observation.expectedParent ?? "") || !COMMIT.test(observation.remoteHead ?? "")
     || !COMMIT.test(observation.currentHead ?? "") || !COMMIT.test(observation.canonicalHead ?? "")
@@ -285,7 +305,8 @@ export function issueGoalGitCustodyPushAuthorityV1(input: {
 
   const authorityId = makeId();
   const requestId = makeId();
-  const expiresAt = new Date(now + AUTHORITY_TTL_MS).toISOString();
+  const expiresAt = new Date(Math.min(now + GOAL_GIT_CUSTODY_PUSH_AUTHORITY_V1_MAX_TTL_MS,
+    writerLeaseExpiresAt, input.desktopLeaseExpiresAt)).toISOString();
   try {
     return parseGoalGitCustodyPushAuthorityV1({
       schemaVersion: 1,

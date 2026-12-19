@@ -41,10 +41,46 @@ Keychain-backed device proof，不要求 human bearer token。
 ./script/build_and_run.sh --verify
 ```
 
-To package an optimized local Release candidate without opening it, set
-`PLANLOOP_SWIFT_CONFIGURATION=release` and use `--package`; Release packaging
-fails closed if the SwiftPM Release build fails instead of using the Debug
-fallback.
+### Local Development Build
+
+`./script/build_and_run.sh --verify` uses the existing Debug configuration,
+builds the local app and verifies that it launches. The standard bundle does
+not include the user's Codex executable or account; PlanLoop OAuth remains in
+its dedicated Keychain service.
+
+### Internal Acceptance Build
+
+Use the existing package mode for an optimized, local-only package check. It
+does not launch the app, install it, or upload the bundle:
+
+```bash
+acceptance_root="$(mktemp -d /private/tmp/pla-ia.XXXXXX)"
+tmp_root="$(mktemp -d /private/tmp/pla-tmp.XXXXXX)"
+mkdir -m 700 "$acceptance_root/module-cache"
+# Set these three inputs to the locally verified, pinned files under /private/tmp.
+: "${PLANLOOP_NODE_RUNTIME_ARCHIVE:?set the pinned Node archive}"
+: "${PLANLOOP_CLOUDFLARED_BIN:?set the pinned cloudflared binary}"
+: "${PLANLOOP_RIPGREP_ARCHIVE:?set the pinned ripgrep archive}"
+PLANLOOP_SWIFT_CONFIGURATION=release \
+PLANLOOP_DESKTOP_SOURCE_IDENTITY_MODE=GIT_EXACT_HEAD \
+PLANLOOP_SWIFT_BUILD_PATH="$acceptance_root/swift-build" \
+PLANLOOP_APP_DIST_DIR="$acceptance_root/dist" \
+TMPDIR="$tmp_root" \
+  ./script/build_and_run.sh package
+```
+
+Use a short `TMPDIR` under `/private/tmp`; Companion test socket paths have a
+103-byte limit. The canonical Desktop runtime manifest declares Codex
+`NOT_INCLUDED`, matching the product boundary. Any future build that changes it
+to `INCLUDED` must still provide both pinned official signed-binaries and
+signing-report ZIPs and pass the script's strict runtime signature checks.
+
+### Production Distribution Release
+
+**Status: `DEFERRED_RELEASE`.** Owner-only internal use does not require a
+Developer ID distribution package or notarization. Those checks remain a
+separate release gate for when external macOS distribution is actually needed;
+an Internal Acceptance package is not a Production Release.
 
 建置腳本會：
 

@@ -6,6 +6,35 @@ struct CandidateVerifierProofObligationBindingV1: Decodable, Equatable, Sendable
     var semanticScope: String? = nil
 }
 
+/// The configured approval and artifact identities for the built-in verifier.
+struct CandidateVerifierRuntimeApprovalV1: Decodable, Equatable, Sendable {
+    let schemaVersion: Int
+    let state: String
+    let approvalDigest: String?
+    let qemuExecutableSha256: String?
+    let qemuDependencyManifestSha256: String?
+    let guestKernelSha256: String?
+    let guestInitrdSha256: String?
+
+    var isApproved: Bool {
+        schemaVersion == 1 && state == "APPROVED"
+            && [approvalDigest, qemuExecutableSha256, qemuDependencyManifestSha256, guestKernelSha256, guestInitrdSha256]
+                .allSatisfy { $0.map(CandidateIntegrityEvidenceFactsV1.isDigest) == true }
+    }
+
+    func matches(_ verifier: RegisteredVerifierV1) -> Bool {
+        isApproved && qemuExecutableSha256 == verifier.qemuExecutableSha256
+            && qemuDependencyManifestSha256 == verifier.qemuDependencyManifestSha256
+            && guestKernelSha256 == verifier.guestKernelSha256 && guestInitrdSha256 == verifier.guestInitrdSha256
+    }
+
+    func matches(_ runtime: CandidateIntegrityRuntimeIdentityV1) -> Bool {
+        isApproved && qemuExecutableSha256 == runtime.qemuExecutableSha256
+            && qemuDependencyManifestSha256 == runtime.qemuDependencyManifestSha256
+            && guestKernelSha256 == runtime.guestKernelSha256 && guestInitrdSha256 == runtime.guestInitrdSha256
+    }
+}
+
 /// A sanitized Cloud-owned positive applicability projection. It contains no
 /// proof payload or signing material and can only suppress its exact typed
 /// Candidate Integrity obligation after local runtime identity is rechecked.
@@ -40,6 +69,7 @@ struct CandidateVerifierReusableCandidateIntegrityEvidenceV1: Decodable, Equatab
               bindings.filter({ $0.obligationId.utf8.elementsEqual(obligationId.utf8) && $0.claimId.utf8.elementsEqual(claimId.utf8) && $0.semanticScope == "CANDIDATE_INTEGRITY_V1" }).count == 1,
               criterion.criterionId.utf8.elementsEqual(obligationId.utf8),
               runtimeIdentity.isValid,
+              authority.candidateIntegrityApprovedRuntimeV1?.matches(runtimeIdentity) ?? true,
               CandidateIntegrityEvidenceFactsV1.isDigest(candidateContentDigest),
               CandidateIntegrityEvidenceFactsV1.isDigest(contractDigest),
               CandidateIntegrityEvidenceFactsV1.isDigest(applicabilityDigest),
@@ -80,7 +110,14 @@ struct CandidateVerifierCloudAuthorityV1: Decodable, Equatable, Sendable {
     let contractSchemaVersion: Int
     let verificationCriteria: [GoalAcceptanceCriterion]
     let proofObligationBindings: [CandidateVerifierProofObligationBindingV1]?
+    let candidateIntegrityApprovedRuntimeV1: CandidateVerifierRuntimeApprovalV1?
     let reusableCandidateIntegrityEvidence: [CandidateVerifierReusableCandidateIntegrityEvidenceV1]?
+    /// Cloud-owned terminal Run snapshot. This is diagnostic evidence only;
+    /// Companion must validate the strict shared-contract projection before use.
+    let candidateIntegrityRunEvidenceReadbackV1: MCPJSONValue?
+    /// Sanitized, observation-only post-write Goal DAG projection. It carries no
+    /// execution authority and is parsed again by the Companion contract.
+    let postWriteGoalDagReevaluationV1: MCPJSONValue?
 
     private var hasExactExecutableMapping: Bool {
         if contractSchemaVersion == 1 { return proofObligationBindings == nil }
@@ -113,8 +150,8 @@ struct CandidateVerifierCloudAuthorityV1: Decodable, Equatable, Sendable {
             && (contractSchemaVersion == 2 || Set(verificationCriteria.map(\.criterionId)).count == verificationCriteria.count)
     }
 
-    /// Compare all execution authority while treating the read-only reuse
-    /// projection as independently refreshable evidence, not authority.
+    /// Compare execution authority while treating read-only evidence
+    /// projections as independently refreshable evidence, not authority.
     func hasSameExecutionAuthority(as other: CandidateVerifierCloudAuthorityV1) -> Bool {
         schemaVersion == other.schemaVersion
             && organizationId == other.organizationId && workspaceId == other.workspaceId
@@ -129,7 +166,21 @@ struct CandidateVerifierCloudAuthorityV1: Decodable, Equatable, Sendable {
             && terminalProofDigest == other.terminalProofDigest && changedPathsDigest == other.changedPathsDigest
             && candidateContentDigest == other.candidateContentDigest && contractDigest == other.contractDigest
             && contractSchemaVersion == other.contractSchemaVersion
+            && candidateIntegrityApprovedRuntimeV1 == other.candidateIntegrityApprovedRuntimeV1
             && verificationCriteria == other.verificationCriteria && proofObligationBindings == other.proofObligationBindings
+    }
+}
+
+extension MCPJSONValue {
+    var foundationJSONValue: Any {
+        switch self {
+        case .object(let values): return values.mapValues { $0.foundationJSONValue }
+        case .array(let values): return values.map { $0.foundationJSONValue }
+        case .string(let value): return value
+        case .number(let value): return value
+        case .boolean(let value): return value
+        case .null: return NSNull()
+        }
     }
 }
 

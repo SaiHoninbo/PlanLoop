@@ -1,12 +1,17 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, createPublicKey, randomUUID, verify as verifySignature } from "node:crypto";
 import { Prisma, type PrismaClient } from "@prisma/client";
 import {
   canonicalExecutionAdmissionObservationV1Bytes,
+  canonicalGoalVersionBytes,
+  canonicalWriterLeaseRenewalProofV1Bytes,
   computeWriterLeaseDigest,
   engineeringIntentDigest,
   goalContinuationSuccessorAuthorizationDigestV1,
   parseExecutionAdmissionRequestV1,
   parseEngineeringIntentByVersion,
+  PROVIDER_GOAL_BINDING_ATTESTATION_PROVENANCE,
+  type WriterLeaseRenewalDeviceProofV1,
+  type WriterLeaseRenewalProofFactsV1,
   readGoalContinuationSuccessorAuthorizationFromGoalContractV1,
   readGoalContinuationSuccessorAuthorizationV1,
   unstartedExecutionRunObservationDigestV1,
@@ -20,10 +25,9 @@ import {
   readActiveUnstartedWriterRecoveryAuthorization,
   readRecoveryWorkspacePolicyRevision, readUnstartedWriterRecoveryTarget, unstartedWriterRecoveryAuthorizationTarget,
 } from "./unstartedWriterRecoveryAuthorization.js";
-import { assertEngineeringExecutionJobAdmissionEligible, bindEngineeringExecutionJobToAdmission,
-  verifyGoalContinuationOrphanSuccessorJobLineageV2, verifyGoalContinuationSuccessorJobLineageV1 } from "./engineeringExecutionJobService.js";
+import { assertEngineeringExecutionJobAdmissionEligible, bindEngineeringExecutionJobToAdmission, verifyGoalContinuationOrphanSuccessorJobLineageV2, verifyGoalContinuationSuccessorJobLineageV1 } from "./engineeringExecutionJobService.js";
 import type { OrphanDispositionSupervisorVerifier } from "./orphanDispositionSupervisorVerifier.js";
-import type { DeviceRecord, DeviceStore } from "./deviceService.js";
+import { publicKeyHashFromPem, type DeviceRecord, type DeviceStore } from "./deviceService.js";
 import {
   canonicalizeApprovedRelativePaths,
   canonicalizeExecutionPlanPayload,
@@ -37,12 +41,14 @@ import {
 } from "./repositoryObservationV2.js";
 import {
   issueWriterLeaseWithinLockedTransaction,
+  renewWriterLeaseWithinLockedTransaction,
   readWriterLeaseCustody,
   recoverOrphanedWriterWithinLockedTransaction,
   WRITER_LEASE_LEDGER_ACTIONS,
   withWriterLeaseScopeLockInTransaction,
   type WriterLeaseCustodyStore,
   type WriterLeaseLedgerStore,
+  type WriterLeaseRenewalProofReceipt,
 } from "./writerLeaseRecoveryService.js";
 
 const OBSERVATION_CLOCK_WINDOW_MS = 5 * 60_000;
@@ -633,6 +639,12 @@ export async function admitExecutionAndIssueWriterLease(input: AdmitExecutionInp
         requestId: facts.requestId,
         requestDigest,
         sessionId: facts.sessionId,
+        repositoryObservation: {
+          branch: facts.branch,
+          head: facts.head,
+          statusDigest: facts.statusDigest,
+          worktreeIdentity: { ...facts.worktreeIdentity },
+        },
         now,
         leaseTtlMs: ADMISSION_LEASE_TTL_MS,
       });
@@ -674,6 +686,435 @@ export async function admitExecutionAndIssueWriterLease(input: AdmitExecutionInp
       // snapshot before that wait. Retry only bounded serialization/deadlock
       // conflicts; the new transaction then reads the committed exact receipt
       // and returns the same Run/Writer Lease or rejects a different digest.
+      if (!conflict || attempt >= 2) throw error;
+    }
+  }
+}
+
+export interface RenewExecutionWriterLeaseInput {
+  prisma: PrismaClient;
+  organizationId: string;
+  actorUserId: string;
+  workspaceId: string;
+  sessionId: string;
+  deviceId: string;
+  goalId: string;
+  goalVersionId: string;
+  repositoryId: string;
+  repositoryBindingId: string;
+  jobId: string;
+  executionRunId: string;
+  leaseId: string;
+  expectedEpoch: number;
+  expectedFencingToken: number;
+  expectedExpiresAt: string;
+  expectedRenewBy: string;
+  deviceProof: WriterLeaseRenewalDeviceProofV1;
+  /** Internal deterministic clock seam for tests only; the API does not expose it. */
+  now?: number;
+}
+
+const WRITER_LEASE_RENEWAL_PROOF_PURPOSE = "PLANLOOP_WRITER_LEASE_RENEWAL_V1" as const;
+const WRITER_LEASE_RENEWAL_REQUEST_PATH = "/v1/writer-leases/renew" as const;
+const WRITER_LEASE_RENEWAL_PROOF_CLOCK_WINDOW_MS = 5 * 60_000;
+const WRITER_LEASE_RENEWAL_NONCE_RETENTION_MS = 15 * 60_000;
+const UUID_VALUE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
+
+function verifyWriterLeaseRenewalDeviceProof(input: RenewExecutionWriterLeaseInput, device: any, location: any, now: number): WriterLeaseRenewalProofReceipt {
+  const proof = input.deviceProof;
+  if (!proof || !UUID_VALUE.test(proof.requestId) || !/^[A-Za-z0-9_-]{16,256}$/u.test(proof.nonce)
+    || !Number.isSafeInteger(proof.locationRevision) || proof.locationRevision !== location.locationRevision
+    || typeof proof.locationPathDigest !== "string" || proof.locationPathDigest !== location.canonicalRepoPathHash
+    || !/^[a-f0-9]{64}$/u.test(proof.locationPathDigest)
+    || typeof proof.deviceKeySignature !== "string" || !/^[A-Za-z0-9_-]{86}$/u.test(proof.deviceKeySignature)) {
+    fail("WRITER_LEASE_RENEWAL_PROOF_INVALID", "a complete purpose-bound renewal device proof is required", 401);
+  }
+  const issuedAtMs = Date.parse(proof.issuedAt);
+  if (!Number.isFinite(issuedAtMs) || issuedAtMs > now || now - issuedAtMs > WRITER_LEASE_RENEWAL_PROOF_CLOCK_WINDOW_MS) {
+    fail("STALE_DEVICE_PROOF", "WriterLease renewal device proof is outside the bounded clock window", 401);
+  }
+  const facts: WriterLeaseRenewalProofFactsV1 = {
+    organizationId: input.organizationId,
+    workspaceId: input.workspaceId,
+    sessionId: input.sessionId,
+    deviceId: input.deviceId,
+    goalId: input.goalId,
+    goalVersionId: input.goalVersionId,
+    repositoryId: input.repositoryId,
+    repositoryBindingId: input.repositoryBindingId,
+    jobId: input.jobId,
+    executionRunId: input.executionRunId,
+    leaseId: input.leaseId,
+    expectedEpoch: input.expectedEpoch,
+    expectedFencingToken: input.expectedFencingToken,
+    expectedExpiresAt: input.expectedExpiresAt,
+    expectedRenewBy: input.expectedRenewBy,
+    requestId: proof.requestId,
+    nonce: proof.nonce,
+    issuedAt: proof.issuedAt,
+    locationRevision: proof.locationRevision,
+    locationPathDigest: proof.locationPathDigest,
+  };
+  const canonicalBytes = Buffer.from(canonicalWriterLeaseRenewalProofV1Bytes(facts));
+  const signature = Buffer.from(proof.deviceKeySignature, "base64url");
+  try {
+    const publicKey = createPublicKey(device.publicKeyPem);
+    if (publicKey.asymmetricKeyType !== "ed25519" || signature.length !== 64
+      || signature.toString("base64url") !== proof.deviceKeySignature
+      || !verifySignature(null, canonicalBytes, publicKey, signature)) {
+      fail("INVALID_DEVICE_PROOF", "WriterLease renewal device proof signature is invalid", 401);
+    }
+    const devicePublicKeyHash = publicKeyHashFromPem(device.publicKeyPem);
+    if (typeof device.publicKeyHash !== "string" || device.publicKeyHash !== devicePublicKeyHash) {
+      fail("INVALID_DEVICE_PROOF", "the active Device public-key fingerprint is inconsistent", 401);
+    }
+    return {
+      proofVersion: 1,
+      purpose: WRITER_LEASE_RENEWAL_PROOF_PURPOSE,
+      httpMethod: "POST",
+      requestPath: WRITER_LEASE_RENEWAL_REQUEST_PATH,
+      ...facts,
+      devicePublicKeyHash,
+      requestDigest: createHash("sha256").update(canonicalBytes).digest("hex"),
+      proofDigest: createHash("sha256").update(signature).digest("hex"),
+      deviceKeySignature: proof.deviceKeySignature,
+    };
+  } catch (error) {
+    if (error instanceof CloudDomainError) throw error;
+    fail("INVALID_DEVICE_PROOF", "WriterLease renewal device proof signature is invalid", 401);
+  }
+}
+
+/**
+ * Revalidates current Cloud authority and extends only the exact original
+ * RUNNING Job/Run WriterLease. The operation is serialized by the existing
+ * custody scope lock and a Serializable transaction; it never creates or
+ * rebinds a Job, Run, lease identity, scope, or fencing generation.
+ */
+export async function renewExecutionWriterLease(input: RenewExecutionWriterLeaseInput) {
+  if (!Number.isSafeInteger(input.expectedEpoch) || input.expectedEpoch < 1
+    || !Number.isSafeInteger(input.expectedFencingToken) || input.expectedFencingToken < 1
+    || (input.now !== undefined && !Number.isSafeInteger(input.now))) {
+    fail("WRITER_LEASE_RENEWAL_REQUEST_INVALID", "WriterLease renewal request is invalid", 400);
+  }
+  const scope = {
+    organizationId: input.organizationId,
+    workspaceId: input.workspaceId,
+    repositoryBindingId: input.repositoryBindingId,
+  };
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await input.prisma.$transaction(async rawTx => {
+        const tx = rawTx as any;
+        return withWriterLeaseScopeLockInTransaction(rawTx, scope, async ledger => {
+          // Keep the established authority lock order after Organization and
+          // Workspace: Membership → Goal → Session → Binding → Device.
+          await tx.$queryRaw`SELECT "id" FROM "Membership" WHERE "userId" = ${input.actorUserId}::uuid AND "workspaceId" = ${input.workspaceId}::uuid FOR UPDATE`;
+          const membership = await tx.membership.findUnique({
+            where: { userId_workspaceId: { userId: input.actorUserId, workspaceId: input.workspaceId } },
+            select: { id: true, userId: true, workspaceId: true, status: true },
+          });
+          if (!membership || membership.status !== "ACTIVE" || membership.userId !== input.actorUserId
+            || membership.workspaceId !== input.workspaceId) {
+            fail("MEMBERSHIP_NOT_AUTHORIZED", "an active workspace membership is required to renew this Run", 403);
+          }
+
+          await tx.$queryRaw`SELECT "id" FROM "Goal" WHERE "id" = ${input.goalId}::uuid AND "organizationId" = ${input.organizationId}::uuid AND "workspaceId" = ${input.workspaceId}::uuid FOR UPDATE`;
+          await tx.$queryRaw`SELECT "id" FROM "ControlSession" WHERE "id" = ${input.sessionId}::uuid AND "organizationId" = ${input.organizationId}::uuid AND "workspaceId" = ${input.workspaceId}::uuid FOR UPDATE`;
+          await tx.$queryRaw`SELECT "id" FROM "GoalRepoBinding" WHERE "id" = ${input.repositoryBindingId}::uuid AND "organizationId" = ${input.organizationId}::uuid AND "workspaceId" = ${input.workspaceId}::uuid FOR UPDATE`;
+          await tx.$queryRaw`SELECT "id" FROM "Device" WHERE "id" = ${input.deviceId}::uuid AND "organizationId" = ${input.organizationId}::uuid AND "workspaceId" = ${input.workspaceId}::uuid FOR UPDATE`;
+
+          const [session, device, binding, goal, goalVersion] = await Promise.all([
+            tx.controlSession.findUnique({ where: { id: input.sessionId } }),
+            tx.device.findUnique({ where: { id: input.deviceId } }),
+            tx.goalRepoBinding.findUnique({ where: { id: input.repositoryBindingId } }),
+            tx.goal.findUnique({ where: { id: input.goalId } }),
+            tx.goalVersion.findUnique({ where: { id: input.goalVersionId } }),
+          ]);
+          const jobPreview = await tx.engineeringExecutionJob.findUnique({ where: { id: input.jobId } });
+          if (!jobPreview || jobPreview.id !== input.jobId || jobPreview.status !== "RUNNING"
+            || jobPreview.organizationId !== input.organizationId || jobPreview.workspaceId !== input.workspaceId
+            || jobPreview.targetDeviceId !== input.deviceId || jobPreview.goalId !== input.goalId
+            || jobPreview.goalVersionId !== input.goalVersionId || jobPreview.repositoryId !== input.repositoryId
+            || jobPreview.repositoryBindingId !== input.repositoryBindingId || jobPreview.executionRunId !== input.executionRunId
+            || jobPreview.writerLeaseId !== input.leaseId || !jobPreview.intentRevisionId
+            || (jobPreview.terminalAt !== null && jobPreview.terminalAt !== undefined)
+            || (jobPreview.terminalResult !== null && jobPreview.terminalResult !== undefined)) {
+            fail("WRITER_LEASE_RENEWAL_JOB_MISMATCH", "renewal requires the exact original RUNNING Job and Run", 409);
+          }
+          if (!session || session.status !== "ACTIVE" || session.organizationId !== input.organizationId
+            || session.workspaceId !== input.workspaceId || session.deviceId !== input.deviceId
+            || session.membershipId !== membership.id || session.repositoryId !== input.repositoryId
+            || session.currentGoalRepoBindingId !== input.repositoryBindingId
+            || !goal || session.activeGoalRef !== goal.codexGoalId) {
+            fail("WRITER_LEASE_RENEWAL_SESSION_MISMATCH", "the original active Session no longer matches this Run", 409);
+          }
+          if (!device || device.status !== "ACTIVE" || device.organizationId !== input.organizationId
+            || device.workspaceId !== input.workspaceId || device.membershipId !== membership.id
+            || !device.desktopLeaseExpiresAt) {
+            fail("DESKTOP_LEASE_REQUIRED", "an active Desktop device lease is required to renew Writer authority", 409);
+          }
+          const desktopLeaseExpiresAt = new Date(device.desktopLeaseExpiresAt).getTime();
+          const authorityNow = input.now ?? Date.now();
+          if (!Number.isFinite(desktopLeaseExpiresAt) || desktopLeaseExpiresAt <= authorityNow) {
+            fail("DESKTOP_LEASE_REQUIRED", "the Desktop device lease has expired", 409);
+          }
+          if (!binding || binding.id !== input.repositoryBindingId
+            || binding.organizationId !== input.organizationId || binding.workspaceId !== input.workspaceId
+            || binding.sessionId !== input.sessionId || binding.repositoryId !== input.repositoryId
+            || binding.goalId !== input.goalId || binding.goalVersionId !== input.goalVersionId
+            || binding.authorityRevision !== session.authorityRevision
+            || session.currentGoalRepoBindingOrganizationId !== input.organizationId
+            || session.currentGoalRepoBindingWorkspaceId !== input.workspaceId) {
+            fail("REPOSITORY_BINDING_MISMATCH", "the current GoalRepoBinding no longer matches the original Run", 409);
+          }
+          if (!goal || goal.status !== "ACTIVE" || (goal.runtimeDisposition ?? null) !== null
+            || goal.organizationId !== input.organizationId || goal.workspaceId !== input.workspaceId) {
+            fail("GOAL_NOT_ACTIVE", "WriterLease renewal requires the original active Goal", 409);
+          }
+          if (!goalVersion || goalVersion.status !== "ACTIVE" || goalVersion.goalId !== input.goalId
+            || goalVersion.organizationId !== input.organizationId || goalVersion.workspaceId !== input.workspaceId
+            || goalVersion.version !== binding.goalVersion) {
+            fail("GOAL_VERSION_NOT_ACTIVE", "WriterLease renewal requires the exact active GoalVersion", 409);
+          }
+          if (!Number.isSafeInteger(goalVersion.contractSchemaVersion)
+            || typeof goalVersion.contractDigest !== "string" || !/^[a-f0-9]{64}$/iu.test(goalVersion.contractDigest)
+            || createHash("sha256").update(canonicalGoalVersionBytes(goalVersion.contractPayload, goalVersion.contractSchemaVersion)).digest("hex") !== goalVersion.contractDigest.toLowerCase()) {
+            fail("GOAL_VERSION_CONTRACT_INVALID", "the active GoalVersion contract digest is invalid", 409);
+          }
+
+          await tx.$queryRaw`SELECT "id" FROM "EngineeringIntent" WHERE "id" = ${jobPreview.intentId} AND "organizationId" = ${input.organizationId}::uuid AND "workspaceId" = ${input.workspaceId}::uuid FOR UPDATE`;
+          await tx.$queryRaw`SELECT "id" FROM "EngineeringIntentRevision" WHERE "id" = ${jobPreview.intentRevisionId} AND "intentId" = ${jobPreview.intentId} AND "organizationId" = ${input.organizationId}::uuid AND "workspaceId" = ${input.workspaceId}::uuid FOR UPDATE`;
+          await tx.$queryRaw`SELECT "id" FROM "GoalVersion" WHERE "id" = ${input.goalVersionId}::uuid AND "organizationId" = ${input.organizationId}::uuid AND "workspaceId" = ${input.workspaceId}::uuid FOR UPDATE`;
+          await tx.$queryRaw`SELECT "id" FROM "ExecutionScopeApprovalVersion" WHERE "repositoryBindingId" = ${input.repositoryBindingId}::uuid AND "status" = 'ACTIVE' ORDER BY "scopeVersion" DESC FOR UPDATE`;
+          await tx.$queryRaw`SELECT "id" FROM "EngineeringExecutionJob" WHERE "id" = ${input.jobId}::uuid FOR UPDATE`;
+          await tx.$queryRaw`SELECT "id" FROM "LogicalRepository" WHERE "id" = ${input.repositoryId}::uuid AND "organizationId" = ${input.organizationId}::uuid AND "workspaceId" = ${input.workspaceId}::uuid FOR UPDATE`;
+          await tx.$queryRaw`SELECT "id" FROM "DeviceRepositoryLocation" WHERE "deviceId" = ${input.deviceId}::uuid AND "repositoryId" = ${input.repositoryId}::uuid FOR UPDATE`;
+          await tx.$queryRaw`SELECT "id" FROM "ProviderThreadBinding" WHERE "goalId" = ${input.goalId}::uuid ORDER BY "id" ASC FOR UPDATE`;
+          await tx.$queryRaw`SELECT "id" FROM "ProviderGoalBindingAttestation" WHERE "goalRepoBindingId" = ${input.repositoryBindingId}::uuid ORDER BY "expiresAt" DESC, "createdAt" DESC FOR UPDATE`;
+
+          const [intent, intentRevision, repository, location, activeScopes, attestation, job] = await Promise.all([
+            tx.engineeringIntent.findUnique({ where: { id: jobPreview.intentId } }),
+            tx.engineeringIntentRevision.findUnique({ where: { id: jobPreview.intentRevisionId } }),
+            tx.logicalRepository.findUnique({ where: { id: input.repositoryId } }),
+            tx.deviceRepositoryLocation.findUnique({ where: { deviceId_repositoryId: { deviceId: input.deviceId, repositoryId: input.repositoryId } } }),
+            tx.executionScopeApprovalVersion.findMany({
+              where: { repositoryBindingId: input.repositoryBindingId, status: "ACTIVE" },
+              orderBy: { scopeVersion: "desc" }, take: 2,
+            }),
+            tx.providerGoalBindingAttestation.findFirst({
+              where: { goalRepoBindingId: input.repositoryBindingId, organizationId: input.organizationId, workspaceId: input.workspaceId },
+              orderBy: [{ expiresAt: "desc" }, { createdAt: "desc" }],
+            }),
+            tx.engineeringExecutionJob.findUnique({ where: { id: input.jobId } }),
+          ]);
+          if (!job || job.id !== jobPreview.id || job.status !== "RUNNING"
+            || job.organizationId !== input.organizationId || job.workspaceId !== input.workspaceId
+            || job.targetDeviceId !== input.deviceId || job.goalId !== input.goalId
+            || job.goalVersionId !== input.goalVersionId || job.repositoryId !== input.repositoryId
+            || job.repositoryBindingId !== input.repositoryBindingId || job.executionRunId !== input.executionRunId
+            || job.writerLeaseId !== input.leaseId || job.intentId !== jobPreview.intentId
+            || job.intentRevisionId !== jobPreview.intentRevisionId
+            || (job.terminalAt !== null && job.terminalAt !== undefined)
+            || (job.terminalResult !== null && job.terminalResult !== undefined)) {
+            fail("WRITER_LEASE_RENEWAL_JOB_MISMATCH", "the original Job changed before WriterLease renewal", 409);
+          }
+          if (!intent || intent.id !== job.intentId || intent.goalId !== input.goalId
+            || intent.organizationId !== input.organizationId || intent.workspaceId !== input.workspaceId
+            || intent.currentState !== "INTENT_READY" || !Number.isSafeInteger(intent.currentRevision)
+            || !intentRevision || intentRevision.intentId !== intent.id
+            || intentRevision.organizationId !== input.organizationId || intentRevision.workspaceId !== input.workspaceId
+            || intentRevision.revisionNumber !== intent.currentRevision) {
+            fail("EXECUTION_ADMISSION_INTENT_NOT_READY", "the original Intent or immutable revision is no longer current and ready", 409);
+          }
+          const payload = parseEngineeringIntentByVersion(intentRevision.payload);
+          if (payload.revisionIdentity.revisionId !== intentRevision.id
+            || payload.revisionIdentity.revisionNumber !== intentRevision.revisionNumber
+            || engineeringIntentDigest(payload) !== intentRevision.payloadDigest) {
+            fail("EXECUTION_JOB_INTENT_REVISION_MISMATCH", "the immutable Job paths do not match the current Intent revision", 409);
+          }
+          if (!repository || repository.id !== input.repositoryId || repository.status !== "ACTIVE"
+            || repository.organizationId !== input.organizationId || repository.workspaceId !== input.workspaceId
+            || repository.normalizedRemoteIdentity !== binding.canonicalRemoteIdentity
+            || repository.defaultBranch !== binding.branch) {
+            fail("REPOSITORY_NOT_ACTIVE", "the original repository is no longer active under this binding", 409);
+          }
+          if (!location || location.organizationId !== input.organizationId || location.workspaceId !== input.workspaceId
+            || location.membershipId !== membership.id || location.deviceId !== input.deviceId
+            || location.repositoryId !== input.repositoryId || !Number.isSafeInteger(location.locationRevision)
+            || typeof location.canonicalRepoPathHash !== "string" || !(location.observedAt instanceof Date)) {
+            fail("REPOSITORY_AUTHORITY_INVALID", "the active device has no current authoritative repository location", 409);
+          }
+          if (!Array.isArray(activeScopes) || activeScopes.length !== 1) {
+            fail("EXECUTION_SCOPE_NOT_ACTIVE", "one unambiguous active approval for the original Scope is required", 409);
+          }
+          const approval = activeScopes[0];
+          if (!approval || approval.id === undefined || approval.organizationId !== input.organizationId
+            || approval.workspaceId !== input.workspaceId || approval.goalId !== input.goalId
+            || approval.goalVersionId !== input.goalVersionId || approval.repositoryBindingId !== input.repositoryBindingId
+            || !Array.isArray(approval.allowedRelativePaths)
+            || approval.allowedRelativePaths.some((path: string) => !payload.requestedPaths?.includes(path))) {
+            fail("EXECUTION_SCOPE_NOT_ACTIVE", "the active approved paths do not preserve the original Job scope", 409);
+          }
+          assertScopeIntegrity(approval, {
+            goalId: input.goalId,
+            goalVersionId: input.goalVersionId,
+            repositoryBindingId: input.repositoryBindingId,
+          } as ExecutionAdmissionRequestV1["facts"]);
+
+          const locationSnapshot = await tx.deviceRepositoryLocationRevision.findUnique({
+            where: { deviceRepositoryLocationId_locationRevision: { deviceRepositoryLocationId: location.id, locationRevision: location.locationRevision } },
+          });
+          if (!locationSnapshot || locationSnapshot.organizationId !== input.organizationId
+            || locationSnapshot.workspaceId !== input.workspaceId || locationSnapshot.membershipId !== membership.id
+            || locationSnapshot.deviceId !== input.deviceId || locationSnapshot.repositoryId !== input.repositoryId
+            || locationSnapshot.canonicalRepoPathHash !== location.canonicalRepoPathHash
+            || new Date(locationSnapshot.observedAt).getTime() !== new Date(location.observedAt).getTime()) {
+            fail("REPOSITORY_AUTHORITY_INVALID", "the current DeviceRepositoryLocation has no exact immutable revision", 409);
+          }
+          const providerThread = attestation?.providerThreadBindingId
+            ? await tx.providerThreadBinding.findUnique({ where: { id: attestation.providerThreadBindingId } })
+            : null;
+          const attestationExpiry = attestation ? new Date(attestation.expiresAt).getTime() : Number.NaN;
+          const attestationObservedAt = attestation ? new Date(attestation.observedAt).getTime() : Number.NaN;
+          const attestationProofIssuedAt = attestation ? new Date(attestation.proofIssuedAt).getTime() : Number.NaN;
+          const goalContractPayload = goalVersion.contractPayload;
+          const goalObjective = goalContractPayload !== null && typeof goalContractPayload === "object"
+            && !Array.isArray(goalContractPayload) && typeof (goalContractPayload as Record<string, unknown>).objective === "string"
+            ? ((goalContractPayload as Record<string, unknown>).objective as string).trim()
+            : null;
+          if (!attestation || !providerThread || !providerThread.reusable || providerThread.terminalAt
+            || providerThread.terminalDisposition || providerThread.organizationId !== input.organizationId
+            || providerThread.workspaceId !== input.workspaceId || providerThread.goalId !== input.goalId
+            || attestation.organizationId !== input.organizationId || attestation.workspaceId !== input.workspaceId
+            || attestation.goalId !== input.goalId || attestation.goalRepoBindingId !== input.repositoryBindingId
+            || attestation.sessionId !== input.sessionId || attestation.deviceId !== input.deviceId
+            || attestation.membershipId !== membership.id || attestation.repositoryId !== input.repositoryId
+            || attestation.goalVersionId !== input.goalVersionId || attestation.goalVersion !== goalVersion.version
+            || attestation.goalContractDigest !== goalVersion.contractDigest
+            || !goalObjective || attestation.objective !== goalObjective
+            || attestation.observedState !== "ACTIVE"
+            || attestation.providerGoalId !== goal.codexGoalId
+            || attestation.providerThreadId !== providerThread.providerThreadId
+            || attestation.providerGoalId !== providerThread.providerGoalId
+            || attestation.canonicalRemoteIdentity !== binding.canonicalRemoteIdentity
+            || attestation.branch !== binding.branch || attestation.inheritedHead !== binding.inheritedHead
+            || attestation.inheritedStatusDigest !== binding.inheritedStatusDigest
+            || attestation.authorityRevision !== binding.authorityRevision
+            || attestation.deviceRepositoryLocationId !== location.id
+            || attestation.deviceRepositoryLocationRevision !== location.locationRevision
+            || attestation.deviceRepositoryPathDigest !== location.canonicalRepoPathHash
+            || new Date(attestation.deviceRepositoryObservedAt).getTime() !== new Date(location.observedAt).getTime()
+            || attestation.provenanceKind !== PROVIDER_GOAL_BINDING_ATTESTATION_PROVENANCE
+            || typeof attestation.providerEvidenceDigest !== "string" || !/^[a-f0-9]{64}$/u.test(attestation.providerEvidenceDigest)
+            || typeof attestation.deviceProofDigest !== "string" || !/^[a-f0-9]{64}$/u.test(attestation.deviceProofDigest)
+            || !Number.isFinite(attestationExpiry) || attestationExpiry <= authorityNow
+            || !Number.isFinite(attestationObservedAt) || attestationObservedAt > authorityNow
+            || attestationObservedAt < new Date(binding.boundAt).getTime()
+            || authorityNow - attestationObservedAt > WRITER_LEASE_RENEWAL_PROOF_CLOCK_WINDOW_MS
+            || !Number.isFinite(attestationProofIssuedAt) || attestationProofIssuedAt < attestationObservedAt
+            || attestationProofIssuedAt > authorityNow) {
+            fail("ATTESTATION_STALE", "a current Provider Attestation matching the active repository location is required", 409);
+          }
+          const renewalProof = verifyWriterLeaseRenewalDeviceProof(input, device, location, authorityNow);
+
+          const admissionEvent = await ledger.findAdmissionIssue?.({
+            organizationId: input.organizationId,
+            requestId: job.repositoryObservationId,
+          });
+          const admission = admissionEvent?.admission;
+          if (!admissionEvent || admissionEvent.action !== "WRITER_LEASE_ISSUED" || !admission
+            || admissionEvent.actorUserId !== input.actorUserId
+            || admission.requestDigest !== job.repositoryObservationDigest
+            || admission.sessionId !== input.sessionId || admission.scopeApprovalId !== approval.id
+            || admission.scopeDigest !== approval.scopeDigest
+            || admissionEvent.lease.leaseId !== input.leaseId
+            || admissionEvent.lease.executionRunId !== input.executionRunId
+            || admissionEvent.lease.ownerId !== input.deviceId
+            || admissionEvent.lease.repositoryBindingId !== input.repositoryBindingId
+            || admissionEvent.lease.scopeDigest !== approval.scopeDigest
+            || admissionEvent.lease.expectedHead !== job.repositoryObservationHead
+            || JSON.stringify(admissionEvent.lease.allowedRelativePaths) !== JSON.stringify(approval.allowedRelativePaths)
+            || job.repositoryObservationBranch !== binding.branch) {
+            fail("WRITER_LEASE_RENEWAL_ADMISSION_MISMATCH", "renewal no longer matches the original signed Admission receipt", 409);
+          }
+          if (admissionEvent.lease.epoch !== input.expectedEpoch
+            || admissionEvent.lease.fencingToken !== input.expectedFencingToken) {
+            fail("WRITER_LEASE_TARGET_CHANGED", "the admission receipt has a different fencing identity", 409);
+          }
+
+          // A lost response may retry the exact same device proof. Allow that
+          // proof only when its full signed receipt is already in the ledger;
+          // a requestId reused with altered signed facts is a hard conflict.
+          const scopedEvents = await ledger.listEvents(scope);
+          const priorProofEvents = scopedEvents.filter(event => event.renewalProof?.requestId === renewalProof.requestId);
+          if (priorProofEvents.length > 1) fail("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "duplicate renewal proof request receipts exist", 500);
+          const priorProof = priorProofEvents[0]?.renewalProof;
+          if (priorProof) {
+            const receiptKeys = Object.keys(renewalProof) as Array<keyof WriterLeaseRenewalProofReceipt>;
+            if (!receiptKeys.every(key => priorProof[key] === renewalProof[key])) {
+              fail("WRITER_LEASE_RENEWAL_IDEMPOTENCY_CONFLICT", "the renewal requestId was replayed with altered signed facts", 409);
+            }
+          } else {
+            const replayedRequest = await tx.authoritySnapshotNonce.findFirst({
+              where: { deviceId: input.deviceId, requestId: renewalProof.requestId },
+            });
+            if (replayedRequest) fail("WRITER_LEASE_RENEWAL_PROOF_REPLAY", "the signed renewal requestId was already consumed", 409);
+            try {
+              await tx.authoritySnapshotNonce.create({
+                data: {
+                  id: randomUUID(), deviceId: input.deviceId, sessionId: input.sessionId,
+                  nonce: renewalProof.nonce, requestId: renewalProof.requestId, runId: input.executionRunId,
+                  purpose: renewalProof.purpose, expectedAuthorityRevision: session.authorityRevision,
+                  issuedAt: new Date(Date.parse(renewalProof.issuedAt)),
+                  retentionExpiresAt: new Date(authorityNow + WRITER_LEASE_RENEWAL_NONCE_RETENTION_MS),
+                  consumedAt: new Date(authorityNow),
+                },
+              });
+            } catch (error) {
+              if (isUniqueViolation(error)) fail("WRITER_LEASE_RENEWAL_PROOF_REPLAY", "the signed renewal nonce was already consumed", 409);
+              throw error;
+            }
+          }
+
+          return renewWriterLeaseWithinLockedTransaction(ledger, {
+            organizationId: input.organizationId,
+            workspaceId: input.workspaceId,
+            repositoryBindingId: input.repositoryBindingId,
+            deviceId: input.deviceId,
+            executionRunId: input.executionRunId,
+            leaseId: input.leaseId,
+            expectedEpoch: input.expectedEpoch,
+            expectedFencingToken: input.expectedFencingToken,
+            expectedExpiresAt: input.expectedExpiresAt,
+            expectedRenewBy: input.expectedRenewBy,
+            actorUserId: input.actorUserId,
+            renewalProof,
+            ...(input.now !== undefined ? { now: input.now } : {}),
+            beforeAppend: appendAt => {
+              if (desktopLeaseExpiresAt <= appendAt) {
+                fail("DESKTOP_LEASE_REQUIRED", "the Desktop device lease expired before WriterLease renewal was appended", 409);
+              }
+              if (attestationExpiry <= appendAt) {
+                fail("ATTESTATION_STALE", "the Provider Attestation expired before WriterLease renewal was appended", 409);
+              }
+              if (!Number.isFinite(attestationObservedAt) || attestationObservedAt > appendAt
+                || appendAt - attestationObservedAt > WRITER_LEASE_RENEWAL_PROOF_CLOCK_WINDOW_MS) {
+                fail("ATTESTATION_STALE", "the Provider Attestation observation became stale before WriterLease renewal was appended", 409);
+              }
+              const proofIssuedAt = Date.parse(renewalProof.issuedAt);
+              if (!Number.isFinite(proofIssuedAt) || proofIssuedAt > appendAt
+                || appendAt - proofIssuedAt > WRITER_LEASE_RENEWAL_PROOF_CLOCK_WINDOW_MS) {
+                fail("STALE_DEVICE_PROOF", "the renewal device proof expired before WriterLease renewal was appended", 401);
+              }
+            },
+          });
+        });
+      }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    } catch (error) {
+      const conflict = error instanceof Prisma.PrismaClientKnownRequestError && (
+        error.code === "P2034" || (error.code === "P2010" && (error.meta?.code === "40001" || error.meta?.code === "40P01"))
+      );
       if (!conflict || attempt >= 2) throw error;
     }
   }

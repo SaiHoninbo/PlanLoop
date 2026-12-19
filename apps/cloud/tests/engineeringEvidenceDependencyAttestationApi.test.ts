@@ -4,7 +4,7 @@ import { buildCloudApp } from "../src/app.js";
 import { InMemoryDeviceStore } from "../src/deviceService.js";
 import { InMemoryProviderCandidateStore } from "../src/providerBinding.js";
 import { createNativeApiTestRuntime, issueNativeApiTestBearer } from "./helpers/nativeApiAuthFixture.js";
-import { evidenceIds as ids, makeEvidenceAttestationPrisma } from "./helpers/evidenceDependencyAttestationFixture.js";
+import { evidenceIds as ids, evidenceTestTime, makeEvidenceAttestationPrisma } from "./helpers/evidenceDependencyAttestationFixture.js";
 
 const apps: ReturnType<typeof buildCloudApp>[] = [];
 function app(options: { membershipId?: string; membershipActive?: boolean } = {}) {
@@ -60,6 +60,45 @@ describe("authenticated product route for typed evidence dependencies", () => {
     const ordinary = await server.inject({ method: "POST", url: `/v1/goals/${ids.goalId}/evidence`, headers: await headers(), payload: { ...payload, provenance: { source: "human-note" } } });
     expect(ordinary.statusCode).toBe(201);
     expect((await server.inject({ method: "GET", url: readUrl, headers: await headers() })).json().evidenceDependencyApplicability[0].applicability).toBe("NOT_PROVEN");
+  });
+
+  it("rejects a caller-supplied independent verification assertion at the generic HTTP boundary", async () => {
+    const { server, db } = app();
+    const payload = { workspaceId: ids.workspaceId, independent: true, verifierId: "caller-asserted", verifierVersion: "1" };
+    const missingBearer = await server.inject({ method: "POST", url: `/v1/goals/${ids.goalId}/verifications`, payload });
+    expect(missingBearer.statusCode).toBe(401);
+    const response = await server.inject({
+      method: "POST",
+      url: `/v1/goals/${ids.goalId}/verifications`,
+      headers: await headers(),
+      payload,
+    });
+    expect(response.statusCode).toBe(409);
+    expect(response.json().error).toBe("VERIFICATION_INDEPENDENCE_NOT_ATTESTED");
+    expect(db.state.verifications).toHaveLength(0);
+
+    const observation = await server.inject({
+      method: "POST",
+      url: `/v1/goals/${ids.goalId}/verifications`,
+      headers: await headers(),
+      payload: {
+        workspaceId: ids.workspaceId,
+        claimId: ids.claimId,
+        epistemicState: "UNVERIFIED",
+        classificationReason: "NONE",
+        sourceV1State: null,
+        evidenceItemIds: [],
+        evaluatedAt: evidenceTestTime,
+        verifierId: "caller-observation",
+        verifierVersion: "1",
+        independent: false,
+        complete: false,
+        fresh: true,
+        obligationIds: [],
+      },
+    });
+    expect(observation.statusCode).toBe(201);
+    expect(db.state.verifications).toMatchObject([{ independent: false, epistemicState: "UNVERIFIED" }]);
   });
 
   it("preserves the old unscoped scan without inventing a repository binding", async () => {

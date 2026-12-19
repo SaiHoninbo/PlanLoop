@@ -42,6 +42,26 @@ struct ManagedCompanionWorkspaceRootTests {
     }
 
     @Test
+    func preparesPrivateContinuationCheckpointRootSeparateFromCodexHomeAndCandidateBytes() throws {
+        let appSupport = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PlanLoopContinuationCheckpointFixture-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: appSupport) }
+
+        let store = ManagedCompanionWorkspaceRoot(applicationSupportDirectory: appSupport)
+        let codexHome = try store.prepareCodexHome()
+        let candidateBytes = try store.prepareCandidateBytesRoot()
+        let checkpoints = try store.prepareContinuationCheckpointRoot()
+        let attributes = try FileManager.default.attributesOfItem(atPath: checkpoints.path)
+
+        #expect(checkpoints.path.hasSuffix("PlanLoop Desktop/Managed Companion/continuation-checkpoints-v1"))
+        #expect(checkpoints != codexHome)
+        #expect(checkpoints != candidateBytes)
+        #expect((attributes[.type] as? FileAttributeType) == .typeDirectory)
+        #expect(((attributes[.posixPermissions] as? NSNumber)?.intValue ?? 0) & 0o777 == 0o700)
+        #expect(try store.prepareContinuationCheckpointRoot() == checkpoints)
+    }
+
+    @Test
     func reconciliationRequiresExistingPrivateCandidateStorage() throws {
         let appSupport = FileManager.default.temporaryDirectory
             .appendingPathComponent("PlanLoopReconciliationFixture-\(UUID().uuidString)", isDirectory: true)

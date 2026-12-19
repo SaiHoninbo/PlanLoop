@@ -72,6 +72,90 @@ const goalLifecycle = {
   planloopDisposition: null,
   providerState: null,
 };
+const goalAuthorityReadback = {
+  readback: {
+    authority: "NOT_PROVEN" as const,
+    source: "cloud_control_plane" as const,
+    scope: "STORED_CURRENT_BINDING_PROJECTION" as const,
+    executionAuthority: false as const,
+    bindingAuthority: "NOT_EVALUATED" as const,
+    reason: "STALE_AUTHORITY_REVISION" as const,
+    organizationId,
+    workspaceId,
+    session: { sessionId: "00000000-0000-4000-8000-000000000098", status: "ACTIVE", authorityRevision: 8, activeGoalRef: "provider-goal-m2c" },
+    binding: null,
+    diagnostics: {
+      sessionBinding: { bindingPresent: false, bindingIdMatches: null, sessionIdMatches: null, repositoryIdMatches: null, activeGoalRefMatches: null, authorityRevisionMatches: null },
+      goalVersion: { present: false, goalIdMatches: null, versionMatches: null, contractDigestMatches: null },
+      attestation: { status: "MISSING" as const, observedActive: null, expiryValid: null, bindingMatches: null, sessionMatches: null, deviceMatches: null, repositoryMatches: null, goalVersionMatches: null, contractDigestMatches: null, providerThreadMatches: null, locationRevisionMatches: null, pathDigestMatches: null, provenanceMatches: null },
+      locationHistory: { currentRevision: null, previousRevision: null, changedSincePrevious: null, pathChangedSinceAttestation: null, attestedRevisionMatchesCurrent: null, historyAvailable: false, truncated: false },
+    },
+  },
+  executionAuthorized: false as const,
+};
+const acc2ShadowReportsReadback = {
+  readback: {
+    schemaVersion: 1 as const,
+    state: "PROJECTED" as const,
+    scope: {
+      organizationId, workspaceId,
+      sessionId: goalAuthorityReadback.readback.session.sessionId,
+      membershipId: "40000000-0000-4000-8000-000000000001",
+      deviceId: "60000000-0000-4000-8000-000000000001",
+      goalId: goalLifecycle.goalId,
+      goalVersionId: "80000000-0000-4000-8000-000000000001",
+      goalVersionDigest: "d".repeat(64),
+      repositoryId: "90000000-0000-4000-8000-000000000001",
+      repositoryBindingId: "a0000000-0000-4000-8000-000000000001",
+      authorityRevision: 8,
+    },
+    observedThrough: "2026-12-12T12:00:02.000Z",
+    reports: [{
+      reportId: "70000000-0000-4000-8000-000000000001",
+      sequence: 4,
+      requestId: "71000000-0000-4000-8000-000000000001",
+      reportDigest: "e".repeat(64),
+      acceptedAt: "2026-12-12T12:00:01.000Z",
+      source: "DEVICE_SIGNED_REPORT" as const,
+      attemptAttribution: "NOT_PROVEN" as const,
+      scope: {
+        organizationId, workspaceId,
+        sessionId: goalAuthorityReadback.readback.session.sessionId,
+        membershipId: "40000000-0000-4000-8000-000000000001",
+        deviceId: "60000000-0000-4000-8000-000000000001",
+        goalId: goalLifecycle.goalId,
+        goalVersionId: "80000000-0000-4000-8000-000000000001",
+        goalVersionDigest: "d".repeat(64),
+        repositoryId: "90000000-0000-4000-8000-000000000001",
+        repositoryBindingId: "a0000000-0000-4000-8000-000000000001",
+        authorityRevision: 8,
+        jobId: "b0000000-0000-4000-8000-000000000001",
+        executionRunId: "c0000000-0000-4000-8000-000000000001",
+      },
+      attempt: {
+        goalId: goalLifecycle.goalId,
+        repositoryId: "90000000-0000-4000-8000-000000000001",
+        executionRunId: "c0000000-0000-4000-8000-000000000001",
+        authorityRevision: 8,
+        laneId: "writer:goal",
+        strategyId: `acc2-v1-${"a".repeat(64)}`,
+        turn: 1, attemptOrdinal: 1, completionOrdinal: 2,
+        startedAt: "2026-12-12T12:00:00.000Z", completedAt: "2026-12-12T12:00:01.000Z",
+      },
+      gains: Object.fromEntries(["NEW_EVIDENCE", "NEW_STATE", "NEW_CLAIM", "NEW_ARTIFACT", "NEW_FAILURE_CLASS", "NEW_DEPENDENCY"].map(key => [key, {
+        value: "NOT_PROVEN" as const, sourceRefs: [], observedAt: "2026-12-12T12:00:01.000Z",
+      }])),
+      executionControl: "NONE" as const,
+      enforcement: "DISABLED" as const,
+    }],
+    nextBeforeSequence: null,
+    hasMore: false,
+    truncated: false,
+    executionControl: "NONE" as const,
+    enforcement: "DISABLED" as const,
+  },
+  executionAuthorized: false as const,
+};
 
 function parseEvents(body: string): Array<Record<string, unknown>> {
   return body.split(/\r?\n/).flatMap(line => {
@@ -136,6 +220,19 @@ const fakeClient = {
     assert.equal(requestedWorkspaceId, workspaceId);
     return goalLifecycle;
   },
+  readGoalAuthority: async (_bearer: string, requestedSessionId: string, requestedWorkspaceId: string) => {
+    assert.equal(requestedSessionId, goalAuthorityReadback.readback.session.sessionId);
+    assert.equal(requestedWorkspaceId, workspaceId);
+    return goalAuthorityReadback;
+  },
+  readAcc2ShadowAttemptReports: async (_bearer: string, input: { goalId: string; sessionId: string; workspaceId: string; limit?: number; beforeSequence?: number }) => {
+    assert.equal(input.goalId, goalLifecycle.goalId);
+    assert.equal(input.sessionId, goalAuthorityReadback.readback.session.sessionId);
+    assert.equal(input.workspaceId, workspaceId);
+    assert.equal(input.limit, 16);
+    assert.equal(input.beforeSequence, 4);
+    return acc2ShadowReportsReadback;
+  },
   createIntent: async (_bearer: string, input: unknown) => { assert.ok(input); return bootstrap; },
   appendRevision: async (_bearer: string, input: unknown) => { assert.ok(input); return bootstrap; },
 };
@@ -153,7 +250,13 @@ test("PM Intent write lane is bearer-gated and remains separate from readonly /m
     assert.ok(tools.every(tool => !(FROZEN_TOOL_NAMES as readonly string[]).includes(String(tool.name))));
     assert.deepEqual(tools[0]?.annotations, { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
     assert.deepEqual(tools[1]?.annotations, { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
-    for (const tool of tools.slice(2)) assert.deepEqual(tool.annotations, { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false });
+    assert.deepEqual(tools[2]?.annotations, { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
+    assert.deepEqual(tools[3]?.annotations, { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
+    for (const tool of tools.filter(tool => ![
+      "planloop_pm_context_get", "planloop_goal_lifecycle_get", "planloop_goal_authority_readback_get", "planloop_acc2_shadow_attempt_reports_get",
+    ].includes(tool.name))) {
+      assert.deepEqual(tool.annotations, { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false });
+    }
 
     const read = await post(baseUrl, PM_INTENT_MCP_PATH, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "planloop_pm_context_get", arguments: { intentId: intent.intentId, workspaceId } } });
     assert.equal(read.status, 200);
@@ -176,6 +279,30 @@ test("PM Intent write lane is bearer-gated and remains separate from readonly /m
       source: "CLOUD_CONTROL_PLANE",
       executionAuthorized: false,
     });
+
+    const authorityReadback = await post(baseUrl, PM_INTENT_MCP_PATH, {
+      jsonrpc: "2.0", id: 32, method: "tools/call",
+      params: { name: "planloop_goal_authority_readback_get", arguments: { sessionId: goalAuthorityReadback.readback.session.sessionId, workspaceId } },
+    });
+    assert.equal(authorityReadback.status, 200);
+    assert.deepEqual((parseEvents(authorityReadback.body)[0]?.result as { structuredContent: unknown }).structuredContent, goalAuthorityReadback);
+
+    const acc2History = await post(baseUrl, PM_INTENT_MCP_PATH, {
+      jsonrpc: "2.0", id: 33, method: "tools/call",
+      params: { name: "planloop_acc2_shadow_attempt_reports_get", arguments: {
+        goalId: goalLifecycle.goalId,
+        sessionId: goalAuthorityReadback.readback.session.sessionId,
+        workspaceId,
+        limit: 16,
+        beforeSequence: 4,
+      } },
+    });
+    assert.equal(acc2History.status, 200);
+    const acc2HistoryResult = parseEvents(acc2History.body)[0]?.result as { structuredContent?: typeof acc2ShadowReportsReadback; isError?: boolean } | undefined;
+    assert.equal(acc2HistoryResult?.isError, undefined);
+    assert.deepEqual(acc2HistoryResult?.structuredContent, acc2ShadowReportsReadback);
+    assert.ok(acc2HistoryResult?.structuredContent?.readback.reports.every(report =>
+      report.attemptAttribution === "NOT_PROVEN" && Object.values(report.gains).every(gain => gain.value === "NOT_PROVEN")));
 
     const created = await post(baseUrl, PM_INTENT_MCP_PATH, { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "planloop_engineering_intent_create", arguments: { organizationId, workspaceId, payload: intent, payloadDigest: engineeringIntentDigest(intent) } } });
     assert.equal(created.status, 200);
@@ -347,7 +474,7 @@ test("cloud-native PM authenticates before MCP, discovers an empty workspace, an
     for (let index = 0; index < pmTools.length; index += 1) {
       assert.deepEqual(modernTools[index].securitySchemes, pmTools[index]!.securitySchemes);
       assert.deepEqual(modernTools[index]._meta.securitySchemes, pmTools[index]!.securitySchemes);
-      assert.equal(modernTools[index].annotations.readOnlyHint, index < 2);
+      assert.equal(modernTools[index].annotations.readOnlyHint, index < 4);
       assert.equal(modernTools[index].inputSchema.type, "object");
       assert.equal(modernTools[index].outputSchema.type, "object");
     }

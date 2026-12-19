@@ -6,11 +6,13 @@ import {
   parseExecutionRequestAdmissionInput,
   type ExecutionRequestAdmissionInput,
   type ExecutionRequestAdmissionResult,
+  type WriterLease,
 } from "@planloop/shared-contracts";
 import {
   ManagedExecutionWorkspaceLifecycle,
   type ManagedExecutionRunBinding,
   type ManagedExecutionWorkspaceContext,
+  type ManagedExecutionWriterLeaseScope,
   type VerifiedWriterLeaseTerminalEvidence,
 } from "./managedExecutionWorkspace.js";
 import type { CandidateBytesSnapshotV1 } from "./candidateBytesSnapshotV1.js";
@@ -18,6 +20,8 @@ import type { ExecutorEvidenceCapturePort, ExecutorEvidencePolicyV1 } from "./or
 
 export interface ManagedCodexExecutionIngressOptions {
   lifecycle: ManagedExecutionWorkspaceLifecycle;
+  /** Fail closed before workspace admission when the selected executor is unavailable. */
+  assertExecutorAvailable?: () => void | Promise<void>;
   /** Construct the app-server transport only after lifecycle admission. */
   createTransport: (context: ManagedExecutionWorkspaceContext) => CodexAppServerTransport | Promise<CodexAppServerTransport>;
   /** Construct the existing admission adapter for the exact admitted binding. */
@@ -46,7 +50,24 @@ export interface ManagedCodexExecutionRequest {
  * to the isolated workspace with `requireIsolatedWorkspace: true`.
  */
 export class ManagedCodexExecutionIngress {
+  private readonly activeHosts = new Map<CodexExecutionHost, ManagedExecutionWriterLeaseScope | undefined>();
+
   constructor(private readonly options: ManagedCodexExecutionIngressOptions) {}
+
+  /** Forwards a Cloud-validated renewal to the Host bound to the same live Run. */
+  updateWriterLease(lease: WriterLease): boolean {
+    const matches = [...this.activeHosts.entries()].filter(([host]) => host.currentBinding.executionRunId === lease.executionRunId);
+    if (matches.length === 0) return false;
+    if (matches.length !== 1) throw new Error("WRITER_LEASE_RENEWAL_MULTIPLE_HOSTS");
+    const [host, scope] = matches[0];
+    if (!scope || scope.executionRunId !== lease.executionRunId || scope.leaseId !== lease.leaseId
+      || scope.repositoryBindingId !== lease.repositoryBindingId || scope.expectedHead !== lease.expectedHead
+      || scope.scopeDigest !== lease.scopeDigest
+      || JSON.stringify([...scope.allowedRelativePaths].sort()) !== JSON.stringify([...lease.allowedRelativePaths].sort())) {
+      throw new Error("WRITER_LEASE_RENEWAL_SCOPE_MISMATCH");
+    }
+    return host.updateWriterLease(lease);
+  }
 
   async run<T>(
     binding: ManagedExecutionRunBinding & { branchRef: string },
@@ -70,6 +91,10 @@ export class ManagedCodexExecutionIngress {
     if (typeof binding?.branchRef !== "string" || binding.branchRef.trim() === "") {
       throw new Error("GOAL_BRANCH_REQUIRED: managed write ingress requires a named Goal branch.");
     }
+    // Executor provenance is an execution capability, not a Companion startup
+    // requirement. Validate it only after an explicit request is admitted, but
+    // before allocating a worktree or entering the Writer-scoped lifecycle.
+    await this.options.assertExecutorAvailable?.();
 
     return this.options.lifecycle.run(binding, async workspace => {
       const transport = await this.options.createTransport(workspace);
@@ -96,9 +121,11 @@ export class ManagedCodexExecutionIngress {
         requireIsolatedWorkspace: true,
         executorEvidencePolicy,
       });
+      this.activeHosts.set(host, binding.writerLeaseScope);
       try {
         return await callback({ workspace, host, executionRequest: { admission: requestAdmission, decision } });
       } finally {
+        this.activeHosts.delete(host);
         await host.close();
       }
     }, onWriterLeaseScopeVerified, onCandidateBytesSnapshot);

@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { Prisma, type PrismaClient } from "@prisma/client";
 import {
   computePayloadDigest,
+  isExactGoalGitCustodyCandidateCommit,
   isRelativePathWithinAllowedPath,
   parseGoalGitCustodyEvaluationInput,
   parseGoalGitCustodyObservationV1,
@@ -11,6 +12,8 @@ import {
   parseWriterLeaseNoChangeObservationV1,
   parseWriterLeaseNoChangeTerminalWorkspaceObservation,
   writerLeaseNoChangeObservationV1EnvelopeDigest,
+  remoteContainsGoalGitCustodyCommit,
+  type ExecutionAdmissionObservationV1ProofPayload,
   type WriterLease,
   type WriterLeaseNoChangeObservationV1Envelope,
   type WriterLeaseNoChangeTerminalWorkspaceObservationV1,
@@ -20,12 +23,15 @@ import {
   parseWriterLeaseRecoveryRequest,
   WRITER_LEASE_RECOVERY_MAX_TTL_MS,
   WRITER_LEASE_RECOVERY_CLOCK_SKEW_MS,
+  canonicalWriterLeaseRenewalProofV1Bytes,
   type WriterLeaseCustodyReadback,
   type WriterLeaseRecoveryReadback,
   type WriterLeaseRecoveryRequest,
 } from "@planloop/shared-contracts";
 import { CloudDomainError } from "./errors.js";
 import type { RepositoryObservationNonceInput } from "./authoritySnapshotService.js";
+import { expectedCommitTreeAuthorityMatchesFacts } from "./expectedCommitTreeAuthorityService.js";
+import { GOAL_GIT_CUSTODY_OBSERVATION_V1_PROFILE, verifySignedRepositoryObservationV2 } from "./repositoryObservationV2.js";
 
 export const WRITER_LEASE_LEDGER_ACTIONS = [
   "WRITER_LEASE_ISSUED",
@@ -37,6 +43,7 @@ export const WRITER_LEASE_LEDGER_ACTIONS = [
 ] as const;
 export type WriterLeaseLedgerAction = typeof WRITER_LEASE_LEDGER_ACTIONS[number];
 export const WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS = "WRITER_LEASE_LEDGER_ORDER_AMBIGUOUS";
+export const WRITER_LEASE_RENEWAL_EARLY_WINDOW_MS = 60_000;
 export const UNSTARTED_WRITER_RECOVERY_AUTHORIZATION_PREFIX = "unstarted-writer-recovery:";
 const WRITER_LEASE_LEDGER_KEYS = new Set(["schemaVersion", "action", "organizationId", "workspaceId", "repositoryBindingId", "lease", "occurredAt", "actorUserId", "currentEpoch", "currentFencingToken", "recovery", "terminal"]);
 const WRITER_LEASE_LEDGER_V2_KEYS = new Set([...WRITER_LEASE_LEDGER_KEYS, "admission"]);
@@ -45,11 +52,19 @@ const WRITER_LEASE_LEDGER_V4_KEYS = WRITER_LEASE_LEDGER_V2_KEYS;
 const WRITER_LEASE_LEDGER_V5_KEYS = WRITER_LEASE_LEDGER_V2_KEYS;
 const WRITER_LEASE_LEDGER_V6_KEYS = WRITER_LEASE_LEDGER_V2_KEYS;
 const WRITER_LEASE_LEDGER_V7_KEYS = new Set([...WRITER_LEASE_LEDGER_KEYS, "integrationProof"]);
+const WRITER_LEASE_LEDGER_V10_KEYS = new Set([...WRITER_LEASE_LEDGER_KEYS, "renewalProof", "noChangeClosure"]);
+const WRITER_LEASE_LEDGER_V11_KEYS = new Set([...WRITER_LEASE_LEDGER_KEYS, "admission"]);
+const WRITER_LEASE_RENEWAL_PROOF_KEYS = new Set([
+  "proofVersion", "purpose", "httpMethod", "requestPath", "requestId", "nonce", "issuedAt",
+  "organizationId", "workspaceId", "sessionId", "deviceId", "goalId", "goalVersionId", "repositoryId",
+  "repositoryBindingId", "jobId", "executionRunId", "leaseId", "expectedEpoch", "expectedFencingToken",
+  "expectedExpiresAt", "expectedRenewBy", "locationRevision", "locationPathDigest", "devicePublicKeyHash",
+  "requestDigest", "proofDigest", "deviceKeySignature",
+]);
 const WRITER_LEASE_REPLACEMENT_KEYS = new Set([...WRITER_LEASE_LEDGER_V3_KEYS, "replacement"]);
 const FIRST_REPLACEMENT_KEYS = new Set(["jobId", "predecessorLeaseId", "fenceRecoveryId", "companionObservationDigest"]);
 const SECOND_REPLACEMENT_KEYS = new Set([...FIRST_REPLACEMENT_KEYS, "recoveryStage", "authorizationRef"]);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
-const WRITER_LEASE_LEDGER_V10_KEYS = new Set([...WRITER_LEASE_LEDGER_KEYS, "noChangeClosure"]);
 const WRITER_LEASE_RECOVERY_KEYS = new Set(["recoveryId", "idempotencyKey", "requestDigest", "reason", "canonicalHead", "canonicalStatusDigest", "fencedWorktreeDigests", "overlappingPaths"]);
 const WRITER_LEASE_TERMINAL_KEYS = new Set(["terminalProofDigest", "canonicalHead", "changedPathsDigest", "terminalAt"]);
 const WRITER_LEASE_TERMINAL_V4_KEYS = new Set([...WRITER_LEASE_TERMINAL_KEYS, "executionStatus"]);
@@ -101,6 +116,8 @@ export interface WriterLeaseLedgerEvent {
   admission?: WriterLeaseAdmissionReceipt;
   /** Present on new releases after Cloud has read the exact latest integration custody revision. */
   integrationProof?: WriterLeaseIntegrationProof;
+  /** Verifiable device-signed request that authorized a same-Run renewal. */
+  renewalProof?: WriterLeaseRenewalProofReceipt;
   replacement?: UnstartedWriterLeaseReplacement;
   /** Present only on a candidate-free WRITER_LEASE_NO_CHANGE_CLOSED V10 event. */
   noChangeClosure?: WriterLeaseNoChangeClosure;
@@ -120,6 +137,37 @@ export interface WriterLeaseNoChangeClosure {
   terminalProofDigest: string;
   observationDigest: string;
   observation: WriterLeaseNoChangeObservationV1Envelope;
+}
+
+export interface WriterLeaseRenewalProofReceipt {
+  proofVersion: 1;
+  purpose: "PLANLOOP_WRITER_LEASE_RENEWAL_V1";
+  httpMethod: "POST";
+  requestPath: "/v1/writer-leases/renew";
+  requestId: string;
+  nonce: string;
+  issuedAt: string;
+  organizationId: string;
+  workspaceId: string;
+  sessionId: string;
+  deviceId: string;
+  goalId: string;
+  goalVersionId: string;
+  repositoryId: string;
+  repositoryBindingId: string;
+  jobId: string;
+  executionRunId: string;
+  leaseId: string;
+  expectedEpoch: number;
+  expectedFencingToken: number;
+  expectedExpiresAt: string;
+  expectedRenewBy: string;
+  locationRevision: number;
+  locationPathDigest: string;
+  devicePublicKeyHash: string;
+  requestDigest: string;
+  proofDigest: string;
+  deviceKeySignature: string;
 }
 
 export type UnstartedWriterLeaseReplacement = {
@@ -168,9 +216,14 @@ export interface WriterLeaseAdmissionReceipt {
   requestDigest: string;
   scopeApprovalId: string;
   scopeDigest: string;
-  /** Present on V3 admission receipts; V2 historical receipts remain readable. */
+  /** Present on V3 and later admission receipts. */
   sessionId?: string;
+  repositoryObservation?: WriterLeaseAdmissionRepositoryObservation;
 }
+
+export type WriterLeaseAdmissionRepositoryObservation = Pick<
+  ExecutionAdmissionObservationV1ProofPayload, "branch" | "head" | "statusDigest" | "worktreeIdentity"
+>;
 
 export interface WriterLeaseCustodyScope {
   organizationId: string;
@@ -190,7 +243,7 @@ export interface WriterLeaseRecoveryInput extends Omit<WriterLeaseRecoveryReques
 
 export interface WriterLeaseLedgerStore {
   listEvents(scope: WriterLeaseCustodyScope): Promise<readonly WriterLeaseLedgerEvent[]>;
-  appendEvent(event: WriterLeaseLedgerEvent): Promise<void>;
+  appendEvent(event: WriterLeaseLedgerEvent, appendGuard?: (appendAt: number) => void): Promise<void>;
   findAdmissionIssue?(input: { organizationId: string; requestId: string }): Promise<WriterLeaseLedgerEvent | null>;
   withScopeLock?<T>(scope: WriterLeaseCustodyScope, work: (store: WriterLeaseLedgerStore) => Promise<T>): Promise<T>;
   readIntegrationProof?(input: WriterLeaseIntegrationProofRequest): Promise<WriterLeaseIntegrationProof | null>;
@@ -202,7 +255,7 @@ export type WriterLeaseCustodyReadStore = Pick<WriterLeaseLedgerStore, "listEven
   withScopeLock?: WriterLeaseLedgerStore["withScopeLock"];
 };
 
-function requireScopeLock(store: WriterLeaseLedgerStore): NonNullable<WriterLeaseLedgerStore["withScopeLock"]> {
+export function requireScopeLock(store: WriterLeaseLedgerStore): NonNullable<WriterLeaseLedgerStore["withScopeLock"]> {
   if (!store.withScopeLock) throw domain("WRITER_LEASE_SERIALIZATION_REQUIRED", "writer lease mutation requires a serializable custody scope lock", 503);
   return store.withScopeLock.bind(store);
 }
@@ -215,8 +268,9 @@ function scopeKey(scope: WriterLeaseCustodyScope): string {
   return `${scope.organizationId}:${scope.workspaceId}:${scope.repositoryBindingId}`;
 }
 
-function eventSchemaVersion(event: WriterLeaseLedgerEvent): 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 {
-  if (event.noChangeClosure !== undefined) return 10;
+function eventSchemaVersion(event: WriterLeaseLedgerEvent): 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 {
+  if (event.admission?.repositoryObservation !== undefined) return 11;
+  if (event.renewalProof !== undefined || event.noChangeClosure !== undefined) return 10;
   if (event.replacement?.recoveryStage === 2) return 9;
   if (event.replacement !== undefined) return 8;
   if (event.integrationProof !== undefined) return 7;
@@ -241,6 +295,7 @@ function eventMetadata(event: WriterLeaseLedgerEvent): Record<string, unknown> {
     terminal: event.terminal,
     ...(event.admission ? { admission: event.admission } : {}),
     ...(event.integrationProof ? { integrationProof: event.integrationProof } : {}),
+    ...(event.renewalProof ? { renewalProof: event.renewalProof } : {}),
     ...(event.replacement ? { replacement: event.replacement } : {}),
     ...(event.noChangeClosure ? { noChangeClosure: event.noChangeClosure } : {}),
   };
@@ -362,45 +417,78 @@ function strictTimestamp(value: unknown, field: string): string {
   return value;
 }
 
+function parseAdmissionRepositoryObservation(value: unknown, expectedHead: string): WriterLeaseAdmissionRepositoryObservation {
+  const observationKeys = new Set(["branch", "head", "statusDigest", "worktreeIdentity"]);
+  const identityKeys = new Set(["pathDigest", "device", "inode", "locationRevision"]);
+  const validDigest = (digest: unknown): digest is string => typeof digest === "string" && /^[a-f0-9]{64}$/u.test(digest);
+  const validIdentifier = (id: unknown): id is string => typeof id === "string" && /^\d{1,32}$/u.test(id);
+  if (!isRecord(value) || !hasExactKeys(value, observationKeys) || typeof value.branch !== "string"
+    || value.branch.length < 1 || value.branch.length > 256 || /[\u0000-\u001f\u007f]/u.test(value.branch)
+    || typeof value.head !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(value.head) || value.head !== expectedHead
+    || !validDigest(value.statusDigest) || !isRecord(value.worktreeIdentity) || !hasExactKeys(value.worktreeIdentity, identityKeys)) {
+    throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease original repository observation is invalid", 500);
+  }
+  const { pathDigest, device, inode, locationRevision } = value.worktreeIdentity;
+  if (!validDigest(pathDigest) || !validIdentifier(device) || !validIdentifier(inode)
+    || typeof locationRevision !== "number" || !Number.isSafeInteger(locationRevision) || locationRevision < 1) {
+    throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease original worktree identity is invalid", 500);
+  }
+  return Object.freeze({
+    branch: value.branch,
+    head: value.head,
+    statusDigest: value.statusDigest,
+    worktreeIdentity: Object.freeze({ pathDigest, device, inode, locationRevision }),
+  });
+}
+
 function parseLedgerEvent(value: unknown): WriterLeaseLedgerEvent {
   if (!isRecord(value)) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease ledger event is invalid", 500);
   const schemaVersion = value.schemaVersion;
-  const allowedKeys = schemaVersion === 10
-    ? WRITER_LEASE_LEDGER_V10_KEYS
-    : schemaVersion === 8 || schemaVersion === 9
-    ? WRITER_LEASE_REPLACEMENT_KEYS
-    : schemaVersion === 7
-    ? WRITER_LEASE_LEDGER_V7_KEYS
-    : schemaVersion === 6
-    ? WRITER_LEASE_LEDGER_V6_KEYS
-    : schemaVersion === 5
-    ? WRITER_LEASE_LEDGER_V5_KEYS
-    : schemaVersion === 4
-    ? WRITER_LEASE_LEDGER_V4_KEYS
-    : schemaVersion === 3
-      ? WRITER_LEASE_LEDGER_V3_KEYS
-      : schemaVersion === 2
-        ? WRITER_LEASE_LEDGER_V2_KEYS
-        : WRITER_LEASE_LEDGER_KEYS;
+  const action = value.action;
+  if (typeof action !== "string" || !(WRITER_LEASE_LEDGER_ACTIONS as readonly string[]).includes(action)) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease ledger action is invalid", 500);
+  const allowedKeys = schemaVersion === 11
+    ? WRITER_LEASE_LEDGER_V11_KEYS
+    : schemaVersion === 10
+      ? WRITER_LEASE_LEDGER_V10_KEYS
+      : schemaVersion === 8 || schemaVersion === 9
+        ? WRITER_LEASE_REPLACEMENT_KEYS
+        : schemaVersion === 7
+          ? WRITER_LEASE_LEDGER_V7_KEYS
+          : schemaVersion === 6
+            ? WRITER_LEASE_LEDGER_V6_KEYS
+            : schemaVersion === 5
+              ? WRITER_LEASE_LEDGER_V5_KEYS
+              : schemaVersion === 4
+                ? WRITER_LEASE_LEDGER_V4_KEYS
+                : schemaVersion === 3
+                  ? WRITER_LEASE_LEDGER_V3_KEYS
+                  : schemaVersion === 2
+                    ? WRITER_LEASE_LEDGER_V2_KEYS
+                    : WRITER_LEASE_LEDGER_KEYS;
   for (const key of Object.keys(value)) if (!allowedKeys.has(key)) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", `writer lease ledger event has unknown field ${key}`, 500);
   const legacyKeys = new Set([...WRITER_LEASE_LEDGER_KEYS].filter((key) => key !== "terminal"));
   if (schemaVersion === 1) {
     if (!hasExactKeys(value, legacyKeys) && !hasExactKeys(value, WRITER_LEASE_LEDGER_KEYS)) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease ledger event has missing field", 500);
-  } else if (schemaVersion === 2 || schemaVersion === 3) {
+  } else if (schemaVersion === 2 || schemaVersion === 3 || schemaVersion === 11) {
     const v2RequiredKeys = new Set([...WRITER_LEASE_LEDGER_KEYS, "admission"]);
     if (!hasExactKeys(value, v2RequiredKeys)) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease ledger V2 event has missing field", 500);
+  } else if (schemaVersion === 10) {
+    const renewalKeys = new Set([...WRITER_LEASE_LEDGER_KEYS, "renewalProof"]);
+    const noChangeClosureKeys = new Set([...WRITER_LEASE_LEDGER_KEYS, "noChangeClosure"]);
+    const exactV10Shape = action === "WRITER_LEASE_RENEWED"
+      ? hasExactKeys(value, renewalKeys)
+      : action === "WRITER_LEASE_NO_CHANGE_CLOSED"
+        ? hasExactKeys(value, noChangeClosureKeys)
+        : false;
+    if (!exactV10Shape) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease ledger V10 action payload is invalid", 500);
   } else if (schemaVersion === 7 || schemaVersion === 8 || schemaVersion === 9) {
     if (!hasExactKeys(value, allowedKeys)) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease ledger event has missing field", 500);
-  } else if (schemaVersion === 10) {
-    if (!hasExactKeys(value, WRITER_LEASE_LEDGER_V10_KEYS)) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease ledger V10 no-change event has missing field", 500);
   } else if (schemaVersion === 4 || schemaVersion === 5 || schemaVersion === 6) {
     const keysWithAdmission = new Set([...WRITER_LEASE_LEDGER_KEYS, "admission"]);
     if (!hasExactKeys(value, WRITER_LEASE_LEDGER_KEYS) && !hasExactKeys(value, keysWithAdmission)) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease ledger V4 event has missing field", 500);
   } else {
     throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease ledger schema version is invalid", 500);
   }
-  const action = value.action;
-  if (typeof action !== "string" || !(WRITER_LEASE_LEDGER_ACTIONS as readonly string[]).includes(action)) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease ledger action is invalid", 500);
   const lease = parseWriterLease(value.lease);
   strictTimestamp(lease.issuedAt, "lease issuedAt");
   strictTimestamp(lease.expiresAt, "lease expiresAt");
@@ -417,6 +505,70 @@ function parseLedgerEvent(value: unknown): WriterLeaseLedgerEvent {
     if (value.currentEpoch !== lease.epoch || value.currentFencingToken !== lease.fencingToken) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease issue or renewal counters must equal lease counters", 500);
   } else if ((action === "WRITER_LEASE_FENCED" || action === "WRITER_LEASE_RELEASED" || action === "WRITER_LEASE_NO_CHANGE_CLOSED") && (value.currentEpoch <= lease.epoch || value.currentFencingToken <= lease.fencingToken)) {
     throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease fence counters must advance beyond the lease", 500);
+  }
+  let renewalProof: WriterLeaseRenewalProofReceipt | undefined;
+  if (schemaVersion === 10 && action === "WRITER_LEASE_RENEWED") {
+    const raw = value.renewalProof;
+    if (action !== "WRITER_LEASE_RENEWED" || !isRecord(raw) || !hasExactKeys(raw, WRITER_LEASE_RENEWAL_PROOF_KEYS)) {
+      throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease renewal proof receipt is invalid", 500);
+    }
+    const requestId = raw.requestId;
+    const nonce = raw.nonce;
+    const issuedAt = strictTimestamp(raw.issuedAt, "renewal proof issuedAt");
+    const expectedExpiresAt = strictTimestamp(raw.expectedExpiresAt, "renewal proof expectedExpiresAt");
+    const expectedRenewBy = strictTimestamp(raw.expectedRenewBy, "renewal proof expectedRenewBy");
+    const uuidFields = ["requestId", "organizationId", "workspaceId", "sessionId", "deviceId", "goalId", "goalVersionId", "repositoryId", "repositoryBindingId", "jobId", "executionRunId"] as const;
+    if (uuidFields.some(field => typeof raw[field] !== "string" || !UUID.test(raw[field] as string))
+      || typeof nonce !== "string" || !/^[A-Za-z0-9_-]{16,256}$/u.test(nonce)
+      || raw.proofVersion !== 1 || raw.purpose !== "PLANLOOP_WRITER_LEASE_RENEWAL_V1"
+      || raw.httpMethod !== "POST" || raw.requestPath !== "/v1/writer-leases/renew"
+      || raw.organizationId !== organizationId || raw.workspaceId !== workspaceId
+      || raw.repositoryBindingId !== repositoryBindingId || raw.leaseId !== lease.leaseId
+      || raw.executionRunId !== lease.executionRunId || raw.deviceId !== lease.ownerId
+      || !Number.isSafeInteger(raw.expectedEpoch) || raw.expectedEpoch !== lease.epoch
+      || !Number.isSafeInteger(raw.expectedFencingToken) || raw.expectedFencingToken !== lease.fencingToken
+      || Date.parse(expectedExpiresAt) >= Date.parse(lease.expiresAt)
+      || Date.parse(expectedRenewBy) >= Date.parse(lease.renewBy)
+      || !Number.isSafeInteger(raw.locationRevision) || (raw.locationRevision as number) < 1
+      || typeof raw.locationPathDigest !== "string" || !/^[a-f0-9]{64}$/u.test(raw.locationPathDigest)
+      || typeof raw.devicePublicKeyHash !== "string" || !/^[A-Za-z0-9_-]{43}$/u.test(raw.devicePublicKeyHash)
+      || typeof raw.requestDigest !== "string" || !/^[a-f0-9]{64}$/u.test(raw.requestDigest)
+      || typeof raw.proofDigest !== "string" || !/^[a-f0-9]{64}$/u.test(raw.proofDigest)
+      || typeof raw.deviceKeySignature !== "string" || !/^[A-Za-z0-9_-]{86}$/u.test(raw.deviceKeySignature)) {
+      throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease renewal proof receipt identity is invalid", 500);
+    }
+    const proofFacts = {
+      organizationId: raw.organizationId as string,
+      workspaceId: raw.workspaceId as string,
+      sessionId: raw.sessionId as string,
+      deviceId: raw.deviceId as string,
+      goalId: raw.goalId as string,
+      goalVersionId: raw.goalVersionId as string,
+      repositoryId: raw.repositoryId as string,
+      repositoryBindingId: raw.repositoryBindingId as string,
+      jobId: raw.jobId as string,
+      executionRunId: raw.executionRunId as string,
+      leaseId: raw.leaseId as string,
+      expectedEpoch: raw.expectedEpoch as number,
+      expectedFencingToken: raw.expectedFencingToken as number,
+      expectedExpiresAt,
+      expectedRenewBy,
+      requestId: requestId as string,
+      nonce,
+      issuedAt,
+      locationRevision: raw.locationRevision as number,
+      locationPathDigest: raw.locationPathDigest as string,
+    };
+    const signatureBytes = Buffer.from(raw.deviceKeySignature as string, "base64url");
+    const requestDigest = createHash("sha256").update(canonicalWriterLeaseRenewalProofV1Bytes(proofFacts)).digest("hex");
+    const proofDigest = createHash("sha256").update(signatureBytes).digest("hex");
+    if (signatureBytes.length !== 64 || signatureBytes.toString("base64url") !== raw.deviceKeySignature
+      || raw.requestDigest !== requestDigest || raw.proofDigest !== proofDigest) {
+      throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease renewal proof digest does not match its signed receipt", 500);
+    }
+    renewalProof = raw as unknown as WriterLeaseRenewalProofReceipt;
+  } else if (Object.prototype.hasOwnProperty.call(value, "renewalProof")) {
+    throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "renewal proof receipt requires writer lease ledger V10", 500);
   }
   let recovery: WriterLeaseLedgerEvent["recovery"] = null;
   if (value.recovery !== null && value.recovery !== undefined) {
@@ -462,12 +614,13 @@ function parseLedgerEvent(value: unknown): WriterLeaseLedgerEvent {
   if ((action === "WRITER_LEASE_RELEASED" || action === "WRITER_LEASE_TERMINAL_RECORDED" || action === "WRITER_LEASE_NO_CHANGE_CLOSED") && terminal === null) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "a terminal writer lease event requires terminal metadata", 500);
   if (action !== "WRITER_LEASE_RELEASED" && action !== "WRITER_LEASE_TERMINAL_RECORDED" && action !== "WRITER_LEASE_NO_CHANGE_CLOSED" && terminal !== null) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "only a terminal writer lease event may carry terminal metadata", 500);
   let admission: WriterLeaseAdmissionReceipt | undefined;
-  if (schemaVersion === 2 || schemaVersion === 3 || schemaVersion === 8 || schemaVersion === 9 || ((schemaVersion === 4 || schemaVersion === 5 || schemaVersion === 6 || schemaVersion === 7) && Object.prototype.hasOwnProperty.call(value, "admission"))) {
+  if (schemaVersion === 2 || schemaVersion === 3 || schemaVersion === 8 || schemaVersion === 9 || schemaVersion === 11 || ((schemaVersion === 4 || schemaVersion === 5 || schemaVersion === 6 || schemaVersion === 7) && Object.prototype.hasOwnProperty.call(value, "admission"))) {
     const valueAdmission = value.admission;
     const admissionHasSession = schemaVersion !== 2;
     const admissionKeys = admissionHasSession
       ? new Set(["requestId", "requestDigest", "scopeApprovalId", "scopeDigest", "sessionId"])
       : new Set(["requestId", "requestDigest", "scopeApprovalId", "scopeDigest"]);
+    if (schemaVersion === 11) admissionKeys.add("repositoryObservation");
     if (action !== "WRITER_LEASE_ISSUED" || !isRecord(valueAdmission) || !hasExactKeys(valueAdmission, admissionKeys)) {
       throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease admission receipt is invalid", 500);
     }
@@ -479,13 +632,14 @@ function parseLedgerEvent(value: unknown): WriterLeaseLedgerEvent {
       || (admissionHasSession && (typeof valueAdmission.sessionId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(valueAdmission.sessionId)))
       || valueAdmission.scopeDigest !== lease.scopeDigest
     ) throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease admission receipt identity is invalid", 500);
-    admission = {
+    admission = Object.freeze({
       requestId: valueAdmission.requestId,
       requestDigest: valueAdmission.requestDigest,
       scopeApprovalId: valueAdmission.scopeApprovalId,
       scopeDigest: valueAdmission.scopeDigest,
       ...(admissionHasSession ? { sessionId: valueAdmission.sessionId as string } : {}),
-    };
+      ...(schemaVersion === 11 ? { repositoryObservation: parseAdmissionRepositoryObservation(valueAdmission.repositoryObservation, lease.expectedHead) } : {}),
+    });
   }
   if (value.actorUserId !== null && value.actorUserId !== undefined && typeof value.actorUserId !== "string") throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease actor is invalid", 500);
   let integrationProof: WriterLeaseIntegrationProof | undefined;
@@ -555,9 +709,9 @@ function parseLedgerEvent(value: unknown): WriterLeaseLedgerEvent {
     replacement = schemaVersion === 9 ? { ...base, recoveryStage: 2, authorizationRef: raw.authorizationRef as string } : base;
   }
   let noChangeClosure: WriterLeaseNoChangeClosure | undefined;
-  if (schemaVersion === 10) {
-    if (action !== "WRITER_LEASE_NO_CHANGE_CLOSED" || integrationProof !== undefined) {
-      throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "V10 is reserved for no-change closure events", 500);
+  if (action === "WRITER_LEASE_NO_CHANGE_CLOSED") {
+    if (schemaVersion !== 10 || integrationProof !== undefined || renewalProof !== undefined) {
+      throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "V10 no-change closure event payload is invalid", 500);
     }
     noChangeClosure = parseNoChangeClosure(value.noChangeClosure);
     const facts = noChangeClosure.observation.facts;
@@ -591,6 +745,7 @@ function parseLedgerEvent(value: unknown): WriterLeaseLedgerEvent {
     terminal,
     ...(admission ? { admission } : {}),
     ...(integrationProof ? { integrationProof } : {}),
+    ...(renewalProof ? { renewalProof } : {}),
     ...(replacement ? { replacement } : {}),
     ...(noChangeClosure ? { noChangeClosure } : {}),
   };
@@ -668,7 +823,8 @@ function replay(events: readonly WriterLeaseLedgerEvent[], now: number): ReplayS
     }
     const existing = leases.get(event.lease.leaseId);
     const previousRenewBy = existing?.lease.renewBy;
-    const exactDuplicateIssue = existing && event.action === "WRITER_LEASE_ISSUED" && computeWriterLeaseDigest(existing.lease) === computeWriterLeaseDigest(event.lease) && event.currentEpoch === existing.lease.epoch && event.currentFencingToken === existing.lease.fencingToken && event.occurredAt === existing.issuedOccurredAt && event.actorUserId === existing.issuedActorUserId;
+    const exactDuplicateIssue = existing && event.action === "WRITER_LEASE_ISSUED" && computeWriterLeaseDigest(existing.lease) === computeWriterLeaseDigest(event.lease) && event.currentEpoch === existing.lease.epoch && event.currentFencingToken === existing.lease.fencingToken && event.occurredAt === existing.issuedOccurredAt && event.actorUserId === existing.issuedActorUserId
+      && stableSerialize(existing.admission) === stableSerialize(event.admission);
     if (existing && event.action === "WRITER_LEASE_ISSUED" && computeWriterLeaseDigest(existing.lease) === computeWriterLeaseDigest(event.lease) && !exactDuplicateIssue) {
       throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "duplicate writer lease issuance metadata changed", 500);
     }
@@ -732,6 +888,19 @@ function replay(events: readonly WriterLeaseLedgerEvent[], now: number): ReplayS
       if (event.action === "WRITER_LEASE_RENEWED") {
         if (event.lease.issuedAt !== existing.lease.issuedAt || event.lease.epoch !== existing.lease.epoch || event.lease.fencingToken !== existing.lease.fencingToken || Date.parse(event.lease.expiresAt) < Date.parse(existing.lease.expiresAt) || Date.parse(event.lease.renewBy) < Date.parse(existing.lease.renewBy)) {
           throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease renewal is not a monotonic extension", 500);
+        }
+        if (event.renewalProof) {
+          const proof = event.renewalProof;
+          if (proof.organizationId !== event.organizationId || proof.workspaceId !== event.workspaceId
+            || proof.repositoryBindingId !== event.repositoryBindingId || proof.leaseId !== existing.lease.leaseId
+            || proof.executionRunId !== existing.lease.executionRunId || proof.deviceId !== existing.lease.ownerId
+            || proof.expectedEpoch !== existing.lease.epoch || proof.expectedFencingToken !== existing.lease.fencingToken
+            || proof.expectedExpiresAt !== existing.lease.expiresAt || proof.expectedRenewBy !== existing.lease.renewBy
+            || event.actorUserId !== existing.issuedActorUserId
+            || Date.parse(proof.issuedAt) > Date.parse(event.occurredAt)
+            || Date.parse(event.occurredAt) > Date.parse(existing.lease.renewBy)) {
+            throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "signed renewal receipt does not bind the immediately preceding lease window", 500);
+          }
         }
       } else if (computeWriterLeaseDigest(existing.lease) !== computeWriterLeaseDigest(event.lease)) {
         throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease identity changed in the append-only ledger", 500);
@@ -1101,6 +1270,7 @@ export interface IssueWriterLeaseWithinLockedTransactionInput {
   requestDigest: string;
   /** Exact active ControlSession validated from the signed observation. */
   sessionId?: string;
+  repositoryObservation?: WriterLeaseAdmissionRepositoryObservation;
   replacement?: UnstartedWriterLeaseReplacement;
   now?: number;
   leaseTtlMs?: number;
@@ -1135,6 +1305,7 @@ export async function issueWriterLeaseWithinLockedTransaction(
     scopeApprovalId: input.scopeApprovalId,
     scopeDigest: input.scopeDigest,
     ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+    ...(input.repositoryObservation ? { repositoryObservation: input.repositoryObservation } : {}),
   };
   const previous = await store.findAdmissionIssue({ organizationId: input.organizationId, requestId: input.requestId });
   if (previous?.admission) {
@@ -1479,6 +1650,168 @@ export async function closeNoChangeWriterLease(
   });
 }
 
+
+export interface WriterLeaseRenewalInput {
+  organizationId: string;
+  workspaceId: string;
+  repositoryBindingId: string;
+  deviceId: string;
+  executionRunId: string;
+  leaseId: string;
+  expectedEpoch: number;
+  expectedFencingToken: number;
+  expectedExpiresAt: string;
+  expectedRenewBy: string;
+  actorUserId: string;
+  renewalProof: WriterLeaseRenewalProofReceipt;
+  beforeAppend?: (appendAt: number) => void;
+  /** Internal deterministic clock seam for service tests; the HTTP route never accepts it. */
+  now?: number;
+}
+
+function assertRenewalWindow(lease: WriterLease, now: number): void {
+  const expiresAt = Date.parse(lease.expiresAt);
+  const renewBy = Date.parse(lease.renewBy);
+  if (expiresAt <= now) throw domain("WRITER_LEASE_EXPIRED", "an expired WriterLease cannot be renewed", 409);
+  if (renewBy - now > WRITER_LEASE_RENEWAL_EARLY_WINDOW_MS) {
+    throw domain("WRITER_LEASE_RENEWAL_TOO_EARLY", "WriterLease renewal is not open yet", 409);
+  }
+  if (renewBy < now) throw domain("WRITER_LEASE_RENEWAL_WINDOW_CLOSED", "WriterLease renewal must arrive by its current renewBy deadline", 409);
+}
+
+function sameRenewalLeaseIdentity(left: WriterLease, right: WriterLease): boolean {
+  return left.leaseId === right.leaseId
+    && left.ownerId === right.ownerId
+    && left.repositoryBindingId === right.repositoryBindingId
+    && left.executionRunId === right.executionRunId
+    && left.scopeDigest === right.scopeDigest
+    && left.expectedHead === right.expectedHead
+    && JSON.stringify(left.allowedRelativePaths) === JSON.stringify(right.allowedRelativePaths)
+    && left.issuedAt === right.issuedAt
+    && left.epoch === right.epoch
+    && left.fencingToken === right.fencingToken;
+}
+
+/**
+ * Appends a same-Run extension of the exact active WriterLease. Every
+ * immutable identity field is retained; callers must revalidate current
+ * execution authority in the surrounding transaction first.
+ */
+export async function renewWriterLeaseWithinLockedTransaction(
+  store: WriterLeaseLedgerStore,
+  input: WriterLeaseRenewalInput,
+): Promise<WriterLeaseCustodyReadback> {
+  if ((input.now !== undefined && !Number.isSafeInteger(input.now))
+    || !RFC3339_UTC.test(input.expectedExpiresAt) || !RFC3339_UTC.test(input.expectedRenewBy)
+    || !Number.isSafeInteger(input.expectedEpoch) || input.expectedEpoch < 1
+    || !Number.isSafeInteger(input.expectedFencingToken) || input.expectedFencingToken < 1) {
+    throw domain("WRITER_LEASE_RENEWAL_REQUEST_INVALID", "WriterLease renewal identity is invalid", 400);
+  }
+  const scope: WriterLeaseCustodyScope = {
+    organizationId: input.organizationId,
+    workspaceId: input.workspaceId,
+    repositoryBindingId: input.repositoryBindingId,
+  };
+  const events = scopeEvents(await store.listEvents(scope), scope);
+  const now = input.now ?? Date.now();
+  const state = replay(events, now);
+  const target = state.leases.get(input.leaseId);
+  if (!target) throw domain("WRITER_LEASE_NOT_FOUND", "writer lease was not found", 404);
+  const issue = events.find(event => event.action === "WRITER_LEASE_ISSUED" && event.lease.leaseId === input.leaseId);
+  if (!issue || issue.actorUserId !== input.actorUserId || target.lease.ownerId !== input.deviceId
+    || target.lease.executionRunId !== input.executionRunId) {
+    throw domain("WRITER_LEASE_RENEWAL_IDENTITY_MISMATCH", "renewal caller is not the original owner of this exact Run", 403);
+  }
+  if (target.lease.epoch !== input.expectedEpoch || target.lease.fencingToken !== input.expectedFencingToken
+    || state.currentEpoch !== target.lease.epoch || state.currentFencingToken !== target.lease.fencingToken) {
+    throw domain("WRITER_LEASE_TARGET_CHANGED", "renewal does not match the current active WriterLease fencing identity", 409);
+  }
+  if (target.fenced || target.terminal || (target.lastAction !== "WRITER_LEASE_ISSUED" && target.lastAction !== "WRITER_LEASE_RENEWED")) {
+    throw domain("WRITER_LEASE_NOT_ACTIVE", "a terminal or fenced WriterLease cannot be renewed", 409);
+  }
+
+  // A retry after a lost HTTP response is idempotent by the expected previous
+  // expiry/deadline pair. It returns current custody without extending twice.
+  let previousLease = issue.lease;
+  let retryAlreadyApplied = false;
+  for (const event of events) {
+    if (event.action === "WRITER_LEASE_RENEWED" && event.lease.leaseId === input.leaseId) {
+      if (event.actorUserId === input.actorUserId
+        && sameRenewalLeaseIdentity(previousLease, event.lease)
+        && previousLease.expiresAt === input.expectedExpiresAt
+        && previousLease.renewBy === input.expectedRenewBy) retryAlreadyApplied = true;
+      previousLease = event.lease;
+    }
+  }
+  if (target.lease.expiresAt !== input.expectedExpiresAt || target.lease.renewBy !== input.expectedRenewBy) {
+    if (retryAlreadyApplied && target.lastAction === "WRITER_LEASE_RENEWED" && Date.parse(target.lease.expiresAt) > now) {
+      return readbackFromState(scope, state, now);
+    }
+    throw domain("WRITER_LEASE_TARGET_CHANGED", "renewal no longer names the current WriterLease expiry and renewBy", 409);
+  }
+  if (!sameRenewalLeaseIdentity(issue.lease, target.lease)) {
+    throw domain("WRITER_LEASE_TARGET_CHANGED", "the active WriterLease immutable identity changed", 409);
+  }
+  const proof = input.renewalProof;
+  if (!proof || proof.proofVersion !== 1 || proof.purpose !== "PLANLOOP_WRITER_LEASE_RENEWAL_V1"
+    || proof.httpMethod !== "POST" || proof.requestPath !== "/v1/writer-leases/renew"
+    || proof.organizationId !== input.organizationId || proof.workspaceId !== input.workspaceId
+    || proof.repositoryBindingId !== input.repositoryBindingId || proof.leaseId !== input.leaseId
+    || proof.executionRunId !== input.executionRunId || proof.deviceId !== input.deviceId
+    || proof.expectedEpoch !== input.expectedEpoch || proof.expectedFencingToken !== input.expectedFencingToken
+    || proof.expectedExpiresAt !== input.expectedExpiresAt || proof.expectedRenewBy !== input.expectedRenewBy) {
+    throw domain("WRITER_LEASE_RENEWAL_PROOF_INVALID", "the signed proof must bind the exact current WriterLease", 401);
+  }
+  assertRenewalWindow(target.lease, now);
+
+  const ttl = Date.parse(issue.lease.expiresAt) - Date.parse(issue.lease.issuedAt);
+  if (!Number.isSafeInteger(ttl) || ttl < 60_000 || ttl > WRITER_LEASE_RECOVERY_MAX_TTL_MS) {
+    throw domain("WRITER_LEASE_TTL_INVALID", "the original server-bounded WriterLease TTL cannot be renewed", 409);
+  }
+  const expiresAt = new Date(now + ttl).toISOString();
+  const renewBy = new Date(now + Math.floor(ttl * 0.8)).toISOString();
+  if (Date.parse(expiresAt) <= Date.parse(target.lease.expiresAt)
+    || Date.parse(renewBy) <= Date.parse(target.lease.renewBy)) {
+    throw domain("WRITER_LEASE_RENEWAL_NOT_MONOTONIC", "renewal must extend both expiry and renewal deadline", 409);
+  }
+  const lease = parseWriterLease({ ...target.lease, expiresAt, renewBy });
+  const event: WriterLeaseLedgerEvent = {
+    action: "WRITER_LEASE_RENEWED",
+    organizationId: scope.organizationId,
+    workspaceId: scope.workspaceId,
+    repositoryBindingId: scope.repositoryBindingId,
+    lease,
+    occurredAt: new Date(now).toISOString(),
+    actorUserId: input.actorUserId,
+    currentEpoch: state.currentEpoch,
+    currentFencingToken: state.currentFencingToken,
+    recovery: null,
+    terminal: null,
+    renewalProof: proof,
+  };
+  const next = replay([...events, event], now);
+  await store.appendEvent(event, appendAt => {
+    assertRenewalWindow(target.lease, appendAt);
+    if (Date.parse(lease.expiresAt) <= appendAt || Date.parse(lease.renewBy) <= appendAt) {
+      throw domain("WRITER_LEASE_RENEWAL_WINDOW_CLOSED", "renewal expired before its custody event could be appended", 409);
+    }
+    input.beforeAppend?.(appendAt);
+  });
+  return readbackFromState(scope, next, now);
+}
+
+export async function renewWriterLease(
+  store: WriterLeaseLedgerStore,
+  input: WriterLeaseRenewalInput,
+): Promise<WriterLeaseCustodyReadback> {
+  const scope: WriterLeaseCustodyScope = {
+    organizationId: input.organizationId,
+    workspaceId: input.workspaceId,
+    repositoryBindingId: input.repositoryBindingId,
+  };
+  return requireScopeLock(store)(scope, lockedStore => renewWriterLeaseWithinLockedTransaction(lockedStore, input));
+}
+
 /** Records verified terminal facts without changing the active WriterLease.
  * Commit, push and integration custody must complete under this exact lease;
  * the separate release transition happens only after integration. */
@@ -1487,9 +1820,6 @@ export async function recordWriterLeaseTerminal(
   input: WriterLeaseReleaseInput,
 ): Promise<WriterLeaseCustodyReadback> {
   const withScopeLock = requireScopeLock(store);
-  const now = input.now ?? Date.now();
-  const occurredAt = input.occurredAt ?? new Date(now).toISOString();
-  const terminalAt = input.terminalAt ? new Date(input.terminalAt).toISOString() : occurredAt;
   const scope: WriterLeaseCustodyScope = {
     organizationId: input.organizationId,
     workspaceId: input.workspaceId,
@@ -1497,6 +1827,9 @@ export async function recordWriterLeaseTerminal(
   };
   const run = async (lockedStore: WriterLeaseLedgerStore): Promise<WriterLeaseCustodyReadback> => {
     const scopedEvents = scopeEvents(await lockedStore.listEvents(scope), scope);
+    const now = input.now ?? Date.now();
+    const occurredAt = input.occurredAt ?? new Date(now).toISOString();
+    const terminalAt = input.terminalAt ? new Date(input.terminalAt).toISOString() : occurredAt;
     const state = replay(scopedEvents, now);
     const target = state.leases.get(input.leaseId);
     if (!target) throw domain("WRITER_LEASE_NOT_FOUND", "writer lease was not found", 404);
@@ -1577,8 +1910,12 @@ export async function recordWriterLeaseTerminal(
       terminal,
     };
     const next = replay([...scopedEvents, event], now);
-    await lockedStore.appendEvent(event);
-    return readbackFromState(scope, next, now);
+    await lockedStore.appendEvent(event, appendAt => {
+      if (Date.parse(target.lease.expiresAt) <= (input.now ?? appendAt)) {
+        throw domain("WRITER_LEASE_EXPIRED", "expired WriterLease cannot accept terminal facts", 409);
+      }
+    });
+    return readbackFromState(scope, next, input.now ?? Date.now());
   };
   return withScopeLock(scope, run);
 }
@@ -1590,11 +1927,10 @@ export async function recordWriterLeaseTerminal(
  */
 export async function releaseWriterLease(store: WriterLeaseLedgerStore, input: WriterLeaseReleaseInput): Promise<WriterLeaseCustodyReadback> {
   const withScopeLock = requireScopeLock(store);
-  const now = input.now ?? Date.now();
-  const occurredAt = input.occurredAt ?? new Date(now).toISOString();
   const scope: WriterLeaseCustodyScope = { organizationId: input.organizationId, workspaceId: input.workspaceId, repositoryBindingId: input.repositoryBindingId };
   const run = async (lockedStore: WriterLeaseLedgerStore): Promise<WriterLeaseCustodyReadback> => {
     const scopedEvents = scopeEvents(await lockedStore.listEvents(scope), scope);
+    const now = input.now ?? Date.now();
     const state = replay(scopedEvents, now);
     const target = state.leases.get(input.leaseId);
     if (!target) throw domain("WRITER_LEASE_NOT_FOUND", "writer lease was not found", 404);
@@ -1615,7 +1951,9 @@ export async function releaseWriterLease(store: WriterLeaseLedgerStore, input: W
     }
     if (target.fenced) throw domain("WRITER_LEASE_ALREADY_FENCED", "writer lease is already terminal", 409);
     if (Date.parse(target.lease.expiresAt) <= now) throw domain("WRITER_LEASE_EXPIRED", "expired writer lease requires orphan recovery", 409);
-    if (Date.parse(occurredAt) > now) throw domain("WRITER_LEASE_TERMINAL_PROOF_INVALID", "WriterLease release timestamp is in the future", 400);
+    if (input.occurredAt !== undefined && Date.parse(input.occurredAt) > now) {
+      throw domain("WRITER_LEASE_TERMINAL_PROOF_INVALID", "WriterLease release timestamp is in the future", 400);
+    }
     if (input.executionStatus !== "completed" || !input.candidateContentDigest
       || !/^[a-f0-9]{64}$/u.test(input.candidateContentDigest)) {
       throw domain("WRITER_LEASE_INTEGRATION_CANDIDATE_REQUIRED", "integrated source custody release requires the exact completed candidate identity", 409);
@@ -1647,15 +1985,26 @@ export async function releaseWriterLease(store: WriterLeaseLedgerStore, input: W
       throw domain("WRITER_LEASE_INTEGRATION_CUSTODY_NOT_PROVEN", "Cloud has no exact current INTEGRATION_PROVEN custody revision for this terminal WriterLease", 409);
     }
     const integrationObservedAt = Date.parse(strictTimestamp(integrationProof.observedAt, "integration observedAt"));
-    if (integrationObservedAt > Date.parse(occurredAt) || integrationObservedAt > now) {
+    const decisionNow = input.now ?? Date.now();
+    const occurredAt = input.occurredAt ?? new Date(decisionNow).toISOString();
+    const assertReleaseLeaseActive = (sample: number): void => {
+      if (Date.parse(target.lease.expiresAt) <= sample) {
+        throw domain("WRITER_LEASE_EXPIRED", "expired writer lease requires orphan recovery", 409);
+      }
+    };
+    assertReleaseLeaseActive(decisionNow);
+    if (Date.parse(occurredAt) > decisionNow) {
+      throw domain("WRITER_LEASE_TERMINAL_PROOF_INVALID", "WriterLease release timestamp is in the future", 400);
+    }
+    if (integrationObservedAt > Date.parse(occurredAt) || integrationObservedAt > decisionNow) {
       throw domain("WRITER_LEASE_INTEGRATION_CUSTODY_NOT_PROVEN", "integration custody readback was observed after the requested release", 409);
     }
     const nextEpoch = Math.max(state.currentEpoch, target.lease.epoch) + 1;
     const nextFencingToken = Math.max(state.currentFencingToken, target.lease.fencingToken) + 1;
     const releaseEvent: WriterLeaseLedgerEvent = { action: "WRITER_LEASE_RELEASED", organizationId: scope.organizationId, workspaceId: scope.workspaceId, repositoryBindingId: scope.repositoryBindingId, lease: target.lease, occurredAt, actorUserId: input.actorUserId ?? null, currentEpoch: nextEpoch, currentFencingToken: nextFencingToken, recovery: null, terminal: priorTerminalEvent.terminal, integrationProof };
-    replay([...scopedEvents, releaseEvent], now);
-    await lockedStore.appendEvent(releaseEvent);
-    return readbackFromState(scope, replay([...scopedEvents, releaseEvent], now), now);
+    const next = replay([...scopedEvents, releaseEvent], decisionNow);
+    await lockedStore.appendEvent(releaseEvent, appendAt => assertReleaseLeaseActive(input.now ?? appendAt));
+    return readbackFromState(scope, next, input.now ?? Date.now());
   };
   return withScopeLock(scope, run);
 }
@@ -1711,11 +2060,13 @@ export class InMemoryWriterLeaseCustodyStore implements WriterLeaseLedgerStore {
   return this.events.filter((event) => event.organizationId === scope.organizationId && event.workspaceId === scope.workspaceId && event.repositoryBindingId === scope.repositoryBindingId).map((event) => ({ ...event, lease: { ...event.lease, allowedRelativePaths: [...event.lease.allowedRelativePaths] }, recovery: event.recovery ? { ...event.recovery, fencedWorktreeDigests: [...event.recovery.fencedWorktreeDigests], overlappingPaths: [...event.recovery.overlappingPaths] } : null, terminal: event.terminal ? { ...event.terminal } : null, ...(event.integrationProof ? { integrationProof: { ...event.integrationProof } } : {}), ...(event.noChangeClosure ? { noChangeClosure: { ...event.noChangeClosure, observation: { ...event.noChangeClosure.observation, facts: { ...event.noChangeClosure.observation.facts } } } } : {}) }));
   }
 
-  async appendEvent(event: WriterLeaseLedgerEvent): Promise<void> {
+  async appendEvent(event: WriterLeaseLedgerEvent, appendGuard?: (appendAt: number) => void): Promise<void> {
     const parsed = parseLedgerEventForWrite(event);
     const existing = this.events.filter((item) => item.organizationId === parsed.organizationId && item.workspaceId === parsed.workspaceId && item.repositoryBindingId === parsed.repositoryBindingId);
-    replay([...existing, parsed], Date.now());
-    this.events.push({
+    const appendAt = Date.now();
+    replay([...existing, parsed], appendAt);
+    appendGuard?.(appendAt);
+    const persisted = {
       ...parsed,
       auditEventId: parsed.noChangeClosure?.closureEventId ?? randomUUID(),
       lease: { ...parsed.lease, allowedRelativePaths: [...parsed.lease.allowedRelativePaths] },
@@ -1723,7 +2074,15 @@ export class InMemoryWriterLeaseCustodyStore implements WriterLeaseLedgerStore {
       terminal: parsed.terminal ? { ...parsed.terminal } : null,
       ...(parsed.integrationProof ? { integrationProof: { ...parsed.integrationProof } } : {}),
       ...(parsed.noChangeClosure ? { noChangeClosure: { ...parsed.noChangeClosure, observation: { ...parsed.noChangeClosure.observation, facts: { ...parsed.noChangeClosure.observation.facts } } } } : {}),
-    });
+    };
+    this.events.push(persisted);
+    try {
+      // Match Prisma transaction rollback when the post-append renewal guard fails.
+      appendGuard?.(Date.now());
+    } catch (error) {
+      if (this.events.at(-1) === persisted) this.events.pop();
+      throw error;
+    }
   }
 
   async findAdmissionIssue(input: { organizationId: string; requestId: string }): Promise<WriterLeaseLedgerEvent | null> {
@@ -1852,8 +2211,11 @@ class PrismaWriterLeaseLedgerStore implements WriterLeaseLedgerStore {
       || facts.deviceId !== job.targetDeviceId || facts.engineeringExecutionJobId !== input.jobId
       || facts.executionRunId !== input.executionRunId || facts.writerLeaseId !== input.leaseId
       || facts.terminalProofDigest !== input.terminalProofDigest || facts.custodyRevision !== accepted.custodyRevision
-      || (v2
-        ? facts.observation.expectedParent !== terminal.finalHead.toLowerCase()
+      // The terminal head is the V1 pre-integration baseline. The signed
+      // observation may describe the later accepted commit; the exact Tree
+      // check below binds that HEAD, parent, and ancestry to the same custody.
+      || (v2 && (
+        facts.observation.expectedParent !== terminal.finalHead.toLowerCase()
           || facts.baselineCommit !== terminal.finalHead.toLowerCase()
           || facts.observation.committedSha === null
           || facts.observation.currentHead !== facts.observation.committedSha
@@ -1861,10 +2223,18 @@ class PrismaWriterLeaseLedgerStore implements WriterLeaseLedgerStore {
           || facts.observation.commitTree !== facts.expectedCommitTreeOid
           || facts.observation.uniqueCommits.length > 1
           || facts.observation.uniqueCommits.some(commit => commit !== facts.observation.committedSha)
-        : facts.observation.currentHead?.toLowerCase() !== terminal.finalHead.toLowerCase())
+      ))
+      || facts.baselineCommit !== terminal.finalHead.toLowerCase()
+      || facts.baselineCommit !== accepted.acceptedCandidate?.baselineCommit
+      || facts.escrowDigest !== accepted.acceptedCandidate.escrowDigest
+      || facts.diffSha256 !== accepted.acceptedCandidate.diffSha256
+      || facts.changedPathsDigest !== accepted.acceptedCandidate.changedPathsDigest
       || facts.observation.changedPathsDigest !== terminal.changedPathsDigest
       || facts.observation.currentCandidateBytesDigest !== input.candidateContentDigest
-      || facts.observation.escrowBytesDigest !== input.candidateContentDigest) return null;
+      || facts.observation.escrowBytesDigest !== input.candidateContentDigest
+      || facts.observation.escrowManifestDigest !== facts.escrowDigest
+      || facts.observation.integrationContainment !== "PROVEN" || facts.observation.remoteContainment !== "PROVEN"
+      || !remoteContainsGoalGitCustodyCommit(facts.observation)) return null;
 
     if (v2) {
       const binding = await this.db.goalRepoBinding?.findUnique({ where: { id: input.repositoryBindingId } });
@@ -1881,7 +2251,67 @@ class PrismaWriterLeaseLedgerStore implements WriterLeaseLedgerStore {
     }
 
     const observedAt = revision.observedAt instanceof Date ? revision.observedAt.toISOString() : String(revision.observedAt);
-    if (!Number.isFinite(Date.parse(observedAt))) return null;
+    const observedAtMs = Date.parse(observedAt);
+    const remoteAtMs = Date.parse(facts.observation.remoteObservedAt ?? "");
+    const signedAtMs = Date.parse(facts.issuedAt);
+    if (!Number.isFinite(observedAtMs) || !Number.isFinite(remoteAtMs)
+      || remoteAtMs > signedAtMs || signedAtMs > observedAtMs
+      || observedAtMs - remoteAtMs > WRITER_LEASE_RECOVERY_CLOCK_SKEW_MS) return null;
+
+    // Re-read immutable producer records through the transaction that will
+    // append the release. Stored proof flags do not establish the Tree.
+    if (!this.db.expectedCommitTreeAuthority?.findUnique || !this.db.goalRepoBinding?.findUnique
+      || !this.db.device?.findUnique) return null;
+    const [tree, binding, device] = await Promise.all([
+      this.db.expectedCommitTreeAuthority.findUnique({
+        where: { jobId_executionRunId: { jobId: input.jobId, executionRunId: input.executionRunId } },
+        include: { acceptedAuthority: true, auditEvent: true },
+      }),
+      this.db.goalRepoBinding.findUnique({ where: { id: input.repositoryBindingId } }),
+      this.db.device.findUnique({ where: { id: facts.deviceId } }),
+    ]);
+    const escrow = tree?.acceptedAuthority;
+    const treeAudit = tree?.auditEvent;
+    const auditFacts = treeAudit?.metadata;
+    if (!escrow || escrow.organizationId !== input.organizationId || escrow.workspaceId !== input.workspaceId
+      || escrow.jobId !== input.jobId || escrow.executionRunId !== input.executionRunId
+      || escrow.goalId !== input.goalId || escrow.goalVersionId !== facts.goalVersionId
+      || escrow.repositoryBindingId !== input.repositoryBindingId || escrow.repositoryId !== facts.repositoryId
+      || escrow.deviceId !== facts.deviceId || escrow.custodyRevision !== facts.custodyRevision
+      || escrow.terminalProofDigest !== input.terminalProofDigest || escrow.candidateContentDigest !== input.candidateContentDigest
+      || escrow.baselineCommit !== facts.baselineCommit || escrow.acceptedEscrowDigest !== facts.escrowDigest
+      || escrow.acceptedDiffSha256 !== facts.diffSha256 || escrow.changedPathsDigest !== facts.changedPathsDigest
+      || !expectedCommitTreeAuthorityMatchesFacts(tree, facts, {
+        leaseId: input.leaseId, epoch: input.expectedEpoch, fencingToken: input.expectedFencingToken,
+      }, escrow.id)
+      || !isExactGoalGitCustodyCandidateCommit(facts, tree.expectedCommitTreeOid)
+      || treeAudit?.id !== tree.auditEventId || treeAudit.organizationId !== input.organizationId
+      || treeAudit.action !== "EXPECTED_COMMIT_TREE_AUTHORITY_ACCEPTED"
+      || treeAudit.resourceType !== "EXPECTED_COMMIT_TREE_AUTHORITY" || treeAudit.resourceId !== tree.id
+      || !isRecord(auditFacts) || auditFacts.authorityId !== tree.id || auditFacts.requestDigest !== tree.requestDigest
+      || auditFacts.expectedCommitTreeOid !== tree.expectedCommitTreeOid
+      || !(tree.observedAt instanceof Date) || !Number.isFinite(tree.observedAt.getTime())
+      || !(treeAudit.createdAt instanceof Date) || treeAudit.createdAt.getTime() !== tree.observedAt.getTime()
+      || tree.observedAt.getTime() > remoteAtMs) return null;
+    if (!binding || binding.sessionId !== facts.sessionId || binding.organizationId !== input.organizationId
+      || binding.workspaceId !== input.workspaceId || binding.goalId !== input.goalId
+      || binding.goalVersionId !== facts.goalVersionId || binding.repositoryId !== facts.repositoryId || !device) return null;
+    try {
+      await verifySignedRepositoryObservationV2({
+        profile: GOAL_GIT_CUSTODY_OBSERVATION_V1_PROFILE,
+        envelope: attestation,
+        session: { id: binding.sessionId, organizationId: binding.organizationId, workspaceId: binding.workspaceId, deviceId: job.targetDeviceId },
+        deviceStore: { getDevice: async () => ({
+          id: device.id, organizationId: device.organizationId, workspaceId: device.workspaceId,
+          publicKeyPem: device.publicKeyPem, status: device.status, lastHeartbeatAt: null,
+        }) },
+        consumeNonce: false,
+        now: observedAtMs,
+      });
+    } catch (error) {
+      if (error instanceof CloudDomainError) return null;
+      throw error;
+    }
     return {
       organizationId: input.organizationId,
       workspaceId: input.workspaceId,
@@ -2057,14 +2487,13 @@ class PrismaWriterLeaseLedgerStore implements WriterLeaseLedgerStore {
     return (await this.readLedger(scope)).events;
   }
 
-  async appendEvent(event: WriterLeaseLedgerEvent): Promise<void> {
+  async appendEvent(event: WriterLeaseLedgerEvent, appendGuard?: (appendAt: number) => void): Promise<void> {
     if (event.action === "WRITER_LEASE_ISSUED" && !event.admission) {
       throw domain("WRITER_LEASE_ADMISSION_REQUIRED", "new persisted Writer Lease issue events require the signed Cloud Admission receipt", 403);
     }
     const parsed = parseLedgerEventForWrite(event);
     const ledger = await this.readLedger({ organizationId: parsed.organizationId, workspaceId: parsed.workspaceId, repositoryBindingId: parsed.repositoryBindingId });
     const now = Date.now();
-    replay([...ledger.events, parsed], now);
     if (ledger.lastCreatedAt !== null && ledger.lastCreatedAt > now + WRITER_LEASE_RECOVERY_CLOCK_SKEW_MS) {
       throw domain("WRITER_LEASE_LEDGER_INTEGRITY_FAILURE", "writer lease audit clock is too far ahead", 500);
     }
@@ -2072,7 +2501,11 @@ class PrismaWriterLeaseLedgerStore implements WriterLeaseLedgerStore {
     // millisecond precision, so reserve a distinct append key even if two
     // writes happen within the same millisecond or the wall clock regresses.
     const createdAt = new Date(Math.max(now, (ledger.lastCreatedAt ?? now - 1) + 1));
+    replay([...ledger.events, parsed], createdAt.getTime());
+    appendGuard?.(createdAt.getTime());
     const audit = await this.db.auditEvent.create({ data: { ...(parsed.noChangeClosure ? { id: parsed.noChangeClosure.closureEventId } : {}), organizationId: parsed.organizationId, actorUserId: parsed.actorUserId, action: parsed.action, resourceType: "WRITER_LEASE", resourceId: parsed.repositoryBindingId, metadata: eventMetadata(parsed), createdAt } });
+    // This runs inside the same caller-held Prisma transaction as the insert.
+    appendGuard?.(Date.now());
     if (parsed.action === "WRITER_LEASE_RELEASED" && parsed.integrationProof) {
       const source = await this.db.goalGitCustodyRevision.findUnique({
         where: { custodyId_revision: { custodyId: parsed.integrationProof.custodyId, revision: parsed.integrationProof.revision } },
@@ -2100,7 +2533,7 @@ class PrismaWriterLeaseLedgerStore implements WriterLeaseLedgerStore {
     if (!row) return null;
     if (
       !isRecord(row.metadata)
-      || (row.metadata.schemaVersion !== 2 && row.metadata.schemaVersion !== 3 && row.metadata.schemaVersion !== 8 && row.metadata.schemaVersion !== 9)
+      || ![2, 3, 8, 9, 11].some(version => version === row.metadata.schemaVersion)
       || row.organizationId !== input.organizationId
       || row.resourceType !== "WRITER_LEASE"
       || typeof row.resourceId !== "string"

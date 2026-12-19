@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 struct TrustedExecutionIntentRequestBody: Encodable, Equatable, Sendable {
     let requestedPaths: [String]
@@ -263,6 +264,131 @@ struct DesktopTrustedExecutionIntentReadback: Decodable, Equatable, Sendable {
     }
 }
 
+struct DesktopContinuationPayloadEnvelopeV1: Codable, Equatable, Sendable {
+    let contractVersion: Int
+    let payloadDigest: String
+    let payloadBase64: String
+
+    private enum CodingKeys: String, CodingKey, CaseIterable { case contractVersion, payloadDigest, payloadBase64 }
+
+    init(from decoder: Decoder) throws {
+        try rejectUnknownDiscoveryKeys(decoder, allowed: Set(CodingKeys.allCases.map(\.rawValue)))
+        let value = try decoder.container(keyedBy: CodingKeys.self)
+        contractVersion = try value.decode(Int.self, forKey: .contractVersion)
+        payloadDigest = try value.decode(String.self, forKey: .payloadDigest)
+        payloadBase64 = try value.decode(String.self, forKey: .payloadBase64)
+        guard contractVersion == 1,
+              payloadDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              payloadBase64.utf8.count <= 1_398_104,
+              let bytes = Data(base64Encoded: payloadBase64),
+              bytes.count > 0, bytes.count <= 1_048_576,
+              bytes.base64EncodedString() == payloadBase64,
+              SHA256.hash(data: bytes).map({ String(format: "%02x", $0) }).joined() == payloadDigest else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "invalid continuation payload envelope"))
+        }
+    }
+
+    func isValid(maximumPayloadBytes: Int) -> Bool {
+        guard contractVersion == 1,
+              payloadDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              let bytes = Data(base64Encoded: payloadBase64),
+              bytes.count > 0, bytes.count <= maximumPayloadBytes,
+              bytes.base64EncodedString() == payloadBase64 else { return false }
+        return SHA256.hash(data: bytes).map({ String(format: "%02x", $0) }).joined() == payloadDigest
+    }
+}
+
+struct DesktopContinuationAcceptanceCriterionV1: Codable, Equatable, Sendable {
+    let criterionId: String
+    let required: Bool
+
+    private enum CodingKeys: String, CodingKey, CaseIterable { case criterionId, required }
+
+    init(from decoder: Decoder) throws {
+        try rejectUnknownDiscoveryKeys(decoder, allowed: Set(CodingKeys.allCases.map(\.rawValue)))
+        let value = try decoder.container(keyedBy: CodingKeys.self)
+        criterionId = try value.decode(String.self, forKey: .criterionId)
+        required = try value.decode(Bool.self, forKey: .required)
+        guard criterionId.range(of: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$", options: .regularExpression) != nil else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "invalid continuation criterion"))
+        }
+    }
+}
+
+struct DesktopTrustedExecutionContinuationAuthorityV1: Codable, Equatable, Sendable {
+    let contractVersion: Int
+    let approvedByUserId: String
+    let approvedAt: String
+    let goalVersionId: String
+    let goalVersionDigest: String
+    let acceptanceCriteria: [DesktopContinuationAcceptanceCriterionV1]
+    let goalDagCompilerInput: DesktopContinuationPayloadEnvelopeV1?
+    let successorLineageV1: DesktopContinuationPayloadEnvelopeV1?
+
+    private enum CodingKeys: String, CodingKey, CaseIterable {
+        case contractVersion, approvedByUserId, approvedAt, goalVersionId, goalVersionDigest
+        case acceptanceCriteria, goalDagCompilerInput, successorLineageV1
+    }
+
+    var goalDagSemanticRevision: Int? {
+        guard let input = goalDagCompilerInput,
+              let bytes = Data(base64Encoded: input.payloadBase64),
+              let body = try? JSONDecoder().decode(GoalDagCoverageReadback.self, from: bytes),
+              body.coverageIdentity.goalVersionId == goalVersionId,
+              body.coverageIdentity.goalVersionDigest == goalVersionDigest,
+              body.coverageIdentity.semanticRevision >= 0 else { return nil }
+        return body.coverageIdentity.semanticRevision
+    }
+
+    private struct GoalDagCoverageReadback: Decodable {
+        struct CoverageIdentity: Decodable {
+            let goalVersionId: String
+            let goalVersionDigest: String
+            let semanticRevision: Int
+        }
+        let coverageIdentity: CoverageIdentity
+    }
+
+    init(from decoder: Decoder) throws {
+        try rejectUnknownDiscoveryKeys(decoder, allowed: Set(CodingKeys.allCases.map(\.rawValue)))
+        let value = try decoder.container(keyedBy: CodingKeys.self)
+        contractVersion = try value.decode(Int.self, forKey: .contractVersion)
+        approvedByUserId = try value.decode(String.self, forKey: .approvedByUserId)
+        approvedAt = try value.decode(String.self, forKey: .approvedAt)
+        goalVersionId = try value.decode(String.self, forKey: .goalVersionId)
+        goalVersionDigest = try value.decode(String.self, forKey: .goalVersionDigest)
+        acceptanceCriteria = try value.decode([DesktopContinuationAcceptanceCriterionV1].self, forKey: .acceptanceCriteria)
+        goalDagCompilerInput = try value.decodeIfPresent(DesktopContinuationPayloadEnvelopeV1.self, forKey: .goalDagCompilerInput)
+        successorLineageV1 = try value.decodeIfPresent(DesktopContinuationPayloadEnvelopeV1.self, forKey: .successorLineageV1)
+        guard contractVersion == 1,
+              UUID(uuidString: approvedByUserId) != nil,
+              UUID(uuidString: goalVersionId) != nil,
+              goalVersionDigest.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              let approved = Self.parseTimestamp(approvedAt),
+              Self.timestamp(approved) == approvedAt,
+              acceptanceCriteria.count <= 256,
+              Set(acceptanceCriteria.map(\.criterionId)).count == acceptanceCriteria.count,
+              goalDagCompilerInput?.isValid(maximumPayloadBytes: 1_048_576) ?? true,
+              successorLineageV1?.isValid(maximumPayloadBytes: 65_536) ?? true,
+              successorLineageV1 == nil || goalDagCompilerInput != nil else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "invalid continuation authority"))
+        }
+    }
+
+    private static func parseTimestamp(_ value: String) -> Date? {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter.date(from: value)
+    }
+
+    private static func timestamp(_ value: Date) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter.string(from: value)
+    }
+}
+
 struct DesktopTrustedDirectiveIntentV2: Decodable, Equatable, Sendable {
     let organizationId: String
     let workspaceId: String
@@ -280,12 +406,13 @@ struct DesktopTrustedDirectiveIntentV2: Decodable, Equatable, Sendable {
     let action: String
     let operationClass: String
     let executionRequest: DesktopExecutionRequestProjection
+    let continuationAuthority: DesktopTrustedExecutionContinuationAuthorityV1?
 
     private enum CodingKeys: String, CodingKey, CaseIterable {
         case organizationId, workspaceId, goalId, goalVersionId, planVersionId,
              repositoryBindingId, executionRunId, writerLeaseId, scopeApprovalId,
              scopeDigest, expectedHead, approvedRelativePaths, requestedPaths,
-             action, operationClass, executionRequest
+             action, operationClass, executionRequest, continuationAuthority
     }
 
     init(from decoder: Decoder) throws {
@@ -307,6 +434,7 @@ struct DesktopTrustedDirectiveIntentV2: Decodable, Equatable, Sendable {
         action = try value.decode(String.self, forKey: .action)
         operationClass = try value.decode(String.self, forKey: .operationClass)
         executionRequest = try value.decode(DesktopExecutionRequestProjection.self, forKey: .executionRequest)
+        continuationAuthority = try value.decodeIfPresent(DesktopTrustedExecutionContinuationAuthorityV1.self, forKey: .continuationAuthority)
 
         let identifiers = [organizationId, workspaceId, goalId, goalVersionId, planVersionId,
                            repositoryBindingId, executionRunId, writerLeaseId, scopeApprovalId]
@@ -322,7 +450,8 @@ struct DesktopTrustedDirectiveIntentV2: Decodable, Equatable, Sendable {
               action == action.trimmingCharacters(in: .whitespacesAndNewlines),
               !action.isEmpty,
               action.utf8.count <= 512,
-              operationClass == "SOURCE_MUTATION" else {
+              operationClass == "SOURCE_MUTATION",
+              continuationAuthority == nil || continuationAuthority?.goalVersionId == goalVersionId else {
             throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "invalid trusted directive intent"))
         }
     }

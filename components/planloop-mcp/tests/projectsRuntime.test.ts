@@ -10,6 +10,7 @@ import { ProjectsCloudError } from "../src/projects/projectsCloudClient.js";
 import { PROJECTS_TOOL_NAMES, PROJECTS_TOOL_SECURITY_SCHEMES } from "../src/projects/projectsMcp.js";
 import { EngineeringIntentCloudClient } from "../src/pm/engineeringIntentCloudClient.js";
 import { MANAGED_REPOSITORY_ADMISSION_DIAGNOSTIC_TOOL_NAME } from "../src/pm/engineeringIntentMcp.js";
+import { EXECUTION_RECOVERY_READBACK_TOOL_NAME } from "../src/tools/managedRepositoryMcp.js";
 import { PM_INTENT_OAUTH_SCOPE, WORKSPACE_MCP_OAUTH_SCOPE } from "../src/pm/engineeringIntentOAuth.js";
 import {
   ENGINEERING_INTENT_KIND,
@@ -224,10 +225,11 @@ test("the existing Cloud-native runtime presents PM and Projects at one workspac
     const list = await modern("/mcp", "Bearer workspace-test", "tools/list");
     assert.equal(list.status, 200, await list.clone().text());
     const tools = (await list.json()).result.tools as Array<{ name: string; securitySchemes: unknown }>;
-    assert.equal(tools.length, 10 + MANAGED_REPOSITORY_TOOLS.length);
+    assert.equal(tools.length, 13 + MANAGED_REPOSITORY_TOOLS.length);
     assert.deepEqual(tools.map(tool => tool.name).sort(), [
-      ...PROJECTS_TOOL_NAMES, "planloop_pm_context_get", "planloop_goal_lifecycle_get", "planloop_engineering_intent_create", "planloop_engineering_intent_revision_append",
+      ...PROJECTS_TOOL_NAMES, "planloop_pm_context_get", "planloop_goal_lifecycle_get", "planloop_goal_authority_readback_get", "planloop_acc2_shadow_attempt_reports_get", "planloop_engineering_intent_create", "planloop_engineering_intent_revision_append",
       MANAGED_REPOSITORY_ADMISSION_DIAGNOSTIC_TOOL_NAME,
+      EXECUTION_RECOVERY_READBACK_TOOL_NAME,
       ...MANAGED_REPOSITORY_TOOLS,
     ].sort());
     for (const tool of tools) {
@@ -237,7 +239,7 @@ test("the existing Cloud-native runtime presents PM and Projects at one workspac
     assert.equal(health.status, 200);
     assert.deepEqual(await health.json(), {
       status: "ok", service: "planloop-cloud-native-mcp", endpoint: "/mcp",
-      toolCount: 10 + MANAGED_REPOSITORY_TOOLS.length, profile: "cloud_native",
+      toolCount: 13 + MANAGED_REPOSITORY_TOOLS.length, profile: "cloud_native",
     });
     const call = (name: string, args: Record<string, unknown>) =>
       modern("/mcp", "Bearer workspace-test", "tools/call", { name, arguments: args });
@@ -298,7 +300,7 @@ test("the existing Cloud-native runtime presents PM and Projects at one workspac
 
     const pm = await modern("/pm/mcp", "Bearer pm-test", "tools/list");
     assert.equal(pm.status, 200);
-    assert.equal((await pm.json()).result.tools.length, 4);
+    assert.equal((await pm.json()).result.tools.length, 6);
     const legacy = await postWithHeaders(baseUrl, { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }, {
       accept: "application/json, text/event-stream", "content-type": "application/json", authorization: "Bearer workspace-test",
     });

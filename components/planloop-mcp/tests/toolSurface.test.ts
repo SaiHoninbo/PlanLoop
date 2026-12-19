@@ -92,6 +92,11 @@ test("status readback derives a bounded descriptor and human metadata fingerprin
   assert.match(readback.descriptor_fingerprint.digest, /^[a-f0-9]{64}$/);
   assert.match(readback.human_metadata_fingerprint.digest, /^[a-f0-9]{64}$/);
   assert.equal(readback.tools.length, 20);
+  const contextTool = readback.tools.find(tool => tool.name === "planloop_context_get");
+  assert.ok(contextTool);
+  assert.match(contextTool.description, /cloud_acc2_shadow_attempt_history_v1/u);
+  assert.match(contextTool.description, /NOT_PROVEN/u);
+  assert.match(contextTool.when_to_use, /read-only context/u);
   assert.deepEqual(readback.readonly_annotations, {
     readOnlyHint: true,
     destructiveHint: false,

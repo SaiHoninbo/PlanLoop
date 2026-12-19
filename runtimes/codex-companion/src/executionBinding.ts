@@ -22,6 +22,8 @@ export interface AuthorityLeaseSnapshot {
   epoch: number;
   fencingToken: number;
   leaseDigest?: string;
+  /** Exact Cloud lease expiry, used only to fence an already-running local turn. */
+  expiresAt?: string;
 }
 
 export interface RepositoryReadback {

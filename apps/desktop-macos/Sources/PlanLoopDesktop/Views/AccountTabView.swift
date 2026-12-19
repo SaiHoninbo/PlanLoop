@@ -1,16 +1,15 @@
-import CodexUsageStatusCore
 import SwiftUI
 
 struct AccountTabView: View {
     @ObservedObject var store: DesktopStore
-    @ObservedObject var usageProjection: CodexUsageProjectionProvider
+    @ObservedObject var usageProjection: PlanLoopCodexUsageProjectionProvider
     @ObservedObject private var identityService: DesktopIdentityLifecycleService
     @ObservedObject private var tunnelService: CloudflareTunnelService
     let onOpenCloud: () -> Void
     let onOpenRepository: () -> Void
     let isIsolatedUIValidation: Bool
 
-    init(store: DesktopStore, usageProjection: CodexUsageProjectionProvider, onOpenCloud: @escaping () -> Void,
+    init(store: DesktopStore, usageProjection: PlanLoopCodexUsageProjectionProvider, onOpenCloud: @escaping () -> Void,
          onOpenRepository: @escaping () -> Void,
          isIsolatedUIValidation: Bool = false) {
         self.store = store
@@ -98,12 +97,30 @@ struct AccountTabView: View {
                 HStack(alignment: .top, spacing: 10) {
                     AccountConnectionCard(
                         icon: "p.square.fill", title: "PlanLoop 帳號", subtitle: "PlanLoop Account",
-                        status: identity.isAccountSignedIn ? "已登入" : "尚未登入",
-                        isReady: identity.isAccountSignedIn,
+                        status: identity.accountStatusLabel,
+                        isReady: identity.isAccountConnectionReady,
                     ) {
                         if identity.isAccountSignedIn {
+                            if identity.canManuallyRecheckConnection {
+                                let credentialNeedsRefresh = identity.credentialReusable == false
+                                let canRefreshWithoutRestart = credentialNeedsRefresh
+                                    && identity.isCloudAuthorityActive
+                                    && identityService.canManuallyRefreshBoundCredential
+                                let actionTitle = canRefreshWithoutRestart
+                                    ? "重新驗證登入憑證"
+                                    : (credentialNeedsRefresh ? "重新登入並恢復連線" : "重新核對連線")
+                                Button(actionTitle) {
+                                    if canRefreshWithoutRestart {
+                                        Task { _ = await identityService.refreshBoundCredentialInPlace(force: true) }
+                                    } else {
+                                        store.startIdentityLifecycle()
+                                    }
+                                }
+                                .disabled(isIsolatedUIValidation || identityService.isRefreshingBoundCredential)
+                                .accessibilityIdentifier("planloop.account.recheck-connection")
+                            }
                             Button("登出並停止", role: .destructive) { store.signOutIdentity() }
-                                .disabled(isIsolatedUIValidation)
+                                .disabled(isIsolatedUIValidation || identityService.isRefreshingBoundCredential)
                         } else {
                             Button("登入") { store.startIdentityLifecycle() }
                                 .disabled(identity.state == .authenticating || isIsolatedUIValidation)
@@ -132,6 +149,13 @@ struct AccountTabView: View {
                         }
                     }
                 }
+                if identity.credentialReusable == false {
+                    Label(identity.message, systemImage: "exclamationmark.circle")
+                        .font(.callout)
+                        .foregroundStyle(DesktopPalette.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("planloop.account.credential-refresh-state")
+                }
                 if isAwaitingFirstWork {
                     HStack {
                         Label(identity.message, systemImage: "tray")
@@ -154,7 +178,15 @@ struct AccountTabView: View {
                     .font(.callout)
                     .foregroundStyle(tunnelIsConnected ? DesktopPalette.success : DesktopPalette.muted)
                     .accessibilityIdentifier("planloop.account.tunnel-status")
-                if identity.state == .failed {
+                if !tunnelIsConnected, !tunnelService.snapshot.message.isEmpty {
+                    Text(tunnelService.snapshot.message)
+                        .font(.caption)
+                        .foregroundStyle(DesktopPalette.muted)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("planloop.account.tunnel-status.detail")
+                }
+                if identity.state == .failed || identity.state == .connectionInterrupted || identity.state == .revoked {
                     Label(identity.message, systemImage: "exclamationmark.circle")
                         .font(.callout)
                         .foregroundStyle(DesktopPalette.muted)

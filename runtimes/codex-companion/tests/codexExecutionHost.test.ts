@@ -1,4 +1,5 @@
 import test from "node:test";
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import {
   CodexExecutionHost,
@@ -52,6 +53,72 @@ class FakeTransport implements CodexAppServerTransport {
   emitExit(code: number | null = 1, signal: NodeJS.Signals | null = null): void { for (const handler of this.exits) handler(code, signal); }
 }
 
+class DelayedTurnStartTransport extends FakeTransport {
+  private releaseTurnStart?: () => void;
+  private resolveTurnStartObserved?: () => void;
+  readonly turnStartObserved = new Promise<void>(resolve => { this.resolveTurnStartObserved = resolve; });
+  private readonly turnStartGate = new Promise<void>(resolve => { this.releaseTurnStart = resolve; });
+
+  release(): void { this.releaseTurnStart?.(); }
+
+  override async request(method: string, params: Record<string, unknown>): Promise<JsonRpcMessage> {
+    if (method === "turn/start") {
+      this.requests.push({ method, params });
+      this.resolveTurnStartObserved?.();
+      await this.turnStartGate;
+      return { turn: { id: "turn-1", status: "inProgress" } };
+    }
+    return super.request(method, params);
+  }
+}
+
+class UncertainTurnStartTransport extends FakeTransport {
+  shutdownCalled = false;
+
+  override async request(method: string, params: Record<string, unknown>): Promise<JsonRpcMessage> {
+    if (method === "turn/start") {
+      this.requests.push({ method, params });
+      throw new Error("simulated lost turn/start response after request write");
+    }
+    return super.request(method, params);
+  }
+
+  async shutdown(): Promise<void> { this.shutdownCalled = true; }
+}
+
+class MalformedTurnStartTransport extends FakeTransport {
+  shutdownCalled = false;
+
+  override async request(method: string, params: Record<string, unknown>): Promise<JsonRpcMessage> {
+    if (method === "turn/start") {
+      this.requests.push({ method, params });
+      return {};
+    }
+    return super.request(method, params);
+  }
+
+  async shutdown(): Promise<void> { this.shutdownCalled = true; }
+}
+
+class DeferredSecondTurnAdmission extends FailClosedAdmission {
+  private calls = 0;
+  private release?: () => void;
+  private signalStarted?: () => void;
+  readonly secondAdmissionStarted = new Promise<void>(resolve => { this.signalStarted = resolve; });
+  private readonly secondAdmission = new Promise<void>(resolve => { this.release = resolve; });
+
+  allowSecondAdmissionToFinish(): void { this.release?.(); }
+
+  override async admitTurnStart(request: Parameters<FailClosedAdmission["admitTurnStart"]>[0]): Promise<void> {
+    this.calls += 1;
+    await super.admitTurnStart(request);
+    if (this.calls === 2) {
+      this.signalStarted?.();
+      await this.secondAdmission;
+    }
+  }
+}
+
 function host(transport = new FakeTransport(), admission = new FailClosedAdmission()): { host: CodexExecutionHost; transport: FakeTransport; admission: FailClosedAdmission } {
   return { host: new CodexExecutionHost({ binding, repository, lease, transport, admission, repositoryPath: "/private/tmp/disposable" }), transport, admission };
 }
@@ -88,6 +155,93 @@ test("fresh exact ACTIVE lease and HEAD are required before thread and turn star
   assert.deepEqual(accepted.transport.requests.map(request => request.method), ["thread/start", "turn/start"]);
 });
 
+test("a same-Run lease renewal during turn/start prevents stale-expiry fencing", async () => {
+  const now = Date.now();
+  const initialExpiry = new Date(now + 180).toISOString();
+  const transport = new DelayedTurnStartTransport();
+  const executionHost = new CodexExecutionHost({
+    binding,
+    repository,
+    lease: { ...lease, expiresAt: initialExpiry },
+    transport,
+    admission: new FailClosedAdmission(),
+    repositoryPath: "/private/tmp/disposable",
+  });
+  await executionHost.start();
+  const turn = executionHost.startTurn([{ type: "text", text: "bounded" }]);
+  await transport.turnStartObserved;
+  assert.equal(executionHost.updateWriterLease({
+    contractVersion: 1,
+    messageType: "writer.lease",
+    leaseId: binding.leaseId,
+    ownerId: "device-1",
+    repositoryBindingId: binding.repositoryBindingId,
+    executionRunId: binding.executionRunId,
+    scopeDigest: "a".repeat(64),
+    expectedHead: binding.expectedHead,
+    allowedRelativePaths: ["src"],
+    issuedAt: new Date(now - 60_000).toISOString(),
+    expiresAt: new Date(now + 2_000).toISOString(),
+    renewBy: new Date(now + 1_500).toISOString(),
+    epoch: binding.epoch,
+    fencingToken: binding.fencingToken,
+  }), true);
+  await new Promise(resolve => setTimeout(resolve, 220));
+  transport.release();
+  assert.equal(await turn, "turn-1");
+  assert.equal(executionHost.currentState, "RUNNING");
+  await executionHost.fenceAndInterrupt();
+});
+
+test("lease expiry during awaited turn admission blocks turn/start dispatch", async () => {
+  const initialExpiry = new Date(Date.now() + 1_000).toISOString();
+  const transport = new FakeTransport();
+  const admission = new DeferredSecondTurnAdmission();
+  const executionHost = new CodexExecutionHost({
+    binding,
+    repository,
+    lease: { ...lease, expiresAt: initialExpiry },
+    transport,
+    admission,
+    repositoryPath: "/private/tmp/disposable",
+  });
+  await executionHost.start();
+
+  const turn = executionHost.startTurn([{ type: "text", text: "must not dispatch after expiry" }]);
+  await admission.secondAdmissionStarted;
+  await new Promise(resolve => setTimeout(resolve, 1_050));
+  admission.allowSecondAdmissionToFinish();
+
+  await assert.rejects(() => turn, /WRITER_LEASE_EXPIRED_TURN_START_BLOCKED/);
+  assert.equal(executionHost.currentState, "FENCED");
+  assert.equal(transport.requests.some(request => request.method === "turn/start"), false);
+  await executionHost.close();
+});
+
+test("an ambiguous turn/start failure closes the host as NOT_PROVEN and cannot be retried", async () => {
+  const transport = new UncertainTurnStartTransport();
+  const executionHost = new CodexExecutionHost({ binding, repository, lease, transport, admission: new FailClosedAdmission(), repositoryPath: "/private/tmp/disposable" });
+  await executionHost.start();
+  await assert.rejects(() => executionHost.startTurn([{ type: "text", text: "may have been accepted remotely" }]), /TURN_START_RESULT_NOT_PROVEN/);
+  assert.equal(executionHost.currentState, "NOT_PROVEN");
+  assert.equal(transport.shutdownCalled, true);
+  await assert.rejects(() => executionHost.startTurn([{ type: "text", text: "do not replay writer" }]), /host state is NOT_PROVEN/);
+  assert.equal(transport.requests.filter(request => request.method === "turn/start").length, 1);
+});
+
+test("a successful but malformed turn/start response is NOT_PROVEN and cannot leave an untracked child", async () => {
+  const transport = new MalformedTurnStartTransport();
+  const executionHost = new CodexExecutionHost({ binding, repository, lease, transport, admission: new FailClosedAdmission(), repositoryPath: "/private/tmp/disposable" });
+  await executionHost.start();
+
+  await assert.rejects(() => executionHost.startTurn([{ type: "text", text: "malformed response" }]), /TURN_START_RESULT_NOT_PROVEN/);
+
+  assert.equal(executionHost.currentState, "NOT_PROVEN");
+  assert.equal(transport.shutdownCalled, true);
+  await assert.rejects(() => executionHost.startTurn([{ type: "text", text: "do not retry" }]), /host state is NOT_PROVEN/);
+  assert.equal(transport.requests.filter(request => request.method === "turn/start").length, 1);
+});
+
 test("a recovered Run resumes only its exact persisted Codex Thread", async () => {
   const transport = new FakeTransport();
   const resumed = new CodexExecutionHost({
@@ -110,15 +264,22 @@ test("a recovered Run resumes only its exact persisted Codex Thread", async () =
 });
 
 function recoveryRecord(phase: "TURN_ACTIVE" = "TURN_ACTIVE"): ExecutionRunRecoveryRecordV1 {
-  const localProcess: LocalExecutorProcessIdentityV1 = {
-    schemaVersion: 1,
+  const localProcessPayload = {
+    schemaVersion: 1 as const,
     pid: 1234,
     processGroupId: 1234,
     leaderStartTime: "Sat Nov 14 00:00:00 2026",
     hostBootId: "boot-1",
     workspacePathDigest: "d".repeat(64),
-    identityDigest: "e".repeat(64),
     observedAt: new Date().toISOString(),
+  };
+  const localProcess: LocalExecutorProcessIdentityV1 = {
+    ...localProcessPayload,
+    identityDigest: createHash("sha256").update(JSON.stringify([
+      localProcessPayload.schemaVersion, localProcessPayload.pid, localProcessPayload.processGroupId,
+      localProcessPayload.leaderStartTime, localProcessPayload.hostBootId,
+      localProcessPayload.workspacePathDigest, localProcessPayload.observedAt,
+    ]), "utf8").digest("hex"),
   };
   return {
     schemaVersion: 1,
@@ -370,6 +531,50 @@ test("startup failure without a local process identity leaves an explicit non-re
 
   await assert.rejects(() => failed.start(), /EXECUTION_RUN_RECOVERY_LOCAL_PROCESS_IDENTITY_NOT_PROVEN/);
 
+  assert.equal(recovery.read().phase, "PROCESS_STARTING");
+  assert.equal(recovery.read().localProcess, null);
+  assert.deepEqual(transport.requests, []);
+});
+
+test("managed recovery rejects sentinel process identity before starting a Thread", async () => {
+  const initial: ExecutionRunRecoveryRecordV1 = {
+    ...recoveryRecord(),
+    revision: 1,
+    phase: "WORKSPACE_READY",
+    threadId: null,
+    turnId: null,
+    process: null,
+    localProcess: null,
+  };
+  const recovery = mockRecoveryStore(initial);
+  const transport = new FakeTransport();
+  const payload = {
+    schemaVersion: 1 as const,
+    pid: 1234,
+    processGroupId: 1234,
+    leaderStartTime: "PROCESS_START_UNVERIFIED",
+    hostBootId: "HOST_BOOT_UNVERIFIED",
+    workspacePathDigest: "a".repeat(64),
+    observedAt: new Date().toISOString(),
+  };
+  transport.localProcessIdentity = {
+    ...payload,
+    identityDigest: createHash("sha256").update(JSON.stringify([
+      payload.schemaVersion, payload.pid, payload.processGroupId, payload.leaderStartTime,
+      payload.hostBootId, payload.workspacePathDigest, payload.observedAt,
+    ]), "utf8").digest("hex"),
+  };
+  const host = new CodexExecutionHost({
+    binding,
+    repository,
+    lease,
+    transport,
+    admission: new FailClosedAdmission(),
+    repositoryPath: "/private/tmp/disposable",
+    executionRecovery: { store: recovery.store, record: initial },
+  });
+
+  await assert.rejects(() => host.start(), /EXECUTION_RUN_RECOVERY_LOCAL_PROCESS_IDENTITY_NOT_PROVEN/);
   assert.equal(recovery.read().phase, "PROCESS_STARTING");
   assert.equal(recovery.read().localProcess, null);
   assert.deepEqual(transport.requests, []);

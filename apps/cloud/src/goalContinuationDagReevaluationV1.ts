@@ -274,7 +274,7 @@ export function compileGoalContinuationSuccessorCandidateV1(input: {
       return {
         laneId: lane.laneId,
         mode: lane.mode,
-        strategyId: lane.semanticStrategyIdV1 ?? null,
+        strategyId: lane.mode === "READONLY" ? null : (lane.semanticStrategyIdV1 ?? null),
         dependencies: [...lane.dependencies],
         scope: [...lane.scope],
         requiredCapabilities: [...(lane.requiredCapabilities ?? [])],

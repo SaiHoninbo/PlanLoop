@@ -1,6 +1,5 @@
 import AppKit
 import ApplicationServices
-import CodexUsageStatusCore
 import Combine
 import Foundation
 import OSLog
@@ -42,23 +41,18 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
     @Published private(set) var trackingSummary = "等待 Codex 原生 App"
     @Published private(set) var composerActionStatus: String?
     @Published private(set) var composerActionFailed = false
-    @Published private(set) var ledgerTotal: PlanLoopHUDLedgerTotal?
-
-    private let usageProjection: CodexUsageProjectionProvider
-    private let quotaSource: DesktopCodexQuotaBridgeClient
+    private let usageProjection: PlanLoopCodexUsageProjectionProvider
+    private let quotaSource: PlanLoopCodexAppServerClient
     private let desktopPreferences: DesktopPreferences
     private let allowsComposerActions: Bool
     private let openDesktopDetails: (DesktopMenuTab) -> Void
     private let defaults: any DesktopPreferenceStorage
-    private let localLedgerURL: URL
     private let composerRouter = PlanLoopHUDComposerRouter()
     private var workspaceObserver: NSObjectProtocol?
     private var menuTrackingObservers: [NSObjectProtocol] = []
     private var menuTrackingDepth = 0
     private var menuTrackingGeneration: UInt64 = 0
     private var workspaceActivationDeferredForMenu = false
-    private var ledgerSubscription: AnyCancellable?
-    private var ledgerRead: Task<Void, Never>?
     private var geometryTimer: Timer?
     private var currentFocus: PlanLoopHUDFocus = .unknown
     private var userSuppressedCurrentFocus = false
@@ -74,12 +68,11 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
     private var panel: NSPanel?
 
     init(
-        usageProjection: CodexUsageProjectionProvider,
-        quotaSource: DesktopCodexQuotaBridgeClient,
+        usageProjection: PlanLoopCodexUsageProjectionProvider,
+        quotaSource: PlanLoopCodexAppServerClient,
         desktopPreferences: DesktopPreferences,
         allowsComposerActions: Bool = true,
         defaults: any DesktopPreferenceStorage = UserDefaults.standard,
-        localLedgerURL: URL = PlanLoopHUDLedgerTotal.productionURL(),
         openDesktopDetails: @escaping (DesktopMenuTab) -> Void = { _ in }
     ) {
         self.usageProjection = usageProjection
@@ -87,7 +80,6 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
         self.desktopPreferences = desktopPreferences
         self.allowsComposerActions = allowsComposerActions
         self.defaults = defaults
-        self.localLedgerURL = localLedgerURL
         self.openDesktopDetails = openDesktopDetails
         trackingEnabled = defaults.object(forKey: Self.trackingPreferenceKey) as? Bool ?? true
         placement = (defaults.object(forKey: Self.placementPreferenceKey) as? String)
@@ -153,10 +145,6 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
         }
         RunLoop.main.add(timer, forMode: .common)
         geometryTimer = timer
-        ledgerSubscription = usageProjection.$snapshot
-            .map(\.localTokenMetricsLastObservedAt)
-            .removeDuplicates()
-            .sink { [weak self] observedAt in self?.refreshLedgerTotal(observedAt) }
         refreshAccessibility()
         reconcileCurrentFocus()
     }
@@ -173,10 +161,6 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
         menuTrackingDepth = 0
         geometryTimer?.invalidate()
         geometryTimer = nil
-        ledgerSubscription?.cancel()
-        ledgerSubscription = nil
-        ledgerRead?.cancel()
-        ledgerRead = nil
         focusLossGeneration &+= 1
         panel?.orderOut(nil)
         panel = nil
@@ -709,22 +693,6 @@ final class PlanLoopFloatingHUDController: NSObject, ObservableObject, NSWindowD
     private func refreshAccessibility() {
         let trusted = allowsComposerActions && AXIsProcessTrusted() && CGPreflightPostEventAccess()
         if trusted != accessibilityTrusted { accessibilityTrusted = trusted }
-    }
-
-    private func refreshLedgerTotal(_ observedAt: Date?) {
-        ledgerRead?.cancel()
-        guard let observedAt else {
-            ledgerTotal = nil
-            return
-        }
-        let url = localLedgerURL
-        ledgerRead = Task { [weak self] in
-            let total = await Task.detached(priority: .utility) {
-                PlanLoopHUDLedgerTotal.read(url, matching: observedAt)
-            }.value
-            guard !Task.isCancelled else { return }
-            self?.ledgerTotal = total
-        }
     }
 
     private func screenForWindow(_ window: CGRect?) -> NSScreen? {

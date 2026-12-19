@@ -2,7 +2,7 @@ import * as z from "zod";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { engineeringEvidenceApplicabilityDigest, reconcileEngineeringRealityGovernance, type AuthoritativeGoalRepoBindingReadback, type EngineeringEvidenceApplicabilityResult, type EngineeringIntentBootstrapContext, type EngineeringRealityGovernanceRuntimeInput, type FormalRuntimeObservation } from "@planloop/shared-contracts";
+import { engineeringEvidenceApplicabilityDigest, reconcileEngineeringRealityGovernance, type Acc2ShadowAttemptHistoryReadbackV1, type AuthoritativeGoalRepoBindingReadback, type EngineeringEvidenceApplicabilityResult, type EngineeringIntentBootstrapContext, type EngineeringRealityGovernanceRuntimeInput, type FormalRuntimeObservation } from "@planloop/shared-contracts";
 import type { ControlPlaneClient, McpTraceContext } from "../controlPlaneClient.js";
 import type { PolicyContext, RootPolicyContext } from "../policy.js";
 import { PolicyError, requireRepositoryAlias } from "../policy.js";
@@ -215,6 +215,49 @@ function evidenceApplicabilityObservation(
   return { result, sourceRevision, observedAt: readback.observedAt };
 }
 
+function exactRequestScopedAcc2HistoryV1(
+  history: Acc2ShadowAttemptHistoryReadbackV1,
+  workStatus: Record<string, unknown>,
+  bindingReadback: AuthoritativeGoalRepoBindingReadback,
+  expectedDeviceId: string,
+): boolean {
+  const identity = workStatus.identity;
+  const goal = workStatus.goal;
+  const repository = workStatus.repository;
+  if (!identity || typeof identity !== "object" || Array.isArray(identity)
+    || !goal || typeof goal !== "object" || Array.isArray(goal)
+    || !repository || typeof repository !== "object" || Array.isArray(repository)) return false;
+  const identityRecord = identity as Record<string, unknown>;
+  const goalRecord = goal as Record<string, unknown>;
+  const repositoryRecord = repository as Record<string, unknown>;
+  const scope = history.scope;
+  return history.authority === "CLOUD_AUTHORITATIVE"
+    && history.source === "CLOUD_CONTROL_PLANE"
+    && history.executionControl === "NONE"
+    && history.enforcement === "DISABLED"
+    && history.reportedAttemptHistoryV1.attemptAttribution === "NOT_PROVEN"
+    && scope.organizationId === bindingReadback.goal.organizationId
+    && scope.workspaceId === bindingReadback.goal.workspaceId
+    && scope.sessionId === bindingReadback.binding.sessionId
+    && scope.membershipId === identityRecord.membershipId
+    && scope.deviceId === expectedDeviceId
+    && scope.goalId === bindingReadback.goal.goalId
+    && scope.goalVersionId === bindingReadback.goalVersion.goalVersionId
+    && scope.goalVersionDigest === bindingReadback.goalVersion.contractDigest.toLowerCase()
+    && scope.repositoryId === bindingReadback.binding.repositoryId
+    && scope.repositoryBindingId === bindingReadback.binding.bindingId
+    && scope.authorityRevision === bindingReadback.binding.authorityRevision
+    && identityRecord.organizationId === scope.organizationId
+    && identityRecord.workspaceId === scope.workspaceId
+    && identityRecord.sessionId === scope.sessionId
+    && identityRecord.deviceId === expectedDeviceId
+    && identityRecord.authorityRevision === scope.authorityRevision
+    && goalRecord.goalId === scope.goalId
+    && goalRecord.goalVersionId === scope.goalVersionId
+    && repositoryRecord.repositoryId === scope.repositoryId
+    && repositoryRecord.repositoryBindingId === scope.repositoryBindingId;
+}
+
 function resolvePlanloopSemanticRoot(context: PolicyContext, alias: string | undefined): RootPolicyContext {
   const normalized = requireRepositoryAlias(context, alias);
   const planloopRoot = context.rootByAlias.get("planloop") ?? (
@@ -391,7 +434,7 @@ export function registerPlanloopSemanticTools(server: McpServer, context: Policy
   server.registerTool(
     "planloop_context_get",
     {
-      description: "Get bounded local PlanLoop semantic context, or an explicitly requested nested Cloud PM bootstrap. Cloud PM data remains request-scoped and never grants execution permission.",
+      description: "Get bounded local PlanLoop semantic context, or an explicitly requested nested Cloud PM bootstrap. A correlated nested response may include cloud_acc2_shadow_attempt_history_v1 as NOT_PROVEN read-only context; Cloud PM data never grants execution permission.",
       inputSchema: contextInputSchema,
       outputSchema: envelopeSchema,
       annotations: {
@@ -414,6 +457,8 @@ export function registerPlanloopSemanticTools(server: McpServer, context: Policy
         // into this request's identity.
         let engineeringContextMatrix: unknown = null;
         let engineeringGoalStateDelivery: unknown = null;
+        let acc2ShadowAttemptHistory: Acc2ShadowAttemptHistoryReadbackV1 | undefined;
+        let acc2HistoryWarning: { code: string; message: string } | null = null;
         let matrixTruncated = false;
         let matrixWarning: { code: string; message: string } | null = null;
         try {
@@ -453,6 +498,36 @@ export function registerPlanloopSemanticTools(server: McpServer, context: Policy
                 context.authority.repositoryId,
               );
               evidenceApplicability = evidenceApplicabilityObservation(statusReadback, continuation) ?? null;
+              if (continuation && dependencies.controlPlaneClient.getAcc2ShadowAttemptHistory && context.authority.deviceId) {
+                try {
+                  const history = await dependencies.controlPlaneClient.getAcc2ShadowAttemptHistory(
+                    dependencies.capabilityToken,
+                    {
+                      workspaceId: workspace_id,
+                      sessionId: context.authority.sessionId,
+                      deviceId: context.authority.deviceId,
+                      goalId: correlatedReadback.goal.goalId,
+                      limit: 16,
+                    },
+                    dependencies.traceContext,
+                  );
+                  if (exactRequestScopedAcc2HistoryV1(history, statusReadback, correlatedReadback, context.authority.deviceId)) {
+                    acc2ShadowAttemptHistory = history;
+                  } else {
+                    acc2HistoryWarning = {
+                      code: "ACC2_SHADOW_HISTORY_SCOPE_MISMATCH",
+                      message: "ACC-2 history was omitted because it did not match the request-scoped Goal, Repository, Session and authority.",
+                    };
+                  }
+                } catch {
+                  // Historical observations are optional and never suppress
+                  // the current, independently validated PM continuation.
+                  acc2HistoryWarning = {
+                    code: "ACC2_SHADOW_HISTORY_UNAVAILABLE",
+                    message: "ACC-2 historical attempt context is unavailable for this request.",
+                  };
+                }
+              }
             } catch {
               continuation = undefined;
               evidenceApplicability = null;
@@ -491,23 +566,40 @@ export function registerPlanloopSemanticTools(server: McpServer, context: Policy
           };
         }
 
+        const contextData: Record<string, unknown> = {
+          local_context: null,
+          engineering_context_matrix: engineeringContextMatrix,
+          engineering_goal_state_delivery: engineeringGoalStateDelivery,
+          cloud_pm_context: context.authoritativePmBootstrap,
+        };
+        let contextTruncated = matrixTruncated;
+        if (acc2ShadowAttemptHistory) {
+          const candidate = { ...contextData, cloud_acc2_shadow_attempt_history_v1: acc2ShadowAttemptHistory };
+          const budget = Math.max(256, context.config.maxStructuredContentBytes - 1_024);
+          if (Buffer.byteLength(JSON.stringify(candidate), "utf8") <= budget) {
+            contextData.cloud_acc2_shadow_attempt_history_v1 = acc2ShadowAttemptHistory;
+          } else {
+            contextTruncated = true;
+            acc2HistoryWarning = {
+              code: "ACC2_SHADOW_HISTORY_OUTPUT_BUDGET",
+              message: "ACC-2 historical attempt context was omitted to preserve the semantic output budget.",
+            };
+          }
+        }
+
         const warnings = [
           {
             code: "cloud_pm_context_nested",
             message: "Cloud PM bootstrap is authoritative only inside the nested cloud_pm_context field; the MCP tool remains readonly and non-authoritative for execution.",
           },
           ...(matrixWarning ? [matrixWarning] : []),
-          ...(matrixTruncated ? [{ code: "truncated_output", message: "Semantic output was bounded to the configured limit." }] : []),
+          ...(acc2HistoryWarning ? [acc2HistoryWarning] : []),
+          ...(contextTruncated ? [{ code: "truncated_output", message: "Semantic output was bounded to the configured limit." }] : []),
         ];
         return response({
-          ...success("planloop_context_get", rootLabel, {
-            local_context: null,
-            engineering_context_matrix: engineeringContextMatrix,
-            engineering_goal_state_delivery: engineeringGoalStateDelivery,
-            cloud_pm_context: context.authoritativePmBootstrap,
-          }),
+          ...success("planloop_context_get", rootLabel, contextData),
           root_label: rootLabel,
-          truncated: matrixTruncated,
+          truncated: contextTruncated,
           warnings,
         });
       }

@@ -1,8 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
-import { createHash } from "node:crypto";
 import {
-  materializeEngineeringExecutionPmAcceptanceV2Evidence,
   recordEngineeringExecutionPmAcceptance,
+  readEngineeringExecutionPmAcceptance,
 } from "../src/engineeringExecutionPmAcceptanceService.js";
 
 const organizationId = "11111111-1111-4111-8111-111111111111";
@@ -124,8 +123,12 @@ function makeFixture(options: {
     evidenceItem: { findMany: vi.fn(async () => [evidence]) },
     auditEvent: { create: vi.fn(async ({ data }: { data: Record<string, unknown> }) => data) },
   };
-  const prisma = { $transaction: async (callback: (value: typeof tx) => unknown) => callback(tx) };
-  return { prisma, tx, reviewedCandidate };
+  const prisma = {
+    $transaction: async (callback: (value: typeof tx) => unknown) => callback(tx),
+    engineeringExecutionPmAcceptance: { findFirst: vi.fn(async () => persisted) },
+    verification: { findUnique: vi.fn(async () => verification) },
+  };
+  return { prisma, tx, reviewedCandidate, seedAcceptance: (row: Record<string, unknown>) => { persisted = row; } };
 }
 
 function request(overrides: Record<string, unknown> = {}) {
@@ -149,42 +152,20 @@ function request(overrides: Record<string, unknown> = {}) {
 }
 
 describe("EngineeringExecution PM acceptance persistence", () => {
-  it("records one immutable acceptance bound to the exact terminal, verification and evidence", async () => {
+  it("rejects legacy self-asserted independent verification for positive PM acceptance", async () => {
     const { prisma, tx } = makeFixture();
-    const result = await recordEngineeringExecutionPmAcceptance(prisma as any, request());
-
-    expect(result).toMatchObject({
-      organizationId,
-      workspaceId,
-      goalId,
-      jobId,
-      goalVersionId,
-      repositoryBindingId,
-      repositoryId,
-      deviceId,
-      executionRunId,
-      terminalProofDigest,
-      reviewedCandidate: candidate,
-      verificationId,
-      evidenceItemIds: [evidenceId],
-    });
-    expect(result.decision).toBe("ACCEPTED");
-    expect(result.acceptedClaimCeiling).toBe("EXECUTION_EVIDENCE");
-    expect(tx.engineeringExecutionPmAcceptance.create).toHaveBeenCalledOnce();
+    await expect(recordEngineeringExecutionPmAcceptance(prisma as any, request()))
+      .rejects.toMatchObject({ code: "EXECUTION_PM_ACCEPTANCE_VERIFICATION_NOT_QUALIFIED" });
+    expect(tx.engineeringExecutionPmAcceptance.create).not.toHaveBeenCalled();
     expect(tx.engineeringExecutionPmAcceptance.update).not.toHaveBeenCalled();
     expect(tx.engineeringExecutionPmAcceptance.delete).not.toHaveBeenCalled();
-    expect(tx.auditEvent.create).toHaveBeenCalledOnce();
-    expect(tx.auditEvent.create).toHaveBeenCalledWith(expect.objectContaining({
-      data: expect.objectContaining({ action: "ENGINEERING_EXECUTION_PM_DECISION_RECORDED" }),
-    }));
+    expect(tx.auditEvent.create).not.toHaveBeenCalled();
   });
 
-  it("persists ACCEPTED_WITH_DECLARED_LIMITS as a positive decision with its ceiling", async () => {
+  it("also rejects legacy self-asserted independence for limited positive PM acceptance", async () => {
     const { prisma } = makeFixture();
-    const result = await recordEngineeringExecutionPmAcceptance(prisma as any, request({ decision: "ACCEPTED_WITH_DECLARED_LIMITS" }));
-
-    expect(result.decision).toBe("ACCEPTED_WITH_DECLARED_LIMITS");
-    expect(result.acceptedClaimCeiling).toBe("EXECUTION_EVIDENCE");
+    await expect(recordEngineeringExecutionPmAcceptance(prisma as any, request({ decision: "ACCEPTED_WITH_DECLARED_LIMITS" })))
+      .rejects.toMatchObject({ code: "EXECUTION_PM_ACCEPTANCE_VERIFICATION_NOT_QUALIFIED" });
   });
 
   it("persists NOT_ACCEPTED against the reviewed identity with a null ceiling and immutable idempotent readback", async () => {
@@ -222,49 +203,35 @@ describe("EngineeringExecution PM acceptance persistence", () => {
       .rejects.toMatchObject({ code: "EXECUTION_PM_ACCEPTANCE_REQUEST_INVALID" });
   });
 
-  it("recovers an exact idempotent retry and rejects key reuse with a changed decision", async () => {
-    const { prisma } = makeFixture();
-    const first = await recordEngineeringExecutionPmAcceptance(prisma as any, request());
-    const exactRetry = await recordEngineeringExecutionPmAcceptance(prisma as any, request());
-    expect(exactRetry.id).toBe(first.id);
-
-    await expect(recordEngineeringExecutionPmAcceptance(prisma as any, request({ decision: "ACCEPTED_WITH_DECLARED_LIMITS" })))
-      .rejects.toMatchObject({ code: "EXECUTION_PM_ACCEPTANCE_IDEMPOTENCY_CONFLICT" });
+  it("does not read back an existing positive acceptance backed by a legacy self-asserted row", async () => {
+    const { prisma, seedAcceptance } = makeFixture();
+    seedAcceptance({ id: "persisted-acceptance", decision: "ACCEPTED", verificationId });
+    await expect(readEngineeringExecutionPmAcceptance(prisma as any, { organizationId, workspaceId, jobId, executionRunId }))
+      .rejects.toMatchObject({ code: "EXECUTION_PM_ACCEPTANCE_VERIFICATION_NOT_QUALIFIED" });
   });
 
-  it("rejects stale independent verification and claims with a non-NONE classification", async () => {
+  it("rejects caller-asserted independence before accepting stale or classified evidence", async () => {
     const stale = makeFixture({ verificationAgeMs: 25 * 60 * 60 * 1_000 });
     await expect(recordEngineeringExecutionPmAcceptance(stale.prisma as any, request()))
-      .rejects.toMatchObject({ code: "EXECUTION_PM_ACCEPTANCE_VERIFICATION_STALE" });
+      .rejects.toMatchObject({ code: "EXECUTION_PM_ACCEPTANCE_VERIFICATION_NOT_QUALIFIED" });
 
     const classified = makeFixture({ claimClassificationReason: "CONTRADICTED" });
     await expect(recordEngineeringExecutionPmAcceptance(classified.prisma as any, request()))
-      .rejects.toMatchObject({ code: "EXECUTION_PM_ACCEPTANCE_CLAIM_NOT_SUPPORTED" });
+      .rejects.toMatchObject({ code: "EXECUTION_PM_ACCEPTANCE_VERIFICATION_NOT_QUALIFIED" });
   });
 
-  it("rejects accepted evidence outside the bounded freshness window", async () => {
+  it("does not reach evidence freshness acceptance from an unattested independent row", async () => {
     const stale = makeFixture({ evidenceAgeMs: 25 * 60 * 60 * 1_000 });
     await expect(recordEngineeringExecutionPmAcceptance(stale.prisma as any, request()))
-      .rejects.toMatchObject({ code: "EXECUTION_PM_ACCEPTANCE_EVIDENCE_STALE" });
+      .rejects.toMatchObject({ code: "EXECUTION_PM_ACCEPTANCE_VERIFICATION_NOT_QUALIFIED" });
   });
 
-  it("records V2 PM acceptance against candidate content identity without requiring a final escrow digest", async () => {
+  it("rejects V2 PM acceptance when the only independence evidence is a legacy boolean", async () => {
     const candidateContentDigest = "4".repeat(64);
     const { prisma, tx, reviewedCandidate } = makeFixture({ candidateContentDigest });
-    const result = await recordEngineeringExecutionPmAcceptance(prisma as any, request({ reviewedCandidate }));
-
-    expect(result.reviewedCandidate).toEqual(reviewedCandidate);
-    const persisted = await tx.engineeringExecutionPmAcceptance.create.mock.results[0]?.value as Record<string, any>;
-    expect(persisted.reviewedCandidateSchemaVersion).toBe(2);
-    expect(persisted.reviewedEscrowDigest).toBeNull();
-    expect(persisted.reviewedCandidateContentDigest).toBe(candidateContentDigest);
-
-    const bytes = materializeEngineeringExecutionPmAcceptanceV2Evidence(persisted);
-    expect(createHash("sha256").update(bytes).digest("hex")).toBe(persisted.decisionDigest);
-    expect(() => materializeEngineeringExecutionPmAcceptanceV2Evidence({
-      ...persisted,
-      reviewedCandidateContentDigest: "5".repeat(64),
-    })).toThrow(/does not match its canonical V2 evidence/);
+    await expect(recordEngineeringExecutionPmAcceptance(prisma as any, request({ reviewedCandidate })))
+      .rejects.toMatchObject({ code: "EXECUTION_PM_ACCEPTANCE_VERIFICATION_NOT_QUALIFIED" });
+    expect(tx.engineeringExecutionPmAcceptance.create).not.toHaveBeenCalled();
   });
 
   it("rejects V2 acceptance when terminal candidate identity is absent or different", async () => {
