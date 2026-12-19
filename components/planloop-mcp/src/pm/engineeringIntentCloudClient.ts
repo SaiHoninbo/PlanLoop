@@ -13,6 +13,15 @@ import {
   type ManagedRepositoryTool,
 } from "@planloop/shared-contracts";
 import * as z from "zod";
+import {
+  assertExecutionRecoveryReadbackIdentity,
+  executionRecoveryDiagnosticSchema,
+  executionRecoveryReadbackSchema,
+  projectExecutionRecoveryDiagnostic,
+  type ExecutionRecoveryDiagnostic,
+  type ExecutionRecoveryReadback,
+  type ExecutionRecoveryReadbackInput,
+} from "./executionRecoveryReadback.js";
 
 const MAX_BEARER_BYTES = 8_192;
 const DEFAULT_TIMEOUT_MS = 5_000;
@@ -271,13 +280,15 @@ export class EngineeringIntentCloudError extends Error {
   readonly code: EngineeringIntentCloudErrorCode;
   readonly httpStatus: number;
   readonly diagnostic?: ManagedRepositoryFailureDiagnostic;
+  readonly authorityReasonCode?: string;
 
-  constructor(code: EngineeringIntentCloudErrorCode, message: string, httpStatus = 502, diagnostic?: ManagedRepositoryFailureDiagnostic) {
+  constructor(code: EngineeringIntentCloudErrorCode, message: string, httpStatus = 502, diagnostic?: ManagedRepositoryFailureDiagnostic, authorityReasonCode?: string) {
     super(message);
     this.name = "EngineeringIntentCloudError";
     this.code = code;
     this.httpStatus = httpStatus;
     this.diagnostic = diagnostic;
+    this.authorityReasonCode = authorityReasonCode;
   }
 }
 
@@ -327,21 +338,25 @@ function validatePayload(payload: unknown, expectedDigest: string): EngineeringI
   return parsed;
 }
 
-function mapHttpError(status: number, diagnostic?: { code: ManagedRepositoryDiagnosticCode; diagnostic: ManagedRepositoryFailureDiagnostic }): EngineeringIntentCloudError {
+function mapHttpError(
+  status: number,
+  diagnostic?: { code: ManagedRepositoryDiagnosticCode; diagnostic: ManagedRepositoryFailureDiagnostic },
+  authorityReasonCode?: string,
+): EngineeringIntentCloudError {
   if (diagnostic) {
     const message = status === 401 ? "Cloud authentication was rejected."
       : status === 403 ? "Cloud authorization was rejected."
         : status === 404 ? "The requested Engineering Intent was not found."
           : status >= 500 ? "Engineering Intent Cloud is unavailable."
             : "Engineering Intent Cloud rejected the request.";
-    return new EngineeringIntentCloudError(diagnostic.code, message, status, diagnostic.diagnostic);
+    return new EngineeringIntentCloudError(diagnostic.code, message, status, diagnostic.diagnostic, authorityReasonCode);
   }
-  if (status === 401) return new EngineeringIntentCloudError("AUTH_REQUIRED", "Cloud authentication was rejected.", 401);
-  if (status === 403) return new EngineeringIntentCloudError("FORBIDDEN", "Cloud authorization was rejected.", 403);
-  if (status === 404) return new EngineeringIntentCloudError("NOT_FOUND", "The requested Engineering Intent was not found.", 404);
-  if (status === 409) return new EngineeringIntentCloudError("CONFLICT", "The Engineering Intent operation conflicted with current state.", 409);
-  if (status >= 500) return new EngineeringIntentCloudError("CLOUD_UNAVAILABLE", "Engineering Intent Cloud is unavailable.", 503);
-  return new EngineeringIntentCloudError("CLOUD_REQUEST_FAILED", "Engineering Intent Cloud rejected the request.", status >= 400 ? status : 502);
+  if (status === 401) return new EngineeringIntentCloudError("AUTH_REQUIRED", "Cloud authentication was rejected.", 401, undefined, authorityReasonCode);
+  if (status === 403) return new EngineeringIntentCloudError("FORBIDDEN", "Cloud authorization was rejected.", 403, undefined, authorityReasonCode);
+  if (status === 404) return new EngineeringIntentCloudError("NOT_FOUND", "The requested Engineering Intent was not found.", 404, undefined, authorityReasonCode);
+  if (status === 409) return new EngineeringIntentCloudError("CONFLICT", "The Engineering Intent operation conflicted with current state.", 409, undefined, authorityReasonCode);
+  if (status >= 500) return new EngineeringIntentCloudError("CLOUD_UNAVAILABLE", "Engineering Intent Cloud is unavailable.", 503, undefined, authorityReasonCode);
+  return new EngineeringIntentCloudError("CLOUD_REQUEST_FAILED", "Engineering Intent Cloud rejected the request.", status >= 400 ? status : 502, undefined, authorityReasonCode);
 }
 
 async function readBoundedJson(response: Response, maxBytes: number): Promise<unknown> {
@@ -390,7 +405,7 @@ export class EngineeringIntentCloudClient {
 
   private async request(
     bearer: string, path: string, init: RequestInit,
-    limits: { timeoutMs: number; maxResponseBytes: number; managedRepositoryDiagnostics?: boolean } = { timeoutMs: this.timeoutMs, maxResponseBytes: this.maxResponseBytes },
+    limits: { timeoutMs: number; maxResponseBytes: number; managedRepositoryDiagnostics?: boolean; recoveryErrorCodes?: boolean } = { timeoutMs: this.timeoutMs, maxResponseBytes: this.maxResponseBytes },
   ): Promise<unknown> {
     validateBearer(bearer);
     const controller = new AbortController();
@@ -418,7 +433,17 @@ export class EngineeringIntentCloudClient {
         const diagnostic = limits.managedRepositoryDiagnostics
           ? await readManagedRepositoryFailureDiagnostic(response, limits.maxResponseBytes)
           : undefined;
-        throw mapHttpError(response.status, diagnostic);
+        let authorityReasonCode: string | undefined;
+        if (limits.recoveryErrorCodes) {
+          try {
+            const errorPayload = await readBoundedJson(response, limits.maxResponseBytes);
+            const parsed = z.object({ error: z.string().regex(/^[A-Z][A-Z0-9_]{0,63}$/u) }).passthrough().safeParse(errorPayload);
+            if (parsed.success) authorityReasonCode = parsed.data.error;
+          } catch {
+            // Keep the status-only Cloud error when the bounded safe code cannot be verified.
+          }
+        }
+        throw mapHttpError(response.status, diagnostic, authorityReasonCode);
       }
       return await readBoundedJson(response, limits.maxResponseBytes);
     } finally {
@@ -471,6 +496,67 @@ export class EngineeringIntentCloudClient {
       throw new EngineeringIntentCloudError("CLOUD_RESPONSE_INVALID", "Cloud managed-repository diagnostic readback is malformed.", 502);
     }
     return parsed.data.managedRepositoryAdmission;
+  }
+
+  async readExecutionRecoveryReadback(bearer: string, input: ExecutionRecoveryReadbackInput): Promise<ExecutionRecoveryReadback> {
+    validateUuid(input.workspaceId, "workspaceId");
+    validateUuid(input.sessionId, "sessionId");
+    validateUuid(input.jobId, "jobId");
+    validateUuid(input.executionRunId, "executionRunId");
+    if (input.mode !== undefined && input.mode !== "dispatched-reconciliation") {
+      throw new EngineeringIntentCloudError("CLOUD_REQUEST_FAILED", "mode is invalid.", 400);
+    }
+    const query = new URLSearchParams({
+      workspaceId: input.workspaceId,
+      sessionId: input.sessionId,
+      executionRunId: input.executionRunId,
+      ...(input.mode ? { mode: input.mode } : {}),
+    });
+    const payload = await this.request(
+      bearer,
+      `/v1/engineering-execution-jobs/${encodeURIComponent(input.jobId)}/recovery-readback?${query.toString()}`,
+      { method: "GET" },
+      { timeoutMs: this.timeoutMs, maxResponseBytes: this.maxResponseBytes, recoveryErrorCodes: true },
+    );
+    const parsed = executionRecoveryReadbackSchema.safeParse(payload);
+    if (!parsed.success) {
+      throw new EngineeringIntentCloudError("CLOUD_RESPONSE_INVALID", "Cloud execution Recovery readback is malformed.", 502);
+    }
+    try {
+      assertExecutionRecoveryReadbackIdentity(parsed.data, input);
+    } catch {
+      throw new EngineeringIntentCloudError("CLOUD_RESPONSE_INVALID", "Cloud execution Recovery readback identity does not match the request.", 502);
+    }
+    return parsed.data;
+  }
+
+  async readExecutionRecoveryDiagnostics(bearer: string, input: ExecutionRecoveryReadbackInput & {
+    repositoryAlias: string;
+    primaryFailureCode: string;
+  }): Promise<ExecutionRecoveryDiagnostic> {
+    validateUuid(input.workspaceId, "workspaceId");
+    validateUuid(input.sessionId, "sessionId");
+    validateUuid(input.jobId, "jobId");
+    validateUuid(input.executionRunId, "executionRunId");
+    if (typeof input.repositoryAlias !== "string" || !/^[a-z0-9][a-z0-9._-]{0,63}$/u.test(input.repositoryAlias)) {
+      throw new EngineeringIntentCloudError("CLOUD_REQUEST_FAILED", "repositoryAlias is invalid.", 400);
+    }
+    const query = new URLSearchParams({ workspaceId: input.workspaceId, diagnostics: "1", repositoryAlias: input.repositoryAlias });
+    const payload = await this.request(
+      bearer,
+      `/v1/admin/sessions/${encodeURIComponent(input.sessionId)}/goal-authority-readback?${query.toString()}`,
+      { method: "GET" },
+      { timeoutMs: this.timeoutMs, maxResponseBytes: this.maxResponseBytes },
+    );
+    let projected: ExecutionRecoveryDiagnostic;
+    try {
+      projected = projectExecutionRecoveryDiagnostic(payload, input, input.primaryFailureCode);
+    } catch {
+      throw new EngineeringIntentCloudError("CLOUD_RESPONSE_INVALID", "Cloud historical Recovery diagnostics are malformed.", 502);
+    }
+    const parsed = executionRecoveryDiagnosticSchema.safeParse(projected);
+    if (!parsed.success) throw new EngineeringIntentCloudError("CLOUD_RESPONSE_INVALID", "Cloud historical Recovery diagnostics are malformed.", 502);
+    return parsed.data;
   }
 
   async readBootstrap(bearer: string, intentId: string, workspaceId: string): Promise<EngineeringIntentBootstrapContext> {

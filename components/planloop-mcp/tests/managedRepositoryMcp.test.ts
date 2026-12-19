@@ -2,23 +2,26 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { EngineeringIntentCloudError } from "../src/pm/engineeringIntentCloudClient.js";
-import { registerManagedRepositoryTools } from "../src/tools/managedRepositoryMcp.js";
+import { EXECUTION_RECOVERY_READBACK_TOOL_NAME, registerExecutionRecoveryReadbackTool, registerManagedRepositoryTools } from "../src/tools/managedRepositoryMcp.js";
+import { MANAGED_REPOSITORY_TOOLS } from "@planloop/shared-contracts";
 
 type ToolHandler = (input: Record<string, unknown>) => Promise<Record<string, unknown>>;
 
-function registerTools(client: { callManagedRepositoryTool: (...args: any[]) => Promise<unknown> }) {
+function registerTools(client: Record<string, (...args: any[]) => Promise<any>>) {
   const handlers = new Map<string, ToolHandler>();
+  const configs = new Map<string, Record<string, unknown>>();
   const server = {
-    registerTool: (name: string, _config: unknown, handler: ToolHandler) => { handlers.set(name, handler); },
+    registerTool: (name: string, config: Record<string, unknown>, handler: ToolHandler) => { handlers.set(name, handler); configs.set(name, config); },
   } as unknown as McpServer;
   registerManagedRepositoryTools(server, client as never, "Bearer workspace-test");
-  return handlers;
+  registerExecutionRecoveryReadbackTool(server, client as never, "Bearer workspace-test");
+  return { handlers, configs };
 }
 
 test("managed repository adapter exposes only sanitized provenance and keeps its generic message", async () => {
   const requestId = "00000000-0000-4000-8000-000000000006";
   let cloudCalls = 0;
-  const handlers = registerTools({
+  const { handlers } = registerTools({
     callManagedRepositoryTool: async () => {
       cloudCalls += 1;
       throw new EngineeringIntentCloudError(
@@ -49,7 +52,7 @@ test("managed repository adapter exposes only sanitized provenance and keeps its
 });
 
 test("managed repository adapter preserves legacy status-only error shape", async () => {
-  const handlers = registerTools({
+  const { handlers } = registerTools({
     callManagedRepositoryTool: async () => {
       throw new EngineeringIntentCloudError("CONFLICT", "generic conflict", 409);
     },
@@ -72,7 +75,7 @@ test("managed repository adapter preserves legacy status-only error shape", asyn
 
 test("managed repository adapter identifies cleanup uncertainty without claiming revocation", async () => {
   const requestId = "00000000-0000-4000-8000-000000000007";
-  const handlers = registerTools({
+  const { handlers } = registerTools({
     callManagedRepositoryTool: async () => {
       throw new EngineeringIntentCloudError(
         "MANAGED_REPOSITORY_CAPABILITY_REVOKE_FAILED",
@@ -90,4 +93,75 @@ test("managed repository adapter identifies cleanup uncertainty without claiming
   assert.equal(structured.message, "Cloud could not confirm cleanup of the managed-read capability.");
   assert.deepEqual(structured.diagnostic, { requestId, failureStage: "CAPABILITY_CLEANUP", httpStatus: 503 });
   assert.doesNotMatch(JSON.stringify(result), /revoked|untrusted backend detail/u);
+});
+
+test("Native Recovery tool is read-only, workspace-scoped and requests only the exact Cloud Job and Run", async () => {
+  assert.equal(MANAGED_REPOSITORY_TOOLS.includes(EXECUTION_RECOVERY_READBACK_TOOL_NAME as never), false, "the Cloud-only Recovery tool must not enter the shared local 8787 tool catalog");
+  const calls: Array<{ bearer: string; input: Record<string, unknown> }> = [];
+  const { handlers, configs } = registerTools({
+    callManagedRepositoryTool: async () => ({}),
+    readExecutionRecoveryReadback: async (bearer, input) => {
+      calls.push({ bearer, input });
+      return { messageType: "execution.run.recovery.readback", admission: { requestId: "00000000-0000-4000-8000-000000000101" }, executionAuthority: false };
+    },
+    readExecutionRecoveryDiagnostics: async () => { throw new Error("diagnostics must not be called on a successful strict readback"); },
+  });
+  const handler = handlers.get(EXECUTION_RECOVERY_READBACK_TOOL_NAME);
+  assert.ok(handler);
+  const workspaceId = "00000000-0000-4000-8000-000000000002";
+  const sessionId = "00000000-0000-4000-8000-000000000003";
+  const jobId = "00000000-0000-4000-8000-000000000004";
+  const executionRunId = "00000000-0000-4000-8000-000000000005";
+  const result = await handler({ workspace_id: workspaceId, session_id: sessionId, job_id: jobId, execution_run_id: executionRunId, repository_alias: "planloop" });
+  assert.deepEqual(calls, [{ bearer: "Bearer workspace-test", input: { workspaceId, sessionId, jobId, executionRunId } }]);
+  assert.deepEqual(result.structuredContent, {
+    authority: "CLOUD_AUTHORITATIVE", source: "CLOUD_CONTROL_PLANE", executionAuthority: false,
+    automaticContinuation: false, originalAdmissionRequestId: "00000000-0000-4000-8000-000000000101",
+    readback: { messageType: "execution.run.recovery.readback", admission: { requestId: "00000000-0000-4000-8000-000000000101" }, executionAuthority: false },
+  });
+  assert.deepEqual(configs.get(EXECUTION_RECOVERY_READBACK_TOOL_NAME)?.annotations, {
+    readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false,
+  });
+  assert.deepEqual((configs.get(EXECUTION_RECOVERY_READBACK_TOOL_NAME)?._meta as Record<string, unknown>).securitySchemes, [
+    { type: "oauth2", scopes: ["planloop.workspace"] },
+  ]);
+});
+
+test("Native Recovery tool falls back only for exact binding blockers and diagnostics never grant authority", async () => {
+  const diagnostic = {
+    authority: "NOT_PROVEN", source: "cloud_control_plane", executionAuthority: false, automaticContinuation: false,
+    diagnosticRequestId: null, diagnosticObservedAt: null,
+    jobId: "00000000-0000-4000-8000-000000000004", executionRunId: "00000000-0000-4000-8000-000000000005",
+    observedAt: null, primaryFailureCode: "RECOVERY_SESSION_BINDING_MISMATCH", goalAuthorityFailureCode: null,
+    staleBindingReason: "STALE_AUTHORITY_REVISION",
+    coverage: { jobsTruncated: null, writerScope: null, runningJobsTruncated: false, bindingScope: "RETURNED_SESSION_REPOSITORY_BINDINGS_ONLY" },
+    matchingRunCount: 0, run: null,
+  };
+  const calls: Array<Record<string, unknown>> = [];
+  const { handlers } = registerTools({
+    callManagedRepositoryTool: async () => ({}),
+    readExecutionRecoveryReadback: async () => { throw new EngineeringIntentCloudError("FORBIDDEN", "private detail", 403, undefined, "RECOVERY_SESSION_BINDING_MISMATCH"); },
+    readExecutionRecoveryDiagnostics: async (_bearer, input) => { calls.push(input); return diagnostic; },
+  });
+  const handler = handlers.get(EXECUTION_RECOVERY_READBACK_TOOL_NAME);
+  assert.ok(handler);
+  const workspaceId = "00000000-0000-4000-8000-000000000002";
+  const sessionId = "00000000-0000-4000-8000-000000000003";
+  const jobId = "00000000-0000-4000-8000-000000000004";
+  const executionRunId = "00000000-0000-4000-8000-000000000005";
+  const result = await handler({ workspace_id: workspaceId, session_id: sessionId, job_id: jobId, execution_run_id: executionRunId, repository_alias: "planloop" });
+  assert.deepEqual(calls, [{ workspaceId, sessionId, jobId, executionRunId, repositoryAlias: "planloop", primaryFailureCode: "RECOVERY_SESSION_BINDING_MISMATCH" }]);
+  assert.deepEqual(result.structuredContent, diagnostic);
+  assert.equal(result.isError, undefined);
+  assert.doesNotMatch(JSON.stringify(result), /private detail/u);
+
+  const noFallback = registerTools({
+    callManagedRepositoryTool: async () => ({}),
+    readExecutionRecoveryReadback: async () => { throw new EngineeringIntentCloudError("FORBIDDEN", "generic deny", 403); },
+    readExecutionRecoveryDiagnostics: async () => { throw new Error("must not fall back without a recognized authority blocker"); },
+  }).handlers.get(EXECUTION_RECOVERY_READBACK_TOOL_NAME);
+  assert.ok(noFallback);
+  const denied = await noFallback({ workspace_id: workspaceId, session_id: sessionId, job_id: jobId, execution_run_id: executionRunId, repository_alias: "planloop" });
+  assert.equal(denied.isError, true);
+  assert.equal((denied.structuredContent as Record<string, unknown>).error, "FORBIDDEN");
 });

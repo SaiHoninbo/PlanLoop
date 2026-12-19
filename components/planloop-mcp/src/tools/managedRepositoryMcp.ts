@@ -14,6 +14,22 @@ import { readFilesInputSchema } from "./readFiles.js";
 import { repoGitSnapshotInputSchema } from "./repositoryGitSnapshot.js";
 import { searchTextInputSchema } from "./searchText.js";
 
+export const EXECUTION_RECOVERY_READBACK_TOOL_NAME = "planloop_execution_recovery_readback_get" as const;
+const RECOVERY_BINDING_FAILURES = new Set([
+  "RECOVERY_SESSION_BINDING_MISMATCH",
+  "RECOVERY_DEVICE_BINDING_MISMATCH",
+  "RECOVERY_REPOSITORY_BINDING_MISMATCH",
+]);
+const executionRecoveryReadbackInputSchema = z.strictObject({
+  workspace_id: z.string().uuid(),
+  session_id: z.string().uuid(),
+  job_id: z.string().uuid(),
+  execution_run_id: z.string().uuid(),
+  // Needed only by the Owner/Admin historical diagnostic fallback.
+  repository_alias: z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/u),
+  mode: z.enum(["dispatched-reconciliation"]).optional(),
+});
+
 const inputs = {
   list_dir: listDirInputSchema.omit({ repository_alias: true, source_scope: true }),
   read_file: readFileInputSchema.omit({ repository_alias: true, source_scope: true }),
@@ -71,4 +87,73 @@ export function registerManagedRepositoryTools(
       }
     });
   }
+}
+
+/** Workspace OAuth-only Recovery readback. Kept out of the shared managed
+ * repository tool list so the local 8787 surface cannot acquire Cloud authority. */
+export function registerExecutionRecoveryReadbackTool(
+  server: McpServer,
+  client: EngineeringIntentCloudClient,
+  bearer: string,
+): void {
+  server.registerTool(EXECUTION_RECOVERY_READBACK_TOOL_NAME, {
+    title: "Read Execution Recovery Evidence",
+    description: "Read Cloud-authoritative evidence for one exact Job and Run. If current authority binding blocks the strict Recovery readback, request the existing workspace Owner/Admin historical diagnostic. Diagnostic evidence remains NOT_PROVEN and never grants execution, fencing, closure, or successor authority.",
+    inputSchema: executionRecoveryReadbackInputSchema,
+    annotations: READONLY_TOOL_ANNOTATIONS,
+    _meta: { securitySchemes },
+  }, async ({ workspace_id, session_id, job_id, execution_run_id, repository_alias, mode }) => {
+    const input = {
+      workspaceId: workspace_id,
+      sessionId: session_id,
+      jobId: job_id,
+      executionRunId: execution_run_id,
+      ...(mode ? { mode } : {}),
+    };
+    try {
+      const readback = await client.readExecutionRecoveryReadback(bearer, input);
+      const result = {
+        authority: "CLOUD_AUTHORITATIVE" as const,
+        source: "CLOUD_CONTROL_PLANE" as const,
+        executionAuthority: false as const,
+        automaticContinuation: false as const,
+        originalAdmissionRequestId: readback.messageType === "execution.run.recovery.readback" ? readback.admission.requestId : null,
+        readback,
+      };
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }], structuredContent: result };
+    } catch (error) {
+      if (!(error instanceof EngineeringIntentCloudError) || !error.authorityReasonCode
+          || !RECOVERY_BINDING_FAILURES.has(error.authorityReasonCode)) {
+        const result = {
+          error: error instanceof EngineeringIntentCloudError ? error.code : "CLOUD_UNAVAILABLE",
+          ...(error instanceof EngineeringIntentCloudError && error.authorityReasonCode
+            ? { authorityReasonCode: error.authorityReasonCode }
+            : {}),
+          message: "Cloud could not prove the requested Recovery readback.",
+        };
+        return { content: [{ type: "text" as const, text: JSON.stringify(result) }], structuredContent: result, isError: true };
+      }
+      try {
+        const diagnostic = await client.readExecutionRecoveryDiagnostics(bearer, {
+          ...input,
+          repositoryAlias: repository_alias,
+          primaryFailureCode: error.authorityReasonCode,
+        });
+        return { content: [{ type: "text" as const, text: JSON.stringify(diagnostic) }], structuredContent: diagnostic };
+      } catch (diagnosticError) {
+        const result = {
+          authority: "NOT_PROVEN" as const,
+          source: "CLOUD_CONTROL_PLANE" as const,
+          executionAuthority: false as const,
+          automaticContinuation: false as const,
+          jobId: job_id,
+          executionRunId: execution_run_id,
+          primaryFailureCode: error.authorityReasonCode,
+          diagnosticFailureCode: diagnosticError instanceof EngineeringIntentCloudError ? diagnosticError.code : "CLOUD_UNAVAILABLE",
+          message: "The strict Recovery readback was blocked and historical diagnostics were unavailable.",
+        };
+        return { content: [{ type: "text" as const, text: JSON.stringify(result) }], structuredContent: result, isError: true };
+      }
+    }
+  });
 }

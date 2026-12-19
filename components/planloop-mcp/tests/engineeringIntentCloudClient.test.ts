@@ -41,6 +41,58 @@ const v2Bootstrap = {
 
 function jsonResponse(value: unknown, status = 200): Response { return new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } }); }
 
+const recoveryIds = {
+  sessionId: "00000000-0000-4000-8000-000000000101",
+  jobId: "00000000-0000-4000-8000-000000000102",
+  executionRunId: "00000000-0000-4000-8000-000000000103",
+  deviceId: "00000000-0000-4000-8000-000000000104",
+  membershipId: "00000000-0000-4000-8000-000000000105",
+  goalId: "00000000-0000-4000-8000-000000000106",
+  goalVersionId: "00000000-0000-4000-8000-000000000107",
+  repositoryId: "00000000-0000-4000-8000-000000000108",
+  repositoryBindingId: "00000000-0000-4000-8000-000000000109",
+  writerLeaseId: "00000000-0000-4000-8000-000000000110",
+  scopeApprovalId: "00000000-0000-4000-8000-000000000111",
+  planVersionId: "00000000-0000-4000-8000-000000000112",
+  intentRevisionId: "00000000-0000-4000-8000-000000000113",
+  requestId: "00000000-0000-4000-8000-000000000114",
+};
+const recoveryDigest = "a".repeat(64);
+const recoveryHead = "b".repeat(40);
+function recoveryReadback() {
+  const writerLease = {
+    contractVersion: 1 as const,
+    messageType: "writer.lease" as const,
+    leaseId: recoveryIds.writerLeaseId,
+    ownerId: recoveryIds.deviceId,
+    repositoryBindingId: recoveryIds.repositoryBindingId,
+    executionRunId: recoveryIds.executionRunId,
+    scopeDigest: recoveryDigest,
+    expectedHead: recoveryHead,
+    allowedRelativePaths: ["apps/cloud/src/"],
+    issuedAt: "2026-12-19T00:00:00.000Z",
+    expiresAt: "2026-12-19T01:00:00.000Z",
+    renewBy: "2026-12-19T00:55:00.000Z",
+    epoch: 5,
+    fencingToken: 5,
+  };
+  return {
+    contractVersion: 1,
+    messageType: "execution.run.recovery.readback",
+    status: "RECOVERABLE",
+    observedAt: "2026-12-19T00:30:00.000Z",
+    identity: { organizationId, workspaceId, sessionId: recoveryIds.sessionId, deviceId: recoveryIds.deviceId, membershipId: recoveryIds.membershipId, authorityRevision: 3, sessionStatus: "ACTIVE" },
+    binding: { goalId: recoveryIds.goalId, goalVersionId: recoveryIds.goalVersionId, repositoryId: recoveryIds.repositoryId, repositoryBindingId: recoveryIds.repositoryBindingId, authorityRevision: 3 },
+    rootIntentId: "intent-root-1",
+    job: { jobId: recoveryIds.jobId, intentId: "intent-root-1", intentRevisionId: recoveryIds.intentRevisionId, executionRunId: recoveryIds.executionRunId, repositoryId: recoveryIds.repositoryId, repositoryBindingId: recoveryIds.repositoryBindingId, deviceId: recoveryIds.deviceId, status: "RUNNING", repositoryObservationId: recoveryIds.requestId, repositoryObservationDigest: recoveryDigest, repositoryObservationHead: recoveryHead, repositoryObservationBranch: "main", writerLeaseId: recoveryIds.writerLeaseId },
+    scopeApproval: { id: recoveryIds.scopeApprovalId, planVersionId: recoveryIds.planVersionId, planDigest: recoveryDigest, scopeVersion: 2, scopeDigest: recoveryDigest, allowedRelativePaths: ["apps/cloud/src/"], status: "ACTIVE" },
+    admission: { contractVersion: 1, messageType: "execution.admission.result", requestId: recoveryIds.requestId, executionRunId: recoveryIds.executionRunId, engineeringExecutionJobId: recoveryIds.jobId, writerLease, scopeApprovalId: recoveryIds.scopeApprovalId, scopeDigest: recoveryDigest, reused: true },
+    executionAuthority: false,
+    automaticContinuation: false,
+    noRunOrLeaseCreated: true,
+  };
+}
+
 test("Engineering Intent Cloud client posts typed data and reads authoritative PM bootstrap", async () => {
   const calls: Array<{ url: string; method: string; headers: Headers }> = [];
   const client = new EngineeringIntentCloudClient({ baseUrl: "https://cloud.example", fetchImpl: async (url, init) => {
@@ -169,6 +221,191 @@ test("Engineering Intent Cloud client rejects a mismatched Goal or workspace lif
     () => unsupportedStatus.readGoalLifecycle("Bearer human-token", goalId, workspaceId),
     (error: unknown) => error instanceof EngineeringIntentCloudError && error.code === "CLOUD_RESPONSE_INVALID",
   );
+});
+
+test("Recovery readback maps the exact workspace, session, Job, Run and reconciliation mode to the Cloud GET", async () => {
+  const calls: Array<{ url: string; method: string; authorization: string | null }> = [];
+  const client = new EngineeringIntentCloudClient({ baseUrl: "https://cloud.example", fetchImpl: async (url, init) => {
+    calls.push({ url: String(url), method: String(init?.method), authorization: new Headers(init?.headers).get("authorization") });
+    return jsonResponse({
+      contractVersion: 1,
+      messageType: "execution.run.dispatched-reconciliation.readback",
+      observedAt: "2026-12-19T00:30:00.000Z",
+      jobId: recoveryIds.jobId,
+      executionRunId: recoveryIds.executionRunId,
+      goalId: recoveryIds.goalId,
+      goalVersionId: recoveryIds.goalVersionId,
+      repositoryId: recoveryIds.repositoryId,
+      repositoryBindingId: recoveryIds.repositoryBindingId,
+      deviceId: recoveryIds.deviceId,
+      sessionId: recoveryIds.sessionId,
+      authorityRevision: 3,
+      leaseId: recoveryIds.writerLeaseId,
+      leaseEpoch: 5,
+      leaseFencingToken: 5,
+      approvedRelativePath: "apps/cloud/src/",
+      expectedHead: recoveryHead,
+      scopeDigest: recoveryDigest,
+      custody: { status: "FENCE_REQUIRED", currentEpoch: 5, currentFencingToken: 5, recoveryId: null },
+      executionAuthority: false,
+    });
+  } });
+
+  const result = await client.readExecutionRecoveryReadback("Bearer workspace-owner", {
+    workspaceId, sessionId: recoveryIds.sessionId, jobId: recoveryIds.jobId,
+    executionRunId: recoveryIds.executionRunId, mode: "dispatched-reconciliation",
+  });
+  assert.equal(result.messageType, "execution.run.dispatched-reconciliation.readback");
+  assert.equal(result.executionAuthority, false);
+  assert.deepEqual(calls, [{
+    url: `https://cloud.example/v1/engineering-execution-jobs/${recoveryIds.jobId}/recovery-readback?workspaceId=${workspaceId}&sessionId=${recoveryIds.sessionId}&executionRunId=${recoveryIds.executionRunId}&mode=dispatched-reconciliation`,
+    method: "GET", authorization: "Bearer workspace-owner",
+  }]);
+});
+
+test("Recovery readback accepts only the existing active-lease RECOVERABLE contract", async () => {
+  const client = new EngineeringIntentCloudClient({ baseUrl: "https://cloud.example", fetchImpl: async () => jsonResponse(recoveryReadback()) });
+  const result = await client.readExecutionRecoveryReadback("Bearer workspace-owner", {
+    workspaceId, sessionId: recoveryIds.sessionId, jobId: recoveryIds.jobId, executionRunId: recoveryIds.executionRunId,
+  });
+  assert.equal(result.messageType, "execution.run.recovery.readback");
+  assert.equal(result.status, "RECOVERABLE");
+  assert.equal(result.executionAuthority, false);
+  if (result.messageType === "execution.run.recovery.readback") {
+    assert.equal(result.admission.writerLease.epoch, 5);
+    assert.equal(result.admission.writerLease.fencingToken, 5);
+    assert.equal(result.admission.writerLease.expiresAt, "2026-12-19T01:00:00.000Z");
+  }
+});
+
+test("Recovery readback validates Cloud schema and rejects mismatched Job or Run identity", async () => {
+  const valid = recoveryReadback();
+  const mismatchedRun = new EngineeringIntentCloudClient({ baseUrl: "https://cloud.example", fetchImpl: async () => jsonResponse({
+    ...valid, job: { ...valid.job, executionRunId: "00000000-0000-4000-8000-000000000199" },
+  }) });
+  await assert.rejects(
+    () => mismatchedRun.readExecutionRecoveryReadback("Bearer workspace-owner", {
+      workspaceId, sessionId: recoveryIds.sessionId, jobId: recoveryIds.jobId, executionRunId: recoveryIds.executionRunId,
+    }),
+    (error: unknown) => error instanceof EngineeringIntentCloudError && error.code === "CLOUD_RESPONSE_INVALID",
+  );
+  const malformed = new EngineeringIntentCloudClient({ baseUrl: "https://cloud.example", fetchImpl: async () => jsonResponse({ ...valid, executionAuthority: true }) });
+  await assert.rejects(
+    () => malformed.readExecutionRecoveryReadback("Bearer workspace-owner", {
+      workspaceId, sessionId: recoveryIds.sessionId, jobId: recoveryIds.jobId, executionRunId: recoveryIds.executionRunId,
+    }),
+    (error: unknown) => error instanceof EngineeringIntentCloudError && error.code === "CLOUD_RESPONSE_INVALID",
+  );
+  const inconsistentLease = recoveryReadback();
+  inconsistentLease.admission.writerLease.scopeDigest = "c".repeat(64);
+  const inconsistent = new EngineeringIntentCloudClient({ baseUrl: "https://cloud.example", fetchImpl: async () => jsonResponse(inconsistentLease) });
+  await assert.rejects(
+    () => inconsistent.readExecutionRecoveryReadback("Bearer workspace-owner", {
+      workspaceId, sessionId: recoveryIds.sessionId, jobId: recoveryIds.jobId, executionRunId: recoveryIds.executionRunId,
+    }),
+    (error: unknown) => error instanceof EngineeringIntentCloudError && error.code === "CLOUD_RESPONSE_INVALID",
+  );
+});
+
+test("Recovery readback preserves only a safe blocker code from the Cloud error envelope", async () => {
+  const blocked = new EngineeringIntentCloudClient({ baseUrl: "https://cloud.example", fetchImpl: async () => jsonResponse({ error: "RECOVERY_SESSION_BINDING_MISMATCH", detail: "private token must not escape" }, 403) });
+  await assert.rejects(
+    () => blocked.readExecutionRecoveryReadback("Bearer workspace-owner", {
+      workspaceId, sessionId: recoveryIds.sessionId, jobId: recoveryIds.jobId, executionRunId: recoveryIds.executionRunId,
+    }),
+    (error: unknown) => error instanceof EngineeringIntentCloudError && error.code === "FORBIDDEN"
+      && error.authorityReasonCode === "RECOVERY_SESSION_BINDING_MISMATCH"
+      && !error.message.includes("private token"),
+  );
+  const unsafe = new EngineeringIntentCloudClient({ baseUrl: "https://cloud.example", fetchImpl: async () => jsonResponse({ error: "RECOVERY_SECRET\nprivate token" }, 409) });
+  await assert.rejects(
+    () => unsafe.readExecutionRecoveryReadback("Bearer workspace-owner", {
+      workspaceId, sessionId: recoveryIds.sessionId, jobId: recoveryIds.jobId, executionRunId: recoveryIds.executionRunId,
+    }),
+    (error: unknown) => error instanceof EngineeringIntentCloudError && error.code === "CONFLICT"
+      && error.authorityReasonCode === undefined && !error.message.includes("private token"),
+  );
+});
+
+test("Recovery readback rejects malformed exact identifiers before making a Cloud request", async () => {
+  let calls = 0;
+  const client = new EngineeringIntentCloudClient({ baseUrl: "https://cloud.example", fetchImpl: async () => { calls += 1; return jsonResponse(recoveryReadback()); } });
+  await assert.rejects(
+    () => client.readExecutionRecoveryReadback("Bearer workspace-owner", {
+      workspaceId, sessionId: recoveryIds.sessionId, jobId: recoveryIds.jobId, executionRunId: "not-a-run-id",
+    }),
+    (error: unknown) => error instanceof EngineeringIntentCloudError && error.code === "CLOUD_REQUEST_FAILED",
+  );
+  assert.equal(calls, 0);
+});
+
+test("historical Recovery diagnostics filter the exact Run and always remain NOT_PROVEN", async () => {
+  const lease = {
+    leaseId: recoveryIds.writerLeaseId, executionRunId: recoveryIds.executionRunId, epoch: 5, fencingToken: 5,
+    digest: recoveryDigest, expectedHead: recoveryHead, scopeDigest: recoveryDigest,
+    issuedAt: "2026-12-19T00:00:00.000Z", renewBy: "2026-12-19T00:55:00.000Z", expiresAt: "2026-12-19T01:00:00.000Z",
+  };
+  const historicalRun = {
+    authority: "NOT_PROVEN", executionAuthority: false, automaticContinuation: false,
+    processTermination: "NOT_PROVEN", disposition: "NOT_EVALUATED",
+    job: { id: recoveryIds.jobId, intentId: "m2c-internal-acceptance-20261119", intentRevisionId: recoveryIds.intentRevisionId, goalId: recoveryIds.goalId, goalVersionId: recoveryIds.goalVersionId, repositoryBindingId: recoveryIds.repositoryBindingId, executionRunId: recoveryIds.executionRunId, writerLeaseId: recoveryIds.writerLeaseId, status: "RUNNING", terminalAt: null },
+    terminalResultPresent: false,
+    admission: { matchingRequestCount: 1, recordMatchesOriginalJob: true, requestId: recoveryIds.requestId, requestDigest: recoveryDigest, sessionId: recoveryIds.sessionId, scopeApprovalId: recoveryIds.scopeApprovalId, scopeDigest: recoveryDigest, originalActorMatchesMembership: true, issuedLeaseDigest: recoveryDigest },
+    custody: { resolutionStatus: "EXPIRED", writerAuthority: "UNPROVEN", reason: "LEASE_EXPIRED_REQUIRES_FENCING", currentEpoch: 5, currentFencingToken: 5, renewalAfterRenewByObserved: false, matchesJob: true, matchesOriginalAdmission: true, recoveryId: null, lease },
+    evidence: { dispatchedRunEvidenceClear: true, evidenceItemId: null, competingRunningJobId: null, terminalLedgerEventCount: 0, terminalLedgerEvents: [], terminalEventsTruncated: false },
+  };
+  const calls: string[] = [];
+  const client = new EngineeringIntentCloudClient({ baseUrl: "https://cloud.example", fetchImpl: async url => {
+    calls.push(String(url));
+    return jsonResponse({
+      readback: { authority: "NOT_PROVEN", reason: "STALE_AUTHORITY_REVISION", staleBindingDiagnostics: {
+        authority: "NOT_PROVEN", executionAuthority: false, observedAt: "2026-12-19T00:30:00.000Z",
+        coverage: { jobsTruncated: false, writerScope: "RETURNED_SESSION_REPOSITORY_BINDINGS_ONLY" },
+        historicalRunRecovery: { authority: "NOT_PROVEN", executionAuthority: false, automaticContinuation: false, processTermination: "NOT_PROVEN", disposition: "NOT_EVALUATED", runs: [historicalRun], coverage: { runningJobsTruncated: false, bindingScope: "RETURNED_SESSION_REPOSITORY_BINDINGS_ONLY" } },
+      } },
+      managedRepositoryAdmission: { requestId: "00000000-0000-4000-8000-000000000115", observedAt: "2026-12-19T00:30:01.000Z" },
+      privateDetail: "must-not-escape",
+    });
+  } });
+  const result = await client.readExecutionRecoveryDiagnostics("Bearer workspace-owner", {
+    workspaceId, sessionId: recoveryIds.sessionId, jobId: recoveryIds.jobId,
+    executionRunId: recoveryIds.executionRunId, repositoryAlias: "planloop", primaryFailureCode: "RECOVERY_SESSION_BINDING_MISMATCH",
+  });
+  assert.equal(result.authority, "NOT_PROVEN");
+  assert.equal(result.executionAuthority, false);
+  assert.equal(result.run?.processTermination, "NOT_PROVEN");
+  assert.equal(result.diagnosticRequestId, "00000000-0000-4000-8000-000000000115");
+  assert.equal(result.staleBindingReason, "STALE_AUTHORITY_REVISION");
+  assert.equal(result.run?.job.executionRunId, recoveryIds.executionRunId);
+  assert.equal(result.run?.custody?.currentFencingToken, 5);
+  assert.deepEqual(calls, [`https://cloud.example/v1/admin/sessions/${recoveryIds.sessionId}/goal-authority-readback?workspaceId=${workspaceId}&diagnostics=1&repositoryAlias=planloop`]);
+  assert.doesNotMatch(JSON.stringify(result), /must-not-escape/u);
+});
+
+test("historical Recovery diagnostics keep a missing exact Job/Run NOT_PROVEN when coverage is truncated", async () => {
+  const otherRun = {
+    authority: "NOT_PROVEN", executionAuthority: false, automaticContinuation: false,
+    processTermination: "NOT_PROVEN", disposition: "NOT_EVALUATED",
+    job: { id: "00000000-0000-4000-8000-000000000199", intentId: "m2c-internal-acceptance-20261119", intentRevisionId: recoveryIds.intentRevisionId, goalId: recoveryIds.goalId, goalVersionId: recoveryIds.goalVersionId, repositoryBindingId: recoveryIds.repositoryBindingId, executionRunId: "00000000-0000-4000-8000-000000000198", writerLeaseId: recoveryIds.writerLeaseId, status: "RUNNING", terminalAt: null },
+    terminalResultPresent: false,
+    admission: { matchingRequestCount: 0, recordMatchesOriginalJob: false, requestId: null, requestDigest: null, sessionId: null, scopeApprovalId: null, scopeDigest: null, originalActorMatchesMembership: false, issuedLeaseDigest: null },
+    evidence: { dispatchedRunEvidenceClear: null },
+  };
+  const client = new EngineeringIntentCloudClient({ baseUrl: "https://cloud.example", fetchImpl: async () => jsonResponse({
+    readback: { authority: "NOT_PROVEN", reason: "STALE_AUTHORITY_REVISION", staleBindingDiagnostics: {
+      authority: "NOT_PROVEN", executionAuthority: false,
+      historicalRunRecovery: { authority: "NOT_PROVEN", executionAuthority: false, automaticContinuation: false, processTermination: "NOT_PROVEN", disposition: "NOT_EVALUATED", runs: [otherRun], coverage: { runningJobsTruncated: true, bindingScope: "RETURNED_SESSION_REPOSITORY_BINDINGS_ONLY" } },
+      coverage: { jobsTruncated: false, writerScope: "RETURNED_SESSION_REPOSITORY_BINDINGS_ONLY" },
+    } },
+  }) });
+  const result = await client.readExecutionRecoveryDiagnostics("Bearer workspace-owner", {
+    workspaceId, sessionId: recoveryIds.sessionId, jobId: recoveryIds.jobId,
+    executionRunId: recoveryIds.executionRunId, repositoryAlias: "planloop", primaryFailureCode: "RECOVERY_SESSION_BINDING_MISMATCH",
+  });
+  assert.equal(result.authority, "NOT_PROVEN");
+  assert.equal(result.coverage.runningJobsTruncated, true);
+  assert.equal(result.matchingRunCount, 0);
+  assert.equal(result.run, null);
 });
 
 test("Engineering Intent Cloud client reads the exact Cloud Goal lifecycle with a bounded status projection", async () => {
